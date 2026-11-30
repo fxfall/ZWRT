@@ -29,6 +29,7 @@
 | **STAR SG350H**<br>*(兼容 SG351 / SG350 v1.1)* | `star_sg350h` | ZX279133 (双核 A53)<br>512 MiB | XG-PON/GPON/EPON 光口（`UX3361`/`UX3360`/`GN28L95`/`GN28L97` + EEPROM 校准）+ 1× 2.5G (`GPY211C`) + 3× 1G + USB | 兼容并行 NAND 与 SPI-NAND；`32 MiB` `zxboot` `kernel1` 纯 FIT 槽 + `211 MiB` 共享动态 UBI | `squashfs-sysupgrade.bin`<br>`initramfs-factory.bin`<br>`initramfs.itb` |
 | **ZTE ZXHN F7005MV3** | `zte_f7005mv3` | ZX279133 (双核 A53)<br>512 MiB | 10G XG-PON/GPON/EPON 光口（`GN28L96`/`GN28L97` 校准）+ 1× 2.5G (`RTL8221B`) + 3× 1G | 256 MiB SPI-NAND：`16 MiB` `kernel` + `233 MiB` 共享动态 UBI | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
 | **ZTE ZXHN G7615**<br>*(兼容 CU / CT)* | `zte_g7615` | ZX279132 (四核 A53)<br>512 MiB | 10G XG-PON/GPON/10G-EPON 光口 + 1× 2.5G (`RTL8221B`) + 3× 1G + USB | SPI-NAND：`8 MiB` `kernel` + 共享动态 UBI（64-bit FIT `conf@132SG`） | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
+| **ZTE G7615AV5**<br>*(vid=104，FTTR 主网关，原厂备份实证)* | `zte_g7615av5` | ZX279133 (双核 A53)<br>512 MiB | 上行 **Combo PON**（`GN28L95` BOSA，XG-PON + GPON 双模；ZWRT 单模式驱动，默认 XG-PON）+ **下行 FTTR 光口（ASIC 内 mini-OLT，netdev `mini-olt` / `PON1`，尚无开源驱动）** + 1× 2.5G（`RTL8226B`/8221B 类 C45 PHY @ MDIO0 PHY1）+ 3× 1G（MDIO0 PHY 0xb/0xc/0xd）+ MT7916 Wi-Fi | 256 MiB SPI-NAND：`16 MiB` `kernel`（裸 FIT，落在原厂 kernel1 起点 `0x1700000`）+ `217 MiB` 共享动态 UBI；前 23 MiB 校准区只读保留 | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
 
 ---
 
@@ -112,13 +113,31 @@ CONFIG_TARGET_zte=y
 CONFIG_TARGET_zte_zx279133=y
 CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
 EOF
-# 可替换为: zte_zxslc-sr1010 | zte_zxslc-sr1010-max | star_sg350h | zte_f7005mv3 | zte_g7615
+# 可替换为: zte_zxslc-sr1010 | zte_zxslc-sr1010-max | star_sg350h | zte_f7005mv3 | zte_g7615 | zte_g7615av5
 
 make defconfig
 make -j$(nproc)
 ```
 
 编译完成后，固件镜像位于 `bin/targets/zte/zx279133/`。
+
+---
+
+## G7615AV5 构建附注
+
+- **内核**：跟随基线仓库最新（Linux 7.3.6，上游 `cbff129`）。
+- **软件包基线**：对齐 `ZWRT-Beta-1.4.0-...-star_sg350h-squashfs-sysupgrade.bin`
+  携带的包集合（从镜像 `/etc/apk/world` 提取 323 个顶层包，`defconfig` 后展开约 353 个）。
+  其中 `lucky` / `luci-app-lucky` / `luci-i18n-lucky-zh-cn` 来自第三方源，基线仓库不含，
+  **未编入本机型镜像**。
+- **已验证**：TFTP `initramfs.itb` 启动成功；DTS/分区/UBI/NPU/PHY/PON（mode=7 XG-PON）
+  全部正常；sysupgrade 刷入后从 NAND 正常启动。
+- **已知限制**：下行 FTTR mini-OLT 与 MT7916 Wi-Fi 无开源驱动，不在功能范围内；
+  上行 Combo PON 由 ZWRT 单模式驱动支持，默认 XG-PON，可切 GPON（`mode=6`），
+  无自动双模检测。
+- **2.5G 口速率**：lan1 的 RTL8221B 是多速率 PHY，链路速率随对端协商
+  （接千兆对端即 `sgmii/1Gbps`，接 2.5G 对端走 `2500base-x`）；这是正常行为。
+  注意本板 p0-7（gpio0.8）被软件 I2C 占用，不可照搬 F7005MV3 的 PHY reset GPIO 配置。
 
 ---
 

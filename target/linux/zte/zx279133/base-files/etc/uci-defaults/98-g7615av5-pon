@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# ZTE G7615AV5 (vid=104) upstream optical port is a Combo PON module:
+# the vendor boot runs BOTH mode_xgpon_nsyn_cfg and mode_gpon_cfg_201 and
+# picks XG-PON via port_info.wan=512 ("pon mode UP_WAN_XGPON 512").
+#
+# ZWRT's zx279133-pon driver has both profiles but selects exactly one mode
+# at a time; there is no combo/auto-negotiation state machine. Default this
+# board to the vendor-proven XG-PON mode, once only, without ever overwriting
+# a user-selected mode. To use GPON on a GPON OLT:
+#   uci set pon.main.mode=gpon && uci commit pon
+#   zte-ponctl apply --reinit        # or: zte-ponctl reinit gpon
+# The change takes effect on the next reinit; it is not a live dual-mode
+# switch (the laser and SerDes are reconfigured by the reinit).
+#
+# Marker lives in /etc/config/system so sysupgrade preserves the choice.
+
+[ "$(board_name)" = "zte,g7615av5" ] || exit 0
+[ "$(uci -q get system.@system[0].g7615av5_pon_defaults)" = 1 ] && exit 0
+
+uci -q get pon.main >/dev/null 2>&1 || uci -q set pon.main=pon
+[ -n "$(uci -q get pon.main.mode)" ] || uci -q set pon.main.mode='xgpon'
+
+uci -q set system.@system[0].g7615av5_pon_defaults='1'
+uci -q commit pon
+uci -q commit system
+exit 0
