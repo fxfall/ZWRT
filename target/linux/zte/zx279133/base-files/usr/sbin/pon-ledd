@@ -1,0 +1,269 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# ZTE ZX279133 ONU front-panel PON / LOS / NET lamp daemon.
+#
+# Any board of this target can opt in by describing three gpio-leds children in
+# its DTS with the node names below (the pins and polarity stay a hardware
+# fact and live only in that board's DTS):
+#
+#   led-pon  (green)  led-los (red)  led-net (green)
+#
+# There is no hardware LED function for these lamps on the ZX279133 pinmux, so
+# the ONU semantics have to be reproduced in software. The OEM middleware does
+# exactly the same thing:
+#
+#   LOS (red)   : blinks while there is no optical signal (RX loss)
+#   PON (green) : blinks while the ONU is ranging / registering, solid once
+#                 the link is up (O5 and above)
+#   NET (green) : solid once the OLT has provisioned a service, i.e. once the
+#                 PON datapath reports service_ready
+#
+# State comes from the driver's debugfs status, which is a single seq_file
+# read per poll -- cheap enough to run at 1 Hz for the lifetime of the box.
+# Blinking is delegated to the LED timer trigger so the loop itself does not
+# have to wake up faster than once a second.
+#
+# "No light" is judged from downstream frame sync, not from the SerDes LOS bit.
+# With the fiber out the RX side keeps its CDR locked onto its own noise, so
+# the driver still reports rx_los=0 and the PON lamp blinked instead of LOS.
+# ds_synced can only be 1 when real OLT frames arrive -- XG-PON downstream is
+# broadcast, so any live OLT syncs it even before this ONU is registered.
+# rx_los is still honoured when it does fire, and an ONU that reached O5 is
+# taken as "light present" no matter what the other two say.
+#
+# Boards that do not wire these lamps simply omit the nodes: the init script
+# does not start this daemon then, and nothing here assumes a board name.
+#
+# The socket lamps are not this daemon's business: they are ordinary UCI led
+# sections, written once from /etc/board.d/01_leds on first install, so they
+# show up in LuCI and the netdev trigger drives them without any userspace
+# help. Only a lamp the user reconfigures by hand (a led section naming these
+# classdevs) is yielded here; see read_ownership().
+
+STATUS=/sys/kernel/debug/zx279133_pon/status
+SYS_CFG=/etc/config/system
+BLINK_MS="${1:-250}"
+
+case "$BLINK_MS" in
+'' | *[!0-9]*) BLINK_MS=250 ;;
+esac
+
+PON_LED=
+LOS_LED=
+NET_LED=
+pon_cur=
+los_cur=
+net_cur=
+owned_list= # " classdev classdev ..." parsed from /etc/config/system
+owned_cfg= # last parsed content of /etc/config/system
+OWN_EVERY=30 # ticks between ownership refreshes that nothing else forces
+own_tick=0
+
+log() {
+	logger -t pon-led "$@"
+}
+
+# gpio-leds names the classdev "<color>:<function>", which is a label, not a
+# fact. Resolve through the device-tree path in uevent instead, and fall back
+# to the label if uevent is not available.
+find_led() {
+	local name="$1" led
+
+	for led in /sys/class/leds/*; do
+		grep -qs "OF_FULLNAME=.*/led-${name}\$" "$led/uevent" && {
+			echo "$led"
+			return 0
+		}
+	done
+
+	for led in /sys/class/leds/*; do
+		case "${led##*/}" in
+		*:"$name") echo "$led"; return 0 ;;
+		esac
+	done
+
+	return 1
+}
+
+# $1 = classdev, $2 = wanted mode, $3 = current mode
+led_apply() {
+	local led="$1" want="$2" cur="$3"
+
+	[ "$want" = "$cur" ] && return 0
+
+	case "$want" in
+	on)
+		echo none > "$led/trigger" 2>/dev/null
+		echo 1 > "$led/brightness" 2>/dev/null
+		;;
+	off)
+		echo none > "$led/trigger" 2>/dev/null
+		echo 0 > "$led/brightness" 2>/dev/null
+		;;
+	blink)
+		echo timer > "$led/trigger" 2>/dev/null || return 1
+		echo "$BLINK_MS" > "$led/delay_on" 2>/dev/null
+		echo "$BLINK_MS" > "$led/delay_off" 2>/dev/null
+		;;
+	*)
+		return 1
+		;;
+	esac
+
+	return 0
+}
+
+# Lamps configured in /etc/config/system (LuCI's LED page writes led sections
+# with option sysfs '<classdev>') belong to that configuration and are left
+# alone, so a lamp the user reconfigures keeps working; deleting the section
+# hands it back to this daemon. The file is slurped with one read and
+# compared against the previous read; the line by line parse (about forty
+# shell commands on this SoC -- one fork's worth each) only runs when the
+# content actually changed. Comparing content rather than mtime: on this
+# target a uci commit does not reliably advance the mtime, and a gate that
+# missed one change leaves a lamp yielded for good.
+read_ownership() {
+	local line v cfg
+
+	IFS= read -r -d "" cfg < "$SYS_CFG" 2>/dev/null || :
+	[ "$cfg" = "$owned_cfg" ] && return 0
+	owned_cfg="$cfg"
+
+	owned_list=" "
+	[ -n "$cfg" ] || return 0
+
+	while IFS= read -r line; do
+		case "$line" in
+		# a case pattern anchors both ends, so the leading * is what
+		# makes this survive the tab uci indents option lines with
+		*option*sysfs*)
+			v="${line#*sysfs}"
+			while :; do
+				case "$v" in
+				" "*) v="${v# }" ;;
+				"	"*) v="${v#	}" ;;
+				*) break ;;
+				esac
+			done
+			v="${v#\'}"
+			v="${v%\'}"
+			v="${v#\"}"
+			v="${v%\"}"
+			[ -n "$v" ] && owned_list="$owned_list$v "
+			;;
+		esac
+	done < "$SYS_CFG"
+
+	return 0
+}
+
+# $1 = classdev, $2 = wanted mode, $3 = name of the current-mode variable.
+# A UCI-configured lamp is left alone; the "owned" sentinel in the current
+# mode slot makes the daemon re-apply its mode once that section is deleted
+# (led_apply then sees a stale current mode and rewrites).
+status_apply() {
+	local led="$1" want="$2" var="$3" cur
+
+	eval "cur=\"\$$var\""
+
+	case "$owned_list" in
+	*" ${led##*/} "*)
+		[ "$cur" = owned ] && return 0
+		log "${led##*/} is UCI-configured, left alone"
+		eval "$var=owned"
+		return 0
+		;;
+	esac
+
+	[ "$want" = "$cur" ] || log "${led##*/}: $want (was $cur)"
+	led_apply "$led" "$want" "$cur" && eval "$var=\$want"
+}
+
+wait_ready() {
+	[ -d /sys/kernel/debug ] ||
+		mount -t debugfs none /sys/kernel/debug 2>/dev/null
+
+	PON_LED=$(find_led pon) && LOS_LED=$(find_led los) &&
+		NET_LED=$(find_led net) && [ -r "$STATUS" ]
+}
+
+tick() {
+	local state= los= dsync= srv= pon= losm= net=
+
+	while IFS='=' read -r key value; do
+		case "$key" in
+		onu_state) state="$value" ;;
+		rx_los) los="$value" ;;
+		ds_synced) dsync="$value" ;;
+		service_ready) srv="$value" ;;
+		esac
+	done < "$STATUS"
+
+	if [ -z "$state" ]; then
+		status_apply "$PON_LED" off pon_cur
+		status_apply "$LOS_LED" off los_cur
+		status_apply "$NET_LED" off net_cur
+		return 1
+	fi
+
+	case "$state" in
+	O5* | O6* | O7*)
+		# Registered, so there is light by definition: solid green.
+		pon=on
+		losm=off
+		;;
+	*)
+		# Not registered yet. Judge the light from downstream sync: the
+		# SerDes LOS bit stays 0 with the fiber pulled because the RX
+		# keeps its CDR locked on noise, and the inherited opsd-gpios
+		# line is not wired to the BOSA SD output on these boards.
+		if [ "$los" = 1 ] ||
+			{ [ -n "$dsync" ] && [ "$dsync" = 0 ]; }; then
+			pon=off
+			losm=blink
+		else
+			pon=blink
+			losm=off
+		fi
+		;;
+	esac
+
+	net=off
+	[ "$srv" = 1 ] && net=on
+
+	# Ownership only matters when a lamp is about to change mode (a write
+	# would happen) or when a deleted section has to be noticed on an
+	# otherwise quiet system, so it is refreshed on those events and once
+	# every OWN_EVERY ticks. Reading the file costs about eight
+	# milliseconds here -- busybox read -d "" walks it byte by byte -- so
+	# it is not done every tick.
+	own_tick=$(( (own_tick + 1) % OWN_EVERY ))
+	if [ "$own_tick" -eq 0 ] ||
+		[ "$pon" != "$pon_cur" ] || [ "$losm" != "$los_cur" ] ||
+		[ "$net" != "$net_cur" ]; then
+		read_ownership
+	fi
+
+	status_apply "$PON_LED" "$pon" pon_cur
+	status_apply "$LOS_LED" "$losm" los_cur
+	status_apply "$NET_LED" "$net" net_cur
+
+	return 0
+}
+
+# The LED classdevs appear when gpio-leds probes and the PON status file when
+# zte-pond has initialised the MAC; neither is ordered against this script, so
+# wait for both instead of giving up. The init script only starts this daemon
+# on a board whose device tree declares all three lamps, so this always
+# completes.
+while ! wait_ready; do
+	sleep 2
+done
+
+log "started (pon=${PON_LED##*/} los=${LOS_LED##*/} net=${NET_LED##*/})"
+
+while :; do
+	tick
+	sleep 1
+done

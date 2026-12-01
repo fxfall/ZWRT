@@ -1,0 +1,11 @@
+# Front-panel PON / LOS / NET lamp daemon (pon-ledd).
+#
+# Boards opt in through their device tree: a board that declares led-pon,
+# led-los and led-net under /leds gets the service. This file only carries the
+# policy -- blink_ms is the half period of the timer trigger, read once at
+# daemon startup.
+
+config led 'main'
+	option enabled '1'
+	# Half period of the timer trigger, in milliseconds.
+	option blink_ms '250'

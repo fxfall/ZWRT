@@ -1,0 +1,50 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# ZTE ZX279133 ONU front-panel PON / LOS / NET lamps.
+#
+# The lamps are plain GPIOs described by gpio-leds children in the board DTS
+# and have no hardware state machine behind them, so /usr/sbin/pon-ledd polls
+# the PON driver state and drives them (see the header of that file for the
+# exact semantics).
+#
+# Which boards get the daemon is decided by the device tree, not by a board
+# name table: target/linux/zte/zx279133/base-files is shared by every device of
+# this target, and a board opts in by declaring led-pon / led-los / led-net.
+# That keeps the pin assignment (a hardware fact) in exactly one place.
+#
+# Policy lives in /etc/config/pon-led:
+#   option enabled   '1'    start the daemon at all
+#   option blink_ms  '250'  half period of the timer trigger
+
+START=96
+USE_PROCD=1
+CONFIG=pon-led
+
+. /lib/functions.sh
+
+start_service() {
+	local enabled blink_ms
+
+	# Machine-type filter: only a board that wires all three lamps runs the
+	# daemon. A device-tree check rather than a board-name list on purpose --
+	# the lamps are a hardware fact, and the compatible string can change
+	# between revisions of the same board while the wiring does not.
+	for lamp in pon los net; do
+		[ -d "/proc/device-tree/leds/led-$lamp" ] || return 0
+	done
+
+	config_load "$CONFIG"
+	config_get_bool enabled main enabled 1
+	config_get blink_ms main blink_ms 250
+
+	[ "$enabled" = 1 ] || return 0
+
+	procd_open_instance
+	procd_set_param command /usr/sbin/pon-ledd "$blink_ms"
+	procd_set_param respawn
+	# Have procd track the config file; the daemon itself reads blink_ms
+	# once at startup.
+	procd_set_param file /etc/config/$CONFIG
+	procd_close_instance
+}

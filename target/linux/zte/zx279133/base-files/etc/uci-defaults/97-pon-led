@@ -1,0 +1,18 @@
+#!/bin/sh
+# Drop-in init scripts shipped through target/*/base-files are not enabled
+# automatically: /etc/init.d/rcS only walks /etc/rc.d/S*, and those symlinks are
+# created by `enable` (normally from a package postinst). Without this,
+# pon-led exists in the image but never runs, and the PON/LOS/NET lamps stay
+# dark.
+#
+# target/linux/zte/zx279133/base-files is subtarget-wide, so this file is also
+# present on SG350H / F7005MV3 / G7615 / SR1010 images, none of which describe
+# these lamps. Gate on the device tree instead of the board name: a board that
+# declares all three lamp nodes wants the daemon, otherwise skip the symlink so
+# the other boards do not carry an enabled-but-empty service. The init script
+# repeats the same check, so a stray `enable` on another board starts nothing.
+for lamp in pon los net; do
+	[ -d "/proc/device-tree/leds/led-$lamp" ] || exit 0
+done
+[ -x /etc/init.d/pon-led ] && /etc/init.d/pon-led enable
+exit 0

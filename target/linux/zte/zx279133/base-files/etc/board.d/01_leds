@@ -42,6 +42,28 @@ zte,zx279133-sr1010|zte,zx279133-sr1010-max)
 	ucidef_set_led_netdev "lan3" "LAN3" "sr1010:lan3" "$lan3_dev" "link"
 	ucidef_set_led_netdev "lan4" "LAN4" "sr1010:lan4" "$lan4_dev" "link"
 	;;
+cmdc,hx5-9salite)
+	# Four socket lamps: lan2..4 are SoC GPIOs, lan1 is LED0 of the RTL8221B
+	# whose classdev carries the MDIO device address -- resolve it rather than
+	# hardcoding the address, falling back to the expected name in case the PHY
+	# has not registered yet.
+	lan1_sysfs=""
+	for led in /sys/class/leds/*:green:lan1; do
+		[ -e "$led" ] && lan1_sysfs="${led##*/}"
+	done
+	[ -n "$lan1_sysfs" ] || lan1_sysfs="14f02000.mdio:05:green:lan1"
+
+	# Per-speed rules for the PHY lamp instead of a plain "link": the
+	# RTL8221B latches LINK_10|LINK_100 and the trigger rejects "link" while
+	# those are set (EINVAL), which would leave the lamp dark after a fresh
+	# boot. The per-speed set is accepted and the PHY's own LED hardware then
+	# drives the lamp, so no software blink timer is involved.
+	ucidef_set_led_netdev "lan1" "LAN1" "$lan1_sysfs" "lan1" \
+		"link_10 link_100 link_1000 link_2500 tx rx"
+	ucidef_set_led_netdev "lan2" "LAN2" "green:lan2" "lan2" "link tx rx"
+	ucidef_set_led_netdev "lan3" "LAN3" "green:lan3" "lan3" "link tx rx"
+	ucidef_set_led_netdev "lan4" "LAN4" "green:lan4" "lan4" "link tx rx"
+	;;
 esac
 
 board_config_flush
