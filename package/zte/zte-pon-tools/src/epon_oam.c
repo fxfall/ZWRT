@@ -16,7 +16,8 @@
  *  - CTC Triple Churning (ExtOpcode 0x09): 9-byte key (10G-EPON Sym/Asym) or
  *    3-byte key (1G-EPON), programmed into HW MAC via ZTE_PON_IOC_SET_EPON_CHURNING
  *    before transmitting the New_Churning_Key reply;
- *  - CTC LOID Authentication (ExtOpcode 0x0a): Request(0x01) -> Response(0x02),
+ *  - CTC LOID Authentication (ExtOpcode 0x05, CTC OUI 11-11-11):
+ *    Request(auth_code 0x01) -> Response(0x02),
  *    Success(0x03, Len=0 or 1) -> ready, Failure(0x04) -> 60s HW silence;
  *  - CTC Extended Variable Get (0x01->0x02) & Set (0x03->0x04): ONU-SN, FW,
  *    ChipsetID, Capabilities-1/2/3, DDM, IEEE FEC (07/0139..013a), Port VLAN
@@ -421,7 +422,11 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 
 		memset(resp, 0, sizeof(resp));
 		memcpy(&resp[0], p, 3U);
-		resp[3] = 0x0aU;
+		/* Echo the exact ExtOpcode the OLT used. CTC OUI 11-11-11
+		 * sends LOID auth as 0x05 (verified on ZTE/CN-telecom OLT);
+		 * keep 0x0a for OLTs following the older ZTE convention.
+		 */
+		resp[3] = p[3];
 		if (req_type == 0x01U) {
 			resp[4] = 0x02U; /* Auth Response */
 			oam_put_be16(&resp[5], 37U);
@@ -785,7 +790,8 @@ static void handle_ctc_ext_oam(struct zte_pond_ctx *ctx,
 	case 0x09U:
 		handle_ctc_churning(ctx, p, len);
 		break;
-	case 0x0aU:
+	case 0x05U: /* CTC LOID auth (OUI 11-11-11, CN-telecom ZTE OLT) */
+	case 0x0aU: /* legacy ZTE CTC auth convention */
 		handle_ctc_auth(ctx, p, len);
 		break;
 	case 0x01U:
