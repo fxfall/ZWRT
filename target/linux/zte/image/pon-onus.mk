@@ -141,3 +141,13 @@ define Device/zte_g7615av5
   SUPPORTED_DEVICES += zte,g7615av5
 endef
 TARGET_DEVICES += zte_g7615av5
+
+define Device/skyworth_sk-d849n-cu
+  $(Device/zte-xgpon-onu-nand-ubi)
+  DEVICE_VENDOR := Skyworth
+  DEVICE_MODEL := SK-D849N CU
+  DEVICE_DTS := zx279133-skyworth-d849n-cu
+  KERNEL_SIZE := 22528k
+  SUPPORTED_DEVICES += skyworth,sk-d849n-cu zte,133
+endef
+TARGET_DEVICES += skyworth_sk-d849n-cu

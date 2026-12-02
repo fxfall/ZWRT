@@ -31,6 +31,7 @@
 | **ZTE ZXHN F7005MV3** | `zte_f7005mv3` | ZX279133 (双核 A53)<br>512 MiB | 10G XG-PON/GPON/EPON 光口（`GN28L96`/`GN28L97` 校准）+ 1× 2.5G (`RTL8221B`) + 3× 1G | 256 MiB SPI-NAND：`16 MiB` `kernel` + `233 MiB` 共享动态 UBI | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
 | **ZTE ZXHN G7615**<br>*(兼容 CU / CT)* | `zte_g7615` | ZX279132 (四核 A53)<br>512 MiB | 10G XG-PON/GPON/10G-EPON 光口 + 1× 2.5G (`RTL8221B`) + 3× 1G + USB | SPI-NAND：`8 MiB` `kernel` + 共享动态 UBI（64-bit FIT `conf@132SG`） | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
 | **ZTE ZXHN G7615AV5**<br>*(vid=104，FTTR 主网关)* | `zte_g7615av5` | ZX279133 (双核 A53)<br>512 MiB | 上行 Combo PON 光口（`GN28L95` BOSA，默认 XG-PON，可切 GPON）+ 1× 2.5G (`RTL8226B`/8221B 类 @ MDIO0 PHY1) + 3× 1G（下行 FTTR mini-OLT 与 MT7916 Wi-Fi 暂未适配） | 256 MiB SPI-NAND：`16 MiB` `kernel`（`@ 0x1700000`）+ `217 MiB` 共享动态 UBI（前 23 MiB 原厂分区只读保留） | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
+| **Skyworth SK-D849N CU**<br>*(中国联通 GPON ONU，vid=2/TDY09)* | `skyworth_sk-d849n-cu` | ZX279133 (双核 A53)<br>512 MiB | XG-PON/GPON 光口（`GN28L95`/`UX3361` BOSA，`&pon_i2c` 校准）+ 1× 2.5G (`RTL8221B-VB-CG` C45 @ MDIO1 PHY5，走标准 2500base-x）+ 3× 1G（内置 GE PHY）；WiFi 暂未适配（wlan 分区仅存放校准数据） | 256 MiB SPI-NAND，保留原厂分区顺序与偏移：`u-boot` 2M + `parameter tags` 3M + `kernel` 22M + `others` 1M + `wlan` 4M（存放 WiFi 校准与 PON 校准）+ `ubi` 224M | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
 
 ---
 

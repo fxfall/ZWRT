@@ -1231,12 +1231,23 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 	}
 
 #ifdef __linux__
-	static const char * const groups[3][3] = {
+	static const char * const groups[4][3] = {
 		{ "GN25L95_datas",  "GN25L95-datas",  NULL },
 		{ "parameter tags", "parameter_tags", "tagparam" },
 		{ "usercfg",        NULL,             NULL },
+		/*
+		 * Some OEM boards (e.g. Skyworth D849N, ZTE G7615) keep the
+		 * BOSA calibration under the JFFS2 "wlan" partition as
+		 * GN28L95_datas/UX3361.ini instead of a dedicated GN25L95_datas
+		 * partition.  find_ux_ini_in_mounts() already knows that exact
+		 * relative path; we only need to expose the partition here.
+		 * zte_find_mtd_dev() matches the label with strcmp(), so boards
+		 * without a "wlan" MTD partition are completely unaffected, and
+		 * boards that have one but no calib data simply yield no target.
+		 */
+		{ "wlan",           NULL,             NULL },
 	};
-	for (size_t g = 0; g < 3 && nmnts < MAX_CALIB_MOUNTS; g++) {
+	for (size_t g = 0; g < 4 && nmnts < MAX_CALIB_MOUNTS; g++) {
 		char mtd_dev[64], pidx[32];
 		const char *matched_name = NULL;
 

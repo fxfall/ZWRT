@@ -16,6 +16,35 @@ dt_read_label() {
 
 board_config_update
 
+# Board-agnostic Ethernet socket LED discovery for direct-GE / PON ONUs:
+# discover any DT-declared LED classdev whose function is lan1..lan4
+# (either a SoC gpio-leds node like "green:lan2" or a PHY-attached LED
+# like "14f02000.mdio:05:green:lan1").
+discover_lan_leds() {
+	for idx in 1 2 3 4; do
+		port="lan$idx"
+		led_path=""
+		for cand in /sys/class/leds/*:"$port"; do
+			[ -e "$cand" ] || continue
+			led_path="$cand"
+			break
+		done
+		[ -n "$led_path" ] || continue
+		led_sysfs="${led_path##*/}"
+		if [ -e "$led_path/device/phy_id" ]; then
+			# PHY-offloaded LEDs (e.g. RTL8221B/RTL8226): request the
+			# explicit per-speed set because Realtek PHYs latch
+			# LINK_10|LINK_100 after reset, causing plain "link" to fail
+			# with -EINVAL.
+			ucidef_set_led_netdev "$port" "LAN$idx" "$led_sysfs" "$port" \
+				"link_10 link_100 link_1000 link_2500 tx rx"
+		else
+			ucidef_set_led_netdev "$port" "LAN$idx" "$led_sysfs" "$port" \
+				"link tx rx"
+		fi
+	done
+}
+
 case "$(board_name)" in
 zte,zx279133-sr1010|zte,zx279133-sr1010-max)
 	# The body light (sr1010:white / sr1010:red) is driven by sr1010-netled: white
@@ -42,33 +71,16 @@ zte,zx279133-sr1010|zte,zx279133-sr1010-max)
 	ucidef_set_led_netdev "lan3" "LAN3" "sr1010:lan3" "$lan3_dev" "link"
 	ucidef_set_led_netdev "lan4" "LAN4" "sr1010:lan4" "$lan4_dev" "link"
 	;;
+skyworth,sk-d849n-cu)
+	# Board silk-screen order: PWR PON LOS INTERNET LAN1-4 WLAN USB telephone.
+	# INTERNET follows the PON netdev; USB is a gpio-leds node. LAN sockets
+	# are discovered by the shared helper.
+	ucidef_set_led_netdev "internet" "INTERNET" "skyworth:green:wan" "pon" "link"
+	ucidef_set_led_usbport "usb1" "USB" "skyworth:green:usb1" "usb1-port1" "usb2-port1" "usb3-port1" "usb4-port1"
+	discover_lan_leds
+	;;
 *)
-	# Board-agnostic Ethernet socket LED discovery for direct-GE / PON ONUs:
-	# discover any DT-declared LED classdev whose function is lan1..lan4
-	# (either a SoC gpio-leds node like "green:lan2" or a PHY-attached LED
-	# like "14f02000.mdio:05:green:lan1").
-	for idx in 1 2 3 4; do
-		port="lan$idx"
-		led_path=""
-		for cand in /sys/class/leds/*:"$port"; do
-			[ -e "$cand" ] || continue
-			led_path="$cand"
-			break
-		done
-		[ -n "$led_path" ] || continue
-		led_sysfs="${led_path##*/}"
-		if [ -e "$led_path/device/phy_id" ]; then
-			# PHY-offloaded LEDs (e.g. RTL8221B/RTL8226): request the
-			# explicit per-speed set because Realtek PHYs latch
-			# LINK_10|LINK_100 after reset, causing plain "link" to fail
-			# with -EINVAL.
-			ucidef_set_led_netdev "$port" "LAN$idx" "$led_sysfs" "$port" \
-				"link_10 link_100 link_1000 link_2500 tx rx"
-		else
-			ucidef_set_led_netdev "$port" "LAN$idx" "$led_sysfs" "$port" \
-				"link tx rx"
-		fi
-	done
+	discover_lan_leds
 	;;
 esac
 
