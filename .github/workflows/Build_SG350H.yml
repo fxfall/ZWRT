@@ -1,0 +1,23 @@
+name: Build SG350H ZWRT
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      TARGET_PROFILE: star_sg350h
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@master
+      - name: Build firmware
+        run: |
+          chmod +x build.sh
+          ./build.sh
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SG350H-firmware
+          path: |
+            bin/targets/zte/ZX279133/*.bin
+            bin/targets/zte/ZX279133/*.itb
