@@ -30,6 +30,31 @@ zte_board_name() {
 	echo "${name:-generic}"
 }
 
+# zxboot ONU kernel slot name.
+#
+# Every model except the SK-D840N "slot A" layout keeps OpenWrt in the OEM
+# `kernel1` slot (slot B) and folds `kernel0` into the shared UBI. The SK-D840N
+# slot-A layout instead boots the vendor-format FIT from `kernel0` and leaves
+# the factory firmware untouched in `kernel1`, so the slot must be resolved by
+# name instead of hardcoding kernel1.
+zte_kernel_slot_name() {
+	local model
+
+	# Only the SK-D840N "slot A" layout boots the vendor-format FIT from
+	# kernel0 and leaves the factory image in kernel1.  The canonical
+	# skyworth_sk-d840n image (and every other zxboot ONU) must keep OpenWrt
+	# in kernel1: the stock zxboot strips the 0x99999999/480-byte header only
+	# on the kernel1 path, so writing the canonical FIT to kernel0 makes
+	# `bootm` fail with "Wrong Image Format".
+	model="$(cat /proc/device-tree/model 2>/dev/null)"
+	case "$model" in
+		*"slot A"*|*"SlotA"*|*"slot-A"*)
+			echo kernel0 ;;
+		*)
+			echo kernel1 ;;
+	esac
+}
+
 zte_le32() {
 	set -- $(dd if="$1" bs=4 skip="$2" count=1 2>/dev/null | hexdump -v -n 4 -e '1/1 "0x%02x "')
 	[ $# -eq 4 ] || return 1
@@ -191,7 +216,9 @@ zte_onu_check_kernel_slot() {
 	local img="$1"
 	local img_size magic flag0 flag1 fit_total_sz fit_sz aligned_fit
 	local fit_ofs fit_magic rootfs_ofs total_sz rootfs_sz
-	local mtd_idx erasesz part_sz max_sz
+	local mtd_idx erasesz part_sz max_sz kslot
+
+	kslot="$(zte_kernel_slot_name)"
 
 	[ -f "$img" ] || {
 		v "ZTE ONU kernel-slot file not found: $img"
@@ -258,9 +285,9 @@ zte_onu_check_kernel_slot() {
 		return 1
 	}
 
-	mtd_idx="$(find_mtd_index kernel1)"
+	mtd_idx="$(find_mtd_index "$kslot")"
 	[ -n "$mtd_idx" ] || {
-		v "kernel1 MTD partition not found"
+		v "$kslot MTD partition not found"
 		return 1
 	}
 
@@ -272,7 +299,7 @@ zte_onu_check_kernel_slot() {
 			max_sz=$((part_sz))
 			[ "$max_sz" -gt $((4 * erasesz)) ] && max_sz=$((max_sz - 4 * erasesz))
 			if [ "$img_size" -gt "$max_sz" ]; then
-				v "ZTE ONU kernel-slot image ($img_size bytes) exceeds usable kernel1 slot ($max_sz bytes)"
+				v "ZTE ONU kernel-slot image ($img_size bytes) exceeds usable $kslot slot ($max_sz bytes)"
 				return 1
 			fi
 		fi
@@ -284,10 +311,12 @@ zte_onu_check_kernel_slot() {
 zte_zxboot_ubi_check_image() {
 	local img="$1"
 	local board cmd board_dir ktmp="/tmp/zxboot-kcheck.$$"
-	local rootfs_sz rootfs_type rc=0
+	local rootfs_sz rootfs_type rc=0 kslot
 
-	if [ -z "$(find_mtd_index kernel1)" ] || [ -z "$(find_mtd_index ubi)" ]; then
-		v "kernel1/ubi MTD partitions not found"
+	kslot="$(zte_kernel_slot_name)"
+
+	if [ -z "$(find_mtd_index "$kslot")" ] || [ -z "$(find_mtd_index ubi)" ]; then
+		v "$kslot/ubi MTD partitions not found"
 		return 1
 	fi
 
@@ -323,12 +352,14 @@ zte_zxboot_ubi_check_image() {
 
 zte_zxboot_ubi_do_upgrade() {
 	local img="$1"
-	local kmtd kdev cmd board_dir ktmp="/tmp/zxboot-kernel1.bin"
-	local rootfs_sz rootfs_type
+	local kmtd kdev cmd board_dir ktmp="/tmp/zxboot-kernel.bin"
+	local rootfs_sz rootfs_type kslot
 
-	kmtd="$(find_mtd_index kernel1)"
+	kslot="$(zte_kernel_slot_name)"
+
+	kmtd="$(find_mtd_index "$kslot")"
 	[ -n "$kmtd" ] || {
-		v "kernel1 MTD partition not found"
+		v "$kslot MTD partition not found"
 		return 1
 	}
 	kdev="/dev/mtd${kmtd}"
@@ -376,17 +407,17 @@ zte_zxboot_ubi_do_upgrade() {
 		return 1
 	fi
 
-	v "Erasing kernel1 ($kdev)..."
+	v "Erasing $kslot ($kdev)..."
 	if ! flash_erase "$kdev" 0 0; then
 		rm -f "$ktmp"
-		v "failed to erase $kdev (kernel1); flash untouched"
+		v "failed to erase $kdev ($kslot); flash untouched"
 		return 1
 	fi
 
-	v "Writing pure-FIT image to kernel1 ($kdev)..."
+	v "Writing vendor-format FIT image to $kslot ($kdev)..."
 	if ! nandwrite -p "$kdev" "$ktmp"; then
 		rm -f "$ktmp"
-		v "failed to write pure-FIT image to $kdev (kernel1)"
+		v "failed to write vendor-format FIT image to $kdev ($kslot)"
 		return 1
 	fi
 	rm -f "$ktmp"
