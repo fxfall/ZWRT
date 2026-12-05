@@ -363,15 +363,53 @@ static void init_port_set(struct port_set *ps, const char *csv)
 	for (tok = strtok_r(buf, ", ", &save);
 	     tok && ps->count < MAX_PORTS;
 	     tok = strtok_r(NULL, ", ", &save)) {
-		char sys_path[128];
+		char sys_path[128], rel[384];
 		int idx = ps->count;
 
 		snprintf(ps->names[idx], sizeof(ps->names[idx]), "%s", tok);
 		snprintf(sys_path, sizeof(sys_path),
 			 "/sys/class/net/%s/statistics/tx_bytes", tok);
+#ifdef ZTE_CORE_MULTICALL
+		ps->tx_fds[idx] = open(zc_rel_path(sys_path, rel, sizeof(rel)),
+				       O_RDONLY | O_CLOEXEC);
+#else
+		(void)rel;
 		ps->tx_fds[idx] = open(sys_path, O_RDONLY | O_CLOEXEC);
+#endif
 		ps->count++;
 	}
+}
+
+static bool port_set_has_usb(const struct port_set *ps)
+{
+	static const char *const drivers[] = {
+		"cdc_ncm", "cdc_ether", "rndis_host", "huawei_cdc_ncm",
+		"cdc_eem", "cdc_subset",
+	};
+
+	for (int index = 0; index < ps->count; index++) {
+		char path[128], rel[384], link[256];
+		ssize_t len;
+
+		snprintf(path, sizeof(path), "/sys/class/net/%s/device/driver",
+			 ps->names[index]);
+#ifdef ZTE_CORE_MULTICALL
+		len = readlink(zc_rel_path(path, rel, sizeof(rel)), link, sizeof(link) - 1);
+#else
+		(void)rel;
+		len = readlink(path, link, sizeof(link) - 1);
+#endif
+		if (len <= 0)
+			continue;
+		link[len] = '\0';
+		const char *base = strrchr(link, '/');
+		base = base ? base + 1 : link;
+		for (size_t driver = 0; driver < sizeof(drivers) / sizeof(drivers[0]); driver++) {
+			if (strcmp(base, drivers[driver]) == 0)
+				return true;
+		}
+	}
+	return false;
 }
 
 static void close_port_set(struct port_set *ps)
@@ -963,7 +1001,8 @@ int main(int argc, char **argv)
 	init_port_set(&lan_ports, lan_arg);
 	ctl_fd = open(NPU_CTL_DEV_PATH, O_RDWR | O_CLOEXEC);
 
-	seddr_fd = open(SEDDR_DEV_PATH, O_RDONLY | O_CLOEXEC);
+	if (!port_set_has_usb(&wan_ports))
+		seddr_fd = open(SEDDR_DEV_PATH, O_RDONLY | O_CLOEXEC);
 	if (seddr_fd >= 0) {
 		void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, seddr_fd, 0);
 

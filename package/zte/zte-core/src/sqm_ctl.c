@@ -5298,7 +5298,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 		if (min_pct > max_pct)
 			min_pct = max_pct;
 
-		const char *safe_wan_phys = (upload > 0 && wan_phys[0] &&
+		const char *safe_wan_phys = (wan_phys[0] &&
 					     zc_valid_ifname(wan_phys)) ?
 					    wan_phys : "none";
 		uint32_t ar_q0_pct = is_smart ? zc_uci_get_u32(wan, "q0_cap_percent", 25U) : 0U;
