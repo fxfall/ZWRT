@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for Skyworth SK-D840N (ZX279133), "slot A" flash layout.
+ *
+ * This is the dual-boot-friendly variant of zx279133-skyworth-d840n.dts:
+ *
+ *   A slot (OEM kernel0 @0x00200000, 32 MiB) -> our vendor-format FIT kernel.
+ *     zxboot keeps booting slot A because `others` still carries
+ *     BootImageNum=0x00000000, so no boot-slot flip is needed at all.
+ *   B slot (OEM kernel1 @0x02200000, 32 MiB) -> left completely untouched,
+ *     i.e. the factory firmware (kernel + DTB + 14 MiB LZMA initramfs; both
+ *     OEM slots are byte-identical on a factory unit) stays flash-resident as
+ *     the fallback. zxboot switches to it automatically when the selected
+ *     slot does not pass its header/"is not valid" test.
+ *   Shared UBI -> usercfg..plugin_data only (176 MiB @0x04c00000), because
+ *     kernel1 must not be reclaimed while it holds the factory image.
+ *
+ * OEM partition map (U-Boot 2.0.0 mtdparts, 14 partitions, 256 MiB):
+ *   0x0000000 2M   boot            (U-Boot 2.0.0)            -> boot, RO
+ *   0x0020000 32M  kernel0         (A slot)                  -> kernel0
+ *   0x0220000 32M  kernel1         (B slot, factory)         -> kernel1, RO
+ *   0x0420000 6M   others          BootImageNum/ZXICVID      -> others, RO
+ *   0x0480000 4M   parameter tags  TAGH0201 SN/MAC           -> RO
+ *   0x04c0000 176M usercfg..plugin_data                      -> ubi (linux,ubi)
+ *   0x0fc0000 4M   awifi           Wi-Fi calibration         -> RO
+ *
+ * Note: only one 176 MiB span is reclaimed here (the stock layout in
+ * zx279133-skyworth-d840n.dts also folds kernel0 in for a 208 MiB ubi). The
+ * 32 MiB given up is the price of keeping the factory kernel in flash.
+ *
+ * Keeping "others", "parameter tags" and "awifi" out of the UBI is what
+ * preserves factory identity and optical calibration across sysupgrade -n.
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "Skyworth SK-D840N (slot A)";
+	compatible = "skyworth,sk-d840n", "zte,zx279133";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	reserved-memory {
+		/* EL3 Secure Monitor / PSCI resident region (OEM patch=9ff70000) */
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+	};
+
+	/*
+	 * Panel LEDs follow the Skyworth SK-D849N layout. zte-pond and
+	 * /etc/board.d/01_leds auto-discover the "pon"/"los"/"net" and
+	 * "lan2".."lan4" classdevs by function name, so a wrong GPIO here
+	 * only mislights a lamp and never blocks networking.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led-pon {
+			function = "pon";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio3 15 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-los {
+			function = "los";
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-net {
+			function = "net";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan2 {
+			function = "lan2";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan3 {
+			function = "lan3";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan4 {
+			function = "lan4";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-usb1 {
+			function = LED_FUNCTION_USB;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+			default-state = "off";
+		};
+
+		led-phone1 {
+			function = "phone";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+};
+
+/* Both xHCI blocks are populated (USB2 @ 0x15008000, USB3 @ 0x15010000). */
+&usb2 {
+	status = "okay";
+};
+
+/*
+ * RTL8221B-VB-CG C45 PHY at MDIO1 PHY5 (same wiring as SK-D849N CU and
+ * CMDC HX5-9saLite). No PHY reset GPIO is described: the vendor U-Boot
+ * releases the PHY before hand-off, and asserting a guessed reset line
+ * from Linux can leave the PHY in a bad state.
+ */
+&mdio1 {
+	status = "okay";
+
+	rtl8221b: ethernet-phy@5 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x5>;
+
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@0 {
+				reg = <0>;
+				color = <LED_COLOR_ID_GREEN>;
+				function = "lan1";
+			};
+		};
+	};
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&rtl8221b>;
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+/*
+ * GN28L95/97 BOSA laser TX power-down on gpio2.2 (p2-5), active-low
+ * (LOW = tx enabled); OPSD (optical signal detect) on gpio2.1, high
+ * active. gpio0.9 is the front-panel LOS LED on this board, so it must
+ * NOT be used as txp (which is what the F7015/SG350H templates do).
+ */
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;
+};
+
+&spifc {
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/* OEM mtd1: boot, 2 MiB (U-Boot + env at 0x280004) */
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			/*
+			 * OEM mtd3: kernel0 (A slot), 32 MiB.
+			 * zxboot loads slot A while others/BootImageNum=0x00000000;
+			 * sysupgrade writes the vendor-format FIT here.
+			 */
+			partition@200000 {
+				label = "kernel0";
+				reg = <0x00200000 0x02000000>;
+			};
+
+			/*
+			 * OEM mtd6: kernel1 (B slot), 32 MiB - factory firmware,
+			 * deliberately NOT part of the UBI. read-only so that
+			 * nothing in the running system can erase the fallback.
+			 */
+			partition@2200000 {
+				label = "kernel1";
+				reg = <0x02200000 0x02000000>;
+				read-only;
+			};
+
+			/* OEM mtd7: others, 6 MiB (BootImageNum / ZXICVID, RO) */
+			partition@4200000 {
+				label = "others";
+				reg = <0x04200000 0x00600000>;
+				read-only;
+			};
+
+			/* OEM mtd2: parameter tags, 4 MiB (TAGH0201 factory data) */
+			partition@4800000 {
+				label = "parameter tags";
+				reg = <0x04800000 0x00400000>;
+				read-only;
+			};
+
+			/*
+			 * OEM mtd5..mtd11: usercfg(8M)+middleware(4M)+wlan(4M)+
+			 * phoneapp0(2M)+phoneapp1(2M)+osgi0(30M)+osgi1(30M)+
+			 * plugin_data(96M) = 176 MiB contiguous
+			 * (0x04c00000..0x0fc00000) -> single UBI MTD.
+			 */
+			partition@4c00000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x04c00000 0x0b000000>;
+			};
+
+			/* OEM mtd14: awifi, 4 MiB (Wi-Fi calibration, untouched) */
+			partition@fc00000 {
+				label = "awifi";
+				reg = <0x0fc00000 0x00400000>;
+				read-only;
+			};
+		};
+	};
+};
