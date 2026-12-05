@@ -71,3 +71,47 @@ sysupgrade -n /tmp/immortalwrt-zte-zx279133-skyworth_sk-d840n-squashfs-sysupgrad
 | `usercfg` | `0x04c00000` | `8 MiB` | 原厂配置与校准备份（RO） |
 | `middleware` | `0x05400000` | `4 MiB` | 原厂中间件区（RO） |
 | `wlan` | `0x05800000` | `4 MiB` | 原厂校准数据区（RO） |
+
+---
+
+## 五、`slot A` 布局（免改 U-Boot 环境变量、保留原厂回退）
+
+除默认的 `skyworth_sk-d840n`（zxboot FIT 写 `kernel1`）外，本机型还提供
+`skyworth_sk-d840n-slot-a`：把厂商格式 FIT（`0x99999999` 头）写进原厂 **A 槽
+`kernel0`**（`32 MiB @ 0x00200000`），**原厂固件留在 `kernel1`（B 槽）不动**。
+`others` 分区里的 `BootImageNum` 保持 `0x00000000`，zxboot 仍会选 A 槽，
+因此**不需要改 `bootcmd`、也不需要改任何环境变量**；A 槽镜像校验失败时，
+zxboot 会自行回退到 B 槽的原厂系统。
+
+| 项目 | 默认布局 `skyworth_sk-d840n` | `slot A` 布局 `skyworth_sk-d840n-slot-a` |
+| :--- | :--- | :--- |
+| 内核写入位置 | `kernel1`（`0x02200000`，32 MiB） | `kernel0`（`0x00200000`，32 MiB） |
+| 原厂固件 | 被覆盖 | 保留在 `kernel1` 作为回退 |
+| 共享 UBI | `ubiconcat0` + `ubiconcat1`，196 MiB | `usercfg`..`plugin_data`，176 MiB |
+| U-Boot 环境变量 | 不改 | 不改（`BootImageNum=0` 已指向 A 槽） |
+| 可用 overlay | 约 190 MiB | 约 170 MiB |
+
+代价是比默认布局少 32 MiB UBI（`kernel1` 必须留给原厂固件）。
+分区红线与默认布局一致：`others`、`parameter tags`、`awifi` 仍然严禁擦写。
+
+### 5.1 刷机步骤
+
+内存版引导与默认布局相同（第三节），正式包换成：
+
+```text
+immortalwrt-zte-zx279133-skyworth_sk-d840n-slot-a-squashfs-sysupgrade.bin
+```
+
+在内存版里执行 `sysupgrade -n` 即可。升级脚本会读取
+`/proc/device-tree/model`：型号含 `slot A` 时写 `kernel0`，其余 zxboot 机型
+仍写 `kernel1`（见 `zte_kernel_slot_name()`）。
+
+### 5.2 回到原厂系统
+
+原厂固件一直留在 `kernel1`，两种方式切回：
+
+1. 在 U-Boot 下把 `others` 里的 `BootImageNum` 改成 `0x00000001` 后重启；
+2. 或直接擦掉 `kernel0`（A 槽），zxboot 校验失败后自动落到 B 槽。
+
+> 切回前请确认 `others` / `parameter tags` 仍完好；这两个分区一旦损坏，
+> zxboot 的槽位选择与出厂身份都会失效。
