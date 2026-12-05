@@ -1235,7 +1235,9 @@ write_fw4_include_files() {
 	local tmp_out="${RUNTIME_DIR}/fw4-output.nft.tmp.$$"
 	{
 		printf 'iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
-		[ "$eff_mode" = "hybrid" ] && printf 'meta mark %s accept comment "prism_tun_accept"\n' "$TPROXY_FWMARK_HEX"
+		if [ "$eff_mode" = "hybrid" ]; then
+			printf 'meta mark %s accept comment "prism_tun_accept"\n' "$TPROXY_FWMARK_HEX"
+		fi
 	} > "$tmp_in" && mv -f "$tmp_in" "${RUNTIME_DIR}/fw4-input.nft"
 	{
 		printf 'iifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
