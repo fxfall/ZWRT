@@ -9,7 +9,10 @@
 [ "$(uci -q get prism.config.enabled 2>/dev/null || echo 0)" = "1" ] || exit 0
 
 (
-	_has_multifd="$(printf ok 10>&- 2>/dev/null || true)"
+	# 2>/dev/null must sit on the assignment, not inside "$(...)": busybox ash
+	# 1.37 hangs on "$(printf ok 10>&- 2>/dev/null)", so the inherited lock
+	# FD 1000 would never be released.
+	_has_multifd="$(printf ok 10>&- || true)" 2>/dev/null
 	exec 5>&- 6>&- 7>&- 8>&- 9>&- </dev/null >/dev/null 2>&1
 	if [ -n "$_has_multifd" ]; then
 		exec 1000>&-
