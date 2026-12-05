@@ -1,0 +1,75 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: admit Ethernet exceptions from IDM wireless queues
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1132,6 +1132,7 @@
+ 		bool valid_dma;
+ 		bool xdp_ran = false;
+ 		bool raw_reo = false;
++		bool wifi_ethernet = false;
+ 
+ 		desc = eth->rx_descs + queue * ZX279133_IDM_RX_RING_SIZE +
+ 			desc_index;
+@@ -1185,19 +1186,30 @@
+ 				zx279133_idm_rx_sync_for_device(eth, page, len);
+ 			}
+ 		}
++		/* Keep frames from the reserved SSID ports on the wireless path. */
++		woe_source = READ_ONCE(eth->woe_rx_test_used) &&
++			((source_port >= 16 && source_port <= 20) ||
++			 (source_port >= 27 && source_port <= 31));
+ 		if (unlikely(wifi)) {
++			u16 tag = le32_to_cpu(desc->metadata[0]) & 0xffff;
++
+ 			/* NP1 ring zero can trap the original REO descriptor before
+ 			 * constructing a DMA request for its Wi-Fi buffer.
+ 			 */
+ 			if (page && len == sizeof(reo) && source_port == 49 &&
+-			    (le32_to_cpu(desc->metadata[0]) & 0xffff) == 0x1162 &&
++			    tag == 0x1162 &&
+ 			    !(word1 & GENMASK(15, 14))) {
+ 				page_pool_dma_sync_for_cpu(zx279133_rx_page_pool(page), page, 0, len);
+ 				memcpy(reo, page_address(page) + ZX279133_IDM_RX_PAYLOAD_OFFSET, len);
+ 				zx279133_idm_rx_sync_for_device(eth, page, len);
+ 				raw_reo = true;
+ 			}
+-			goto reuse_buffer;
++			/* Q16 also carries decapsulated CPU misses (type 65, reason 25).
++			 * Deliver these through the same peer-checked path as Q0..15.
++			 */
++			if (!woe_source || tag != 0x2565 || (word1 & GENMASK(15, 14)))
++				goto reuse_buffer;
++			wifi_ethernet = true;
+ 		}
+ 
+ 		if (word1 & BIT(14)) {
+@@ -1247,8 +1259,6 @@
+ 		 * wireless trap must never enter the physical Ethernet or XDP path.
+ 		 * Only the live REO owner can associate it with a wireless device.
+ 		 */
+-		woe_source = READ_ONCE(eth->woe_rx_test_used) &&
+-			((source_port >= 16 && source_port <= 20) || (source_port >= 27 && source_port <= 31));
+ 		if (unlikely(woe_source &&
+ 			     ((!rcu_access_pointer(eth->woe_rx_client) &&
+ 			       !rcu_access_pointer(eth->woe_trap)) ||
+@@ -1775,7 +1785,7 @@
+ 			readl(idm + ZX279133_IDM_WIFI_RX_PENDING);
+ 			if (raw_reo && zx279133_woe_rx_raw_trap(eth, reo))
+ 				atomic64_inc(&eth->woe_raw_matched);
+-			else
++			else if (!wifi_ethernet)
+ 				atomic64_inc(&eth->woe_raw_dropped);
+ 		}
+ 	}
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -4156,6 +4156,8 @@
+ 		shadow = (shadow + step) & mask;
+ 	}
+ 	spin_unlock_bh(&lease->provider->ap_lock);
++	/* Enable IDM polling before the first production descriptor is visible. */
++	WRITE_ONCE(eth->woe_rx_test_used, true);
+ 	dma_wmb();
+ 	writel(shadow, eth->base + 0x2051e8);
+ 	if (readl_poll_timeout(eth->base + 0x2051ec, rd, rd == shadow, 1, 50000))

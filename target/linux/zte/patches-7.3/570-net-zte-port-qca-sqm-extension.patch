@@ -1,0 +1,209 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: relocate full SQM onto the G7715V5 QCA PPU
+
+Fingerprint the QCA image and unused IRAM before loading the relocated
+PLCR-4K policer extension with upstream zero-builtin classification. Keep QCA hooks separate from Intel RSS hooks,
+verify instruction writes and restore each original hook on disable.
+Retain the upstream removal of CPU SQM hints and built-in DPI heuristics.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -5953,6 +5953,76 @@
+ static_assert(ZX279133_PPU_SQM_D07_PC + ARRAY_SIZE(zx279133_sqm_ext_prog) <=
+ 	      ZX279133_PPU_SQM_PROG_END);
+ 
++#define QCA_SQM_D07_NATIVE	0x029042e7c0058000ULL
++#define QCA_SQM_D07_EXTENDED	0x0108151b04368520ULL
++#define QCA_SQM_PLCR_HOOK	0x0108043595180520ULL
++
++static int zx279133_ppu_qca_sqm_block_write(struct zx279133_eth *eth,
++					  u32 pc, const u64 block[4])
++{
++	u64 verify[4];
++	int ret;
++
++	ret = zx279133_ppu_hash_write(eth, pc, block);
++	if (ret)
++		return ret;
++	ret = zx279133_ppu_instruction_read(eth, pc, verify);
++	if (ret)
++		return ret;
++	return memcmp(block, verify, sizeof(verify)) ? -EIO : 0;
++}
++
++static int zx279133_ppu_qca_sqm_ext_prepare(struct zx279133_eth *eth,
++					   const struct firmware *fw)
++{
++	u64 *program;
++	u64 block[4];
++	unsigned int index;
++	int ret;
++
++	eth->ppu_sqm_ext_loaded = false;
++	WRITE_ONCE(eth->ppu_sqm_ext_active, false);
++	if (!g7715v5_woe_miss_identity)
++		return 0;
++	if (fw->size != 103456 ||
++	    get_unaligned_be32(fw->data + 12) != 4684 ||
++	    (crc32_le(~0U, fw->data, fw->size) ^ ~0U) != 0x29612d8e ||
++	    get_unaligned_be64(fw->data + 16 + 282 * 8) != 0x029056efc0076020ULL ||
++	    get_unaligned_be64(fw->data + 16 + 777 * 8) != 0x029056e7c002c020ULL ||
++	    get_unaligned_be64(fw->data + 16 + 2154 * 8) != ZX279133_PPU_PC2334_ORIG ||
++	    get_unaligned_be64(fw->data + 16 + 2045 * 8) != 0x0018000000000000ULL ||
++	    get_unaligned_be64(fw->data + 16 + 2097 * 8) != 0x0018000000000000ULL)
++		return -ESTALE;
++
++	for (index = 10800; index < 11928; index++)
++		if (get_unaligned_be64(fw->data + 16 + index * 8) !=
++		    0x0018000000000040ULL)
++			return -ESTALE;
++	memset(block, 0, sizeof(block));
++	for (index = 10800; index < 11928; index += 4) {
++		ret = zx279133_ppu_qca_sqm_block_write(eth, index, block);
++		if (ret)
++			return ret;
++	}
++	program = kmemdup(zx279133_sqm_ext_prog,
++			   sizeof(zx279133_sqm_ext_prog), GFP_KERNEL);
++	if (!program)
++		return -ENOMEM;
++	program[1] = QCA_SQM_D07_NATIVE;
++	program[5] = QCA_SQM_D07_EXTENDED;
++	for (index = 0; index < ARRAY_SIZE(zx279133_sqm_ext_prog); index += 4) {
++		ret = zx279133_ppu_qca_sqm_block_write(eth, 10800 + index,
++						     program + index);
++		if (ret)
++			goto out;
++	}
++	eth->ppu_sqm_ext_loaded = true;
++	dev_info(eth->dev, "QCA SQM extension verified at PC10800..11927\n");
++out:
++	kfree(program);
++	return ret;
++}
++
+ static int zx279133_ppu_sqm_ext_prepare(struct zx279133_eth *eth,
+ 					const struct firmware *fw)
+ {
+@@ -7006,6 +7225,81 @@
+ 	return verify[slot] == expected ? 0 : -EIO;
+ }
+ 
++static int zx279133_ppu_qca_sqm_hooks_set(struct zx279133_eth *eth, bool arm)
++{
++	static const struct {
++		u32 pc;
++		u64 original;
++		u64 armed;
++	} hooks[] = {
++		{ 282, 0x029056efc0076020ULL, 0 },
++		{ 777, 0x029056e7c002c020ULL, 0 },
++		{ 2154, ZX279133_PPU_PC2334_ORIG, QCA_SQM_PLCR_HOOK },
++	};
++	u64 original[ARRAY_SIZE(hooks)][4];
++	u64 block[ARRAY_SIZE(hooks)][4];
++	unsigned int index, written = 0;
++	u32 gate;
++	int ret = 0, rollback_ret;
++
++	if (READ_ONCE(eth->ppu_firmware_crc32) != 0x29612d8e)
++		return -ESTALE;
++	mutex_lock(&eth->np_ind_lock);
++	gate = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	if (gate & ZX279133_PPU_CORE_AGCLK)
++		writel(gate & ~ZX279133_PPU_CORE_AGCLK,
++		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	for (index = 0; index < ARRAY_SIZE(hooks); index++) {
++		u32 pc = hooks[index].pc;
++		unsigned int slot = pc & 3U;
++
++		ret = zx279133_ppu_instruction_read(eth, pc & ~3U, block[index]);
++		if (ret)
++			goto out;
++		if (block[index][slot] != hooks[index].original &&
++		    block[index][slot] != hooks[index].armed) {
++			ret = -ESTALE;
++			goto out;
++		}
++		memcpy(original[index], block[index], sizeof(block[index]));
++		block[index][slot] = arm ? hooks[index].armed : hooks[index].original;
++	}
++	for (index = 0; index < ARRAY_SIZE(hooks); index++) {
++		u32 pc = hooks[index].pc;
++		unsigned int slot = pc & 3U;
++
++		written = index + 1;
++		ret = zx279133_ppu_sqm_write_checked(eth, pc & ~3U,
++						    block[index], slot, block[index][slot]);
++		if (ret)
++			goto rollback;
++	}
++	usleep_range(10, 20);
++	goto out;
++rollback:
++	while (written) {
++		u32 pc = hooks[--written].pc;
++		unsigned int slot = pc & 3U;
++
++		rollback_ret = zx279133_ppu_sqm_write_checked(eth, pc & ~3U,
++							     original[written], slot,
++							     original[written][slot]);
++		if (rollback_ret)
++			dev_err(eth->dev, "QCA SQM hook rollback failed at PC%u: %d\n",
++				pc, rollback_ret);
++	}
++out:
++	if (gate & ZX279133_PPU_CORE_AGCLK)
++		writel((readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) &
++			~ZX279133_PPU_CORE_AGCLK) | (gate & ZX279133_PPU_CORE_AGCLK),
++		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	mutex_unlock(&eth->np_ind_lock);
++	if (!ret && arm)
++		synchronize_rcu();
++	WRITE_ONCE(eth->ppu_sqm_ext_active, !ret && arm);
++	return ret;
++}
++
+ static int zx279133_ppu_sqm_hooks_set(struct zx279133_eth *eth, bool arm)
+ {
+ 	u64 blk288[4], orig288[4];
+@@ -7031,6 +7327,9 @@
+ 		WRITE_ONCE(eth->ppu_sqm_ext_active, false);
+ 		return 0;
+ 	}
++
++	if (eth->ppu_qca9224)
++		return zx279133_ppu_qca_sqm_hooks_set(eth, arm);
+ 
+ 	mutex_lock(&eth->np_ind_lock);
+ 	gate = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+@@ -8818,6 +9117,11 @@
+ 		if (ret)
+ 			goto out_gate;
+ 	}
++	if (qca) {
++		ret = zx279133_ppu_qca_sqm_ext_prepare(eth, fw);
++		if (ret)
++			goto out_gate;
++	}
+ 	if (fw_crc == 0xef1d7647) {
+ 		ret = zx279133_ppu_sqm_ext_prepare(eth, fw);
+ 		if (ret)
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
++++ b/drivers/net/ethernet/zte/zx279133-qos.c
+@@ -1063,11 +1063,13 @@
+ 
+ 	mutex_lock(&eth->datapath_lock);
+ 	len = sysfs_emit(buf,
+-			 "version=2 enabled=%u seddr_mb=%u plcr_buckets=%u rate_unit=kbps cap_unit=raw full_sqm=%u\n",
++			 "version=2 enabled=%u seddr_mb=%u plcr_buckets=%u rate_unit=kbps cap_unit=raw full_sqm=%u ppu_sqm_ext_loaded=%u ppu_sqm_ext_active=%u\n",
+ 			 READ_ONCE(experimental_sqm),
+ 			 (u32)(eth->se_ddr_size >> 20),
+ 			 eth->ppu_sqm_ext_active ? 2028U : 32U,
+-			 !eth->ppu_qca9224 || eth->ppu_sqm_ext_loaded);
++			 !eth->ppu_qca9224 || READ_ONCE(eth->ppu_sqm_ext_active),
++			 READ_ONCE(eth->ppu_sqm_ext_loaded),
++			 READ_ONCE(eth->ppu_sqm_ext_active));
+ 	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++) {
+ 		ndev = zx279133_qos_slot_ndev(eth, p);
+ 		for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {

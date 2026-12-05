@@ -1,0 +1,181 @@
+From 65abaa9e722ef29ce79dbc6034195961aa33954c Mon Sep 17 00:00:00 2001
+From: Eric Biggers <ebiggers@kernel.org>
+Date: Tue, 7 Apr 2026 20:06:49 -0700
+Subject: [PATCH] wifi: ath12k: Use michael_mic() from cfg80211
+
+Just use the michael_mic() function from cfg80211 instead of a local
+implementation of it using the crypto_shash API.
+
+Note: when the kernel is booted with fips=1,
+crypto_alloc_shash("michael_mic", 0, 0) always returned
+ERR_PTR(-ENOENT), because Michael MIC is not a "FIPS allowed" algorithm.
+For now, just preserve that behavior exactly, to ensure that TKIP is not
+allowed to be used in FIPS mode.  This logic actually seems to disable
+the entire driver in FIPS mode and not just TKIP, but that was the
+existing behavior.  Supporting this driver in FIPS mode, if anyone
+actually needs it there, should be a separate commit.
+
+Link: https://patch.msgid.link/20260408030651.80336-5-ebiggers@kernel.org
+
+Backport to the pre-wifi7-split ath12k in OpenWrt backports 6.18.26,
+including its select-to-depends Kconfig transformation.
+Upstream: https://git.kernel.org/linus/65abaa9e722ef29ce79dbc6034195961aa33954c
+
+--- a/drivers/net/wireless/ath/ath12k/Kconfig
++++ b/drivers/net/wireless/ath/ath12k/Kconfig
+@@ -3,7 +3,6 @@
+ 	tristate "Qualcomm Technologies Wi-Fi 7 support (ath12k)"
+ 	depends on m
+ 	depends on MAC80211 && HAS_DMA && PCI
+-	depends on CRYPTO_MICHAEL_MIC
+ 	select QCOM_QMI_HELPERS
+ 	select MHI_BUS
+ 	select QRTR
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -4,7 +4,6 @@
+  * Copyright (c) 2021-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
+-#include <crypto/hash.h>
+ #include "core.h"
+ #include "dp_tx.h"
+ #include "hal_tx.h"
+@@ -47,7 +46,6 @@
+ 	}
+ 
+ 	ath12k_dp_rx_peer_tid_cleanup(ar, peer);
+-	crypto_free_shash(peer->tfm_mmic);
+ 	peer->dp_setup_done = false;
+ 	spin_unlock_bh(&ab->base_lock);
+ }
+--- a/drivers/net/wireless/ath/ath12k/peer.h
++++ b/drivers/net/wireless/ath/ath12k/peer.h
+@@ -38,7 +38,6 @@
+ 	/* Info used in MMIC verification of
+ 	 * RX fragments
+ 	 */
+-	struct crypto_shash *tfm_mmic;
+ 	u8 mcast_keyidx;
+ 	u8 ucast_keyidx;
+ 	u16 sec_type;
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -4,10 +4,10 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
++#include <linux/fips.h>
+ #include <linux/ieee80211.h>
+ #include <linux/kernel.h>
+ #include <linux/skbuff.h>
+-#include <crypto/hash.h>
+ #include "core.h"
+ #include "debug.h"
+ #include "hal_desc.h"
+@@ -3104,28 +3104,26 @@
+ int ath12k_dp_rx_peer_frag_setup(struct ath12k *ar, const u8 *peer_mac, int vdev_id)
+ {
+ 	struct ath12k_base *ab = ar->ab;
+-	struct crypto_shash *tfm;
+ 	struct ath12k_peer *peer;
+ 	struct ath12k_dp_rx_tid *rx_tid;
+ 	int i;
+ 
+-	tfm = crypto_alloc_shash("michael_mic", 0, 0);
+-	if (IS_ERR(tfm))
+-		return PTR_ERR(tfm);
++	if (fips_enabled) {
++		ath12k_warn(ab, "This driver is disabled due to FIPS\n");
++		return -ENOENT;
++	}
+ 
+ 	spin_lock_bh(&ab->base_lock);
+ 
+ 	peer = ath12k_peer_find(ab, vdev_id, peer_mac);
+ 	if (!peer) {
+ 		spin_unlock_bh(&ab->base_lock);
+-		crypto_free_shash(tfm);
+ 		ath12k_warn(ab, "failed to find the peer to set up fragment info\n");
+ 		return -ENOENT;
+ 	}
+ 
+ 	if (!peer->primary_link) {
+ 		spin_unlock_bh(&ab->base_lock);
+-		crypto_free_shash(tfm);
+ 		return 0;
+ 	}
+ 
+@@ -3136,52 +3134,10 @@
+ 		skb_queue_head_init(&rx_tid->rx_frags);
+ 	}
+ 
+-	peer->tfm_mmic = tfm;
+ 	peer->dp_setup_done = true;
+ 	spin_unlock_bh(&ab->base_lock);
+ 
+ 	return 0;
+-}
+-
+-static int ath12k_dp_rx_h_michael_mic(struct crypto_shash *tfm, u8 *key,
+-				      struct ieee80211_hdr *hdr, u8 *data,
+-				      size_t data_len, u8 *mic)
+-{
+-	SHASH_DESC_ON_STACK(desc, tfm);
+-	u8 mic_hdr[16] = {};
+-	u8 tid = 0;
+-	int ret;
+-
+-	if (!tfm)
+-		return -EINVAL;
+-
+-	desc->tfm = tfm;
+-
+-	ret = crypto_shash_setkey(tfm, key, 8);
+-	if (ret)
+-		goto out;
+-
+-	ret = crypto_shash_init(desc);
+-	if (ret)
+-		goto out;
+-
+-	/* TKIP MIC header */
+-	memcpy(mic_hdr, ieee80211_get_DA(hdr), ETH_ALEN);
+-	memcpy(mic_hdr + ETH_ALEN, ieee80211_get_SA(hdr), ETH_ALEN);
+-	if (ieee80211_is_data_qos(hdr->frame_control))
+-		tid = ieee80211_get_tid(hdr);
+-	mic_hdr[12] = tid;
+-
+-	ret = crypto_shash_update(desc, mic_hdr, 16);
+-	if (ret)
+-		goto out;
+-	ret = crypto_shash_update(desc, data, data_len);
+-	if (ret)
+-		goto out;
+-	ret = crypto_shash_final(desc, mic);
+-out:
+-	shash_desc_zero(desc);
+-	return ret;
+ }
+ 
+ static int ath12k_dp_rx_h_verify_tkip_mic(struct ath12k *ar, struct ath12k_peer *peer,
+@@ -3194,7 +3150,7 @@
+ 	struct ieee80211_hdr *hdr;
+ 	struct ath12k_dp_rx_info rx_info;
+ 	u8 mic[IEEE80211_CCMP_MIC_LEN];
+-	int head_len, tail_len, ret;
++	int head_len, tail_len;
+ 	size_t data_len;
+ 	u32 hdr_len, hal_rx_desc_sz = ar->ab->hal.hal_desc_sz;
+ 	u8 *key, *data;
+@@ -3222,8 +3178,8 @@
+ 	data_len = msdu->len - head_len - tail_len;
+ 	key = &key_conf->key[NL80211_TKIP_DATA_OFFSET_RX_MIC_KEY];
+ 
+-	ret = ath12k_dp_rx_h_michael_mic(peer->tfm_mmic, key, hdr, data, data_len, mic);
+-	if (ret || memcmp(mic, data + data_len, IEEE80211_CCMP_MIC_LEN))
++	michael_mic(key, hdr, data, data_len, mic);
++	if (memcmp(mic, data + data_len, IEEE80211_CCMP_MIC_LEN))
+ 		goto mic_fail;
+ 
+ 	return 0;

@@ -1,0 +1,175 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: return one diagnostic REO8 descriptor through WOE
+
+Use the verified PPU raw-exception bit for a single real REO entry.
+Keep the temporary owner separate from the sustained RX datapath and
+record completed windows and raw returns for the board test.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -156,7 +156,7 @@
+ 	WOE_TX_COMPLETE,
+ };
+ 
+-enum { WOE_TEST_NONE, WOE_TEST_RX, WOE_TEST_TX, WOE_DIRECT_RX };
++enum { WOE_TEST_NONE, WOE_TEST_RX, WOE_TEST_TX, WOE_DIRECT_RX, WOE_PROBE_RX };
+ 
+ struct zx279133_woe_rx_owner {
+ 	struct zx279133_woe_dma *chunk;
+@@ -208,10 +208,13 @@
+ 	bool tx_prepared;
+ 	bool rx_prepared;
+ 	bool rx_started;
++	bool rx_probe;
+ 	bool rx_stop_fault;
+ 	u32 rx_entries;
++	__le32 *rx_ring;
+ 	u32 rx_step_saved;
+ 	u32 rx_head;
++	u64 rx_windows, rx_window_frames, rx_window_raw;
+ 	struct sg_table rx_sgt;
+ 	dma_addr_t rx_doorbell_dma;
+ 	u32 rx_saved[5];
+@@ -1253,6 +1256,9 @@
+ 			   lease->aps[lease->probe_sta_group].tx_vdev,
+ 			   lease->aps[lease->probe_ap_group].tx_vdev, readl(eth->base + WOE_FREE_READ));
+ 		seq_printf(s, "tx_pool_fault %u\n", READ_ONCE(lease->tx_pool_fault));
++		seq_printf(s, "rx_direct windows %llu frames %llu raw %llu fault %u\n",
++			   lease->rx_windows, lease->rx_window_frames, lease->rx_window_raw,
++			   lease->rx_stop_fault);
+ 		for (i = 0; i < ARRAY_SIZE(lease->aps); i++) {
+ 			const struct zx279133_woe_ap *ap = &lease->aps[i];
+ 
+@@ -2441,6 +2447,7 @@
+ 	writel(lower_32_bits(lease->rx_doorbell_dma), eth->base + 0x20516c);
+ 	readl(eth->base + 0x205194);
+ 	lease->rx_entries = ring->entries;
++	lease->rx_ring = ring->allocation + ring->offset;
+ 	lease->rx_prepared = true;
+ 	spin_lock_bh(&lease->provider->ap_lock);
+ 	lease->probe_open = !!lease->probe_payload.cpu;
+@@ -2803,7 +2810,7 @@
+ 	return lease->rx_stop_fault ? -EUCLEAN : 0;
+ }
+ 
+-static int zx279133_woe_rx_start(struct zte_nppt_woe *lease, u32 index)
++static int zx279133_woe_rx_start(struct zte_nppt_woe *lease, u32 index, bool probe)
+ {
+ 	const u32 dwords = ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32);
+ 	const u32 enable = WOE_ENABLE_RX | WOE_ENABLE_GLOBAL;
+@@ -2820,7 +2827,8 @@
+ 	    (eth->woe_returns && (eth->woe_returns->fault || eth->woe_returns->outstanding)) ||
+ 	    readl(base + 0x28008c) || readl(base + 0x2800e4))
+ 		goto unlock;
+-	if (atomic_cmpxchg(&eth->woe_test_owner, WOE_TEST_NONE, WOE_DIRECT_RX) != WOE_TEST_NONE)
++	if (atomic_cmpxchg(&eth->woe_test_owner, WOE_TEST_NONE,
++			   probe ? WOE_PROBE_RX : WOE_DIRECT_RX) != WOE_TEST_NONE)
+ 		goto unlock;
+ 	lease->rx_step_saved = readl(base + 0x204d8c);
+ 	step = (lease->rx_step_saved & ~WOE_RX_RING_STEP) | FIELD_PREP(WOE_RX_RING_STEP, ilog2(dwords));
+@@ -2837,6 +2845,7 @@
+ 		goto unlock;
+ 	}
+ 	lease->rx_started = true;
++	lease->rx_probe = probe;
+ 	lease->rx_head = index;
+ 	writel(BIT(0), base + 0x205000);
+ 	writel(WOE_ENABLE_RX, base + WOE_CONTROL);
+@@ -2870,14 +2879,17 @@
+ 	struct zx279133_woe_returns *returns;
+ 	void __iomem *base = eth->base;
+ 	u32 pending, completed, rd, returned = 0, after;
++	__le32 *probe_reo = NULL;
+ 	unsigned int i, j;
+ 	int ret = -EINVAL;
+ 
+-	if (!window || !window->count || window->count > ZTE_NPPT_WOE_RX_BATCH)
++	if (!window || !window->count || window->count > ZTE_NPPT_WOE_RX_BATCH ||
++	    (window->probe_raw && window->count != 1))
+ 		return -EINVAL;
+ 	window->native = 0;
+ 	mutex_lock(&eth->datapath_lock);
+-	if (!lease->rx_started || lease->rx_stop_fault || !eth->hardware_prepared ||
++	if (!lease->rx_started || lease->rx_probe != window->probe_raw ||
++	    lease->rx_stop_fault || !eth->hardware_prepared ||
+ 	    window->head != ((lease->rx_head + window->count * dwords) &
+ 			     (lease->rx_entries * dwords - 1)))
+ 		goto unlock;
+@@ -2897,6 +2909,12 @@
+ 	    returns->idm_generation != eth->idm_ring_generation || readl(base + 0x28008c))
+ 		goto unlock;
+ 	trap.returns = returns;
++	if (window->probe_raw) {
++		probe_reo = lease->rx_ring + lease->rx_head;
++		if ((window->reo[0][2] & cpu_to_le32(BIT(31))) ||
++		    memcmp(probe_reo, window->reo[0], ZTE_NPPT_WOE_DESCRIPTOR_BYTES))
++			goto unlock;
++	}
+ 	memset(returns->slots, 0, window->count * sizeof(*returns->slots));
+ 	for (i = 0; i < window->count; i++) {
+ 		struct zx279133_woe_return *slot = &returns->slots[i];
+@@ -2920,6 +2938,12 @@
+ 	returns->outstanding = window->count;
+ 	trap.raw_open = true;
+ 	WRITE_ONCE(eth->woe_rx_test_used, true);
++	if (probe_reo) {
++		/* QCN9224 PPU examines DWORD 2 bit 31 before any payload fetch. */
++		window->reo[0][2] |= cpu_to_le32(BIT(31));
++		WRITE_ONCE(probe_reo[2], window->reo[0][2]);
++		dma_wmb();
++	}
+ 	rcu_assign_pointer(eth->woe_trap, &trap);
+ 	writel(window->head, base + 0x2051e8);
+ 	ret = readl_poll_timeout(base + 0x2051ec, rd, rd == window->head, 50, 50000);
+@@ -2931,15 +2955,21 @@
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ 	rcu_assign_pointer(eth->woe_trap, NULL);
+ 	synchronize_rcu();
++	if (probe_reo)
++		window->reo[0][2] &= ~cpu_to_le32(BIT(31));
+ 	if (!ret && completed == window->count)
+ 		ret = zx279133_woe_return_drain(eth, pending, &returned, &after);
+ 	else if (!ret)
+ 		ret = -EIO;
+ 	if (!ret && !after) {
+ 		ret = zx279133_woe_raw_finish(eth, returns, &trap);
+-		if (ret >= 0 && !returns->outstanding && hash_empty(returns->owned)) {
++		if (ret >= 0 && !returns->outstanding && hash_empty(returns->owned) &&
++		    (!probe_reo || trap.raw_seen == BIT(0))) {
+ 			window->native = trap.raw_seen;
+ 			lease->rx_head = window->head;
++			lease->rx_windows++;
++			lease->rx_window_frames += window->count;
++			lease->rx_window_raw += hweight32(window->native);
+ 			ret = 0;
+ 			goto unlock;
+ 		}
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 18
++#define ZTE_NPPT_WOE_API_VERSION 19
+ #define ZTE_NPPT_WOE_RX_BATCH 32
+ #define ZTE_NPPT_WOE_BATCH_PORT 49200
+ #define ZTE_NPPT_WOE_BATCH_MAGIC "G7715RXB"
+@@ -103,6 +103,8 @@
+ 	u32 head;
+ 	u32 native;
+ 	u8 count;
++	/* Publish a single diagnostic REO with the PPU's raw exception bit set. */
++	bool probe_raw;
+ };
+ 
+ /* The caller holds a module reference acquired with symbol_get() on get_ops
+@@ -173,7 +175,7 @@
+ 	 * client must stop writing its consumer doorbell before starting WOE.
+ 	 * An -EUCLEAN result from start or stop pins the imported mappings.
+ 	 */
+-	int (*rx_start)(struct zte_nppt_woe *lease, u32 index);
++	int (*rx_start)(struct zte_nppt_woe *lease, u32 index, bool probe);
+ 	int (*rx_stop)(struct zte_nppt_woe *lease);
+ 	/* Sleeping. Complete a contiguous window from the imported ring.
+ 	 * The client retains its original posted buffers until success.

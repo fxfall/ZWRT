@@ -1,0 +1,446 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: return native WOE RX exceptions to the lease
+
+Drain IDM Wi-Fi queues 16 and 17 in the primary NAPI. Match the
+original REO descriptor to the live batch slot and settle its ownership
+only after the RX engine and trap queues drain. Keep native exceptions
+separate from DMA payload returns.
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -28,6 +28,8 @@
+ #include <net/page_pool/helpers.h>
+ #include <net/xdp.h>
+ #include <net/xdp_sock_drv.h>
++
++#include <linux/zte_nppt_woe.h>
+ 
+ #include "zx279133.h"
+ #include "zx279133-woe.h"
+@@ -1102,6 +1104,7 @@
+ 					 bool *xdp_tx, bool *xdp_redirect)
+ {
+ 	bool secondary = napi == &eth->lan_napi;
++	bool wifi = queue >= ZX279133_IDM_WIFI_RX_FIRST;
+ 	struct zx279133_rx_stats *stats = &eth->rx_stats[secondary];
+ 	struct page_pool *pool = secondary ? eth->lan_rx_page_pool : eth->rx_page_pool;
+ 	struct net_device *ndev = eth->ndev;
+@@ -1111,6 +1114,7 @@
+ 
+ 	while (rx_work < count) {
+ 		struct zx279133_idm_desc *desc;
++		__le32 reo[ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(__le32)];
+ 		struct zx279133_rx_page_entry buffer = {};
+ 		struct page *replacement = NULL;
+ 		struct page *page = NULL;
+@@ -1127,6 +1131,7 @@
+ 		bool zx201_rx;
+ 		bool valid_dma;
+ 		bool xdp_ran = false;
++		bool raw_reo = false;
+ 
+ 		desc = eth->rx_descs + queue * ZX279133_IDM_RX_RING_SIZE +
+ 			desc_index;
+@@ -1172,6 +1177,20 @@
+ 			page = buffer.page;
+ 			if (zx279133_rx_page_pool(page) != pool)
+ 				u64_stats_inc(&stats->foreign_pages);
++		}
++		if (unlikely(wifi)) {
++			/* NP1 ring zero can trap the original REO descriptor before
++			 * constructing a DMA request for its Wi-Fi buffer.
++			 */
++			if (page && len == sizeof(reo) && source_port == 49 &&
++			    (le32_to_cpu(desc->metadata[0]) & 0xffff) == 0x1162 &&
++			    !(word1 & GENMASK(15, 14))) {
++				page_pool_dma_sync_for_cpu(zx279133_rx_page_pool(page), page, 0, len);
++				memcpy(reo, page_address(page) + ZX279133_IDM_RX_PAYLOAD_OFFSET, len);
++				zx279133_idm_rx_sync_for_device(eth, page, len);
++				raw_reo = true;
++			}
++			goto reuse_buffer;
+ 		}
+ 
+ 		if (word1 & BIT(14)) {
+@@ -1739,13 +1758,24 @@
+ 		}
+ 		WRITE_ONCE(desc->address, 0);
+ 		rx_work++;
++		if (unlikely(wifi)) {
++			dma_wmb();
++			writel(1 | (queue << 12), idm + ZX279133_IDM_RX_RELEASE);
++			readl(idm + ZX279133_IDM_WIFI_RX_PENDING);
++			if (raw_reo && zx279133_woe_rx_raw_trap(eth, reo))
++				atomic64_inc(&eth->woe_raw_matched);
++			else
++				atomic64_inc(&eth->woe_raw_dropped);
++		}
+ 	}
+ 
+ 	if (rx_work) {
+-		dma_wmb();
+-		writel(rx_work | (queue << 12), idm + ZX279133_IDM_RX_RELEASE);
++		if (!wifi) {
++			dma_wmb();
++			writel(rx_work | (queue << 12), idm + ZX279133_IDM_RX_RELEASE);
++			u64_stats_add(&stats->rx_queue_descs[queue], rx_work);
++		}
+ 		u64_stats_add(&stats->rx_release_published, rx_work);
+-		u64_stats_add(&stats->rx_queue_descs[queue], rx_work);
+ 		u64_stats_add(&stats->rx_refill_published,
+ 			      zx279133_idm_rx_flush_refill(eth));
+ 	}
+@@ -1943,6 +1973,19 @@
+ 		const struct zx279133_tun_ctx *tun_ctx =
+ 			eth->is_zx279132 ? NULL : rcu_dereference(eth->tun_ctx);
+ 
++		if (!group && READ_ONCE(eth->woe_rx_test_used)) {
++			u32 packed = readl(eth->base + ZX279133_IDM_BASE + ZX279133_IDM_WIFI_RX_PENDING);
++			unsigned int i;
++
++			for (i = 0; i < ZX279133_IDM_WIFI_RX_COUNT && work < budget; i++) {
++				u16 count = min_t(u16, (u16)(packed >> (i * 16)), budget - work);
++
++				if (count)
++					work += zx279133_idm_rx_process_queue(eth, napi, tun_ctx,
++							ZX279133_IDM_WIFI_RX_FIRST + i, count,
++							&xdp_tx, &xdp_redirect);
++			}
++		}
+ 		for (scanned = 0;
+ 		     scanned < ARRAY_SIZE(zx279133_idm_rx_poll_order) &&
+ 		     work < budget;
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1103,6 +1103,8 @@
+ 	unsigned int i;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
++	seq_printf(s, "rx_raw matched %lld dropped %lld\n",
++		   atomic64_read(&eth->woe_raw_matched), atomic64_read(&eth->woe_raw_dropped));
+ 	mutex_lock(&zx279133_woe_lock);
+ 	list_for_each_entry(provider, &zx279133_woe_providers, node) {
+ 		const struct zte_nppt_woe *lease = provider->owner;
+@@ -1441,8 +1443,41 @@
+ 	return ret;
+ }
+ 
++struct zx279133_woe_trap {
++	struct completion seen;
++	atomic_t claimed;
++	bool published;
++	struct zte_nppt_woe *lease;
++	struct zte_nppt_woe_rx_batch *batch;
++	unsigned long raw_seen;
++	struct zte_nppt_woe_endpoint endpoint;
++	u32 queue, flags, metadata[6];
++	/* The single-frame diagnostic's CPU copy may carry Ethernet padding. */
++	u8 packet[sizeof_field(struct zte_nppt_woe_rx_trap, ethernet)];
++	struct zte_nppt_woe_rx_trap *result;
++};
++
++static u32 zx279133_woe_rx_pending(struct zx279133_eth *eth,
++				      const struct zx279133_woe_trap *trap, u32 *pending)
++{
++	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
++
++	*pending = readl(eth->base + 0x28008c);
++	if (!trap->batch)
++		return *pending;
++
++	/* The Wi-Fi queues are masked. The submission worker kicks their
++	 * shared NAPI whenever a descriptor is pending during the bounded wait.
++	 */
++	if (readl(idm + ZX279133_IDM_WIFI_RX_PENDING) &&
++	    READ_ONCE(eth->rx_running) && READ_ONCE(eth->napi_enabled))
++		napi_schedule(&eth->napi);
++	return *pending + hweight_long(READ_ONCE(trap->raw_seen));
++}
++
+ static int zx279133_woe_test_submit(struct zx279133_eth *eth, unsigned int count,
+-				   struct zte_nppt_woe *lease, unsigned int real_count, bool *published,
++				   struct zte_nppt_woe *lease, unsigned int real_count,
++				   struct zx279133_woe_trap *trap,
+ 				   u32 *submitted, u32 *rd, u32 *pending,
+ 				   const struct zte_nppt_woe_rx_batch *batch)
+ {
+@@ -1465,7 +1500,7 @@
+ 	for (i = 0; i < n && stages[i] <= count; i++) {
+ 		u32 target = stages[i], hp = target * (ZTE_NPPT_WOE_DESCRIPTOR_BYTES / 4);
+ 		struct zx279133_woe_returns *r = eth->woe_returns;
+-		u32 j;
++		u32 j, completed;
+ 
+ 		for (j = *submitted; j < target; j++) {
+ 			struct zx279133_woe_return *slot = &r->slots[j];
+@@ -1489,7 +1524,7 @@
+ 				return -ESTALE;
+ 			}
+ 			lease->rx_held = real_count;
+-			*published = true;
++			trap->published = true;
+ 		}
+ 		r->outstanding += target - *submitted;
+ 		*submitted = target;
+@@ -1499,13 +1534,13 @@
+ 		ret = readl_poll_timeout(base + 0x2051ec, *rd, *rd == hp, 50, 50000);
+ 		if (ret)
+ 			return ret;
+-		ret = readl_poll_timeout(base + 0x28008c, *pending, *pending >= r->outstanding,
+-					 50, target == count ? 200000 : 10000);
++		ret = read_poll_timeout(zx279133_woe_rx_pending, completed, completed >= r->outstanding,
++					50, target == count ? 200000 : 10000, false, eth, trap, pending);
+ 		if (count > 1 && !batch)
+ 			dev_info(eth->dev, "WOE RX batch submit %u rd %u releases %u/%u/%u direct %u protocol %u wifi %u\n",
+ 				 target, *rd, *pending, readl(base + 0x2800f8), readl(base + 0x28041c),
+ 				 readl(base + 0x280218), readl(base + 0x280180), readl(base + 0x280184));
+-		if (*pending > r->outstanding)
++		if (completed > r->outstanding)
+ 			return -ESTALE;
+ 		if (stages == mixed && i == 0) {
+ 			u32 returned = 0, after;
+@@ -1519,21 +1554,6 @@
+ 	}
+ 	return ret;
+ }
+-
+-/* A single real diagnostic datagram has 14 Ethernet, 20 IPv4, 8 UDP and
+- * 15 payload bytes. The IDM CPU copy may carry Ethernet padding.
+- */
+-struct zx279133_woe_trap {
+-	struct completion seen;
+-	atomic_t claimed;
+-	bool published;
+-	struct zte_nppt_woe *lease;
+-	struct zte_nppt_woe_rx_batch *batch;
+-	struct zte_nppt_woe_endpoint endpoint;
+-	u32 queue, flags, metadata[6];
+-	u8 packet[sizeof_field(struct zte_nppt_woe_rx_trap, ethernet)];
+-	struct zte_nppt_woe_rx_trap *result;
+-};
+ 
+ /* UDP batch qualification uses a datagram sequence in the first 16 bytes
+  * of payload. Both ports, both network addresses and both MACs must match.
+@@ -1574,7 +1594,8 @@
+ 		    !zx279133_woe_same_datagram(frame->ethernet, skb->data, frame->len))
+ 			continue;
+ 		consumed = true;
+-		if (!frame->redirected && frame->key_epoch == lease->key_epoch &&
++		if (!frame->redirected && !test_bit(i, &trap->raw_seen) &&
++		    frame->key_epoch == lease->key_epoch &&
+ 		    zx279133_woe_rx_current(lease, ep)) {
+ 			memcpy(frame->ethernet, skb->data, frame->len);
+ 			frame->redirected = true;
+@@ -1586,6 +1607,78 @@
+ out:
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ 	return consumed;
++}
++
++bool zx279133_woe_rx_raw_trap(struct zx279133_eth *eth, const __le32 *reo)
++{
++	struct zx279133_woe_trap *trap;
++	struct zte_nppt_woe *lease;
++	unsigned int i;
++	bool matched = false;
++
++	static_assert(ZTE_NPPT_WOE_RX_BATCH <= BITS_PER_LONG);
++	rcu_read_lock();
++	trap = rcu_dereference(eth->woe_trap);
++	if (!trap || !trap->batch)
++		goto out;
++	lease = trap->lease;
++	spin_lock_bh(&lease->provider->ap_lock);
++	if (!trap->published)
++		goto unlock;
++	for (i = 0; i < ARRAY_SIZE(trap->batch->frames); i++) {
++		const struct zte_nppt_woe_rx_frame *frame = &trap->batch->frames[i];
++
++		if (memcmp(frame->reo, reo, sizeof(frame->reo)))
++			continue;
++		if (!test_and_set_bit(i, &trap->raw_seen)) {
++			matched = true;
++			if (!frame->redirected && atomic_inc_return(&trap->claimed) == ZTE_NPPT_WOE_RX_BATCH)
++				complete(&trap->seen);
++		}
++		break;
++	}
++unlock:
++	spin_unlock_bh(&lease->provider->ap_lock);
++out:
++	rcu_read_unlock();
++	return matched;
++}
++
++/* This trap precedes the payload fetch. Its queue ACK ends hardware
++ * access to the REO descriptor, independently of the payload return ring.
++ * Confirm the queue is drained after stopping WOE before recycling slots.
++ */
++static int zx279133_woe_raw_finish(struct zx279133_eth *eth,
++				      struct zx279133_woe_returns *returns,
++				      struct zx279133_woe_trap *trap)
++{
++	struct zte_nppt_woe *lease = trap->lease;
++	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
++	unsigned long seen = READ_ONCE(trap->raw_seen);
++	unsigned int count = hweight_long(seen);
++	unsigned int i;
++
++	if (!seen)
++		return 0;
++	if (readl(idm + ZX279133_IDM_WIFI_RX_PENDING) || count != returns->outstanding)
++		return -EIO;
++	for_each_set_bit(i, &seen, ZTE_NPPT_WOE_RX_BATCH) {
++		struct zx279133_woe_return *slot = &returns->slots[i];
++
++		if (!hash_hashed(&slot->node))
++			return -ESTALE;
++	}
++	spin_lock_bh(&lease->provider->ap_lock);
++	for_each_set_bit(i, &seen, ZTE_NPPT_WOE_RX_BATCH) {
++		struct zte_nppt_woe_rx_frame *frame = &trap->batch->frames[i];
++
++		hash_del(&returns->slots[i].node);
++		frame->native_fallback = !frame->redirected && frame->key_epoch == lease->key_epoch &&
++			zx279133_woe_rx_current(lease, &lease->rx_owners[i].endpoint);
++	}
++	spin_unlock_bh(&lease->provider->ap_lock);
++	returns->outstanding -= count;
++	return count;
+ }
+ 
+ bool zx279133_woe_rx_trap(struct zx279133_eth *eth, unsigned int queue,
+@@ -1686,6 +1779,7 @@
+ 		    ep->vdev_id != FIELD_GET(GENMASK(21, 14), le32_to_cpu(frame->reo[3])))
+ 			return -ESTALE;
+ 		frame->redirected = false;
++		frame->native_fallback = false;
+ 	}
+ 	return 0;
+ }
+@@ -1710,14 +1804,14 @@
+ 	u32 submitted = 0, ack = 0, start_acked = 0, cursor = 0;
+ 	u32 config[] = { ring, SZ_64K / 32, 0, 0, writeback };
+ 	u32 saved[ARRAY_SIZE(woe_rx_registers)];
+-	u32 rd = 0, pending = 0, returned = 0, pending_after = 0;
++	u32 rd = 0, pending = 0, returned = 0, pending_after = 0, completed;
+ 	u32 step, enters, exits, sop, eop, slices, throws;
+ 	bool withdrawn = false;
+ 	struct ethhdr hdr = { .h_dest = { 0x01, 0x80, 0xc2, 0, 0, 0x0e },
+ 			      .h_proto = htons(ETH_P_802_EX1) };
+ 	__le32 reo[8] = {};
+ 	unsigned int i;
+-	int ret;
++	int ret, raw = 0;
+ 	u32 real_count = batch ? ARRAY_SIZE(batch->frames) : !!real_reo;
+ 
+ 	if (!IS_ALIGNED(tid, 8) || tid / 8 >= ZTE_NPPT_WOE_TID_GROUPS)
+@@ -1932,7 +2026,7 @@
+ 	slices = readl(base + 0x205948);
+ 	sop = readl(base + 0x2059c0);
+ 	eop = readl(base + 0x2059d8);
+-	eth->woe_rx_test_used = true;
++	WRITE_ONCE(eth->woe_rx_test_used, true);
+ 	writel(BIT(0), base + 0x205000);
+ 	writel(BIT(1), base + 0x204000);
+ 	writel(BIT(1) | BIT(2), base + 0x204000);
+@@ -1941,7 +2035,7 @@
+ 		zx279133_woe_capture_rx_trace(eth, eth->woe_rx_trace[0]);
+ 		if (lease)
+ 			rcu_assign_pointer(eth->woe_trap, &trap);
+-		ret = zx279133_woe_test_submit(eth, count, lease, real_count, &trap.published,
++		ret = zx279133_woe_test_submit(eth, count, lease, real_count, &trap,
+ 					     &submitted, &rd, &pending, batch);
+ 		withdrawn = real_count && !submitted && ret == -ESTALE;
+ 		zx279133_woe_capture_rx_trace(eth, eth->woe_rx_trace[1]);
+@@ -1964,9 +2058,10 @@
+ 	/* A consumed REO entry can still be in NP2 when WOE stops. Keep
+ 	 * all scratch buffers reserved for the boot, including late returns.
+ 	 */
+-	pending = readl(base + 0x28008c);
+-	if (count > 1 && returns->outstanding > pending)
+-		readl_poll_timeout(base + 0x28008c, pending, pending >= returns->outstanding, 50, 20000);
++	completed = zx279133_woe_rx_pending(eth, &trap, &pending);
++	if (count > 1 && returns->outstanding > completed)
++		read_poll_timeout(zx279133_woe_rx_pending, completed, completed >= returns->outstanding,
++				  50, 20000, false, eth, &trap, &pending);
+ 	{
+ 		int err = zx279133_woe_return_drain(eth, pending, &returned, &pending_after);
+ 
+@@ -1974,8 +2069,13 @@
+ 			ret = err;
+ 	}
+ 	ack = returns->acked - start_acked;
++	if (!ret && batch && rd == count * sizeof(reo) / sizeof(u32) && !pending_after) {
++		raw = zx279133_woe_raw_finish(eth, returns, &trap);
++		if (raw < 0)
++			ret = raw;
++	}
+ 	if (!ret && (submitted != count || rd != count * sizeof(reo) / sizeof(u32) ||
+-		     ack != count || pending_after || returns->outstanding || !hash_empty(returns->owned)))
++		     ack + raw != count || pending_after || returns->outstanding || !hash_empty(returns->owned)))
+ 		ret = -EIO;
+ 	if (count > 1 && !batch)
+ 		dev_info(eth->dev, "WOE RX batch submitted %u verified %u outstanding %u writeback %#x\n",
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -9,6 +9,7 @@
+ 
+ bool zx279133_woe_rx_trap(struct zx279133_eth *eth, unsigned int queue,
+ 			 const struct zx279133_idm_desc *desc, const struct sk_buff *skb);
++bool zx279133_woe_rx_raw_trap(struct zx279133_eth *eth, const __le32 *reo);
+ 
+ struct zx279133_woe_tid {
+ 	u32 saved[4][4];
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -551,6 +551,9 @@
+ #define ZX279133_IDM_INT_MASK		0x0040
+ #define ZX279133_IDM_INT_CPU		0x0044
+ #define ZX279133_IDM_RX_RELEASE		0x0088
++#define ZX279133_IDM_WIFI_RX_PENDING	0x00e4
++#define ZX279133_IDM_WIFI_RX_FIRST	16
++#define ZX279133_IDM_WIFI_RX_COUNT	2
+ #define ZX279133_IDM_BP_REFILL		0x0100
+ /* Route half of each interface's queues to each RX interrupt source. */
+ /* Worker 0 retains native WAN queue 8; worker 1 retains native LAN queue 0. */
+@@ -1020,6 +1023,8 @@
+ 	struct zx279133_woe_returns *woe_returns;
+ 	u64 idm_ring_generation;
+ 	struct zx279133_woe_trap __rcu *woe_trap;
++	atomic64_t woe_raw_matched;
++	atomic64_t woe_raw_dropped;
+ 	bool woe_rx_trace_valid;
+ 	u32 woe_rx_trace[2][24];
+ 	void __iomem *idm_mem;
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 13
++#define ZTE_NPPT_WOE_API_VERSION 14
+ #define ZTE_NPPT_WOE_RX_BATCH 32
+ #define ZTE_NPPT_WOE_BATCH_PORT 49200
+ #define ZTE_NPPT_WOE_BATCH_MAGIC "G7715RXB"
+@@ -38,6 +38,7 @@
+ 	/* The client owns this linear CPU copy until the call returns. */
+ 	u8 *ethernet;
+ 	bool redirected;
++	bool native_fallback;
+ };
+ 
+ struct zte_nppt_woe_rx_batch {
+@@ -146,8 +147,9 @@
+ 			     u64 ap_generation, const void *reo, dma_addr_t dma,
+ 			     bool *held, struct zte_nppt_woe_rx_trap *trap);
+ 	/* Sleeping. All slots are real shared REO buffers. If unpublished the
+-	 * client can process the original frames. Only publish redirected CPU
+-	 * copies after hardware submission. A held batch pins its refill slots.
++	 * client can process the original frames. After publication, a native
++	 * fallback returns the original buffer untouched. A held batch pins
++	 * its refill slots.
+ 	 */
+ 	int (*rx_submit_batch)(struct zte_nppt_woe *lease, struct zte_nppt_woe_rx_batch *batch);
+ 	void (*rx_key_revoke)(struct zte_nppt_woe *lease, u64 epoch);

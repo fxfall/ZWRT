@@ -1,0 +1,29 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mfd: zx279201: explicitly release PCS low power
+
+The PCS CSR bridge returns its clock-stopped value with LPOWER clear
+while the transmitter is powered down. regmap_clear_bits() then elides
+the write needed to release low power. Save control before the pulse and
+write both edges unconditionally, as the factory PCS setters do.
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -252,12 +252,16 @@
+ static int zx201_pcs_restart(struct regmap *map, unsigned int ctrl)
+ {
++	unsigned int control;
+ 	int ret;
+ 
+-	ret = regmap_set_bits(map, ctrl, MDIO_CTRL1_LPOWER);
++	ret = regmap_read(map, ctrl, &control);
++	if (ret)
++		return ret;
++	ret = regmap_write(map, ctrl, control | MDIO_CTRL1_LPOWER);
+ 	if (ret)
+ 		return ret;
+ 	usleep_range(1000, 1200);
+-	return regmap_clear_bits(map, ctrl, MDIO_CTRL1_LPOWER);
++	return regmap_write(map, ctrl, control & ~MDIO_CTRL1_LPOWER);
+ }
+ 
+ static int zx201_mac_configure(struct regmap *map, unsigned int base,

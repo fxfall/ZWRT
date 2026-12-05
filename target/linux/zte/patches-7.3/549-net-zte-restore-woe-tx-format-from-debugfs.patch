@@ -1,0 +1,157 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: restore WOE TX format registers from debugfs
+
+After one tx-start/tx-stop, forwarded Wi-Fi to wired TCP freezes the
+NPU receive pipeline, while a clean boot forwards it normally. tx-stop
+keeps the QCN9224 descriptor format installed. Add
+"tx-format-restore <mask>" to return selected format entries, the
+descriptor defaults (bit 24) or the NP merge selectors (bit 25) to their
+saved values while TX is stopped, and show each entry's current, saved
+and target value with the QMG and TCL counters. A partial restore blocks
+tx-start until the remaining entries are restored.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -372,6 +372,8 @@
+ 	bool tx_stopping;
+ 	bool tx_started;
+ 	bool tx_format_active;
++	/* Diagnostic restore left some format registers at stock values. */
++	bool tx_format_partial;
+ 	int tx_status;
+ 	struct work_struct tx_fault_work;
+ 	struct work_struct rx_fault_work;
+@@ -1117,6 +1119,8 @@
+ 		return -EBUSY;
+ 	if (lease->tx_started)
+ 		return 0;
++	if (lease->tx_format_partial)
++		return -EBUSY;
+ 	if (control && (control != (WOE_ENABLE_RX | WOE_ENABLE_GLOBAL) ||
+ 	    !lease->rx_started || lease->rx_probe || owner != WOE_DIRECT_RX))
+ 		return -EBUSY;
+@@ -1170,6 +1174,89 @@
+ 	mutex_unlock(&zx279133_woe_lock);
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
++}
++
++#define WOE_TX_FORMAT_DEFAULTS	BIT(24)
++#define WOE_TX_FORMAT_NP	BIT(25)
++
++/* Return selected TX format registers to the values saved before tx-start.
++ * Bits 0..n select woe_tx_format[] entries, bit 24 the descriptor defaults,
++ * bit 25 the NP merge selectors. TX must be stopped.
++ */
++int zx279133_woe_tx_format_control(struct zx279133_eth *eth, u32 mask)
++{
++	const u32 all = GENMASK(ARRAY_SIZE(woe_tx_format) - 1, 0) |
++			WOE_TX_FORMAT_DEFAULTS | WOE_TX_FORMAT_NP;
++	struct zx279133_woe_provider *provider;
++	struct zte_nppt_woe *lease = NULL;
++	void __iomem *base = eth->base;
++	unsigned int i;
++	int ret = 0;
++	u32 val;
++
++	if (!mask || (mask & ~all))
++		return -EINVAL;
++	mutex_lock(&eth->datapath_lock);
++	mutex_lock(&zx279133_woe_lock);
++	list_for_each_entry(provider, &zx279133_woe_providers, node)
++		if (provider->eth == eth && provider->owner)
++			lease = provider->owner;
++	if (!lease) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (lease->tx_started || g7715v5_woe_tx_format) {
++		ret = -EBUSY;
++		goto out;
++	}
++	if (!lease->tx_format_active) {
++		ret = -EALREADY;
++		goto out;
++	}
++	for (i = 0; i < ARRAY_SIZE(woe_tx_format); i++) {
++		if (!(mask & BIT(i)))
++			continue;
++		val = readl(base + woe_tx_format[i].reg) & ~woe_tx_format[i].mask;
++		writel(val | lease->tx_format_saved[i], base + woe_tx_format[i].reg);
++	}
++	if (mask & WOE_TX_FORMAT_DEFAULTS)
++		for (i = 0; i < ARRAY_SIZE(lease->tx_default_saved); i++)
++			writel(lease->tx_default_saved[i], base + 0x204100 + 4 * i);
++	if (mask & WOE_TX_FORMAT_NP)
++		for (i = 0; i < ARRAY_SIZE(woe_tx_np_sections); i++) {
++			val = readl(base + 0x2041c0 + 4 * i);
++			writel((val & GENMASK(24, 0)) | lease->tx_np_saved[i],
++			       base + 0x2041c0 + 4 * i);
++		}
++	readl(base + 0x2041c0);
++	if (mask == all) {
++		lease->tx_format_active = false;
++		lease->tx_format_partial = false;
++	} else {
++		lease->tx_format_partial = true;
++	}
++	dev_info(eth->dev, "WOE TX format restored mask %#x\n", mask);
++out:
++	mutex_unlock(&zx279133_woe_lock);
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static void zx279133_woe_tx_format_show(struct seq_file *s, struct zx279133_eth *eth,
++					const struct zte_nppt_woe *lease)
++{
++	void __iomem *base = eth->base;
++	unsigned int i;
++
++	seq_printf(s, "tx_format active %u partial %u qmg_enqueue %08x qmg_schedule %08x tcl %x/%x\n",
++		   lease->tx_format_active, lease->tx_format_partial,
++		   readl(base + WOE_QMG_ENQUEUE), readl(base + WOE_QMG_SCHEDULE),
++		   readl(base + WOE_TCL_HEAD), readl(base + WOE_TCL_TAIL));
++	for (i = 0; i < ARRAY_SIZE(woe_tx_format); i++)
++		seq_printf(s, "tx_format_reg %2u %06x mask %08x now %08x saved %08x target %08x\n",
++			   i, woe_tx_format[i].reg, woe_tx_format[i].mask,
++			   readl(base + woe_tx_format[i].reg) & woe_tx_format[i].mask,
++			   lease->tx_format_saved[i], woe_tx_format[i].value);
+ }
+ 
+ static void zx279133_woe_tx_unprepare(struct zte_nppt_woe *lease)
+@@ -1768,6 +1855,7 @@
+ 			   lease->aps[lease->probe_sta_group].tx_vdev,
+ 			   lease->aps[lease->probe_ap_group].tx_vdev, readl(eth->base + WOE_FREE_READ));
+ 		seq_printf(s, "tx_pool_fault %u\n", READ_ONCE(lease->tx_pool_fault));
++		zx279133_woe_tx_format_show(s, eth, lease);
+ 		seq_printf(s, "tx_running %u tx_stopping %u tx_status %d reclaimed %llu\n",
+ 			   lease->tx_started, lease->tx_stopping, lease->tx_status, lease->tx_reclaimed);
+ 		seq_printf(s, "rx_direct windows %llu frames %llu raw %llu fault %u\n",
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -46,6 +46,7 @@
+ int zx279133_woe_test_npu_tx(struct zx279133_eth *eth, u16 tid);
+ int zx279133_woe_rx_cursor_test(struct zx279133_eth *eth, u32 test, u32 index);
+ int zx279133_woe_tx_control(struct zx279133_eth *eth, bool start);
++int zx279133_woe_tx_format_control(struct zx279133_eth *eth, u32 mask);
+ int zx279133_woe_ppu_stat_read(struct zx279133_eth *eth, u8 index, u64 *counter);
+ int zx279133_idm_woe_xmit(struct zx279133_eth *eth, struct sk_buff *skb, u8 port);
+ void zx279133_woe_show_rx_trace(struct zx279133_eth *eth, struct seq_file *s);
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1977,6 +1977,14 @@
+ 		if (!rest || kstrtou32(first, 0, &test) || kstrtou32(skip_spaces(rest), 0, &index))
+ 			return -EINVAL;
+ 		ret = zx279133_woe_rx_cursor_test(s->private, test, index);
++		return ret ? ret : len;
++	}
++	if (str_has_prefix(arg, "tx-format-restore ")) {
++		u32 mask;
++
++		ret = kstrtou32(skip_spaces(arg + 18), 0, &mask);
++		if (!ret)
++			ret = zx279133_woe_tx_format_control(s->private, mask);
+ 		return ret ? ret : len;
+ 	}
+ 	if (!strcmp(arg, "tx-start") || !strcmp(arg, "tx-stop")) {

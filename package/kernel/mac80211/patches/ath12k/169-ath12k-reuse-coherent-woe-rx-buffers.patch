@@ -1,0 +1,62 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: reuse coherent WOE RX buffers on hardware returns
+
+Hardware-only release0 returns have never transferred their skb or coherent
+payload to the host stack. Keep that skb attached to its descriptor and
+repost the same DMA and cookie instead of allocating and freeing one skb
+per offloaded packet. Native exceptions retain their existing copy and
+replacement path. Preserve retained skbs when the refill ring is full.
+
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -407,16 +407,17 @@
+ 						   struct ath12k_rx_desc_info, list);
+ 		if (!rx_desc)
+ 			break;
+-		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
+-				    DP_RX_BUFFER_ALIGN_SIZE);
+-		if (!skb)
+-			break;
+-
+-		if (!IS_ALIGNED((unsigned long)skb->data,
+-				DP_RX_BUFFER_ALIGN_SIZE)) {
+-			skb_reserve(skb,
+-				    PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
+-				    skb->data);
++		skb = READ_ONCE(rx_desc->skb);
++		if (skb) {
++			if (WARN_ON_ONCE(!ATH12K_SKB_RXCB(skb)->woe_data ||
++					 skb->len || skb_shared(skb) || skb_cloned(skb)))
++				break;
++		} else {
++			skb = dev_alloc_skb(DP_RX_BUFFER_SIZE + DP_RX_BUFFER_ALIGN_SIZE);
++			if (!skb)
++				break;
++			if (!IS_ALIGNED((unsigned long)skb->data, DP_RX_BUFFER_ALIGN_SIZE))
++				skb_reserve(skb, PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) - skb->data);
+ 		}
+ 
+ 		cookie = rx_desc->cookie;
+@@ -450,7 +451,8 @@
+ 	goto out;
+ 
+ fail_free_skb:
+-	dev_kfree_skb_any(skb);
++	if (skb != READ_ONCE(rx_desc->skb))
++		dev_kfree_skb_any(skb);
+ out:
+ 	ath12k_hal_srng_access_end(ab, srng);
+ 
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -352,8 +352,8 @@
+ 			generation = ath12k_dp_rx_woe_reo_generation(ab, reo);
+ 			woe->stock_native++;
+ 		}
+-		skb = ath12k_dp_rx_woe_complete(ab, reo, desc, generation,
+-					       done->slots[i].native, false);
++		skb = done->slots[i].native ?
++			ath12k_dp_rx_woe_complete(ab, reo, desc, generation, true, false) : NULL;
+ 		if (skb) {
+ 			skb_queue_tail(&woe->direct_rx, skb);
+ 			native = true;

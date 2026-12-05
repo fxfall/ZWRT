@@ -1,0 +1,18 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: show the WOE0 IDM return queue configuration
+
+Read the normal return queue count, ring base, depth configuration and
+interrupt selection in the existing WOE debugfs snapshot. The pending
+count is read-only. The separate consume-count register is write-only.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1686,6 +1686,8 @@
+ 		0x204300, 0x204304,
+ 		0x204d84, 0x204d8c, 0x204d90, 0x204d94,
+ 		0x205000, 0x205004, 0x205008, 0x20500c, 0x205010,
++		/* IDM interrupt mask, release selection, pending, pool config and base. */
++		0x280040, 0x28004c, 0x28008c, 0x28010c, 0x280118,
+ 	};
+ 	static const struct {
+ 		const char *name;

@@ -1,0 +1,43 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: resume WOE RX alongside an active TX engine
+
+Allow a stopped RX consumer to resume while its lease continues downlink
+transmission. Validate the existing TX state and preserve TX/global bits
+through RX enable, matching the existing TX-start and RX-stop behavior.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -3022,17 +3022,21 @@
+ static int zx279133_woe_rx_start(struct zte_nppt_woe *lease, u32 index, bool probe)
+ {
+ 	const u32 dwords = ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32);
+-	const u32 enable = WOE_ENABLE_RX | WOE_ENABLE_GLOBAL;
++	u32 enable, control;
+ 	struct zx279133_eth *eth = lease->provider->eth;
+ 	void __iomem *base = eth->base;
+ 	u32 step, update;
+ 	int ret = -EBUSY;
+ 
+ 	mutex_lock(&eth->datapath_lock);
++	control = readl(base + WOE_CONTROL);
++	enable = control | WOE_ENABLE_RX | WOE_ENABLE_GLOBAL;
+ 	if (!lease->rx_prepared || lease->rx_started || lease->rx_held || lease->rx_stop_fault ||
+ 	    !eth->hardware_prepared || !eth->ppu_qca9224 || !is_power_of_2(lease->rx_entries) ||
+ 	    !IS_ALIGNED(index, dwords) || index >= lease->rx_entries * dwords ||
+-	    readl(base + WOE_CONTROL) || readl(base + 0x205000) || readl(base + 0x205004) ||
++	    control != (lease->tx_started ? WOE_ENABLE_TX | WOE_ENABLE_GLOBAL : 0) ||
++	    (control && (lease->tx_stopping || READ_ONCE(lease->tx_pool_fault))) ||
++	    readl(base + 0x205000) || readl(base + 0x205004) ||
+ 	    (eth->woe_returns && (eth->woe_returns->fault || eth->woe_returns->outstanding)) ||
+ 	    readl(base + 0x28008c) || readl(base + 0x2800e4))
+ 		goto unlock;
+@@ -3077,7 +3081,8 @@
+ 	lease->rx_probe = probe;
+ 	lease->rx_head = index;
+ 	writel(BIT(0), base + 0x205000);
+-	writel(WOE_ENABLE_RX, base + WOE_CONTROL);
++	/* A native RX exception handover leaves the downlink engine running. */
++	writel(control | WOE_ENABLE_RX, base + WOE_CONTROL);
+ 	writel(enable, base + WOE_CONTROL);
+ 	if (readl(base + 0x205000) != BIT(0) || readl(base + WOE_CONTROL) != enable)
+ 		ret = zx279133_woe_rx_stop_locked(lease) ?: -EIO;

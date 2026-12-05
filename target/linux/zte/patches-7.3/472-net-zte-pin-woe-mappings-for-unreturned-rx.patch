@@ -1,0 +1,188 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: pin WOE mappings for an unreturned RX frame
+
+Match the AP and station generations at publication. Retain their TIDs,
+logical vdev mapping and global profile while the DMA allocation is
+quarantined. Refuse conflicting registrations and ring reprepare.
+
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 8
++#define ZTE_NPPT_WOE_API_VERSION 9
+ #define ZTE_NPPT_WOE_RX_BYTES 2048
+ #define ZTE_NPPT_WOE_RX_PER_CHUNK 32
+ #define ZTE_NPPT_WOE_TID_GROUPS 150
+@@ -22,6 +22,7 @@
+ };
+ 
+ struct zte_nppt_woe_peer {
++	u64 generation;
+ 	u16 peer_id;
+ 	u8 vdev_id;
+ 	u8 mac[6];
+@@ -94,7 +95,7 @@
+ 	 */
+ 	int (*rx_test_frame)(struct zte_nppt_woe *lease, u16 group,
+ 			     const struct zte_nppt_woe_peer *peer,
+-			     const void *reo, dma_addr_t dma, bool *held);
++			     u64 ap_generation, const void *reo, dma_addr_t dma, bool *held);
+ };
+ 
+ const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void);
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -86,6 +86,7 @@
+ 	struct zx279133_woe_dma payload[WOE_PAYLOAD_CHUNKS];
+ 	struct zx279133_woe_dma *rx_chunks;
+ 	struct zx279133_woe_dma *rx_held;
++	u16 held_sta_group, held_ap_group;
+ 	u32 rx_chunk_count;
+ 	dma_addr_t payload_dma[ZTE_NPPT_WOE_ENTRIES];
+ 	spinlock_t reclaim_lock;
+@@ -535,7 +536,7 @@
+ 	mutex_lock(&zx279133_woe_lock);
+ 	list_for_each_entry(provider, &zx279133_woe_providers, node) {
+ 		if (provider->eth == eth && provider->owner)
+-			active = READ_ONCE(provider->owner->tx_prepared);
++			active = READ_ONCE(provider->owner->tx_prepared) || provider->owner->rx_held;
+ 	}
+ 	mutex_unlock(&zx279133_woe_lock);
+ 	return active;
+@@ -698,7 +699,7 @@
+ 
+ static int zx279133_woe_run_rx(struct zx279133_eth *eth, u16 tid, u32 count,
+ 				struct zte_nppt_woe *lease, const struct zte_nppt_woe_peer *station,
+-				const void *real_reo, u32 real_dma)
++				u64 ap_generation, const void *real_reo, u32 real_dma)
+ {
+ 	struct zte_nppt_woe_peer peer;
+ 	void __iomem *base = eth->base;
+@@ -764,7 +765,8 @@
+ 		goto out;
+ 	if (real_reo) {
+ 		ret = -ESTALE;
+-		if (lease->provider->owner != lease || station->peer_id != peer.peer_id ||
++		if (lease->provider->owner != lease || station->generation != peer.generation ||
++		    station->peer_id != peer.peer_id ||
+ 		    station->vdev_id != peer.vdev_id || !ether_addr_equal(station->mac, peer.mac) ||
+ 		    !real_dma || !IS_ALIGNED(real_dma, SZ_2K) ||
+ 		    get_unaligned_le32(real_reo) != real_dma || (get_unaligned_le32(real_reo + 4) & 0xff))
+@@ -779,6 +781,18 @@
+ 		}
+ 		if (!chunk)
+ 			goto out;
++		for (i = 0; i < ARRAY_SIZE(lease->provider->stations); i++) {
++			struct zx279133_woe_sta *ap = &lease->provider->stations[i];
++
++			if (ap->ap_ready && ap->peer.bssid && ap->peer.generation == ap_generation &&
++			    ap->peer.vdev_id == peer.vdev_id &&
++			    ap->logical_ssid == lease->provider->stations[tid / 8].logical_ssid)
++				break;
++		}
++		if (i == ARRAY_SIZE(lease->provider->stations))
++			goto out;
++		lease->held_sta_group = tid / 8;
++		lease->held_ap_group = i;
+ 	}
+ 	/* One Ethernet-II MSDU, 128-byte compact TLV and two bytes of padding.
+ 	 * Keep the virtual descriptor address zero in case firmware traps it.
+@@ -891,12 +905,12 @@
+ 
+ int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid, bool batch)
+ {
+-	return zx279133_woe_run_rx(eth, tid, batch ? WOE_TEST_BATCH : 1, NULL, NULL, NULL, 0);
++	return zx279133_woe_run_rx(eth, tid, batch ? WOE_TEST_BATCH : 1, NULL, NULL, 0, NULL, 0);
+ }
+ 
+ static int zx279133_woe_test_frame(struct zte_nppt_woe *lease, u16 group,
+ 				    const struct zte_nppt_woe_peer *peer,
+-				    const void *reo, dma_addr_t dma, bool *held)
++				    u64 ap_generation, const void *reo, dma_addr_t dma, bool *held)
+ {
+ 	int ret;
+ 
+@@ -904,7 +918,7 @@
+ 	if (!reo || !peer || upper_32_bits(dma) || group >= ZTE_NPPT_WOE_TID_GROUPS)
+ 		return -EINVAL;
+ 	ret = zx279133_woe_run_rx(lease->provider->eth, group * 8, WOE_TEST_RELEASE_BATCH,
+-				lease, peer, reo, dma);
++				lease, peer, ap_generation, reo, dma);
+ 	*held = !!lease->rx_held;
+ 	return ret;
+ }
+@@ -943,7 +957,7 @@
+ 	    ring->doorbell > pci_resource_end(pdev, 0) - sizeof(u32) + 1)
+ 		return -EINVAL;
+ 	mutex_lock(&eth->datapath_lock);
+-	if (lease->rx_prepared || !lease->tx_prepared) {
++	if (lease->rx_held || lease->rx_prepared || !lease->tx_prepared) {
+ 		ret = -EBUSY;
+ 		goto unlock;
+ 	}
+@@ -1196,12 +1210,19 @@
+ 	return ret;
+ }
+ 
++static bool zx279133_woe_group_held(struct zte_nppt_woe *lease, u16 group)
++{
++	return lease->rx_held && (group == lease->held_sta_group || group == lease->held_ap_group);
++}
++
+ static int zx279133_woe_group_restore(struct zx279133_woe_provider *provider, u16 group)
+ {
+ 	struct zx279133_eth *eth = provider->eth;
+ 	struct zx279133_woe_sta *sta = &provider->stations[group];
+ 	int ret;
+ 
++	if (zx279133_woe_group_held(provider->owner, group))
++		return -EBUSY;
+ 	if (!provider->tids[group].dirty && !sta->ssid.dirty && !sta->bssid.dirty &&
+ 	    !sta->ppuinit_dirty && !sta->mac.words && !sta->v2.words)
+ 		return 0;
+@@ -1242,10 +1263,19 @@
+ 	struct zx279133_eth *eth = provider->eth;
+ 	int ret = -EAGAIN;
+ 
+-	if (group >= ARRAY_SIZE(provider->tids) || !peer || !is_valid_ether_addr(peer->mac) ||
++	if (group >= ARRAY_SIZE(provider->tids) || !peer || !peer->generation || !is_valid_ether_addr(peer->mac) ||
+ 	    peer->vdev_id > 15 || peer->peer_id > GENMASK(13, 0))
+ 		return -EINVAL;
+ 	mutex_lock(&eth->datapath_lock);
++	if (lease->rx_held) {
++		const struct zte_nppt_woe_peer *held = &provider->stations[lease->held_sta_group].peer;
++
++		if (zx279133_woe_group_held(lease, group) || peer->vdev_id == held->vdev_id ||
++		    peer->peer_id == held->peer_id || ether_addr_equal(peer->mac, held->mac)) {
++			mutex_unlock(&eth->datapath_lock);
++			return -EBUSY;
++		}
++	}
+ 	if (lease->rx_prepared && lease->tx_prepared && eth->hardware_prepared &&
+ 	    eth->ppu_qca9224 && eth->flow_offload) {
+ 		ret = zx279133_woe_tid_update(eth, group, &provider->tids[group],
+@@ -1286,7 +1316,11 @@
+ 	if (!lease->rx_prepared)
+ 		goto unlock;
+ 	for (i = 0; i < ARRAY_SIZE(lease->provider->tids); i++) {
+-		int ret = zx279133_woe_group_restore(lease->provider, i);
++		int ret;
++
++		if (zx279133_woe_group_held(lease, i))
++			continue;
++		ret = zx279133_woe_group_restore(lease->provider, i);
+ 
+ 		if (ret)
+ 			dev_err(eth->dev, "WOE TID group %u restoration failed: %d\n", i, ret);
+@@ -1300,7 +1334,7 @@
+ 			writel(lease->rx_saved[i], eth->base + woe_rx_registers[i]);
+ 		zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
+ 	}
+-	if (lease->provider->global.dirty) {
++	if (lease->provider->global.dirty && !lease->rx_held) {
+ 		int ret = zx279133_woe_global_update(eth, &lease->provider->global, false);
+ 
+ 		if (ret)

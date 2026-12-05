@@ -1,0 +1,266 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: stop QCN9224 WOE TX before queue teardown
+
+Close flow and probe admission, retire the lease's hardware flows,
+and wait for QMG, TCL3 and WBM4 while the consumer is still live.
+A stopped diagnostic queue needs no drain. Quarantine the TX pool
+and retain its rows if retirement or active TX shutdown fails.
+
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -3370,9 +3370,11 @@
+ static bool zx279133_woe_endpoint_uses(const struct zte_nppt_woe_endpoint *endpoint,
+ 					u64 lease_id, u16 group, u64 generation)
+ {
+-	return endpoint->lease_id == lease_id &&
+-	       ((endpoint->ap_group == group && endpoint->ap_generation == generation) ||
+-		(endpoint->sta_group == group && endpoint->sta_generation == generation));
++	if (endpoint->lease_id != lease_id)
++		return false;
++	return group == ZTE_NPPT_WOE_RETIRE_LEASE ||
++	       (endpoint->ap_group == group && endpoint->ap_generation == generation) ||
++	       (endpoint->sta_group == group && endpoint->sta_generation == generation);
+ }
+ 
+ static int zx279133_offload_retire_woe(void *priv, u64 lease_id, u16 group, u64 generation)
+@@ -3383,19 +3385,23 @@
+ 	bool retired = false;
+ 	int ret = 0;
+ 
+-	if (!lease_id || !generation)
++	if (!lease_id || (!generation && group != ZTE_NPPT_WOE_RETIRE_LEASE))
+ 		return 0;
+ 	mutex_lock(&offload->lock);
+ 	xa_for_each(&offload->flows, cookie, entry) {
++		int err;
++
+ 		if (entry->retired || entry->refused)
+ 			continue;
+ 		if (!zx279133_woe_endpoint_uses(&entry->spec.woe_ingress, lease_id, group, generation) &&
+ 		    !zx279133_woe_endpoint_uses(&entry->spec.woe_egress, lease_id, group, generation))
+ 			continue;
+-		ret = zx279133_flow_entry_remove(offload, entry, cookie, NULL, true);
+-		if (ret)
+-			break;
+-		retired = true;
++		err = zx279133_flow_entry_remove(offload, entry, cookie, NULL, true);
++		if (err && !ret)
++			ret = err;
++		if (err && group != ZTE_NPPT_WOE_RETIRE_LEASE)
++			break;
++		retired |= !err;
+ 	}
+ 	mutex_unlock(&offload->lock);
+ 	if (retired)
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -36,6 +36,9 @@
+ #define WOE_ENABLE_GLOBAL	BIT(2)
+ #define WOE_TCL_HEAD		0x2044b0
+ #define WOE_TCL_TAIL		0x2044b4
++#define WOE_TX_WR_IDLE		0x204750
++#define WOE_QMG_ENQUEUE		0x24088
++#define WOE_QMG_SCHEDULE	0x24094
+ 
+ static_assert(ZTE_NPPT_WOE_PAYLOAD_BYTES % 64 == 0);
+ 
+@@ -178,6 +181,9 @@
+ 	u64 tx_invalid;
+ 	u64 tx_full;
+ 	bool tx_pool_fault;
++	bool tx_stopping;
++	u16 tx_enqueue_base;
++	u16 tx_schedule_base;
+ 	u32 tx_saved[8];
+ 	u32 tx_format_saved[ARRAY_SIZE(woe_tx_format)];
+ 	u32 tx_default_saved[ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32)];
+@@ -327,7 +333,8 @@
+ 		 * entries require the sustained RX and TX datapath together.
+ 		 */
+ 		if (lease && lease->rx_prepared && lease->tx_prepared &&
+-		    !lease->npu_tx_fault && !READ_ONCE(lease->tx_pool_fault) &&
++		    !lease->tx_stopping && !lease->npu_tx_fault &&
++		    !READ_ONCE(lease->tx_pool_fault) &&
+ 		    atomic_read(&eth->woe_test_owner) == WOE_TEST_NONE &&
+ 		    readl(eth->base + WOE_CONTROL) == enable)
+ 			ret = 0;
+@@ -729,6 +736,8 @@
+ 		lease->free_slots[i] = i;
+ 		lease->payload_in_free[i] = true;
+ 	}
++	lease->tx_enqueue_base = readl(eth->base + WOE_QMG_ENQUEUE) >> 16;
++	lease->tx_schedule_base = readl(eth->base + WOE_QMG_SCHEDULE);
+ 	WRITE_ONCE(lease->tx_prepared, true);
+ 	if (!lease->probe_payload.cpu &&
+ 	    (zx279133_woe_dma_alloc(lease, &lease->probe_payload, ZTE_NPPT_WOE_PAYLOAD_BYTES) ||
+@@ -753,6 +762,76 @@
+ 	return ret;
+ }
+ 
++static void zx279133_woe_tx_reclaim_fault(struct zte_nppt_woe *lease)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&lease->reclaim_lock, flags);
++	lease->tx_invalid++;
++	WRITE_ONCE(lease->tx_pool_fault, true);
++	spin_unlock_irqrestore(&lease->reclaim_lock, flags);
++}
++
++static bool zx279133_woe_tx_drained(struct zte_nppt_woe *lease)
++{
++	void __iomem *base = lease->provider->eth->base;
++	u16 completed = READ_ONCE(lease->tx_reclaimed);
++	u16 enqueued = (readl(base + WOE_QMG_ENQUEUE) >> 16) - lease->tx_enqueue_base;
++	u16 scheduled = readl(base + WOE_QMG_SCHEDULE) - lease->tx_schedule_base;
++	u32 head = readl(base + WOE_TCL_HEAD);
++	u32 expected = (completed % ZTE_NPPT_WOE_ENTRIES) *
++		       (ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32));
++
++	/* QMG counts packets modulo 65536. At most 8191 payloads can be
++	 * outstanding. TCL tail records descriptor fetch, WBM records release.
++	 */
++	return enqueued == scheduled && scheduled == completed && head == expected &&
++	       head == readl(base + WOE_TCL_TAIL) && (readl(base + WOE_TX_WR_IDLE) & BIT(0));
++}
++
++static void zx279133_woe_tx_stop(struct zte_nppt_woe *lease, bool can_wait)
++{
++	struct zx279133_woe_provider *provider = lease->provider;
++	struct zx279133_eth *eth = provider->eth;
++	u32 control;
++	bool drained;
++	int ret;
++
++	mutex_lock(&eth->datapath_lock);
++	if (!lease->tx_prepared || lease->tx_stopping)
++		goto unlock;
++	lease->tx_stopping = true;
++	spin_lock_bh(&provider->ap_lock);
++	lease->probe_open = false;
++	spin_unlock_bh(&provider->ap_lock);
++	ret = zte_nppt_woe_retire(provider->np, lease->id, ZTE_NPPT_WOE_RETIRE_LEASE, 0);
++	control = readl(eth->base + WOE_CONTROL);
++	if (control & WOE_ENABLE_TX) {
++		if (!ret && can_wait) {
++			ret = read_poll_timeout(zx279133_woe_tx_drained, drained,
++						drained || READ_ONCE(lease->tx_pool_fault),
++						1000, 250000, false, lease);
++			/* Allow PPUs past the retired lookup to reach QMG. */
++			if (!ret && drained)
++				usleep_range(1000, 2000);
++		} else if (!ret) {
++			ret = -EIO;
++		}
++		writel(control & ~WOE_ENABLE_TX, eth->base + WOE_CONTROL);
++		if (!ret && (READ_ONCE(lease->tx_pool_fault) ||
++			     (readl(eth->base + WOE_CONTROL) & WOE_ENABLE_TX) ||
++			     !zx279133_woe_tx_drained(lease)))
++			ret = -EIO;
++	}
++	if (ret) {
++		/* Keep mappings and the rows to which an in-flight PPU may refer. */
++		zx279133_woe_tx_reclaim_fault(lease);
++		dev_err(eth->dev, "WOE TX stop failed: %d\n", ret);
++	}
++unlock:
++	mutex_unlock(&eth->datapath_lock);
++}
++
+ static void zx279133_woe_tx_unprepare(struct zte_nppt_woe *lease)
+ {
+ 	struct zx279133_eth *eth = lease->provider->eth;
+@@ -772,6 +851,10 @@
+ 		goto unlock;
+ 	}
+ 	spin_unlock_bh(&lease->provider->ap_lock);
++	if (readl(eth->base + WOE_CONTROL) & WOE_ENABLE_TX) {
++		zx279133_woe_tx_reclaim_fault(lease);
++		goto unlock;
++	}
+ 	/* The caller first disables its TCL source ring and stops completion
+ 	 * polling. This API publishes no WOE enable bit or peer-table entry.
+ 	 */
+@@ -790,16 +873,6 @@
+ 			   DMA_FROM_DEVICE, 0);
+ unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+-}
+-
+-static void zx279133_woe_tx_reclaim_fault(struct zte_nppt_woe *lease)
+-{
+-	unsigned long flags;
+-
+-	spin_lock_irqsave(&lease->reclaim_lock, flags);
+-	lease->tx_invalid++;
+-	WRITE_ONCE(lease->tx_pool_fault, true);
+-	spin_unlock_irqrestore(&lease->reclaim_lock, flags);
+ }
+ 
+ /* QCN9224 WBM4 returns the DMA address of the transmitted payload. */
+@@ -1355,7 +1428,7 @@
+ 		goto release;
+ 	old_head = readl(base + WOE_TCL_HEAD);
+ 	ret = -EBUSY;
+-	if (lease->npu_tx_fault || READ_ONCE(lease->tx_pool_fault) ||
++	if (lease->tx_stopping || lease->npu_tx_fault || READ_ONCE(lease->tx_pool_fault) ||
+ 	    readl(base + WOE_CONTROL) ||
+ 	    old_head != readl(base + WOE_TCL_TAIL) ||
+ 	    !IS_ALIGNED(old_head, ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32)) ||
+@@ -2492,6 +2565,8 @@
+ {
+ 	unsigned int i;
+ 
++	if (lease->tx_stopping && READ_ONCE(lease->tx_pool_fault))
++		return true;
+ 	if (lease->npu_tx_fault &&
+ 	    (lease->npu_tx_endpoint.ap_group == group || lease->npu_tx_endpoint.sta_group == group))
+ 		return true;
+@@ -2668,6 +2743,7 @@
+ 		zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
+ 	}
+ 	if (lease->provider->global.dirty && !lease->rx_held && !lease->npu_tx_fault &&
++	    !(lease->tx_stopping && READ_ONCE(lease->tx_pool_fault)) &&
+ 	    READ_ONCE(lease->probe_state) != WOE_TX_PUBLISHED) {
+ 		int ret = zx279133_woe_global_update(eth, &lease->provider->global, false);
+ 
+@@ -2735,6 +2811,7 @@
+ 	.version = ZTE_NPPT_WOE_API_VERSION,
+ 	.claim = zx279133_woe_claim,
+ 	.tx_prepare = zx279133_woe_tx_prepare,
++	.tx_stop = zx279133_woe_tx_stop,
+ 	.tx_unprepare = zx279133_woe_tx_unprepare,
+ 	.tx_reclaim = zx279133_woe_tx_reclaim,
+ 	.tx_reclaim_fault = zx279133_woe_tx_reclaim_fault,
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -154,6 +154,7 @@
+ 			const u8 *destination, struct zte_nppt_woe_endpoint *endpoint);
+ int zte_nppt_woe_flow_ready(struct zte_nppt *np);
+ int zte_nppt_active_eth_wan_port(struct zte_nppt *np, struct net_device *dev);
++#define ZTE_NPPT_WOE_RETIRE_LEASE U16_MAX
+ int zte_nppt_woe_retire(struct zte_nppt *np, u64 lease_id, u16 group, u64 generation);
+ enum zx279133_flow_port zte_nppt_dev_vlan_port(struct zte_nppt *np,
+ 					       struct net_device *dev,
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 15
++#define ZTE_NPPT_WOE_API_VERSION 16
+ #define ZTE_NPPT_WOE_RX_BATCH 32
+ #define ZTE_NPPT_WOE_BATCH_PORT 49200
+ #define ZTE_NPPT_WOE_BATCH_MAGIC "G7715RXB"
+@@ -109,6 +109,10 @@
+ 	 */
+ 	int (*tx_prepare)(struct zte_nppt_woe *lease, phys_addr_t doorbell,
+ 			  dma_addr_t *tail_writeback);
++	/* Sleeping. Retire forwarding rules and stop TX before disabling WBM4
++	 * polling. A failed stop quarantines the DMA mappings.
++	 */
++	void (*tx_stop)(struct zte_nppt_woe *lease, bool can_wait);
+ 	void (*tx_unprepare)(struct zte_nppt_woe *lease);
+ 	int (*tx_reclaim)(struct zte_nppt_woe *lease, dma_addr_t address);
+ 	/* Completion polling can report a record with no trustworthy address. */

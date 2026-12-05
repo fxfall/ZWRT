@@ -1,0 +1,55 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: advance WOE RX cursors by the SRNG size
+
+The HAL never initializes ring_size_mask. Compute the next DWORD
+index by the configured ring size, as the host SRNG path does. Write
+the confirmed consumer index back before resuming host polling.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -812,12 +812,6 @@
+ 		ret = -EUCLEAN;
+ 	if (ret)
+ 		goto fault;
+-	if (probe) {
+-		/* The worker has stopped WOE and NAPI can resume at its consumer index. */
+-		spin_lock_bh(&ring->lock);
+-		ring->u.dst_ring.tp = window->head;
+-		spin_unlock_bh(&ring->lock);
+-	}
+ 	for (i = 0; i < window->count; i++) {
+ 		const struct hal_reo_dest_ring *reo = (const void *)window->reo[i];
+ 		struct ath12k_rx_desc_info *desc = woe->direct_descs[i];
+@@ -838,6 +832,14 @@
+ 	ath12k_warn(ab, "WOE REO8 window %u to %u failed: %d\n",
+ 		    woe->direct_head, window->head, ret);
+ done:
++	if (probe && !READ_ONCE(woe->direct_held)) {
++		/* Publish the confirmed tail before allowing NAPI to reap REO8 again. */
++		spin_lock_bh(&ring->lock);
++		ath12k_hal_srng_access_begin(ab, ring);
++		ring->u.dst_ring.tp = woe->direct_head;
++		ath12k_hal_srng_access_end(ab, ring);
++		spin_unlock_bh(&ring->lock);
++	}
+ 	spin_lock_bh(&ab->base_lock);
+ 	smp_store_release(&woe->direct_pending, false);
+ 	if (woe->tids_enabled && !woe->direct_held && (!woe->rx_direct || !woe->direct_fault))
+@@ -888,7 +890,7 @@
+ 		woe->direct_descs[i] = ath12k_dp_rx_woe_capture(ab, reo, &woe->direct_generations[i]);
+ 		if (!woe->direct_descs[i])
+ 			break;
+-		head = (head + ring->entry_size) & ring->ring_size_mask;
++		head = (head + ring->entry_size) % ring->ring_size;
+ 	}
+ 	if (!i)
+ 		goto fault;
+@@ -947,7 +949,7 @@
+ 	window->probe_raw = !woe_rx_direct_miss;
+ 	window->probe_miss = woe_rx_direct_miss;
+ 	woe->direct_head = ring->u.dst_ring.tp;
+-	window->head = (woe->direct_head + ring->entry_size) & ring->ring_size_mask;
++	window->head = (woe->direct_head + ring->entry_size) % ring->ring_size;
+ 	woe->direct_descs[0] = desc;
+ 	woe->direct_generations[0] = generation;
+ 	WRITE_ONCE(woe->direct_pending, true);

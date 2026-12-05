@@ -1,0 +1,340 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: let WOE consume the QCA REO ring like stock
+
+Stock hands the QCA REO destination ring itself to WOE ring 0
+(dcdp offload_register_port_to_woe -> np woe_rx_dmad_ring_init):
+0x2052a8 holds the ring DMA base, read updater 0 writes the consumed TP
+over PCIe to the QCA doorbell (0x20516c, 0x205030 bit 0), and the host
+only relays the REO HP to 0x2051e8 (woe_set_rx_wr_index). Returned
+buffers are drained from release0 in batches for replenish
+(net_check_reorder_rls_nolock -> offload_rx_recycle_batch), and raw
+traps return the original descriptor for native delivery.
+
+Add that mode behind zte_nppt_woe_rx_ring.stock (API 26): program the
+real ring and TP writeback at prepare, start only from index 0, and
+provide rx_publish and rx_stock_reap. The shadow-ring window path is
+unchanged when stock is not requested.
+
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 25
++#define ZTE_NPPT_WOE_API_VERSION 26
+ #define ZTE_NPPT_WOE_RX_BATCH 32
+ #define ZTE_NPPT_WOE_BATCH_PORT 49200
+ #define ZTE_NPPT_WOE_BATCH_MAGIC "G7715RXB"
+@@ -111,6 +111,10 @@
+ 	u32 offset;
+ 	u32 entries;
+ 	phys_addr_t doorbell;
++	/* Stock model: WOE reads this ring directly from index 0 and writes
++	 * the QCA TP to doorbell itself. The host only relays HP.
++	 */
++	bool stock;
+ };
+ 
+ /* head is the QCA REO index in DWORDs following the last snapshot. The
+@@ -238,6 +242,13 @@
+ 			const u64 *generations);
+ 	int (*rx_reap)(struct zte_nppt_woe *lease, struct zte_nppt_woe_rx_completions *result);
+ 	int (*rx_host)(struct zte_nppt_woe *lease, u32 qca_tail, bool host);
++	/* Stock model, any context: relay the QCA REO HP (DWORDs) to WOE. */
++	void (*rx_publish)(struct zte_nppt_woe *lease, u32 hp);
++	/* Stock model, worker context: returned buffers carry only reo[0]
++	 * (DMA) unless native, which holds a raw trap's original descriptor.
++	 * held is the number of published descriptors not yet returned.
++	 */
++	int (*rx_stock_reap)(struct zte_nppt_woe *lease, struct zte_nppt_woe_rx_completions *result);
+ };
+ 
+ const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void);
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -411,6 +411,15 @@
+ 	__le32 *rx_shadow;
+ 	dma_addr_t rx_shadow_dma;
+ 	u32 rx_shadow_head;
++	/* Stock RX: WOE ring 0 is the QCA REO ring itself. */
++	bool rx_stock;
++	dma_addr_t rx_base_dma;
++	dma_addr_t rx_tp_dma;
++	u32 rx_stock_hp;
++	u64 rx_stock_published, rx_stock_returned, rx_stock_raw, rx_stock_raw_dropped;
++	u64 rx_stock_publishes;
++	u8 rx_stock_raw_head, rx_stock_raw_tail;
++	__le32 rx_stock_raws[64][ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(__le32)];
+ 	u32 rx_step_saved;
+ 	u32 rx_head;
+ 	u64 rx_windows, rx_window_frames, rx_window_raw;
+@@ -1918,6 +1927,11 @@
+ 		seq_printf(s, "rx_direct_miss enabled %u returned %llu\n",
+ 			   eth->ppu_woe_miss_identity, lease->rx_window_misses);
+ 		seq_printf(s, "rx_miss_probe_returns %u\n", WOE_TEST_RELEASE_BATCH);
++		seq_printf(s, "rx_stock %u hp %u publishes %llu published %llu returned %llu raw %llu raw_dropped %llu rd %#x tp_dma %pad rls1 %u rls2 %u\n",
++			   lease->rx_stock, READ_ONCE(lease->rx_stock_hp), lease->rx_stock_publishes,
++			   lease->rx_stock_published, lease->rx_stock_returned, lease->rx_stock_raw,
++			   lease->rx_stock_raw_dropped, readl(eth->base + 0x2051ec), &lease->rx_tp_dma,
++			   readl(eth->base + 0x2800f8), readl(eth->base + 0x28041c));
+ 		seq_printf(s, "rx_stream held %u raw_ready %u host %u fault %u\n",
+ 			   bitmap_weight(lease->stream.used, WOE_RX_INFLIGHT),
+ 			   bitmap_weight(lease->stream.raw, WOE_RX_INFLIGHT),
+@@ -2548,6 +2562,22 @@
+ 		struct woe_rx_payload *payload;
+ 
+ 		spin_lock_bh(&lease->provider->ap_lock);
++		if (lease->rx_stock) {
++			u8 next = (lease->rx_stock_raw_head + 1) % ARRAY_SIZE(lease->rx_stock_raws);
++
++			/* dp_rx_process_from_np1: the original buffer goes native. */
++			if (next != lease->rx_stock_raw_tail) {
++				memcpy(lease->rx_stock_raws[lease->rx_stock_raw_head], reo,
++				       ZTE_NPPT_WOE_DESCRIPTOR_BYTES);
++				lease->rx_stock_raw_head = next;
++				lease->rx_stock_raw++;
++			} else {
++				lease->rx_stock_raw_dropped++;
++			}
++			spin_unlock_bh(&lease->provider->ap_lock);
++			matched = true;
++			goto out;
++		}
+ 		payload = woe_rx_payload_find(stream, le32_to_cpu(reo[0]));
+ 		if (payload && !memcmp(payload->frame.reo, reo, sizeof(payload->frame.reo)) &&
+ 		    !test_and_set_bit(payload - stream->payloads, stream->raw)) {
+@@ -3233,6 +3263,8 @@
+ 	readl(base + woe_rx_format[0].reg);
+ }
+ 
++static void zx279133_woe_rx_mask(void __iomem *base, u32 reg, u32 mask, u32 value);
++
+ static int zx279133_woe_rx_prepare(struct zte_nppt_woe *lease,
+ 				 const struct zte_nppt_woe_rx_ring *ring)
+ {
+@@ -3306,7 +3338,32 @@
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
+ 		lease->rx_saved[i] = readl(eth->base + woe_rx_registers[i]);
+-	writel(lower_32_bits(lease->rx_shadow_dma), eth->base + 0x2052a8);
++	lease->rx_stock = ring->stock;
++	lease->rx_base_dma = lease->rx_shadow_dma;
++	if (ring->stock) {
++		lease->rx_base_dma = ring->allocation_dma + ring->offset;
++		lease->rx_tp_dma = dma_map_resource(eth->dev, ring->doorbell, sizeof(u32),
++						    DMA_FROM_DEVICE, 0);
++		if (dma_mapping_error(eth->dev, lease->rx_tp_dma) ||
++		    upper_32_bits(lease->rx_tp_dma) || upper_32_bits(lease->rx_base_dma)) {
++			if (!dma_mapping_error(eth->dev, lease->rx_tp_dma))
++				dma_unmap_resource(eth->dev, lease->rx_tp_dma, sizeof(u32),
++						   DMA_FROM_DEVICE, 0);
++			zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
++			ret = -ERANGE;
++			goto free_shadow;
++		}
++		/* np.ko woe_rx_dmad_ring_init/woeSetRxRdPtrAddr: read updater 0
++		 * writes the consumed TP over PCIe; the WOE descriptor IRQ stays off.
++		 */
++		writel(lower_32_bits(lease->rx_tp_dma), eth->base + 0x20516c);
++		zx279133_woe_rx_mask(eth->base, WOE_RX_PCIE_TP_UPDATE, WOE_RX_PCIE_TP_RING0,
++				     WOE_RX_PCIE_TP_RING0);
++		lease->rx_stock_hp = 0;
++		lease->rx_stock_published = lease->rx_stock_returned = 0;
++		lease->rx_stock_raw_head = lease->rx_stock_raw_tail = 0;
++	}
++	writel(lower_32_bits(lease->rx_base_dma), eth->base + 0x2052a8);
+ 	writel(ring->entries, eth->base + 0x205194);
+ 	writel(0, eth->base + 0x2051e8);
+ 	writel(0, eth->base + 0x2051ec);
+@@ -3998,9 +4055,10 @@
+ 	    !IS_ALIGNED(index, dwords) || index >= lease->rx_entries * dwords ||
+ 	    control != (lease->tx_started ? WOE_ENABLE_TX | WOE_ENABLE_GLOBAL : 0) ||
+ 	    (control && (lease->tx_stopping || READ_ONCE(lease->tx_pool_fault))) ||
+-	    readl(base + 0x2052a8) != lower_32_bits(lease->rx_shadow_dma) ||
++	    readl(base + 0x2052a8) != lower_32_bits(lease->rx_base_dma) ||
+ 	    readl(base + 0x205194) != lease->rx_entries ||
+-	    (readl(base + WOE_RX_PCIE_TP_UPDATE) & WOE_RX_PCIE_TP_RING0) ||
++	    (lease->rx_stock && (index || probe)) ||
++	    !(readl(base + WOE_RX_PCIE_TP_UPDATE) & WOE_RX_PCIE_TP_RING0) != !lease->rx_stock ||
+ 	    readl(base + 0x205000) || readl(base + 0x205004) ||
+ 	    (eth->woe_returns && (eth->woe_returns->fault || eth->woe_returns->outstanding)) ||
+ 	    readl(base + 0x28008c) || readl(base + 0x2800e4))
+@@ -4078,6 +4136,22 @@
+ 	WRITE_ONCE(lease->stream.host, false);
+ 	lease->rx_head = index;
+ 	lease->rx_shadow_head = 0;
++	if (lease->rx_stock) {
++		struct zx279133_woe_returns *r = eth->woe_returns;
++
++		if (!r) {
++			r = devm_kzalloc(eth->dev, struct_size(r, slots, WOE_TEST_BATCH), GFP_KERNEL);
++			if (r) {
++				hash_init(r->owned);
++				r->idm_generation = eth->idm_ring_generation;
++				eth->woe_returns = r;
++			}
++		}
++		if (!r)
++			goto start_fault;
++		/* IDM copies and raw traps follow from the first published HP. */
++		WRITE_ONCE(eth->woe_rx_test_used, true);
++	}
+ 	if (!lease->rx_start_reported) {
+ 		zx279133_woe_rx_stage(lease, "running-cursors-verified");
+ 		lease->rx_start_reported = true;
+@@ -4709,6 +4783,134 @@
+ 	return ret;
+ }
+ 
++/* PCIe TP writeback batching for the stock ring (woe_set_rx_ring_pcie_rd_ptr_
++ * update_th / _timeout_th, 0x205280 / 0x2052d4). The hardware default 256
++ * leaves up to 255 consumed entries unreported, so the QCA REO ring never
++ * looks empty and its timer interrupt keeps firing (v78: 2254/s idle, 171/s
++ * with 1). Negative keeps the current value. Applied on the next HP relay.
++ */
++static int woe_rx_tp_count = 1;
++module_param(woe_rx_tp_count, int, 0644);
++MODULE_PARM_DESC(woe_rx_tp_count, "Stock RX: entries per PCIe TP writeback (0x205280)");
++static int woe_rx_tp_timeout = -1;
++module_param(woe_rx_tp_timeout, int, 0644);
++MODULE_PARM_DESC(woe_rx_tp_timeout, "Stock RX: PCIe TP writeback timeout (0x2052d4)");
++static int woe_rx_tp_ctl = -1;
++module_param(woe_rx_tp_ctl, int, 0644);
++MODULE_PARM_DESC(woe_rx_tp_ctl, "Stock RX: diagnostic value for 0x20504c bits 12:7");
++
++static void woe_rx_tp_tune(struct zx279133_eth *eth)
++{
++	static int count = -1, timeout = -1, ctl = -1;
++	int v;
++
++	v = READ_ONCE(woe_rx_tp_count);
++	if (v >= 0 && v != count) {
++		writel(v & 0xffff, eth->base + 0x205280);
++		count = v;
++	}
++	v = READ_ONCE(woe_rx_tp_timeout);
++	if (v >= 0 && v != timeout) {
++		writel(v, eth->base + 0x2052d4);
++		timeout = v;
++	}
++	v = READ_ONCE(woe_rx_tp_ctl);
++	if (v >= 0 && v != ctl) {
++		writel((readl(eth->base + 0x20504c) & ~GENMASK(12, 7)) | ((v & 0x3f) << 7),
++		       eth->base + 0x20504c);
++		ctl = v;
++	}
++}
++
++/* dcdp update_rx_wr_index_to_woe -> np woe_set_rx_wr_index: write the
++ * changed REO HP, in DWORDs, to the ring 0 write pointer.
++ */
++static void woe_rx_publish(struct zte_nppt_woe *lease, u32 hp)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	u32 last = READ_ONCE(lease->rx_stock_hp);
++	u32 dwords = lease->rx_entries * (ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32));
++
++	if (READ_ONCE(lease->rx_stock))
++		woe_rx_tp_tune(eth);
++	if (!READ_ONCE(lease->rx_stock) || !READ_ONCE(lease->rx_started) ||
++	    READ_ONCE(lease->rx_stop_fault) || hp == last || hp >= dwords ||
++	    !IS_ALIGNED(hp, ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32)))
++		return;
++	WRITE_ONCE(lease->rx_stock_hp, hp);
++	lease->rx_stock_published += ((hp - last) & (dwords - 1)) /
++				     (ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32));
++	lease->rx_stock_publishes++;
++	writel(hp, eth->base + 0x2051e8);
++}
++
++/* np net_check_reorder_rls_nolock -> dcdp offload_rx_recycle_batch: hand
++ * every returned release0 buffer back for replenish, then ACK the count.
++ */
++static int woe_rx_stock_reap(struct zte_nppt_woe *lease, struct zte_nppt_woe_rx_completions *out)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	void __iomem *ring = eth->idm_mem + ZX279133_IDM_FREE_RING2;
++	struct zx279133_woe_returns *r;
++	unsigned int i, take, pending;
++	int ret = 0;
++
++	if (!out)
++		return -EINVAL;
++	out->count = out->held = 0;
++	mutex_lock(&eth->datapath_lock);
++	r = eth->woe_returns;
++	if (!lease->rx_stock || !lease->rx_started || !r) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	lease->stream.reaps++;
++	if (readl(eth->base + 0x2800e4) && READ_ONCE(eth->rx_running) &&
++	    READ_ONCE(eth->napi_enabled)) {
++		lease->stream.kicks++;
++		napi_schedule(&eth->napi);
++	}
++	spin_lock_bh(&lease->provider->ap_lock);
++	pending = readl(eth->base + 0x28008c);
++	lease->stream.last_pending = pending;
++	take = min_t(unsigned int, pending, ARRAY_SIZE(out->slots));
++	for (i = 0; i < take; i++) {
++		struct zte_nppt_woe_rx_completion *slot = &out->slots[out->count++];
++
++		memset(slot, 0, sizeof(*slot));
++		slot->reo[0] = cpu_to_le32(ioread32be(ring +
++				zx279133_woe_return_index(r->cursor, i) * sizeof(u32)));
++	}
++	if (take) {
++		/* net_check_reorder_rls_nolock ACKs without waiting: new returns
++		 * keep the pending count up under load.
++		 */
++		writel(take, eth->base + 0x28007c);
++		r->cursor = zx279133_woe_return_index(r->cursor, take);
++		r->acked += take;
++		lease->stream.takes++;
++		lease->stream.last_return = jiffies ?: 1;
++		lease->rx_stock_returned += take;
++	}
++	while (lease->rx_stock_raw_tail != lease->rx_stock_raw_head &&
++	       out->count < ARRAY_SIZE(out->slots)) {
++		struct zte_nppt_woe_rx_completion *slot = &out->slots[out->count++];
++
++		memcpy(slot->reo, lease->rx_stock_raws[lease->rx_stock_raw_tail], sizeof(slot->reo));
++		slot->generation = 0;
++		slot->native = true;
++		lease->rx_stock_raw_tail = (lease->rx_stock_raw_tail + 1) %
++					   ARRAY_SIZE(lease->rx_stock_raws);
++		lease->rx_stock_returned++;
++	}
++	out->held = lease->rx_stock_published > lease->rx_stock_returned ?
++		    min_t(u64, lease->rx_stock_published - lease->rx_stock_returned, U32_MAX) : 0;
++	spin_unlock_bh(&lease->provider->ap_lock);
++unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
+ static int woe_rx_reap(struct zte_nppt_woe *lease, struct zte_nppt_woe_rx_completions *out)
+ {
+ 	struct zx279133_eth *eth = lease->provider->eth;
+@@ -4885,6 +5087,10 @@
+ 			dev_err(eth->dev, "WOE global restoration failed: %d\n", ret);
+ 	}
+ 	lease->rx_prepared = false;
++	if (lease->rx_stock) {
++		dma_unmap_resource(eth->dev, lease->rx_tp_dma, sizeof(u32), DMA_FROM_DEVICE, 0);
++		lease->rx_stock = false;
++	}
+ 	dma_free_coherent(eth->dev, lease->rx_entries * ZTE_NPPT_WOE_DESCRIPTOR_BYTES,
+ 			  lease->rx_shadow, lease->rx_shadow_dma);
+ 	lease->rx_shadow = NULL;
+@@ -4976,6 +5182,8 @@
+ 	.rx_fetch = woe_rx_fetch,
+ 	.rx_host = woe_rx_host,
+ 	.rx_reap = woe_rx_reap,
++	.rx_publish = woe_rx_publish,
++	.rx_stock_reap = woe_rx_stock_reap,
+ 	.rx_unprepare = zx279133_woe_rx_unprepare,
+ 	.rx_set_receiver = zx279133_woe_rx_set_receiver,
+ 	.tid_set = zx279133_woe_tid_set,

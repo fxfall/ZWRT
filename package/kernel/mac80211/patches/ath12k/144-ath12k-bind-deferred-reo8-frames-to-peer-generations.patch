@@ -1,0 +1,263 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: bind deferred REO8 frames to peer generations
+
+A firmware peer ID can be reused while a frame waits in the REO8 FIFO.
+Bind each queued frame to the current station and pairwise key
+generation and check it during the final peer lookup. Leave an unbound
+frame on the hardware ring until ordinary RX resumes.
+
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -136,13 +136,14 @@ struct ath12k_skb_cb {
+ struct ath12k_skb_rxcb {
+ 	dma_addr_t paddr;
+ 	void *woe_data;
++	struct hal_rx_desc *rx_desc;
++	u64 woe_rx_generation;
+ 	bool reinjected;
+ 	bool is_first_msdu;
+ 	bool is_last_msdu;
+ 	bool is_continuation;
+ 	bool is_mcbc;
+ 	bool is_eapol;
+-	struct hal_rx_desc *rx_desc;
+ 	u8 err_rel_src;
+ 	u8 err_code;
+ 	u8 hw_link_id;
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -2706,9 +2706,15 @@ h_rate:
+ 	ath12k_dp_rx_h_rate(ar, rx_info);
+ }
+ 
++enum ath12k_dp_rx_path {
++	ATH12K_DP_RX_NATIVE,
++	ATH12K_DP_RX_WOE_TRAP,
++	ATH12K_DP_RX_WOE_DEFERRED,
++};
++
+ static void ath12k_dp_rx_deliver_msdu(struct ath12k *ar, struct napi_struct *napi,
+ 				      struct sk_buff *msdu,
+-				      struct ath12k_dp_rx_info *rx_info, bool woe_trap)
++				      struct ath12k_dp_rx_info *rx_info, enum ath12k_dp_rx_path path)
+ {
+ 	struct ath12k_base *ab = ar->ab;
+ 	struct ieee80211_rx_status *rx_status;
+@@ -2719,11 +2725,17 @@ static void ath12k_dp_rx_deliver_msdu(struct ath12k *ar, struct napi_struct *nap
+ 	u8 decap = rx_info->decap_type;
+ 	bool is_mcbc = rxcb->is_mcbc;
+ 	bool is_eapol = rxcb->is_eapol;
++	bool peer_valid = true;
+ 
+ 	spin_lock_bh(&ab->base_lock);
+ 	peer = ath12k_dp_rx_h_find_peer(ab, msdu, rx_info);
+ 
+-	if (unlikely(woe_trap) && !ath12k_woe_frame_peer_valid(ab, peer)) {
++	if (path == ATH12K_DP_RX_WOE_TRAP)
++		peer_valid = ath12k_woe_frame_peer_valid(ab, peer);
++	else if (path == ATH12K_DP_RX_WOE_DEFERRED)
++		peer_valid = rxcb->woe_rx_generation &&
++			rxcb->woe_rx_generation == ath12k_woe_rx_generation(ab, peer);
++	if (unlikely(!peer_valid)) {
+ 		spin_unlock_bh(&ab->base_lock);
+ 		dev_kfree_skb_any(msdu);
+ 		return;
+@@ -2885,7 +2897,7 @@ free_out:
+ static void ath12k_dp_rx_process_received_packets(struct ath12k_base *ab,
+ 						  struct napi_struct *napi,
+ 						  struct sk_buff_head *msdu_list,
+-						  bool woe_trap)
++						  enum ath12k_dp_rx_path path)
+ {
+ 	struct ath12k_hw_group *ag = ab->ag;
+ 	struct ieee80211_rx_status rx_status = {};
+@@ -2932,7 +2944,7 @@ static void ath12k_dp_rx_process_received_packets(struct ath12k_base *ab,
+ 			continue;
+ 		}
+ 
+-		ath12k_dp_rx_deliver_msdu(ar, napi, msdu, &rx_info, woe_trap);
++		ath12k_dp_rx_deliver_msdu(ar, napi, msdu, &rx_info, path);
+ 	}
+ 
+ 	rcu_read_unlock();
+@@ -3026,6 +3038,27 @@ unlock:
+ #endif
+ }
+ 
++static u64 ath12k_dp_rx_deferred_generation(struct ath12k_base *ab,
++					   const struct hal_reo_dest_ring *reo)
++{
++	u32 meta = le32_to_cpu(reo->rx_mpdu_info.peer_meta_data);
++	u16 id = FIELD_GET(RX_MPDU_DESC_META_DATA_V1B_PEER_ID, meta);
++	u8 vdev = FIELD_GET(RX_MPDU_DESC_META_DATA_V1B_VDEV_ID, meta);
++	u8 link = le32_get_bits(reo->info0, HAL_REO_DEST_RING_INFO0_SRC_LINK_ID);
++	struct ath12k_peer *peer;
++	u64 generation = 0;
++
++	if (!id || ab->dp.peer_metadata_ver != ATH12K_PEER_METADATA_V1B ||
++	    ab->ag->hw_links[link].device_id != ab->device_id)
++		return 0;
++	spin_lock(&ab->base_lock);
++	peer = ath12k_peer_find_by_id(ab, id);
++	if (peer && peer->vdev_id == vdev)
++		generation = ath12k_woe_rx_generation(ab, peer);
++	spin_unlock(&ab->base_lock);
++	return generation;
++}
++
+ int ath12k_dp_rx_process(struct ath12k_base *ab, int ring_id,
+ 			 struct napi_struct *napi, int budget)
+ {
+@@ -3058,7 +3091,8 @@ int ath12k_dp_rx_process(struct ath12k_base *ab, int ring_id,
+ 		while ((state = ath12k_woe_batch_next(ab, &msdu)) > 0) {
+ 			if (msdu) {
+ 				__skb_queue_tail(&msdu_list, msdu);
+-				ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, true);
++				ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list,
++								     ATH12K_DP_RX_WOE_TRAP);
+ 			}
+ 			trap_work++;
+ 			if (!--budget)
+@@ -3077,13 +3111,15 @@ int ath12k_dp_rx_process(struct ath12k_base *ab, int ring_id,
+ 				trap_work++;
+ 				budget--;
+ 			}
+-			ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, false);
++			ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list,
++						     ATH12K_DP_RX_WOE_DEFERRED);
+ 			if (!budget)
+ 				return trap_work;
+ 			msdu = ath12k_woe_dequeue_frame(ab);
+ 			if (msdu) {
+ 				__skb_queue_tail(&msdu_list, msdu);
+-				ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, true);
++				ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list,
++								     ATH12K_DP_RX_WOE_TRAP);
+ 				trap_work++;
+ 				if (!--budget)
+ 					return trap_work;
+@@ -3105,15 +3141,19 @@ try_again:
+ 		struct rx_mpdu_desc *mpdu_info;
+ 		struct rx_msdu_desc *msdu_info;
+ 		enum hal_reo_dest_ring_push_reason push_reason;
++		u64 generation = 0;
+ 		u32 cookie;
+ 
+-		/* Leave a chained MSDU in REO8 until the batch drains. This
+-		 * keeps the deferred queue bounded and every entry complete.
++		/* Leave a chained MSDU or an unbound peer in REO8. The
++		 * batch worker will schedule NAPI after the batch completes.
+ 		 */
+ 		if (defer) {
+ 			desc = ath12k_hal_srng_dst_peek(ab, srng);
+-			if (desc && le32_get_bits(desc->rx_msdu_info.info0,
+-						 RX_MSDU_DESC_INFO0_MSDU_CONTINUATION)) {
++			if (!desc)
++				break;
++			generation = ath12k_dp_rx_deferred_generation(ab, desc);
++			if (!generation || le32_get_bits(desc->rx_msdu_info.info0,
++							 RX_MSDU_DESC_INFO0_MSDU_CONTINUATION)) {
+ 				done = true;
+ 				break;
+ 			}
+@@ -3174,6 +3214,8 @@ try_again:
+ 			continue;
+ 
+ 		rxcb = ATH12K_SKB_RXCB(msdu);
++		if (defer)
++			rxcb->woe_rx_generation = generation;
+ 
+ 		ab->device_stats.reo_rx[ring_id][ab->device_id]++;
+ 
+@@ -3281,7 +3323,7 @@ try_again:
+ 	if (defer)
+ 		skb_queue_splice_tail_init(&msdu_list, deferred);
+ 	else
+-		ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, false);
++		ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, ATH12K_DP_RX_NATIVE);
+ 
+ exit:
+ 	return total_msdu_reaped + trap_work;
+@@ -4351,7 +4393,7 @@ static void ath12k_dp_rx_wbm_err(struct ath12k *ar,
+ 
+ 	rx_info.rx_status->flag |= RX_FLAG_SKIP_MONITOR;
+ 
+-	ath12k_dp_rx_deliver_msdu(ar, napi, msdu, &rx_info, false);
++	ath12k_dp_rx_deliver_msdu(ar, napi, msdu, &rx_info, ATH12K_DP_RX_NATIVE);
+ }
+ 
+ int ath12k_dp_rx_process_wbm_err(struct ath12k_base *ab,
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -51,6 +51,7 @@ struct ath12k_woe_tid {
+ 	int error;
+ 	struct zte_nppt_woe_peer peer;
+ 	struct net_device *ap_dev;
++	u64 rx_generation;
+ };
+ 
+ struct ath12k_woe_tx_test {
+@@ -389,8 +390,12 @@ void ath12k_woe_tx_key_revoke(struct ath12k_base *ab, struct ath12k_peer *peer)
+ 	struct ath12k_woe *woe = ab->woe;
+ 
+ 	lockdep_assert_held(&ab->base_lock);
+-	if (woe && peer->woe_tid_group)
++	if (woe && peer->woe_tid_group) {
++		struct ath12k_woe_tid *tid = &woe->tids[peer->woe_tid_group - 1];
++
++		tid->rx_generation = woe->generation == U64_MAX ? 0 : ++woe->generation;
+ 		woe->ops->rx_key_revoke(woe->lease, ++woe->key_epoch);
++	}
+ 	if (woe && peer->woe_tid_group && peer->woe_tid_group - 1 == woe->tx.sta_group)
+ 		ath12k_woe_tx_revoke(&woe->tx);
+ 	if (woe && peer->woe_tid_group && peer->woe_tid_group - 1 == woe->frame_group &&
+@@ -776,6 +781,19 @@ struct sk_buff_head *ath12k_woe_rx_deferred(struct ath12k_base *ab)
+ 	return woe ? &woe->deferred_rx : NULL;
+ }
+ 
++u64 ath12k_woe_rx_generation(struct ath12k_base *ab, const struct ath12k_peer *peer)
++{
++	struct ath12k_woe *woe = ab->woe;
++	const struct ath12k_woe_tid *tid;
++
++	lockdep_assert_held(&ab->base_lock);
++	if (!woe || !woe->tids_enabled || !peer || !peer->sta || peer->mlo ||
++	    !peer->is_authorized || !peer->woe_pairwise_key || !peer->woe_tid_group)
++		return 0;
++	tid = &woe->tids[peer->woe_tid_group - 1];
++	return tid->state == ATH12K_WOE_TID_READY ? tid->rx_generation : 0;
++}
++
+ static void ath12k_woe_frame_work(struct work_struct *work)
+ {
+ 	struct ath12k_woe *woe = container_of(work, struct ath12k_woe, frame_work);
+@@ -916,6 +934,7 @@ void ath12k_woe_peer_reserve_tids(struct ath12k_link_vif *arvif, const u8 *addr)
+ 		if (woe->generation == U64_MAX)
+ 			break;
+ 		tid->peer.generation = ++woe->generation;
++		tid->rx_generation = tid->peer.generation;
+ 		peer->woe_tid_group = group + 1;
+ 		tid->state = ATH12K_WOE_TID_PENDING;
+ 		tid->peer.bssid = !peer->sta;
+@@ -1499,6 +1518,11 @@ struct sk_buff_head *ath12k_woe_rx_deferred(struct ath12k_base *ab)
+ 	return NULL;
+ }
+ 
++u64 ath12k_woe_rx_generation(struct ath12k_base *ab, const struct ath12k_peer *peer)
++{
++	return 0;
++}
++
+ int ath12k_woe_tx_arm(struct ath12k_base *ab, const u8 *mac, const char *nonce)
+ {
+ 	return -EOPNOTSUPP;
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -48,6 +48,7 @@ bool ath12k_woe_batch_candidate(struct ath12k_base *ab, const struct hal_reo_des
+ void ath12k_woe_batch_start(struct ath12k_base *ab, struct sk_buff_head *msdus);
+ int ath12k_woe_batch_next(struct ath12k_base *ab, struct sk_buff **skb);
+ struct sk_buff_head *ath12k_woe_rx_deferred(struct ath12k_base *ab);
++u64 ath12k_woe_rx_generation(struct ath12k_base *ab, const struct ath12k_peer *peer);
+ 
+ u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab);
+ u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask);

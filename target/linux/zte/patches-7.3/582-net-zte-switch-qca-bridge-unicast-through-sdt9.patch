@@ -1,0 +1,469 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: switch untagged QCA bridge unicast through SDT9
+
+Require matching source and destination bridge masks and a learned ingress
+port. Restrict switching to untagged TCP/UDP; send other protocols directly
+to the CPU at PC1482 so learned unicast ARP, ICMP and NDP bypass the
+native SDT9 forwarding path. Reuse native station and BSSID delivery for
+same-BSS hairpin and cross-radio traffic. Let software FDB expiry remove
+QCA eligibility.
+Read bridge port state under RCU in the asynchronous host synchronization.
+
+Route the V2 intra-BSS branch at PC4359 through the regular bridge parser.
+The native same-port station path otherwise drops these frames at PC3854
+with PPU counter 0x33 before either SDT9 bridge hook can run. Preserve the
+REO descriptor and RX TLVs and perform the redirect entirely in the PPU.
+
+Trap SSID destination misses (reason 0x60) to the CPU as well as fast-flow
+misses. Publishing station source rows makes broadcast ARP, NDP and frames
+for the bridge MAC reach the destination-miss path, whose empty multicast
+replication list otherwise drops them at PC1134.
+
+Replay the bridge software FDB under RTNL before topology and L2 host
+synchronization. Carrier and bridge transitions can purge the private cache
+while the bridge retains learned entries and emits no replacement ADD event.
+Tag replay notifications to avoid triggering recursive L3 invalidation.
+
+Pad short UNI57 bridge frames to 60 bytes inside the PPU, zero the appended
+bytes, and update the packet descriptor as well as r20. The companion tag
+routine reloads r20 from that descriptor; changing r20 alone loses the new
+length and sends the 46-byte IPv4 UDP reply as a runt Ethernet frame.
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1212,6 +1212,7 @@
+ 	bool se_age_done;
+ 	bool ppu_mcode_prepared;
+ 	bool ppu_qca9224;
++	bool ppu_qca_l2br_loaded;
+ 	bool ppu_woe_miss_identity;
+ 	bool ppu_qca_tx_csum_active;
+ 	u32 ppu_port_entry[64];
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -41,6 +41,7 @@
+ int zx279133_woe_init(struct zx279133_eth *eth);
+ 
+ bool zx279133_woe_active(struct zx279133_eth *eth);
++int zx279133_woe_l2br_port(struct zte_nppt *np, const struct net_device *dev);
+ int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid, bool batch);
+ int zx279133_woe_test_mixed(struct zx279133_eth *eth, u16 first, u16 second);
+ int zx279133_woe_test_npu_tx(struct zx279133_eth *eth, u16 tid);
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -529,6 +529,26 @@
+ 	return -ENOENT;
+ }
+ 
++int zx279133_woe_l2br_port(struct zte_nppt *np, const struct net_device *dev)
++{
++	struct zx279133_woe_provider *provider;
++	struct zte_nppt_woe_endpoint endpoint;
++	int port = -ENOENT;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(provider, &zx279133_woe_providers, node) {
++		if (provider->np != np)
++			continue;
++		spin_lock_bh(&provider->ap_lock);
++		if (!zx279133_woe_endpoint_lookup(provider, dev, NULL, &endpoint))
++			port = endpoint.logical_port;
++		spin_unlock_bh(&provider->ap_lock);
++		break;
++	}
++	rcu_read_unlock();
++	return port;
++}
++
+ int zte_nppt_woe_resolve(struct zte_nppt *np, const struct net_device *dev,
+ 			const u8 *destination, struct zte_nppt_woe_endpoint *endpoint)
+ {
+@@ -1896,6 +1916,7 @@
+ 		woe_idm_state(eth, &now);
+ 		woe_idm_show(s, "idm_live", &now);
+ 	}
++	seq_printf(s, "qca_l2br loaded %u\n", eth->ppu_qca_l2br_loaded);
+ 	seq_printf(s, "rx_cursor wr=%#x rd=%#x counter=%#x software=%#x update=%#x qca_wr=%#x qca_rd=%#x\n",
+ 		   readl(eth->base + 0x2051e8), readl(eth->base + 0x2051ec),
+ 		   readl(eth->base + 0x2051c0), readl(eth->base + 0x205354),
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -579,7 +579,7 @@
+ 
+ 	if (!eth || !dev)
+ 		return false;
+-	if (zx279133_wifi_dev_owned(eth, dev))
++	if (zx279133_wifi_dev_owned(eth, dev) || zte_nppt_woe_wifi_dev(np, dev))
+ 		return true;
+ 	if (eth->multi_port_mode) {
+ 		for (depth = 0; dev && is_vlan_dev(dev) && depth < 4; depth++)
+@@ -2401,6 +2401,50 @@
+ 	return port_dev;
+ }
+ 
++static bool zx279133_qca_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
++					 u16 br_vid, int port_ifindex,
++					 u16 *npu_port, u8 *br_bit)
++{
++	struct zx279133_eth *eth = np->eth;
++	struct net_device *dev, *master, *anchor, *base_dev = NULL;
++	u8 hw_port = 0;
++	int port;
++	bool ok = false;
++
++	if (!eth->ppu_qca_l2br_loaded || br_vid)
++		return false;
++	rcu_read_lock();
++	anchor = netdev_master_upper_dev_get_rcu(eth->ndev);
++	dev = dev_get_by_index_rcu(&init_net, port_ifindex);
++	if (!anchor || anchor->ifindex != br_ifindex || !dev ||
++	    !netif_is_bridge_master(anchor) || !netif_running(anchor) ||
++	    br_vlan_enabled(anchor) || is_vlan_dev(dev) ||
++	    !netif_running(dev) || !netif_carrier_ok(dev) ||
++	    !br_port_flag_is_set(dev, BR_LEARNING) ||
++	    br_port_flag_is_set(dev, BR_ISOLATED | BR_PORT_LOCKED) ||
++	    br_port_get_stp_state_rcu(dev) != BR_STATE_FORWARDING)
++		goto out;
++	master = netdev_master_upper_dev_get_rcu(dev);
++	if (master != anchor)
++		goto out;
++	port = zx279133_woe_l2br_port(np, dev);
++	if (port >= 16 && port <= 31) {
++		if (!br_port_flag_is_set(dev, BR_HAIRPIN_MODE))
++			goto out;
++		*npu_port = port;
++	} else if (!zx279133_multi_dev_hw_port(eth, dev, &hw_port, &base_dev) &&
++		   base_dev == dev && hw_port >= 1 && hw_port <= 5) {
++		*npu_port = dev == eth->ndev && eth->zx201_tagging ? 57 : hw_port;
++	} else {
++		goto out;
++	}
++	*br_bit = BIT(0);
++	ok = true;
++out:
++	rcu_read_unlock();
++	return ok;
++}
++
+ bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
+ 				     u16 br_vid, int port_ifindex,
+ 				     bool allow_nolearn,
+@@ -2412,6 +2456,10 @@
+ 	unsigned int k, match_k = 0, seq;
+ 	bool found, ok = false;
+ 	u8 hw_port = 0;
++
++	if (eth && eth->ppu_qca9224)
++		return zx279133_qca_l2br_resolve_port(np, br_ifindex, br_vid,
++						    port_ifindex, npu_port, br_bit);
+ 
+ 	if (!eth || !eth->multi_port_mode ||
+ 	    !READ_ONCE(eth->l2br_active_count) ||
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -6228,6 +6228,135 @@
+ 	0x0000000000000000ULL,
+ };
+ 
++static int zx279133_ppu_qca_l2br_prepare(struct zx279133_eth *eth,
++					 const struct firmware *fw)
++{
++	static const u64 program[] = {
++		0x01080a288a354ba0ULL,
++		0x02902e5140014001ULL,
++		0x01080a298a352aa0ULL,
++		0x0290a29400054407ULL,
++		0x0290a29600054407ULL,
++		0x0500c1200000053fULL,
++		0x0150000000000521ULL,
++		0x07502000080c0525ULL,
++		0x0018000120800004ULL,
++		0x01080a2d0a33cbe0ULL,
++		0x01080a2d8a33cbc0ULL,
++		0x0690a27024b4e4a5ULL,
++		0x06290018240003ffULL,
++		0x0000000000000000ULL,
++		0x0290a2228004e003ULL,
++		0x0503c01d80000525ULL,
++		0x0000000000000000ULL,
++		0x0690a2780e0484a5ULL,
++		0x0298a2780004fa05ULL,
++		0x0298a278000cf405ULL,
++		0x001420000000000fULL,
++		0x0015d00000000004ULL,
++		0x01080a338a440520ULL,
++		0x0150000000000521ULL,
++		0x0750200008000525ULL,
++		0x0018000120800004ULL,
++		0x0503c12580000525ULL,
++		0x01080a3600330520ULL,
++		0x01080a368a434ba0ULL,
++		0x02902e5140014001ULL,
++		0x01080a378a432aa0ULL,
++		0x0290a4940000c407ULL,
++		0x0290a4960000c407ULL,
++		0x0500c1200000053fULL,
++		0x0150000000000521ULL,
++		0x07502000080c0525ULL,
++		0x0018000120800004ULL,
++		0x01080a3b0a41cbe0ULL,
++		0x01080a3b8a41cbc0ULL,
++		0x0690a47024b064a5ULL,
++		0x06290018240003ffULL,
++		0x0000000000000000ULL,
++		0x0290a42280006003ULL,
++		0x0503c01d80000525ULL,
++		0x0000000000000000ULL,
++		0x0690a4780e0004a5ULL,
++		0x0298a47800007a05ULL,
++		0x0298a47800087405ULL,
++		0x001420000000000fULL,
++		0x0015d00000000004ULL,
++		0x01080a418a440520ULL,
++		0x0150000000000521ULL,
++		0x0750200008000525ULL,
++		0x0018000120800004ULL,
++		0x0503c12580000525ULL,
++		0x01080a4401280520ULL,
++		0x0290a478000be725ULL,
++		0x0298a4a0000bf78fULL,
++		0x0500c0300000053fULL,
++		0x050100a00000052fULL,
++		0x0601a030140001e8ULL,
++		0x0000000000000000ULL,
++		0x0300000000010008ULL,
++		0x02010020000041efULL,
++		0x0201a03400004108ULL,
++		0x0000000000000000ULL,
++		0x0298a4200009db8fULL,
++		0x050180180000053fULL,
++		0x0701000018400523ULL,
++		0x010500007800052fULL,
++		0x0000000000000000ULL,
++		0x050124a00000052dULL,
++		0x0000000000000000ULL,
++		0x040000200000041bULL,
++		0x01080a4d80a50520ULL,
++		0x0000000000000000ULL,
++		0x0000000000000000ULL,
++		0x0000000000000000ULL,
++		0x0000000000000000ULL,
++		0x01080a5000a50520ULL,
++	};
++	static const struct {
++		u16 pc;
++		u64 expected, replacement;
++	} hooks[] = {
++		{ 101, 0x0503c12580000525ULL, 0x010800330a280520ULL },
++		{ 591, 0x0503c12580000525ULL, 0x010801280a360520ULL },
++		{ 4359, 0x0108088407872320ULL, 0x0108088408822320ULL },
++	};
++	u64 block[4];
++	unsigned int index;
++	int ret;
++
++	eth->ppu_qca_l2br_loaded = false;
++	for (index = 0; index < ARRAY_SIZE(program); index++)
++		if (get_unaligned_be64(fw->data + 16 + (5200 + index) * 8) !=
++		    0x0018000000000040ULL)
++			return -ESTALE;
++	for (index = 0; index < ARRAY_SIZE(hooks); index++) {
++		ret = zx279133_ppu_instruction_read(eth, hooks[index].pc & ~3U, block);
++		if (ret)
++			return ret;
++		if (block[hooks[index].pc & 3] != hooks[index].expected)
++			return -ESTALE;
++	}
++	for (index = 0; index < ARRAY_SIZE(program); index += 4) {
++		ret = zx279133_ppu_qca_sqm_block_write(eth, 5200 + index, program + index);
++		if (ret)
++			return ret;
++	}
++	for (index = 0; index < ARRAY_SIZE(hooks); index++) {
++		u32 pc = hooks[index].pc;
++
++		ret = zx279133_ppu_instruction_read(eth, pc & ~3U, block);
++		if (ret)
++			return ret;
++		block[pc & 3] = hooks[index].replacement;
++		ret = zx279133_ppu_qca_sqm_block_write(eth, pc & ~3U, block);
++		if (ret)
++			return ret;
++	}
++	eth->ppu_qca_l2br_loaded = true;
++	return 0;
++}
++
+ static int zx279133_ppu_qca_companion_prepare(struct zx279133_eth *eth,
+ 					     const struct firmware *fw)
+ {
+@@ -9330,6 +9459,9 @@
+ 		ret = zx279133_ppu_qca_companion_prepare(eth, fw);
+ 		if (ret)
+ 			goto out_gate;
++		ret = zx279133_ppu_qca_l2br_prepare(eth, fw);
++		if (ret)
++			goto out_gate;
+ 	}
+ 	if (fw_crc == 0xef1d7647) {
+ 		ret = zx279133_ppu_sqm_ext_prepare(eth, fw);
+@@ -10047,9 +10179,8 @@
+ #define ZX279133_PROTO_REASON_MISS	0x54
+ #define ZX279133_PROTO_MISS_CPU		0x4014
+ 
+-static int zx279133_woe_ssid_miss_cpu(struct zx279133_eth *eth, u8 port)
+-{
+-	const unsigned int reason = ZX279133_PROTO_REASON_MISS;
++static int zx279133_woe_ssid_miss_cpu(struct zx279133_eth *eth, u8 port, u8 reason)
++{
+ 	u32 block = zx279133_eram_post_qmg_block(eth, ZX279133_PRO_ERAM_BASE_BLOCK) +
+ 		    port * ZX279133_PRO_BLOCKS_PER_PORT + reason / 8;
+ 	unsigned int word = (reason % 8) / 2, shift = (reason % 2) * 16;
+@@ -10092,7 +10223,9 @@
+ 	/* Publish the MF extension before enabling the SPA ingress port. */
+ 	mutex_lock(&eth->np_ind_lock);
+ 	ret = add && eth->ppu_qca9224 && woe_ssid_miss_cpu ?
+-	      zx279133_woe_ssid_miss_cpu(eth, port) : 0;
++	      zx279133_woe_ssid_miss_cpu(eth, port, ZX279133_PROTO_REASON_MISS) : 0;
++	if (!ret && add && eth->ppu_qca_l2br_loaded && woe_ssid_miss_cpu)
++		ret = zx279133_woe_ssid_miss_cpu(eth, port, 0x60);
+ 	if (!ret)
+ 		ret = zx279133_woe_ppuinit_update(eth, port, block,
+ 						 add ? WOE_PPUINIT_SDT : WOE_PPUINIT_SPA,
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -970,6 +970,20 @@
+ 	return purged;
+ }
+ 
++static void zx279133_hosts_replay_fdb(struct zx279133_host_manager *manager)
++{
++	struct zte_nppt_info info;
++	struct net_device *dev;
++
++	zte_nppt_get_info(manager->np, &info);
++	if (!(info.capabilities & ZTE_NPPT_CAP_QCA9224_PPU))
++		return;
++	for_each_netdev(&init_net, dev)
++		if (netif_is_bridge_master(dev) &&
++		    zx279133_host_path_owned(manager, dev))
++			br_fdb_replay(dev, &manager->fdb_nb);
++}
++
+ static void zx279133_hosts_sync_work(struct work_struct *work)
+ {
+ 	struct zx279133_host_manager *manager =
+@@ -986,6 +1000,7 @@
+ 		 * topology discovery always sees the committed bridge state.
+ 		 */
+ 		rtnl_lock();
++		zx279133_hosts_replay_fdb(manager);
+ 		rtnl_unlock();
+ 		if (READ_ONCE(manager->stopping))
+ 			break;
+@@ -1003,6 +1018,9 @@
+ 		container_of(work, struct zx279133_host_manager, l2_sync_work);
+ 
+ 	while (atomic_xchg(&manager->l2_sync_pending, 0)) {
++		rtnl_lock();
++		zx279133_hosts_replay_fdb(manager);
++		rtnl_unlock();
+ 		if (READ_ONCE(manager->stopping) ||
+ 		    atomic_read(&manager->sync_pending))
+ 			break;
+@@ -1082,6 +1100,7 @@
+ 	struct net_device *dev = switchdev_notifier_info_to_dev(&info->info);
+ 	struct net_device *master;
+ 	struct zte_nppt_host *host;
++	struct zte_nppt_info np_info;
+ 	bool owned, l2_owned, port_healthy = false, learning_ok = false;
+ 	bool pure_l2_domain = false;
+ 	bool sw_age_retained = false;
+@@ -1094,6 +1113,7 @@
+ 	if (!dev)
+ 		return NOTIFY_DONE;
+ 
++	zte_nppt_get_info(manager->np, &np_info);
+ 	owned = zx279133_host_path_owned(manager, dev);
+ 	l2_owned = owned && !zx279133_host_wifi_path(manager, dev);
+ 	rcu_read_lock();
+@@ -1109,6 +1129,7 @@
+ 		 * while carrier, learning, and bridge membership remain healthy.
+ 		 */
+ 		if (l2_owned && learning_ok && !info->added_by_user &&
++		    !(np_info.capabilities & ZTE_NPPT_CAP_QCA9224_PPU) &&
+ 		    netif_running(master) &&
+ 		    netif_running(dev) && netif_carrier_ok(dev) &&
+ 		    (!is_vlan_dev(dev) ||
+@@ -1249,7 +1270,7 @@
+ 		}
+ 	}
+ 
+-	if (owned || l2_changed) {
++	if (info->info.ctx != &manager->fdb_nb && (owned || l2_changed)) {
+ 		if (!pure_l2_domain && !sw_age_retained) {
+ 			l3_affected = manager->updating;
+ 			for (i = 0; i < ARRAY_SIZE(manager->policy_watch); i++)
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -202,12 +202,15 @@
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_BRIDGE)
++struct notifier_block;
++int br_fdb_replay(const struct net_device *br_dev, struct notifier_block *nb);
+ struct net_device *br_fdb_find_port(const struct net_device *br_dev,
+ 				    const unsigned char *addr,
+ 				    __u16 vid);
+ void br_fdb_clear_offload(const struct net_device *dev, u16 vid);
+ bool br_port_flag_is_set(const struct net_device *dev, unsigned long flag);
+ u8 br_port_get_stp_state(const struct net_device *dev);
++u8 br_port_get_stp_state_rcu(const struct net_device *dev);
+ clock_t br_get_ageing_time(const struct net_device *br_dev);
+ #else
+ static inline struct net_device *
+@@ -233,6 +236,11 @@
+ 	return BR_STATE_DISABLED;
+ }
+ 
++static inline u8 br_port_get_stp_state_rcu(const struct net_device *dev)
++{
++	return BR_STATE_DISABLED;
++}
++
+ static inline clock_t br_get_ageing_time(const struct net_device *br_dev)
+ {
+ 	return 0;
+--- a/net/bridge/br_stp.c
++++ b/net/bridge/br_stp.c
+@@ -83,6 +83,14 @@
+ 	return p->state;
+ }
+ EXPORT_SYMBOL_GPL(br_port_get_stp_state);
++
++u8 br_port_get_stp_state_rcu(const struct net_device *dev)
++{
++	const struct net_bridge_port *port = br_port_get_rcu(dev);
++
++	return port ? READ_ONCE(port->state) : BR_STATE_DISABLED;
++}
++EXPORT_SYMBOL_GPL(br_port_get_stp_state_rcu);
+ 
+ /* called under bridge lock */
+ struct net_bridge_port *br_get_port(struct net_bridge *br, u16 port_no)
+--- a/net/bridge/br_switchdev.c
++++ b/net/bridge/br_switchdev.c
+@@ -361,6 +361,13 @@
+ 
+ 	return err;
+ }
++
++int br_fdb_replay(const struct net_device *br_dev, struct notifier_block *nb)
++{
++	ASSERT_RTNL();
++	return br_switchdev_fdb_replay(br_dev, nb, true, nb);
++}
++EXPORT_SYMBOL_GPL(br_fdb_replay);
+ 
+ static int br_switchdev_vlan_attr_replay(struct net_device *br_dev,
+ 					 const void *ctx,

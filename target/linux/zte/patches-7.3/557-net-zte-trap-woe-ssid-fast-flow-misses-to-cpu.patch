@@ -1,0 +1,84 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: trap WOE SSID fast-flow misses to the CPU
+
+With a station source Host published, every frame from that station
+that misses the fast-flow tables is lost: WOE RX counts it, no IDM copy
+follows, and ICMP, TCP SYN and traffic for the router stop. The QCA PPU
+looks up protocol reason 0x54 for the ingress port at PC1451 and drops
+on action 0 or 2. Wired LAN ports carry 0x4014 (CPU, queue offset 0);
+the logical SSID port has no entry.
+
+Write the wired action into the SSID port's 0x54 entry when the AP
+port is initialized, preserving the adjacent halfword, and log the row
+read back. woe_ssid_miss_cpu=0 skips it.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -9515,6 +9515,52 @@
+ 	return ret;
+ }
+ 
++/*
++ * A WOE frame whose station source Host passes and that misses every fast
++ * flow reaches QCA PC1451, which looks up protocol reason 0x54 for the
++ * ingress port and drops the frame when the action is 0 or 2. Wired LAN
++ * ports carry 0x4014 (CPU, queue offset 0) there; the logical SSID port
++ * has no entry. Give it the wired action so routed misses, frames for
++ * the router and connection setup still reach the CPU.
++ */
++static bool woe_ssid_miss_cpu = true;
++module_param(woe_ssid_miss_cpu, bool, 0444);
++MODULE_PARM_DESC(woe_ssid_miss_cpu, "Trap WOE fast-flow misses on logical SSID ports to the CPU");
++
++#define ZX279133_PROTO_REASON_MISS	0x54
++#define ZX279133_PROTO_MISS_CPU		0x4014
++
++static int zx279133_woe_ssid_miss_cpu(struct zx279133_eth *eth, u8 port)
++{
++	const unsigned int reason = ZX279133_PROTO_REASON_MISS;
++	u32 block = zx279133_eram_post_qmg_block(eth, ZX279133_PRO_ERAM_BASE_BLOCK) +
++		    port * ZX279133_PRO_BLOCKS_PER_PORT + reason / 8;
++	unsigned int word = (reason % 8) / 2, shift = (reason % 2) * 16;
++	u32 data[ZX279133_SMMU0_WORDS];
++	u16 old;
++	int ret;
++
++	lockdep_assert_held(&eth->np_ind_lock);
++	/* Same read-modify-write indexing as the WANID rows. */
++	ret = __zx279133_smmu0_read(eth, block << 7, data, ZX279133_SMMU0_WORDS,
++				    ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		return ret;
++	old = data[word] >> shift;
++	dev_info(eth->dev, "WOE SSID port %u reason %#x row %08x %08x %08x %08x\n",
++		 port, reason, data[0], data[1], data[2], data[3]);
++	if (old == ZX279133_PROTO_MISS_CPU)
++		return 0;
++	data[word] = (data[word] & ~(0xffffU << shift)) |
++		     (ZX279133_PROTO_MISS_CPU << shift);
++	ret = __zx279133_smmu0_write(eth, block << 7, data, ZX279133_SMMU0_WORDS,
++				     ZX279133_SMMU0_CMD_WRITE);
++	if (!ret)
++		dev_info(eth->dev, "WOE SSID port %u reason %#x action %#06x -> %#06x\n",
++			 port, reason, old, ZX279133_PROTO_MISS_CPU);
++	return ret;
++}
++
+ int zx279133_woe_ap_ppuinit(struct zx279133_eth *eth, u8 port, u8 *dirty, bool add)
+ {
+ 	u32 block;
+@@ -9528,8 +9574,12 @@
+ 		return ret;
+ 	/* Publish the MF extension before enabling the SPA ingress port. */
+ 	mutex_lock(&eth->np_ind_lock);
+-	ret = zx279133_woe_ppuinit_update(eth, port, block, add ? WOE_PPUINIT_SDT : WOE_PPUINIT_SPA,
+-					 dirty, add);
++	ret = add && eth->ppu_qca9224 && woe_ssid_miss_cpu ?
++	      zx279133_woe_ssid_miss_cpu(eth, port) : 0;
++	if (!ret)
++		ret = zx279133_woe_ppuinit_update(eth, port, block,
++						 add ? WOE_PPUINIT_SDT : WOE_PPUINIT_SPA,
++						 dirty, add);
+ 	if (!ret)
+ 		ret = zx279133_woe_ppuinit_update(eth, port, block, add ? WOE_PPUINIT_SPA : WOE_PPUINIT_SDT,
+ 						 dirty, add);

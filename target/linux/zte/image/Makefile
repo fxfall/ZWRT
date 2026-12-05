@@ -2,6 +2,7 @@
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/image.mk
 include $(TOPDIR)/target/linux/zte/sr1010.mk
+include $(TOPDIR)/target/linux/zte/platform-packages.mk
 
 # Linux 7.3's dtc no longer implements this legacy graph check.
 DTC_FLAGS := $(filter-out -Wno-graph_child_address,$(DTC_FLAGS))

@@ -1,0 +1,35 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: include QCA ingress identity in the SE fast-flow key
+
+QCA's native IPv4 hooks put the 14-bit peer ID and the ingress port/scope
+in the first three Linux key bytes. The SDT43 extraction mask still
+selects only the Intel VID bits there. It drops the entire port/scope
+byte and the high peer bits before hashing, while the software ZCAM
+allocator hashes the complete key. Even a wired peer ID of zero loses
+the scope byte and searches a different hash bucket.
+
+Select all 128 key bits for the QCA profile, independently of the Intel
+VLAN option. Use the firmware selector's board condition because SE
+initialization runs before ppu_qca9224 is assigned by the PPU loader.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -3377,10 +3377,15 @@
+ 	/* SDT 43 starts at multi-hash index 48.  Config table 0 extracts the
+ 	 * 16-byte IPv4 fast-flow key and selects 256-bit hash table ID 1.
+ 	 */
+-	/* Linux key bytes 0..1 carry VID, as verified by R16 captures.
+-	 * Other parser/key layouts remain unchanged; VID0 is the legacy key.
++	/* QCA packs the peer ID and ingress scope/port into key bytes 0..2.
++	 * Hash all 16 bytes, matching fast_key_qca() and the ZCAM allocator.
++	 * SE setup precedes PPU loading, so ppu_qca9224 is not set yet.
+ 	 */
+-	if (vlan_offload)
++	if (!eth->is_zx279132 &&
++	    of_machine_is_compatible("zte,zx279133-g7715v5"))
++		config[0] |= GENMASK(23, 0);
++	else if (vlan_offload)
++		/* Intel uses the low 12 bits for its VID extension. */
+ 		config[0] |= 0x00000fff;
+ 	ret = zx279133_se_parser_write(eth, 0x8800, config,
+ 				       ARRAY_SIZE(config));

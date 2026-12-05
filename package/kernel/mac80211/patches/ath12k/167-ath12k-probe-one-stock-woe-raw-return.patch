@@ -1,0 +1,54 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: probe one stock WOE raw return
+
+IP fragments remain Ethernet MSDUs and do not reliably trigger the PPU's
+raw descriptor exception. Add a default-off, one-shot diagnostic which
+marks one real REO descriptor with the PPU raw exception bit before HP
+publication, using the same bit as the existing direct-window raw probe.
+The original posted buffer then returns through IDM and native RX.
+Normal stock polling still only relays HP without reading descriptors.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -63,6 +63,9 @@
+ static bool woe_tx_autostart = true;
+ module_param(woe_tx_autostart, bool, 0444);
+ MODULE_PARM_DESC(woe_tx_autostart, "Start G7715V5 WOE TX after stock RX preparation");
++static bool woe_rx_stock_raw_probe;
++module_param(woe_rx_stock_raw_probe, bool, 0644);
++MODULE_PARM_DESC(woe_rx_stock_raw_probe, "Send one real stock REO descriptor through the PPU raw exception path");
+ MODULE_PARM_DESC(woe_rx_pool, "Post shared RX buffers with woe_queue_probe");
+ module_param(woe_pool_probe, bool, 0444);
+ MODULE_PARM_DESC(woe_pool_probe,
+@@ -135,5 +138,6 @@
+ 	bool rx_stock;
+ 	u64 stock_unknown, stock_native;
++	u32 stock_head;
+ 	struct delayed_work direct_work;
+ 	struct delayed_work reap_work;
+ 	struct zte_nppt_woe_rx_completions completed_rx;
+@@ -283,5 +287,6 @@
+ 	struct hal_srng *ring = &ab->hal.srng_list[ab->dp.reo_dst_ring[ATH12K_WOE_REO_RING].ring_id];
+ 	struct sk_buff *skb;
++	u32 head = READ_ONCE(*ring->u.dst_ring.hp_addr);
+ 	int delivered = 0;
+ 
+ 	while (delivered < budget && (skb = skb_dequeue(&woe->direct_rx))) {
+@@ -290,7 +295,16 @@
+ 		__skb_queue_tail(msdus, skb);
+ 		delivered++;
+ 	}
+-	woe->ops->rx_publish(woe->lease, READ_ONCE(*ring->u.dst_ring.hp_addr));
++	if (unlikely(READ_ONCE(woe_rx_stock_raw_probe)) && head != woe->stock_head &&
++	    xchg(&woe_rx_stock_raw_probe, false)) {
++		__le32 *word = (__le32 *)ring->ring_base_vaddr + woe->stock_head + 2;
++
++		dma_rmb();
++		WRITE_ONCE(*word, READ_ONCE(*word) | cpu_to_le32(BIT(31)));
++		dma_wmb();
++	}
++	woe->stock_head = head;
++	woe->ops->rx_publish(woe->lease, head);
+ 	spin_lock_bh(&ab->base_lock);
+ 	if (woe->tids_enabled)
+ 		queue_delayed_work(system_unbound_wq, &woe->reap_work, 1);

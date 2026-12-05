@@ -1,0 +1,216 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mfd: zx279201: configure G7715V5 Ethernet ports
+
+Configure the companion CPU port for 10GBASE-R and the RJ45-side
+MAC and PCS for 2500BASE-X using the board firmware register settings.
+The CPU CDR may lock later, once the SoC starts its own SerDes.
+
+---
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -1,12 +1,181 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Copyright (C) 2026 Enceka <enceka@yeah.net> */
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/mdio.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/regmap.h>
+ #include <linux/spi/spi.h>
+ #include <linux/unaligned.h>
+ 
+ #define ZX201_ID_REG 0x4c
+ #define ZX201_ID 0x201d
++
++#define ZX201_CPU_MAC		0x090000
++#define ZX201_RJ45_MAC		0x0a0000
++#define ZX201_CPU_PCS_CTRL	0x10c0000
++#define ZX201_RJ45_PCS_CTRL	0x18c0000
++#define ZX201_CPU_MII_CTRL	0x17c0000
++#define ZX201_RJ45_MII_CTRL	0x1fc0000
++#define ZX201_RJ45_PMA_CTRL	0x1840000
++#define ZX201_PCS_CTRL2		0x1c
++#define ZX201_PCS_TYPE_2500X	0x0e
++#define ZX201_MII_AN_CTRL	0x20004
++#define ZX201_MII_AN_INIT_MASK	(BIT(8) | BIT(3))
++
++#define ZX201_MAC_TX_CTRL	0x000
++#define ZX201_MAC_RX_CTRL	0x004
++#define ZX201_MAC_FRAME_CFG	0x008
++#define ZX201_MAC_MODE_CFG	0x0a0
++#define ZX201_MAC_DUPLEX	0x140
++#define ZX201_MAC_MISC_CFG	0xd00
++#define ZX201_MAC_ENABLE	BIT(0)
++#define ZX201_MAC_TX_JABBER	BIT(16)
++#define ZX201_MAC_SPEED_MASK	GENMASK(31, 29)
++#define ZX201_MAC_HALF_DUPLEX	BIT(24)
++
++#define ZX201_UNI_BASE		0x070000
++#define ZX201_UNI_CTRL		0x070054
++#define ZX201_UNI_PLL_STATUS	0x0700d0
++#define ZX201_UNI_RX_STATUS	0x0700e4
++#define ZX201_UNI_PLL_LOCK	BIT(0)
++#define ZX201_UNI_CDR_LOCK	BIT(1)
++
++/* The CPU-facing 10GBASE-R UNI profile occupies consecutive APB words. */
++static const u32 zx201_uni_10g_profile[] = {
++	0xe0000004, 0x50a840a3, 0x013e8687, 0x0210c073,
++	0x00000048, 0x00000000, 0x0b016000, 0x00238020,
++	0x80000400, 0x00020000, 0x0c633830, 0x00000e46,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x05a85100, 0x00000000, 0x4f042b2a, 0x60002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x67748091, 0x01000000, 0x40003b00,
++	0xa9004000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x10371037, 0x01000200, 0x00020001, 0x10000000,
++	0x00084008, 0x802dc000, 0x000000ff, 0x55555500,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static int zx201_prepare_pcs(struct regmap *map, unsigned int pcs_ctrl,
++			     unsigned int mii_ctrl)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read_poll_timeout(map, pcs_ctrl, val,
++				       !(val & MDIO_CTRL1_RESET), 1000, 400000);
++	if (ret)
++		return ret;
++	ret = regmap_read_poll_timeout(map, mii_ctrl, val,
++				       !(val & MDIO_CTRL1_RESET), 1000, 400000);
++	if (ret)
++		return ret;
++	return regmap_clear_bits(map, mii_ctrl + ZX201_MII_AN_CTRL,
++				 ZX201_MII_AN_INIT_MASK);
++}
++
++static int zx201_pcs_restart(struct regmap *map, unsigned int ctrl)
++{
++	int ret;
++
++	ret = regmap_set_bits(map, ctrl, MDIO_CTRL1_LPOWER);
++	if (ret)
++		return ret;
++	usleep_range(1000, 1200);
++	return regmap_clear_bits(map, ctrl, MDIO_CTRL1_LPOWER);
++}
++
++static int zx201_mac_configure(struct regmap *map, unsigned int base,
++			       unsigned int speed)
++{
++	const struct reg_sequence regs[] = {
++		{ base + ZX201_MAC_TX_CTRL, ZX201_MAC_TX_JABBER |
++			FIELD_PREP(ZX201_MAC_SPEED_MASK, speed) },
++		{ base + ZX201_MAC_RX_CTRL, 0x3e8000c6 },
++		{ base + ZX201_MAC_FRAME_CFG, 0x80000001 },
++		{ base + ZX201_MAC_MODE_CFG, 2 },
++	};
++	int ret;
++
++	ret = regmap_multi_reg_write(map, regs, ARRAY_SIZE(regs));
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(map, base + ZX201_MAC_DUPLEX, ZX201_MAC_HALF_DUPLEX);
++	if (ret)
++		return ret;
++	ret = regmap_set_bits(map, base + ZX201_MAC_MISC_CFG, BIT(9));
++	if (ret)
++		return ret;
++	ret = regmap_set_bits(map, base + ZX201_MAC_RX_CTRL, ZX201_MAC_ENABLE);
++	if (ret)
++		return ret;
++	return regmap_set_bits(map, base + ZX201_MAC_TX_CTRL, ZX201_MAC_ENABLE);
++}
++
++static void zx201_disable_ports(void *context)
++{
++	struct regmap *map = context;
++
++	regmap_clear_bits(map, ZX201_RJ45_MAC + ZX201_MAC_TX_CTRL, ZX201_MAC_ENABLE);
++	regmap_clear_bits(map, ZX201_RJ45_MAC + ZX201_MAC_RX_CTRL, ZX201_MAC_ENABLE);
++	regmap_clear_bits(map, ZX201_CPU_MAC + ZX201_MAC_TX_CTRL, ZX201_MAC_ENABLE);
++	regmap_clear_bits(map, ZX201_CPU_MAC + ZX201_MAC_RX_CTRL, ZX201_MAC_ENABLE);
++}
++
++static int zx201_configure_cpu_port(struct regmap *map)
++{
++	unsigned int i, val;
++	int ret;
++
++	ret = zx201_prepare_pcs(map, ZX201_CPU_PCS_CTRL, ZX201_CPU_MII_CTRL);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(zx201_uni_10g_profile); i++) {
++		ret = regmap_write(map, ZX201_UNI_BASE + 4 * i, zx201_uni_10g_profile[i]);
++		if (ret)
++			return ret;
++	}
++	ret = regmap_set_bits(map, ZX201_UNI_CTRL, BIT(0));
++	if (ret)
++		return ret;
++	ret = regmap_read_poll_timeout(map, ZX201_UNI_PLL_STATUS, val,
++				       val & ZX201_UNI_PLL_LOCK, 10000, 1000000);
++	if (ret)
++		return ret;
++
++	/* Signal and CDR can arrive after the SoC's NPPT driver opens XMAC0. */
++	ret = regmap_write(map, ZX201_CPU_PCS_CTRL + ZX201_PCS_CTRL2,
++			   MDIO_PCS_CTRL2_10GBR);
++	if (ret)
++		return ret;
++	ret = zx201_pcs_restart(map, ZX201_CPU_PCS_CTRL);
++	if (ret)
++		return ret;
++	return zx201_mac_configure(map, ZX201_CPU_MAC, 0);
++}
++
++static int zx201_configure_rj45_port(struct regmap *map)
++{
++	int ret;
++
++	ret = zx201_prepare_pcs(map, ZX201_RJ45_PCS_CTRL, ZX201_RJ45_MII_CTRL);
++	if (ret)
++		return ret;
++	ret = regmap_write(map, ZX201_RJ45_PCS_CTRL + ZX201_PCS_CTRL2,
++			   ZX201_PCS_TYPE_2500X);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(map, ZX201_RJ45_PMA_CTRL, BMCR_SPEED100);
++	if (ret)
++		return ret;
++	ret = zx201_pcs_restart(map, ZX201_RJ45_PMA_CTRL);
++	if (ret)
++		return ret;
++	return zx201_mac_configure(map, ZX201_RJ45_MAC, 6);
++}
+ 
+ /* The address and read data phases require separate chip-select cycles. */
+ static int zx201_reg_read(void *context, unsigned int reg, unsigned int *value)
+@@ -68,6 +237,22 @@
+ 	if ((id >> 16) != ZX201_ID)
+ 		return dev_err_probe(&spi->dev, -ENODEV, "unexpected chip ID %08x\n", id);
+ 	dev_info(&spi->dev, "ZX279201 management interface, chip ID %08x\n", id);
++	if (!of_machine_is_compatible("zte,zx279133-g7715v5"))
++		return 0;
++
++	ret = devm_add_action_or_reset(&spi->dev, zx201_disable_ports, regmap);
++	if (ret)
++		return ret;
++	zx201_disable_ports(regmap);
++	ret = zx201_configure_cpu_port(regmap);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret, "XMAC2 10GBASE-R setup failed\n");
++	ret = zx201_configure_rj45_port(regmap);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret, "XMAC3 2500BASE-X setup failed\n");
++	if (!regmap_read(regmap, ZX201_UNI_RX_STATUS, &id))
++		dev_info(&spi->dev, "XMAC2 10GBASE-R and XMAC3 2500BASE-X configured, CPU CDR %s\n",
++			 id & ZX201_UNI_CDR_LOCK ? "locked" : "unlocked");
+ 	return 0;
+ }
+ 

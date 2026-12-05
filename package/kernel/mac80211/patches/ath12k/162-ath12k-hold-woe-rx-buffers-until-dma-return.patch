@@ -1,0 +1,433 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: hold WOE RX buffers until DMA return
+
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -1180,6 +1180,8 @@
+ 			desc_info = dp->rxbaddr[i];
+ 
+ 			for (j = 0; j < ATH12K_MAX_SPT_ENTRIES; j++) {
++				/* WOE DMA targets the provider's coherent pool. */
++				dev_kfree_skb_any(xchg(&desc_info[j].woe_skb, NULL));
+ 				if (!desc_info[j].in_use) {
+ 					list_del(&desc_info[j].list);
+ 					continue;
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -315,6 +315,7 @@
+ struct ath12k_rx_desc_info {
+ 	struct list_head list;
+ 	struct sk_buff *skb;
++	struct sk_buff *woe_skb;
+ 	u32 cookie;
+ 	u32 magic;
+ 	u8 in_use	: 1,
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -305,10 +305,9 @@
+ 	spin_unlock_bh(&dp->rx_desc_lock);
+ }
+ 
+-struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
+-					struct ath12k_rx_desc_info *desc, bool copy)
++static struct sk_buff *ath12k_dp_rx_finish_buffer(struct ath12k_base *ab,
++						  struct sk_buff *skb, bool copy)
+ {
+-	struct sk_buff *skb = xchg(&desc->skb, NULL);
+ 	struct ath12k_skb_rxcb *rxcb;
+ 
+ 	if (!skb)
+@@ -327,6 +326,12 @@
+ 	return skb;
+ }
+ 
++struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
++					struct ath12k_rx_desc_info *desc, bool copy)
++{
++	return ath12k_dp_rx_finish_buffer(ab, xchg(&desc->skb, NULL), copy);
++}
++
+ static struct ath12k_rx_desc_info *ath12k_dp_rx_shared_desc(struct ath12k_base *ab,
+ 							   const struct hal_reo_dest_ring *reo,
+ 							   struct ath12k_rx_desc_info *converted)
+@@ -3090,7 +3095,7 @@
+ 
+ struct ath12k_rx_desc_info *ath12k_dp_rx_woe_capture(struct ath12k_base *ab,
+ 						      const struct hal_reo_dest_ring *reo,
+-						      u64 *generation)
++						      u64 *generation, bool hold)
+ {
+ 	const u32 single = RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU |
+ 			   RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU;
+@@ -3098,6 +3103,8 @@
+ 	u64 va = (u64)le32_to_cpu(reo->buf_va_hi) << 32 | le32_to_cpu(reo->buf_va_lo);
+ 	struct ath12k_rx_desc_info *desc;
+ 	struct sk_buff *skb;
++	dma_addr_t expected_dma;
++	void *shared;
+ 	u16 length;
+ 
+ 	if (le32_get_bits(reo->info0, HAL_REO_DEST_RING_INFO0_PUSH_REASON) !=
+@@ -3110,23 +3117,33 @@
+ 	desc = ath12k_dp_rx_shared_desc(ab, reo, (void *)(unsigned long)va);
+ 	if (IS_ERR_OR_NULL(desc))
+ 		return NULL;
+-	skb = READ_ONCE(desc->skb);
+-	if (!skb || !ATH12K_SKB_RXCB(skb)->woe_data || ATH12K_SKB_RXCB(skb)->reinjected)
++	if (!desc->in_use || desc->device_id != ab->device_id)
+ 		return NULL;
+-	if (!ath12k_woe_rx_candidate(ab, reo, desc, skb, ATH12K_SKB_RXCB(skb)->woe_data,
+-				     &length, false))
++	skb = hold ? xchg(&desc->skb, NULL) : READ_ONCE(desc->skb);
++	if (!skb)
+ 		return NULL;
++	shared = ath12k_woe_rx_buffer(ab, desc->cookie, &expected_dma);
++	if (!shared || ATH12K_SKB_RXCB(skb)->woe_data != shared ||
++	    expected_dma != le32_to_cpu(reo->buf_addr_info.info0) ||
++	    !ath12k_woe_rx_candidate(ab, reo, desc, skb, shared, &length, false)) {
++		if (hold)
++			smp_store_release(&desc->skb, skb);
++		return NULL;
++	}
++	if (hold)
++		WRITE_ONCE(desc->woe_skb, skb);
+ 	return desc;
+ }
+ 
+ struct sk_buff *ath12k_dp_rx_woe_complete(struct ath12k_base *ab,
+ 					   const struct hal_reo_dest_ring *reo,
+ 					   struct ath12k_rx_desc_info *desc,
+-					   u64 generation, bool native)
++					   u64 generation, bool native, bool held)
+ {
+-	struct sk_buff *skb = ath12k_dp_rx_take_buffer(ab, desc, native);
++	struct sk_buff *skb = held ? xchg(&desc->woe_skb, NULL) : xchg(&desc->skb, NULL);
+ 	struct ath12k_skb_rxcb *rxcb;
+ 
++	skb = ath12k_dp_rx_finish_buffer(ab, skb, native);
+ 	if (!skb)
+ 		return NULL;
+ 	if (!native) {
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -16,11 +16,11 @@
+ 					struct ath12k_rx_desc_info *desc, bool copy);
+ struct ath12k_rx_desc_info *ath12k_dp_rx_woe_capture(struct ath12k_base *ab,
+ 						      const struct hal_reo_dest_ring *reo,
+-						      u64 *generation);
++						      u64 *generation, bool hold);
+ struct sk_buff *ath12k_dp_rx_woe_complete(struct ath12k_base *ab,
+ 					   const struct hal_reo_dest_ring *reo,
+ 					   struct ath12k_rx_desc_info *desc,
+-					   u64 generation, bool native);
++					   u64 generation, bool native, bool held);
+ 
+ struct ath12k_dp_rx_tid {
+ 	u8 tid;
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -124,6 +124,8 @@
+ 	bool batch_pending, batch_ready, batch_delivering;
+ 	bool rx_direct;
+ 	struct delayed_work direct_work;
++	struct delayed_work reap_work;
++	struct zte_nppt_woe_rx_completions completed_rx;
+ 	struct hrtimer direct_timer;
+ 	bool direct_waiting;
+ 	struct zte_nppt_woe_rx_window direct_window;
+@@ -134,7 +136,6 @@
+ 	u8 direct_peer[ETH_ALEN];
+ 	bool direct_pending, direct_fault;
+ 	bool direct_held;
+-	bool direct_published;
+ 	enum ath12k_woe_direct_action direct_action;
+ 	struct sk_buff *frame_skb;
+ 	struct sk_buff *frame_rx;
+@@ -166,7 +167,7 @@
+ };
+ 
+ static_assert(ATH12K_WOE_TID_GROUPS == ZTE_NPPT_WOE_TID_GROUPS);
+-static_assert(ZTE_NPPT_WOE_API_VERSION >= 24);
++static_assert(ZTE_NPPT_WOE_API_VERSION >= 25);
+ static_assert(ATH12K_WOE_RX_BATCH == ZTE_NPPT_WOE_RX_BATCH);
+ static_assert(sizeof(struct hal_reo_dest_ring) == ZTE_NPPT_WOE_DESCRIPTOR_BYTES);
+ 
+@@ -219,7 +220,7 @@
+ 	struct zte_nppt_woe_rx_chunk *chunk;
+ 	u32 slot, offset;
+ 
+-	if (!woe || !woe->rx_chunks)
++	if (!woe || !woe->rx_chunks || cookie < woe->first_cookie)
+ 		return NULL;
+ 	slot = cookie - woe->first_cookie;
+ 	if (WARN_ON_ONCE(slot >= ATH12K_RX_DESC_COUNT(ab)))
+@@ -233,15 +234,23 @@
+ struct ath12k_rx_desc_info *ath12k_woe_rx_desc(struct ath12k_base *ab, dma_addr_t dma)
+ {
+ 	struct ath12k_woe *woe = ab->woe;
++	struct ath12k_rx_desc_info *page;
++	unsigned long slot;
+ 	void *index;
+ 
+ 	if (!woe || !woe->rx_chunks || upper_32_bits(dma) ||
+ 	    !IS_ALIGNED(dma, DP_RX_BUFFER_SIZE))
+ 		return NULL;
+ 	index = xa_load(&woe->rx_dma_cookies, dma / DP_RX_BUFFER_SIZE);
+-	if (!index)
++	if (!xa_is_value(index) || !ab->dp.rxbaddr)
+ 		return NULL;
+-	return ath12k_dp_get_rx_desc(ab, woe->first_cookie + xa_to_value(index));
++	slot = xa_to_value(index);
++	if (slot >= ATH12K_RX_DESC_COUNT(ab))
++		return NULL;
++	page = ab->dp.rxbaddr[slot / ATH12K_MAX_SPT_ENTRIES];
++	if (!page)
++		return NULL;
++	return &page[slot % ATH12K_MAX_SPT_ENTRIES];
+ }
+ 
+ static void ath12k_woe_rx_pool_init(struct ath12k_base *ab, struct ath12k_woe *woe)
+@@ -839,7 +848,71 @@
+ 	ath12k_warn(ab, "WOE REO8 device tail %#x expected %#x\n", actual, tail);
+ 	return false;
+ }
++
++static void ath12k_woe_reap_work(struct work_struct *work)
++{
++	struct ath12k_woe *woe = container_of(to_delayed_work(work), struct ath12k_woe, reap_work);
++	struct zte_nppt_woe_rx_completions *done = &woe->completed_rx;
++	struct ath12k_base *ab = woe->ab;
++	struct ath12k_rx_desc_info *descs[ZTE_NPPT_WOE_RX_BATCH];
++	LIST_HEAD(refill);
++	unsigned int i;
++	int ret;
++
++	ret = woe->ops->rx_reap(woe->lease, done);
++	if (ret == -ENODEV)
++		return;
++	if (ret)
++		goto fault;
++	for (i = 0; i < done->count; i++) {
++		const struct hal_reo_dest_ring *reo = (const void *)done->slots[i].reo;
++		u32 dma = le32_to_cpu(reo->buf_addr_info.info0);
++		u32 cookie = le32_get_bits(reo->buf_addr_info.info1, BUFFER_ADDR_INFO1_SW_COOKIE);
++		struct ath12k_rx_desc_info *desc = ath12k_woe_rx_desc(ab, dma);
++		dma_addr_t expected_dma;
++		void *shared;
++		struct sk_buff *skb;
+ 
++		ret = -ESTALE;
++		if (!desc || !desc->in_use || desc->device_id != ab->device_id ||
++		    desc->cookie != cookie || desc->magic != ATH12K_DP_RX_DESC_MAGIC)
++			goto fault;
++		skb = READ_ONCE(desc->woe_skb);
++		shared = ath12k_woe_rx_buffer(ab, cookie, &expected_dma);
++		if (!skb || !shared || expected_dma != dma || ATH12K_SKB_RXCB(skb)->woe_data != shared ||
++		    ATH12K_SKB_RXCB(skb)->paddr != dma || ATH12K_SKB_RXCB(skb)->reinjected)
++			goto fault;
++		descs[i] = desc;
++	}
++	for (i = 0; i < done->count; i++) {
++		const struct zte_nppt_woe_rx_completion *frame = &done->slots[i];
++		struct sk_buff *skb;
++
++		skb = ath12k_dp_rx_woe_complete(ab, (const void *)frame->reo, descs[i],
++					       frame->generation, frame->native, true);
++		if (skb)
++			skb_queue_tail(&woe->direct_rx, skb);
++		list_add_tail(&descs[i]->list, &refill);
++	}
++	if (done->count)
++		ath12k_dp_rx_bufs_replenish(ab, &ab->dp.rx_refill_buf_ring, &refill, done->count);
++	spin_lock_bh(&ab->base_lock);
++	if (woe->tids_enabled) {
++		if (done->count)
++			ab->hif.ops->schedule_rx(&ab->ext_irq_grp[0]);
++		if (done->held)
++			queue_delayed_work(system_unbound_wq, &woe->reap_work,
++					   done->count == ZTE_NPPT_WOE_RX_BATCH ? 0 : msecs_to_jiffies(10));
++	}
++	spin_unlock_bh(&ab->base_lock);
++	return;
++fault:
++	WRITE_ONCE(woe->direct_held, true);
++	WRITE_ONCE(woe->direct_fault, true);
++	woe->ops->rx_stop(woe->lease);
++	ath12k_warn(ab, "WOE retained RX buffers after completion fault (%d)\n", ret);
++}
++
+ static void ath12k_woe_direct_work(struct work_struct *work)
+ {
+ 	struct ath12k_woe *woe = container_of(to_delayed_work(work), struct ath12k_woe, direct_work);
+@@ -858,7 +931,7 @@
+ 	hrtimer_cancel(&woe->direct_timer);
+ 	if (host_handover) {
+ 		/* direct_poll requests this only after the preceding window retired. */
+-		ret = woe->ops->rx_stop(woe->lease);
++		ret = woe->ops->rx_host(woe->lease, woe->direct_head, true);
+ 		if (ret) {
+ 			ret = -EUCLEAN;
+ 			goto fault;
+@@ -875,7 +948,7 @@
+ 			ret = -EUCLEAN;
+ 			goto fault;
+ 		}
+-		ret = woe->ops->rx_start(woe->lease, woe->direct_head, false);
++		ret = woe->ops->rx_host(woe->lease, woe->direct_head, false);
+ 		woe->direct_action = ATH12K_WOE_DIRECT_WINDOW;
+ 		if (ret)
+ 			goto fault;
+@@ -898,16 +971,11 @@
+ 		if (woe->ops->rx_stop(woe->lease))
+ 			ret = -EUCLEAN;
+ 	} else {
+-		if (!woe->direct_published) {
+-			ret = woe->ops->rx_window_publish(woe->lease, window);
+-			if (ret)
+-				goto fault;
+-			woe->direct_published = true;
+-		}
+-		ret = woe->ops->rx_window_poll(woe->lease);
++		ret = woe->ops->rx_fetch(woe->lease, window, woe->direct_generations);
+ 		if (ret == -EAGAIN) {
+ 			spin_lock_bh(&ab->base_lock);
+ 			if (woe->tids_enabled) {
++				mod_delayed_work(system_unbound_wq, &woe->reap_work, 0);
+ 				woe->direct_waiting = true;
+ 				hrtimer_start(&woe->direct_timer, ATH12K_WOE_RX_RETRY_NS,
+ 					      HRTIMER_MODE_REL_SOFT);
+@@ -915,8 +983,10 @@
+ 			spin_unlock_bh(&ab->base_lock);
+ 			return;
+ 		}
++		if (ret)
++			goto fault;
++		goto advance_tail;
+ 	}
+-	woe->direct_published = false;
+ 	if (ret)
+ 		goto fault;
+ 	for (i = 0; i < window->count; i++) {
+@@ -925,15 +995,16 @@
+ 		struct sk_buff *skb;
+ 
+ 		skb = ath12k_dp_rx_woe_complete(ab, reo, desc, woe->direct_generations[i],
+-					       window->native & BIT(i));
++					       window->native & BIT(i), false);
+ 		if (skb)
+-			__skb_queue_tail(&woe->direct_rx, skb);
++			skb_queue_tail(&woe->direct_rx, skb);
+ 		list_add_tail(&desc->list, &refill);
+ 	}
+ 	ath12k_dp_rx_bufs_replenish(ab, &ab->dp.rx_refill_buf_ring, &refill, i);
+-	/* The provider retired these payloads on its private ring. Publish
+-	 * the matching QCA entries through the same UMAC TP as native NAPI.
+-	 * direct_pending excludes the native consumer until this completes.
++
++advance_tail:
++	/* The shadow fetch retired these QCA descriptors. Production SKBs
++	 * remain posted until release0 or the raw queue returns their DMA.
+ 	 */
+ 	spin_lock_bh(&ring->lock);
+ 	if (ring->u.dst_ring.tp != woe->direct_head) {
+@@ -950,6 +1021,8 @@
+ 		goto fault;
+ 	}
+ 	woe->direct_head = window->head;
++	if (!probe)
++		mod_delayed_work(system_unbound_wq, &woe->reap_work, 0);
+ 	goto done;
+ fault:
+ 	/* Withdraw ingress before handing an unpublished window to native
+@@ -962,7 +1035,16 @@
+ 			WRITE_ONCE(woe->rx_direct, false);
+ 	}
+ 	WRITE_ONCE(woe->direct_fault, true);
+-	WRITE_ONCE(woe->direct_held, ret == -EUCLEAN || woe->direct_published);
++	if (ret == -EUCLEAN)
++		WRITE_ONCE(woe->direct_held, true);
++	else if (!probe && woe->direct_action == ATH12K_WOE_DIRECT_WINDOW)
++		for (i = 0; i < window->count; i++) {
++			struct ath12k_rx_desc_info *desc = woe->direct_descs[i];
++			struct sk_buff *skb = xchg(&desc->woe_skb, NULL);
++
++			if (skb)
++				smp_store_release(&desc->skb, skb);
++		}
+ 	ath12k_warn(ab, "WOE REO8 window %u to %u failed: %d\n",
+ 		    woe->direct_head, window->head, ret);
+ done:
+@@ -996,7 +1078,7 @@
+ 		*host = false;
+ 		return 0;
+ 	}
+-	while (delivered < budget && (skb = __skb_dequeue(&woe->direct_rx))) {
++	while (delivered < budget && (skb = skb_dequeue(&woe->direct_rx))) {
+ 		__skb_queue_tail(msdus, skb);
+ 		delivered++;
+ 	}
+@@ -1016,7 +1098,7 @@
+ 		struct hal_reo_dest_ring *reo = (void *)window->reo[i];
+ 
+ 		memcpy(reo, ring->ring_base_vaddr + head, sizeof(*reo));
+-		woe->direct_descs[i] = ath12k_dp_rx_woe_capture(ab, reo, &woe->direct_generations[i]);
++		woe->direct_descs[i] = ath12k_dp_rx_woe_capture(ab, reo, &woe->direct_generations[i], true);
+ 		/* Capture validates this descriptor and its protected Ethernet
+ 		 * payload before this NAPI consumer can advance or recycle it.
+ 		 */
+@@ -1073,7 +1155,7 @@
+ 
+ 	if (!woe_rx_direct_peer || !woe || !woe->rx_prepared || READ_ONCE(woe->direct_fault) || !reo)
+ 		return false;
+-	desc = ath12k_dp_rx_woe_capture(ab, reo, &generation);
++	desc = ath12k_dp_rx_woe_capture(ab, reo, &generation, false);
+ 	if (!desc)
+ 		return false;
+ 	skb = READ_ONCE(desc->skb);
+@@ -1599,6 +1681,7 @@
+ 	flush_work(&woe->batch_work);
+ 	hrtimer_cancel(&woe->direct_timer);
+ 	cancel_delayed_work_sync(&woe->direct_work);
++	cancel_delayed_work_sync(&woe->reap_work);
+ 	/* A HOST/RESUME worker can restart RX or touch the QCA doorbell.
+ 	 * Stop NAPI and join that worker before detaching the receiver.
+ 	 */
+@@ -1606,7 +1689,7 @@
+ 		WRITE_ONCE(woe->direct_held, true);
+ 		WRITE_ONCE(woe->direct_fault, true);
+ 	}
+-	__skb_queue_purge(&woe->direct_rx);
++	skb_queue_purge(&woe->direct_rx);
+ 	__skb_queue_purge(&woe->deferred_rx);
+ 	if (woe->batch_pending) {
+ 		while (woe->batch_next < ARRAY_SIZE(woe->batch_skbs))
+@@ -1634,7 +1717,6 @@
+ 		}
+ 		WRITE_ONCE(woe->rx_direct, false);
+ 	}
+-	woe->direct_published = false;
+ 	woe->direct_action = ATH12K_WOE_DIRECT_WINDOW;
+ 	WRITE_ONCE(woe->direct_pending, false);
+ 	/* The provider restores all remaining rows before dropping REO8. */
+@@ -1999,7 +2081,7 @@
+ 	    !woe->ops->rx_pool_alloc || !woe->ops->rx_test_frame ||
+ 	    !woe->ops->rx_submit_batch || !woe->ops->rx_key_revoke ||
+ 	    !woe->ops->rx_start || !woe->ops->rx_submit_window || !woe->ops->rx_stop ||
+-	    !woe->ops->rx_window_publish || !woe->ops->rx_window_poll) {
++	    !woe->ops->rx_fetch || !woe->ops->rx_host || !woe->ops->rx_reap) {
+ 		ret = -EOPNOTSUPP;
+ 		goto free;
+ 	}
+@@ -2022,10 +2104,11 @@
+ 	INIT_WORK(&woe->frame_work, ath12k_woe_frame_work);
+ 	INIT_WORK(&woe->batch_work, ath12k_woe_batch_work);
+ 	INIT_DELAYED_WORK(&woe->direct_work, ath12k_woe_direct_work);
++	INIT_DELAYED_WORK(&woe->reap_work, ath12k_woe_reap_work);
+ 	hrtimer_setup(&woe->direct_timer, ath12k_woe_direct_timer,
+ 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+ 	__skb_queue_head_init(&woe->deferred_rx);
+-	__skb_queue_head_init(&woe->direct_rx);
++	skb_queue_head_init(&woe->direct_rx);
+ 	spin_lock_bh(&ab->base_lock);
+ 	ab->woe = woe;
+ 	spin_unlock_bh(&ab->base_lock);

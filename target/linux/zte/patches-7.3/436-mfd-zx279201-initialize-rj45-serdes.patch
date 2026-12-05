@@ -1,0 +1,76 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mfd: zx279201: initialize the G7715V5 RJ45 SerDes
+
+Program the dedicated XMAC3 UNI window for 2500BASE-X before restarting
+its PCS. The board firmware checks all three short-cycle PLL status bits
+for this mode. Allow the receive CDR to lock when the external PHY starts
+transmitting so probe can finish with the RJ45 cable disconnected.
+
+---
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -41,6 +41,10 @@
+ #define ZX201_UNI_RX_STATUS	0x0700e4
+ #define ZX201_UNI_PLL_LOCK	BIT(0)
+ #define ZX201_UNI_CDR_LOCK	BIT(1)
++#define ZX201_RJ45_UNI_BASE	0x080000
++#define ZX201_RJ45_UNI_CTRL	0x080054
++#define ZX201_RJ45_PLL_STATUS	0x0800cc
++#define ZX201_RJ45_PLL_LOCK	GENMASK(2, 0)
+ 
+ /* The CPU-facing 10GBASE-R UNI profile occupies consecutive APB words. */
+ static const u32 zx201_uni_10g_profile[] = {
+@@ -59,6 +63,23 @@
+ 	0x00000000,
+ };
+ 
++/* The RJ45 SerDes uses the 2500BASE-X profile in a separate UNI window. */
++static const u32 zx201_uni_2500x_profile[] = {
++	0x00000004, 0x000040a0, 0x00008009, 0x1f500000,
++	0x00000004, 0x00194000, 0x00000000, 0x00000220,
++	0x80000000, 0x00000000, 0x00000010, 0x00000421,
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x04a85100, 0x00000000, 0x04040b2a, 0x80002200,
++	0x00000604, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x3de49092, 0x01000000, 0xc0003700,
++	0xa9004000, 0x10108000, 0x000000da, 0xf20000c8,
++	0x10371037, 0x01000200, 0x00020001, 0x10000000,
++	0x00002000, 0x00000000, 0x000000ff, 0x33333300,
++	0x33333333, 0x00333333, 0x20000818, 0x0000201c,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
+ static int zx201_prepare_pcs(struct regmap *map, unsigned int pcs_ctrl,
+ 			     unsigned int mii_ctrl)
+ {
+@@ -159,11 +180,29 @@
+ 
+ static int zx201_configure_rj45_port(struct regmap *map)
+ {
++	unsigned int i, val;
+ 	int ret;
+ 
+ 	ret = zx201_prepare_pcs(map, ZX201_RJ45_PCS_CTRL, ZX201_RJ45_MII_CTRL);
+ 	if (ret)
+ 		return ret;
++	for (i = 0; i < ARRAY_SIZE(zx201_uni_2500x_profile); i++) {
++		ret = regmap_write(map, ZX201_RJ45_UNI_BASE + 4 * i,
++				   zx201_uni_2500x_profile[i]);
++		if (ret)
++			return ret;
++	}
++	ret = regmap_set_bits(map, ZX201_RJ45_UNI_CTRL, BIT(0));
++	if (ret)
++		return ret;
++	/* The RTL8221B may start sending after this port is configured. */
++	ret = regmap_read_poll_timeout(map, ZX201_RJ45_PLL_STATUS, val,
++				       (val & ZX201_RJ45_PLL_LOCK) == ZX201_RJ45_PLL_LOCK,
++				       200, 250000);
++	if (ret)
++		return ret;
++	usleep_range(200, 250);
++
+ 	ret = regmap_write(map, ZX201_RJ45_PCS_CTRL + ZX201_PCS_CTRL2,
+ 			   ZX201_PCS_TYPE_2500X);
+ 	if (ret)

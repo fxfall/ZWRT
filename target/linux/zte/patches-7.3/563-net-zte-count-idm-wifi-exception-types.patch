@@ -1,0 +1,67 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: count IDM Wi-Fi exception types
+
+Expose type 62/65 and rejected Wi-Fi queue observations alongside WOE
+ownership counters. Keep the last rejected descriptor identity to diagnose
+returns during peer retirement without printing every exception.
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1027,6 +1027,10 @@
+ 	struct zte_nppt_woe __rcu *woe_rx_client;
+ 	atomic64_t woe_raw_matched;
+ 	atomic64_t woe_raw_dropped;
++	atomic64_t woe_wifi_raw;
++	atomic64_t woe_wifi_ethernet;
++	atomic64_t woe_wifi_other;
++	u32 woe_wifi_rejected[4];
+ 	bool woe_rx_trace_valid;
+ 	u32 woe_rx_trace[2][24];
+ 	void __iomem *idm_mem;
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1192,6 +1192,13 @@
+ 			 (source_port >= 27 && source_port <= 31));
+ 		if (unlikely(wifi)) {
+ 			u16 tag = le32_to_cpu(desc->metadata[0]) & 0xffff;
++
++			if ((tag & 0xff) == 0x62)
++				atomic64_inc(&eth->woe_wifi_raw);
++			else if ((tag & 0xff) == 0x65)
++				atomic64_inc(&eth->woe_wifi_ethernet);
++			else
++				atomic64_inc(&eth->woe_wifi_other);
+ 
+ 			/* NP1 ring zero can trap the original REO descriptor before
+ 			 * constructing a DMA request for its Wi-Fi buffer.
+@@ -1785,8 +1792,13 @@
+ 			readl(idm + ZX279133_IDM_WIFI_RX_PENDING);
+ 			if (raw_reo && zx279133_woe_rx_raw_trap(eth, reo))
+ 				atomic64_inc(&eth->woe_raw_matched);
+-			else if (!wifi_ethernet)
++			else if (!wifi_ethernet) {
+ 				atomic64_inc(&eth->woe_raw_dropped);
++				WRITE_ONCE(eth->woe_wifi_rejected[0], le32_to_cpu(desc->metadata[0]));
++				WRITE_ONCE(eth->woe_wifi_rejected[1], word1);
++				WRITE_ONCE(eth->woe_wifi_rejected[2], len);
++				WRITE_ONCE(eth->woe_wifi_rejected[3], source_port);
++			}
+ 		}
+ 	}
+ 
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1906,6 +1906,13 @@
+ 	seq_printf(s, "tx_free_crm reset=%#x\n", readl(eth->base + 0x2c0010));
+ 	seq_printf(s, "rx_raw matched %lld dropped %lld\n",
+ 		   atomic64_read(&eth->woe_raw_matched), atomic64_read(&eth->woe_raw_dropped));
++	seq_printf(s, "idm_wifi type62 %lld type65 %lld other %lld rejected_meta %#x flags %#x len %u source %u\n",
++		   atomic64_read(&eth->woe_wifi_raw), atomic64_read(&eth->woe_wifi_ethernet),
++		   atomic64_read(&eth->woe_wifi_other),
++		   READ_ONCE(eth->woe_wifi_rejected[0]),
++		   READ_ONCE(eth->woe_wifi_rejected[1]),
++		   READ_ONCE(eth->woe_wifi_rejected[2]),
++		   READ_ONCE(eth->woe_wifi_rejected[3]));
+ 	mutex_lock(&zx279133_woe_lock);
+ 	list_for_each_entry(provider, &zx279133_woe_providers, node) {
+ 		const struct zte_nppt_woe *lease = provider->owner;

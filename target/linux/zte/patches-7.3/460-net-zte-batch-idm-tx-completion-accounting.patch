@@ -1,0 +1,73 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: batch IDM TX completion accounting
+
+The IDM rings are shared between several netdevs. Group completed SKBs
+by their owning netdev and update each TX queue once per reclaim round
+as required by BQL. Batch the software TX counters at the same time.
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -2147,10 +2147,16 @@
+ 	u32 done_reg = zx279133_idm_tx_done_reg(ZX279133_IDM_CPU_TX_FIRST + queue);
+ 	u16 done = readl(eth->base + ZX279133_IDM_BASE + done_reg) & 0xffff;
+ 	u16 completed = done - tx->done;
++	/* The physical ports share this ring with the logical interfaces. */
++	struct {
++		struct net_device *ndev;
++		unsigned int bytes;
++		unsigned int packets;
++	} completions[4 + ARRAY_SIZE(eth->phys_ports)] = {};
++	unsigned int num_completions = 0;
++	u16 xsk_completed = 0;
+ 	u16 reclaimed;
+-	u32 bytes[2] = {};
+-	u16 packets[2] = {};
+-	u16 xsk_completed = 0;
++	unsigned int i;
+ 
+ 	eth->tx_reclaim_polls++;
+ 	if (completed > tx->pending) {
+@@ -2169,17 +2175,21 @@
+ 
+ 		if (slot->skb) {
+ 			struct net_device *ndev = slot->ndev;
+-			unsigned int owner = ndev != eth->ndev;
+ 
+ 			if (slot->dma_mapped)
+ 				dma_unmap_single(eth->dev, slot->dma, slot->len,
+ 						 DMA_TO_DEVICE);
+ 			if (ndev) {
+-				dev_sw_netstats_tx_add(ndev, 1, slot->len);
+-				netdev_tx_completed_queue(netdev_get_tx_queue(ndev, queue),
+-							  1, slot->len);
+-				bytes[owner] += slot->len;
+-				packets[owner]++;
++				for (i = 0; i < num_completions; i++) {
++					if (completions[i].ndev == ndev)
++						break;
++				}
++				if (i == num_completions) {
++					completions[i].ndev = ndev;
++					num_completions++;
++				}
++				completions[i].bytes += slot->len;
++				completions[i].packets++;
+ 			}
+ 			dev_consume_skb_any(slot->skb);
+ 		} else if (slot->xdpf) {
+@@ -2199,6 +2209,15 @@
+ 		tx->consumer = (tx->consumer + 1) &
+ 					   (ZX279133_IDM_TX_DEPTH - 1);
+ 		tx->pending--;
++	}
++
++	for (i = 0; i < num_completions; i++) {
++		struct net_device *ndev = completions[i].ndev;
++		unsigned int packets = completions[i].packets;
++		unsigned int bytes = completions[i].bytes;
++
++		dev_sw_netstats_tx_add(ndev, packets, bytes);
++		netdev_tx_completed_queue(netdev_get_tx_queue(ndev, queue), packets, bytes);
+ 	}
+ 
+ 	tx->completed += reclaimed;

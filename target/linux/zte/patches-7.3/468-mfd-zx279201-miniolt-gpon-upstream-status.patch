@@ -1,0 +1,77 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mfd: zx279201: expose mini-OLT GPON upstream status
+
+Expose the GPON upstream receiver initialization bits and an on-demand
+snapshot of upstream burst and PLOAM counters for the G7715V5.
+Use the GPON URX field table from the factory control process and
+convert its byte addresses to the companion SPI word addresses.
+
+---
+diff --git a/drivers/mfd/zx279201.c b/drivers/mfd/zx279201.c
+index 853a85f..055fdcd 100644
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -54,6 +54,11 @@
+ #define ZX201_PON_RX_STATUS	0x0600e4
+ #define ZX201_PON_RX_LOS	BIT(0)
+ #define ZX201_PON_CDR_LOCK	BIT(1)
++#define ZX201_GPON_URX_PLOAM_ERR	0x030233
++#define ZX201_GPON_URX_PLOAM_OK	0x030234
++#define ZX201_GPON_URX_INIT	0x030236
++#define ZX201_GPON_URX_BURSTS	0x0302a0
++#define ZX201_GPON_URX_PLOAM	0x0302a2
+ #define ZX201_RJ45_UNI_BASE	0x080000
+ #define ZX201_RJ45_UNI_CTRL	0x080054
+ #define ZX201_RJ45_PLL_STATUS	0x0800cc
+@@ -480,8 +485,51 @@ static ssize_t miniolt_serdes_show(struct device *dev,
+ }
+ static DEVICE_ATTR_RO(miniolt_serdes);
+ 
++/* fpp_reg_info_get() describes these GPON URX registers in byte units. */
++static ssize_t miniolt_gpon_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct regmap *map = dev_get_drvdata(dev);
++	unsigned int init;
++	int ret;
++
++	ret = regmap_read(map, ZX201_GPON_URX_INIT, &init);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "urxr_init_done=%u udbr_init_done=%u\n",
++			  !!(init & BIT(0)), !!(init & BIT(1)));
++}
++static DEVICE_ATTR_RO(miniolt_gpon);
++
++static ssize_t miniolt_gpon_counters_show(struct device *dev,
++					 struct device_attribute *attr, char *buf)
++{
++	struct regmap *map = dev_get_drvdata(dev);
++	unsigned int err, ok, bursts, ploam;
++	int ret;
++
++	ret = regmap_read(map, ZX201_GPON_URX_PLOAM_ERR, &err);
++	if (!ret)
++		ret = regmap_read(map, ZX201_GPON_URX_PLOAM_OK, &ok);
++	if (!ret)
++		ret = regmap_read(map, ZX201_GPON_URX_BURSTS, &bursts);
++	if (!ret)
++		ret = regmap_read(map, ZX201_GPON_URX_PLOAM, &ploam);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf,
++			  "ploam_crc_ok=%u ploam_crc_err=%u ploam_fifo_drop=%u burst_sop=%u burst_eop=%u upstream_ploam=%u\n",
++			  ok & 0xffff, err & 0xffff, err >> 16,
++			  bursts >> 16, bursts & 0xffff, ploam & 0xffff);
++}
++static DEVICE_ATTR_ADMIN_RO(miniolt_gpon_counters);
++
+ static struct attribute *zx201_pon_attrs[] = {
+ 	&dev_attr_miniolt_serdes.attr,
++	&dev_attr_miniolt_gpon.attr,
++	&dev_attr_miniolt_gpon_counters.attr,
+ 	NULL,
+ };
+ 

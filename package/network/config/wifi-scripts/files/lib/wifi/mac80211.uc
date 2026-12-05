@@ -56,6 +56,10 @@ for (let phy_name, phy in board.wlan) {
 		let width = band.max_width;
 		if (band_name == "2G")
 			width = 20;
+		else if (board.model?.id == "zte,zx279133-g7715v5" &&
+		         band_name == "5G" && band.eht && width >= 160 &&
+		         match(phy.path, /(^|\/)0000:01:00\.0$/))
+			width = 160;
 		else if (width > 80)
 			width = 80;
 

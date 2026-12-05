@@ -1,0 +1,99 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: verify the station and AP before claiming a WOE trap
+
+Resolve the selected peer against the registered endpoint before publishing
+the diagnostic frame. Match the IDM source port and peer metadata and
+serialize delivery with AP and station revocation. Other CPU copies stay
+on the regular IDM path.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1125,7 +1125,9 @@
+ struct zx279133_woe_trap {
+ 	struct completion seen;
+ 	atomic_t claimed;
+-	u32 port, queue, flags, metadata[6];
++	struct zte_nppt_woe *lease;
++	struct zte_nppt_woe_endpoint endpoint;
++	u32 queue, flags, metadata[6];
+ 	u8 packet[sizeof_field(struct zte_nppt_woe_rx_trap, ethernet)];
+ 	struct zte_nppt_woe_rx_trap *result;
+ };
+@@ -1134,6 +1136,9 @@
+ 			 const struct zx279133_idm_desc *desc, const struct sk_buff *skb)
+ {
+ 	struct zx279133_woe_trap *trap;
++	const struct zte_nppt_woe_endpoint *endpoint;
++	const struct zx279133_woe_ap *ap;
++	struct zte_nppt_woe *lease;
+ 	bool redirected = false;
+ 	u32 flags;
+ 	unsigned int i;
+@@ -1144,19 +1149,30 @@
+ 	    memcmp(skb->data, trap->packet, sizeof(trap->packet)))
+ 		goto out;
+ 	flags = le32_to_cpu(READ_ONCE(desc->length_flags));
+-	redirected = FIELD_GET(GENMASK(21, 16), flags) == trap->port;
++	endpoint = &trap->endpoint;
++	if (FIELD_GET(GENMASK(21, 16), flags) != endpoint->logical_port ||
++	    FIELD_GET(GENMASK(13, 0), le32_to_cpu(desc->metadata[3])) != endpoint->peer_id)
++		goto out;
++	lease = trap->lease;
++	spin_lock_bh(&lease->provider->ap_lock);
++	ap = &lease->aps[endpoint->ap_group];
++	if (!ap->dev || ap->dev->ifindex != endpoint->ifindex ||
++	    ap->tx_generation != endpoint->ap_generation ||
++	    lease->aps[endpoint->sta_group].tx_generation != endpoint->sta_generation)
++		goto unlock;
++	redirected = true;
+ 	/* Only the first copy can publish a wireless delivery. */
+ 	if (atomic_cmpxchg(&trap->claimed, 0, 1))
+-		goto out;
++		goto unlock;
+ 	trap->queue = queue;
+ 	trap->flags = flags;
+ 	for (i = 0; i < ARRAY_SIZE(trap->metadata); i++)
+ 		trap->metadata[i] = le32_to_cpu(READ_ONCE(desc->metadata[i]));
+-	if (redirected) {
+-		memcpy(trap->result->ethernet, skb->data, sizeof(trap->packet));
+-		trap->result->redirected = true;
+-	}
++	memcpy(trap->result->ethernet, skb->data, sizeof(trap->packet));
++	trap->result->redirected = true;
+ 	complete(&trap->seen);
++unlock:
++	spin_unlock_bh(&lease->provider->ap_lock);
+ out:
+ 	rcu_read_unlock();
+ 	return redirected;
+@@ -1286,9 +1302,20 @@
+ 		}
+ 		if (i == ARRAY_SIZE(lease->provider->stations))
+ 			goto out;
++		spin_lock_bh(&lease->provider->ap_lock);
++		if (lease->aps[i].dev)
++			ret = zx279133_woe_endpoint_lookup(lease->provider, lease->aps[i].dev,
++							 peer.mac, &trap.endpoint);
++		spin_unlock_bh(&lease->provider->ap_lock);
++		if (ret || trap.endpoint.sta_group != tid / 8 || trap.endpoint.ap_group != i ||
++		    trap.endpoint.sta_generation != station->generation ||
++		    trap.endpoint.ap_generation != ap_generation || trap.endpoint.peer_id != peer.peer_id) {
++			ret = -ESTALE;
++			goto out;
++		}
+ 		lease->held_sta_group = tid / 8;
+ 		lease->held_ap_group = i;
+-		trap.port = lease->provider->stations[i].logical_ssid;
++		trap.lease = lease;
+ 		trap.result = result;
+ 		init_completion(&trap.seen);
+ 		memcpy(trap.packet, chunk->cpu + (real_dma - chunk->dma) + 130,
+@@ -1436,7 +1463,7 @@
+ 		synchronize_rcu();
+ 		dev_info(eth->dev, "WOE IDM trap seen %d queue %u word1 %#x source %u second %u expected %u metadata %08x %08x %08x %08x %08x %08x redirected %u\n",
+ 			 atomic_read(&trap.claimed), trap.queue, trap.flags,
+-			 (trap.flags >> 16) & 63, (trap.flags >> 23) & 63, trap.port,
++			 (trap.flags >> 16) & 63, (trap.flags >> 23) & 63, trap.endpoint.logical_port,
+ 			 trap.metadata[0], trap.metadata[1], trap.metadata[2], trap.metadata[3],
+ 			 trap.metadata[4], trap.metadata[5], result->redirected);
+ 	}

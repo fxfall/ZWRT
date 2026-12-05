@@ -1,0 +1,76 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] pinctrl: zte: add I2C1 peripheral pins
+
+The G7715V5 factory pinctrl describes I2C1 on p0-8 and p0-9 with
+mux value zero, matching the pins' live state on factory firmware.
+
+---
+
+--- a/drivers/pinctrl/pinctrl-zx279133.c
++++ b/drivers/pinctrl/pinctrl-zx279133.c
+@@ -71,6 +71,10 @@
+ 	"p0-6", "p0-7",
+ };
+ 
++static const char * const zx279133_i2c1_groups[] = {
++	"p0-8", "p0-9",
++};
++
+ static const char * const zx279133_pon_ben_groups[] = { "p2-2" };
+ static const char * const zx279133_mdio0_groups[] = { "p2-10", "p2-11" };
+ static const char * const zx279133_pcie0_groups[] = { "p4-2", "p4-3" };
+@@ -85,6 +89,7 @@
+ 	ZX279133_MUX_SPIFC,
+ 	ZX279133_MUX_PWM,
+ 	ZX279133_MUX_I2C0,
++	ZX279133_MUX_I2C1,
+ 	ZX279133_MUX_PON_BEN,
+ 	ZX279133_MUX_MDIO0,
+ 	ZX279133_MUX_PCIE0,
+@@ -101,6 +106,8 @@
+ 			    ARRAY_SIZE(zx279133_pwm_groups)),
+ 	PINCTRL_PINFUNCTION("i2c0", zx279133_i2c0_groups,
+ 			    ARRAY_SIZE(zx279133_i2c0_groups)),
++	PINCTRL_PINFUNCTION("i2c1", zx279133_i2c1_groups,
++			    ARRAY_SIZE(zx279133_i2c1_groups)),
+ 	PINCTRL_PINFUNCTION("pon_ben", zx279133_pon_ben_groups,
+ 			    ARRAY_SIZE(zx279133_pon_ben_groups)),
+ 	PINCTRL_PINFUNCTION("mdio0", zx279133_mdio0_groups,
+@@ -265,6 +272,10 @@
+ 		return -EINVAL;
+ 	case ZX279133_MUX_I2C0:
+ 		if (group != 6 && group != 7)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_I2C1:
++		if (group != 8 && group != 9)
+ 			return -EINVAL;
+ 		return zx279133_set_pin_mux(pctldev, group, 0);
+ 	case ZX279133_MUX_PON_BEN:
+--- a/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
++++ b/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
+@@ -29,7 +29,7 @@
+ 
+     properties:
+       function:
+-        enum: [gpio, i2c0, mdio0, pcie0, pcie1, pon_ben, pwm, spifc, ssp0]
++        enum: [gpio, i2c0, i2c1, mdio0, pcie0, pcie1, pon_ben, pwm, spifc, ssp0]
+ 
+       pins:
+         minItems: 1
+@@ -111,6 +111,15 @@
+       - if:
+           properties:
+             function:
++              const: i2c1
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p0-8, p0-9]
++      - if:
++          properties:
++            function:
+               const: ssp0
+         then:
+           properties:

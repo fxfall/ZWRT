@@ -1,0 +1,345 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: synchronize WOE TIDs with AP peer lifetime
+
+Publish the eight-entry hardware TID group for each BSSID and authorized
+station after REO8 setup. Serialize updates through one worker per lease
+and hold retiring groups across sleeping register writes and failures.
+Detach groups under base_lock at all peer deletion and deauthorization
+sites. Stop the worker before removing REO8 or releasing the supplier.
+Report completed readback (0), pending (-EINPROGRESS) or supplier errno in
+the hw_status column of woe_peers.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -7,6 +7,7 @@
+ 
+ struct ath12k_base;
+ struct ath12k_link_vif;
++struct ath12k_peer;
+ struct hal_wbm_completion_ring_tx;
+ 
+ /* wltbl's 1,200 SDT 0x67 entries, in eight-entry allocations. */
+@@ -14,6 +15,9 @@
+ #define ATH12K_WOE_TIDS_PER_GROUP 8
+ 
+ void ath12k_woe_peer_reserve_tids(struct ath12k_link_vif *arvif, const u8 *addr);
++
++void ath12k_woe_peer_release_tids(struct ath12k_base *ab, struct ath12k_peer *peer);
++int ath12k_woe_peer_tid_status(struct ath12k_base *ab, struct ath12k_peer *peer);
+ 
+ void ath12k_woe_rx_prepare(struct ath12k_base *ab);
+ void ath12k_woe_rx_unprepare(struct ath12k_base *ab);
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -21,7 +21,25 @@
+ MODULE_PARM_DESC(woe_pool_probe,
+ 	"Claim host-owned G7715V5 WOE DMA pools at datapath setup; no hardware handoff");
+ 
++enum ath12k_woe_tid_state {
++	ATH12K_WOE_TID_FREE,
++	ATH12K_WOE_TID_PENDING,
++	ATH12K_WOE_TID_READY,
++	ATH12K_WOE_TID_RETIRING,
++};
++
++struct ath12k_woe_tid {
++	enum ath12k_woe_tid_state state;
++	int error;
++	bool bssid;
++};
++
+ struct ath12k_woe {
++	struct ath12k_base *ab;
++	struct delayed_work tid_work;
++	/* base_lock protects all TID state and queueing of tid_work. */
++	struct ath12k_woe_tid tids[ATH12K_WOE_TID_GROUPS];
++	bool tids_enabled;
+ 	const struct zte_nppt_woe_ops *ops;
+ 	struct zte_nppt_woe *lease;
+ 	struct zte_nppt_woe_resources resources;
+@@ -30,33 +48,111 @@
+ 	bool rx_prepared;
+ };
+ 
++static_assert(ATH12K_WOE_TID_GROUPS == ZTE_NPPT_WOE_TID_GROUPS);
++
++static void ath12k_woe_tid_work(struct work_struct *work)
++{
++	struct ath12k_woe *woe = container_of(to_delayed_work(work), struct ath12k_woe,
++					     tid_work);
++	struct ath12k_base *ab = woe->ab;
++	unsigned int group;
++	bool retry = false;
++
++	spin_lock_bh(&ab->base_lock);
++	for (group = 0; woe->tids_enabled && group < ARRAY_SIZE(woe->tids); group++) {
++		struct ath12k_woe_tid *tid = &woe->tids[group];
++		enum ath12k_woe_tid_state state = tid->state;
++		bool bssid = tid->bssid;
++		int previous = tid->error, ret = 0;
++
++		if (state != ATH12K_WOE_TID_PENDING && state != ATH12K_WOE_TID_RETIRING)
++			continue;
++		spin_unlock_bh(&ab->base_lock);
++		/* An interrupted add can own a subset of the four physical rows.
++		 * Complete its rollback before another publication attempt.
++		 */
++		if (state == ATH12K_WOE_TID_RETIRING || previous)
++			ret = woe->ops->tid_clear(woe->lease, group);
++		if (!ret && state == ATH12K_WOE_TID_PENDING)
++			ret = woe->ops->tid_set(woe->lease, group, bssid);
++		if (ret && ret != previous)
++			ath12k_warn(ab, "WOE TID group %u %s failed: %d\n", group,
++				    state == ATH12K_WOE_TID_PENDING ? "set" : "clear", ret);
++		spin_lock_bh(&ab->base_lock);
++		/* An unmap during the sleeping transaction queues another pass.
++		 * The retiring slot cannot have been handed to a new peer.
++		 */
++		if (tid->state != state)
++			continue;
++		tid->error = ret;
++		if (ret)
++			retry = true;
++		else
++			tid->state = state == ATH12K_WOE_TID_PENDING ?
++				ATH12K_WOE_TID_READY : ATH12K_WOE_TID_FREE;
++	}
++	if (retry && woe->tids_enabled)
++		queue_delayed_work(system_unbound_wq, &woe->tid_work, HZ);
++	spin_unlock_bh(&ab->base_lock);
++}
++
+ void ath12k_woe_peer_reserve_tids(struct ath12k_link_vif *arvif, const u8 *addr)
+ {
+-	DECLARE_BITMAP(used, ATH12K_WOE_TID_GROUPS);
+ 	struct ath12k_base *ab = arvif->ar->ab;
+-	struct ath12k_peer *peer, *owner;
++	struct ath12k_peer *peer;
++	struct ath12k_woe *woe;
+ 	unsigned int group;
+ 
+-	if (!woe_queue_probe || arvif->ahvif->vdev_type != WMI_VDEV_TYPE_AP ||
+-	    !of_machine_is_compatible("zte,zx279133-g7715v5"))
+-		return;
+-	spin_lock_bh(&ab->base_lock);
+-	owner = ath12k_peer_find(ab, arvif->vdev_id, addr);
+-	if (!owner || owner->woe_tid_group || owner->mlo)
++	if (arvif->ahvif->vdev_type != WMI_VDEV_TYPE_AP)
++		return;
++	spin_lock_bh(&ab->base_lock);
++	woe = ab->woe;
++	if (!woe || !woe->tids_enabled)
+ 		goto out;
+-	/* Derive ownership from live peers so firmware unmap, vdev removal
+-	 * and recovery release the range along with the peer itself.
+-	 */
+-	bitmap_zero(used, ATH12K_WOE_TID_GROUPS);
+-	list_for_each_entry(peer, &ab->peers, list) {
+-		if (peer->woe_tid_group)
+-			__set_bit(peer->woe_tid_group - 1, used);
+-	}
+-	group = find_first_zero_bit(used, ATH12K_WOE_TID_GROUPS);
+-	if (group < ATH12K_WOE_TID_GROUPS)
+-		owner->woe_tid_group = group + 1;
++	peer = ath12k_peer_find(ab, arvif->vdev_id, addr);
++	if (!peer || peer->woe_tid_group || peer->mlo || (peer->sta && !peer->is_authorized))
++		goto out;
++	for (group = 0; group < ARRAY_SIZE(woe->tids); group++) {
++		struct ath12k_woe_tid *tid = &woe->tids[group];
++
++		if (tid->state != ATH12K_WOE_TID_FREE)
++			continue;
++		peer->woe_tid_group = group + 1;
++		tid->state = ATH12K_WOE_TID_PENDING;
++		tid->bssid = !peer->sta;
++		tid->error = 0;
++		mod_delayed_work(system_unbound_wq, &woe->tid_work, 0);
++		break;
++	}
+ out:
+ 	spin_unlock_bh(&ab->base_lock);
++}
++
++void ath12k_woe_peer_release_tids(struct ath12k_base *ab, struct ath12k_peer *peer)
++{
++	struct ath12k_woe *woe = ab->woe;
++	u8 id = peer->woe_tid_group;
++
++	lockdep_assert_held(&ab->base_lock);
++	if (!id)
++		return;
++	peer->woe_tid_group = 0;
++	if (!woe || !woe->tids_enabled)
++		return;
++	woe->tids[id - 1].state = ATH12K_WOE_TID_RETIRING;
++	mod_delayed_work(system_unbound_wq, &woe->tid_work, 0);
++}
++
++int ath12k_woe_peer_tid_status(struct ath12k_base *ab, struct ath12k_peer *peer)
++{
++	struct ath12k_woe *woe = ab->woe;
++	struct ath12k_woe_tid *tid;
++
++	lockdep_assert_held(&ab->base_lock);
++	if (!woe || !woe->tids_enabled || !peer->woe_tid_group)
++		return -ENOENT;
++	tid = &woe->tids[peer->woe_tid_group - 1];
++	return tid->state == ATH12K_WOE_TID_READY ? 0 : (tid->error ?: -EINPROGRESS);
+ }
+ 
+ void ath12k_woe_rx_prepare(struct ath12k_base *ab)
+@@ -102,6 +198,9 @@
+ 		return;
+ 	}
+ 	woe->rx_prepared = true;
++	spin_lock_bh(&ab->base_lock);
++	woe->tids_enabled = true;
++	spin_unlock_bh(&ab->base_lock);
+ 	ath12k_info(ab,
+ 		    "WOE stopped RX queue prepared: REO8 DMA %pad entries %u descriptor %u RX TLV %u doorbell %pa\n",
+ 		    &reo->paddr, ring->num_entries,
+@@ -111,6 +210,7 @@
+ void ath12k_woe_rx_unprepare(struct ath12k_base *ab)
+ {
+ 	struct ath12k_woe *woe = ab->woe;
++	struct ath12k_peer *peer;
+ 
+ #ifdef CPTCFG_ATH12K_DEBUGFS
+ 	cmpxchg(&ab->woe_sample.state, ATH12K_WOE_SAMPLE_ARMED,
+@@ -123,7 +223,15 @@
+ 	 */
+ 	ath12k_hif_irq_disable(ab);
+ 	WARN_ON(test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags));
++	spin_lock_bh(&ab->base_lock);
++	woe->tids_enabled = false;
++	list_for_each_entry(peer, &ab->peers, list)
++		peer->woe_tid_group = 0;
++	spin_unlock_bh(&ab->base_lock);
++	cancel_delayed_work_sync(&woe->tid_work);
++	/* The provider restores all remaining rows before dropping REO8. */
+ 	woe->ops->rx_unprepare(woe->lease);
++	memset(woe->tids, 0, sizeof(woe->tids));
+ 	woe->rx_prepared = false;
+ }
+ 
+@@ -245,7 +353,7 @@
+ 	    !woe->ops->claim || !woe->ops->release ||
+ 	    !woe->ops->tx_prepare || !woe->ops->tx_unprepare ||
+ 	    !woe->ops->tx_reclaim || !woe->ops->rx_prepare ||
+-	    !woe->ops->rx_unprepare) {
++	    !woe->ops->rx_unprepare || !woe->ops->tid_set || !woe->ops->tid_clear) {
+ 		ret = -EOPNOTSUPP;
+ 		goto free;
+ 	}
+@@ -261,7 +369,11 @@
+ 			goto free;
+ 		}
+ 	}
++	woe->ab = ab;
++	INIT_DELAYED_WORK(&woe->tid_work, ath12k_woe_tid_work);
++	spin_lock_bh(&ab->base_lock);
+ 	ab->woe = woe;
++	spin_unlock_bh(&ab->base_lock);
+ 	ath12k_info(ab,
+ 		    "WOE host DMA pool claimed: entries %u descriptor %u payload %u TX %pad free %pad\n",
+ 		    woe->resources.entries, woe->resources.descriptor_bytes,
+@@ -299,13 +411,24 @@
+ 		ath12k_woe_rx_unprepare(ab);
+ 		woe->ops->tx_unprepare(woe->lease);
+ 	}
++	spin_lock_bh(&ab->base_lock);
+ 	ab->woe = NULL;
++	spin_unlock_bh(&ab->base_lock);
+ 	woe->ops->release(woe->lease);
+ 	symbol_put(zte_nppt_woe_get_ops);
+ 	kfree(woe);
+ 	ath12k_info(ab, "WOE host DMA pool released\n");
+ }
+ #else
++void ath12k_woe_peer_release_tids(struct ath12k_base *ab, struct ath12k_peer *peer)
++{
++}
++
++int ath12k_woe_peer_tid_status(struct ath12k_base *ab, struct ath12k_peer *peer)
++{
++	return -EOPNOTSUPP;
++}
++
+ void ath12k_woe_peer_reserve_tids(struct ath12k_link_vif *arvif, const u8 *addr)
+ {
+ }
+--- a/drivers/net/wireless/ath/ath12k/peer.c
++++ b/drivers/net/wireless/ath/ath12k/peer.c
+@@ -6,6 +6,7 @@
+ 
+ #include "core.h"
+ #include "peer.h"
++#include "woe.h"
+ #include "debug.h"
+ 
+ struct ath12k_ml_peer *ath12k_peer_ml_find(struct ath12k_hw *ah, const u8 *addr)
+@@ -159,6 +160,7 @@
+ 	ath12k_dbg(ab, ATH12K_DBG_DP_HTT, "htt peer unmap vdev %d peer %pM id %d\n",
+ 		   peer->vdev_id, peer->addr, peer_id);
+ 
++	ath12k_woe_peer_release_tids(ab, peer);
+ 	list_del(&peer->list);
+ 	kfree(peer);
+ 	wake_up(&ab->peer_mapping_wq);
+@@ -232,6 +234,7 @@
+ 		ath12k_warn(ab, "removing stale peer %pM from vdev_id %d\n",
+ 			    peer->addr, vdev_id);
+ 
++		ath12k_woe_peer_release_tids(ab, peer);
+ 		list_del(&peer->list);
+ 		kfree(peer);
+ 		ar->num_peers--;
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -1163,6 +1163,7 @@
+ 		if (peer->sta)
+ 			ath12k_dp_rx_peer_tid_cleanup(ar, peer);
+ 
++		ath12k_woe_peer_release_tids(ab, peer);
+ 		list_del(&peer->list);
+ 		kfree(peer);
+ 	}
+@@ -6246,6 +6247,7 @@
+ 		ath12k_warn(ar->ab, "Found peer entry %pM n vdev %i after it was supposedly removed\n",
+ 			    vif->addr, arvif->vdev_id);
+ 		peer->sta = NULL;
++		ath12k_woe_peer_release_tids(ar->ab, peer);
+ 		list_del(&peer->list);
+ 		kfree(peer);
+ 		ar->num_peers--;
+@@ -6271,7 +6273,7 @@
+ 	peer = ath12k_peer_find(ar->ab, arvif->vdev_id, arsta->addr);
+ 	if (peer) {
+ 		peer->is_authorized = false;
+-		peer->woe_tid_group = 0;
++		ath12k_woe_peer_release_tids(ar->ab, peer);
+ 	}
+ 
+ 	spin_unlock_bh(&ar->ab->base_lock);
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1313,15 +1313,16 @@
+ 	struct ath12k_base *ab = s->private;
+ 	struct ath12k_peer *peer;
+ 
+-	seq_puts(s, "type pdev vdev peer hw_peer mac tid_first\n");
++	seq_puts(s, "type pdev vdev peer hw_peer mac tid_first hw_status\n");
+ 	spin_lock_bh(&ab->base_lock);
+ 	list_for_each_entry(peer, &ab->peers, list) {
+ 		if (!peer->woe_tid_group)
+ 			continue;
+-		seq_printf(s, "%s %u %d %d %u %pM %u\n",
++		seq_printf(s, "%s %u %d %d %u %pM %u %d\n",
+ 			   peer->sta ? "sta" : "bssid", peer->pdev_idx, peer->vdev_id,
+ 			   peer->peer_id, peer->hw_peer_id, peer->addr,
+-			   (peer->woe_tid_group - 1) * ATH12K_WOE_TIDS_PER_GROUP);
++			   (peer->woe_tid_group - 1) * ATH12K_WOE_TIDS_PER_GROUP,
++			   ath12k_woe_peer_tid_status(ab, peer));
+ 	}
+ 	spin_unlock_bh(&ab->base_lock);
+ 	return 0;

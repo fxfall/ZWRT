@@ -1,0 +1,292 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: validate WOE CPU miss identity and DMA return
+
+Add an opt-in PPU extension for tracing the original REO identity
+across IDM fetch. Accept one diagnostic CPU miss only when the DMA,
+cookie and peer match the in-flight window and return0 is acknowledged.
+Check the factory instructions and free program slots before hooking.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -50,6 +50,10 @@
+ static bool g7715v5_tx_csum;
+ module_param(g7715v5_tx_csum, bool, 0444);
+ MODULE_PARM_DESC(g7715v5_tx_csum, "Test IPv4 TCP TX checksum writeback on G7715V5");
++
++static bool g7715v5_woe_miss_identity;
++module_param(g7715v5_woe_miss_identity, bool, 0444);
++MODULE_PARM_DESC(g7715v5_woe_miss_identity, "Trace the G7715V5 WOE IDM fetch identity on CPU misses");
+ 
+ bool zx279133_qca_tx_csum_requested(struct zx279133_eth *eth)
+ {
+@@ -8380,6 +8384,75 @@
+ 	return 0;
+ }
+ 
++/* Carry the REO DMA and tagged cookie in the IDM fetch request's tail.
++ * Sample the returned tail at both native CPU sends for Wi-Fi source ports.
++ */
++static int zx279133_ppu_qca_miss_identity_prepare(struct zx279133_eth *eth,
++						      const struct firmware *fw)
++{
++	static const u64 program[] = {
++		0x0700c00019080523ULL, /* 4760: ld r3, h3+132 */
++		0x0000000000000000ULL,
++		0x0100c00b4a00052bULL, /* movi r3[11:0], 0x5a5 */
++		0x040000880000101fULL, /* st h3+128, {r16, r17} */
++		0x040000980000111fULL, /* st h3+136, {r18, r19} */
++		0x040000a80000121fULL, /* st h3+144, {r20, r21} */
++		0x040000180000131fULL, /* st h3+152, {r18, r3} */
++		0x0108095008f48520ULL, /* br #4585 */
++		0x0700c00018f00523ULL, /* 4768: ld r3, h3+120 */
++		0x029894700004ba05ULL, /* b.lt r14[5:0], 16, #4773 */
++		0x02989470000cb405ULL, /* b.ge r14[5:0], 32, #4773 */
++		0x02909418016ca4abULL, /* b.ne r3[11:0], 0x5a5, #4773 */
++		0x0408000018e8081fULL, /* cp h3+64, h3+116, 8 */
++		0x0018000000000000ULL, /* send */
++		0x0108095383ff0520ULL, /* br #2046 */
++		0x0000000000000000ULL,
++		0x0700c00018f00523ULL, /* 4776: ld r3, h3+120 */
++		0x029894700005ba05ULL, /* b.lt r14[5:0], 16, #4781 */
++		0x02989470000db405ULL, /* b.ge r14[5:0], 32, #4781 */
++		0x02909418016da4abULL, /* b.ne r3[11:0], 0x5a5, #4781 */
++		0x0408000018e8081fULL, /* cp h3+64, h3+116, 8 */
++		0x0018000000000000ULL, /* send */
++		0x0108095784190520ULL, /* br #2098 */
++		0x0000000000000000ULL,
++	};
++	static const struct {
++		u16 pc;
++		u64 expected, branch;
++	} hooks[] = {
++		{ 4581, 0x040000880000101fULL, 0x010808f3094c0520ULL },
++		{ 2045, 0x0018000000000000ULL, 0x010803ff09500520ULL },
++		{ 2097, 0x0018000000000000ULL, 0x0108041909540520ULL },
++	};
++	u64 entry[4];
++	unsigned int i, j, pc;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(hooks); i++)
++		if (get_unaligned_be64(fw->data + 16 + hooks[i].pc * 8) != hooks[i].expected)
++			return -ESTALE;
++	/* The scoped flow key ends at PC4759. Check the factory padding. */
++	for (i = 0; i < ARRAY_SIZE(program); i++)
++		if (get_unaligned_be64(fw->data + 16 + (4760 + i) * 8) != 0x0018000000000040ULL)
++			return -ESTALE;
++	for (i = 0; i < ARRAY_SIZE(program); i += ARRAY_SIZE(entry)) {
++		ret = zx279133_ppu_hash_write(eth, 4760 + i, program + i);
++		if (ret)
++			return ret;
++	}
++	for (i = 0; i < ARRAY_SIZE(hooks); i++) {
++		pc = round_down(hooks[i].pc, ARRAY_SIZE(entry));
++		for (j = 0; j < ARRAY_SIZE(entry); j++)
++			entry[j] = get_unaligned_be64(fw->data + 16 + (pc + j) * 8);
++		entry[hooks[i].pc - pc] = hooks[i].branch;
++		ret = zx279133_ppu_hash_write(eth, pc, entry);
++		if (ret)
++			return ret;
++	}
++	eth->ppu_woe_miss_identity = true;
++	return 0;
++}
++
+ /* Intel PC1982 tests the IDM writeback flag in h3+124. PC2021 uses
+  * the parser's L4 offset from h3+8 and stores the checksum at TCP+16.
+  * Insert the same writeback into QCA's normal CPU transmit path.
+@@ -8590,6 +8663,11 @@
+ 		ret = zx279133_ppu_qca_flow_key_prepare(eth, fw);
+ 		if (ret)
+ 			goto out_gate;
++		if (g7715v5_woe_miss_identity) {
++			ret = zx279133_ppu_qca_miss_identity_prepare(eth, fw);
++			if (ret)
++				goto out_gate;
++		}
+ 		if (zx279133_qca_tx_csum_requested(eth)) {
+ 			ret = zx279133_ppu_qca_tx_csum_prepare(eth, fw);
+ 			if (ret)
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -46,6 +46,7 @@
+ #define WOE_FREE_READ_OVERRIDE	0x2804cc
+ #define WOE_FREE_FIFO		0x2804d8
+ #define WOE_FREE_FIFO_COUNT	GENMASK(8, 0)
++#define WOE_MISS_COOKIE_TAG	0x5a5
+ 
+ static_assert(ZTE_NPPT_WOE_PAYLOAD_BYTES % 64 == 0);
+ 
+@@ -220,6 +221,7 @@
+ 	u32 rx_step_saved;
+ 	u32 rx_head;
+ 	u64 rx_windows, rx_window_frames, rx_window_raw;
++	u64 rx_window_misses;
+ 	struct sg_table rx_sgt;
+ 	dma_addr_t rx_doorbell_dma;
+ 	u32 rx_saved[5];
+@@ -1367,6 +1369,8 @@
+ 		seq_printf(s, "rx_direct windows %llu frames %llu raw %llu fault %u\n",
+ 			   lease->rx_windows, lease->rx_window_frames, lease->rx_window_raw,
+ 			   lease->rx_stop_fault);
++		seq_printf(s, "rx_direct_miss enabled %u returned %llu\n",
++			   eth->ppu_woe_miss_identity, lease->rx_window_misses);
+ 		for (i = 0; i < ARRAY_SIZE(lease->aps); i++) {
+ 			const struct zx279133_woe_ap *ap = &lease->aps[i];
+ 
+@@ -1705,6 +1709,8 @@
+ 	struct zte_nppt_woe_rx_window *window;
+ 	struct zx279133_woe_returns *returns;
+ 	unsigned long raw_seen;
++	bool miss_seen;
++	bool miss_conflict;
+ 	struct zte_nppt_woe_endpoint endpoint;
+ 	u32 queue, flags, metadata[6];
+ 	/* The single-frame diagnostic's CPU copy may carry Ethernet padding. */
+@@ -1863,6 +1869,33 @@
+ out:
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ 	return consumed;
++}
++
++static bool zx279133_woe_miss_trap(struct zx279133_woe_trap *trap, u32 peer,
++				      const struct zx279133_idm_desc *desc)
++{
++	struct zx279133_woe_provider *provider = trap->lease->provider;
++	const __le32 *reo = trap->window->reo[0];
++	u32 dma = le32_to_cpu(READ_ONCE(desc->metadata[4]));
++	u32 info = le32_to_cpu(READ_ONCE(desc->metadata[5]));
++	bool matched = false;
++
++	spin_lock_bh(&provider->ap_lock);
++	if (!trap->raw_open || (le32_to_cpu(reo[3]) & GENMASK(13, 0)) != peer)
++		goto unlock;
++	trap->metadata[4] = dma;
++	trap->metadata[5] = info;
++	if (dma != le32_to_cpu(reo[0]) ||
++	    info != ((le32_to_cpu(reo[1]) & GENMASK(31, 12)) | WOE_MISS_COOKIE_TAG))
++		goto unlock;
++	if (trap->miss_seen)
++		trap->miss_conflict = true;
++	else
++		WRITE_ONCE(trap->miss_seen, true);
++	matched = true;
++unlock:
++	spin_unlock_bh(&provider->ap_lock);
++	return matched;
+ }
+ 
+ bool zx279133_woe_rx_raw_trap(struct zx279133_eth *eth, const __le32 *reo)
+@@ -1959,8 +1992,14 @@
+ 
+ 	rcu_read_lock();
+ 	trap = rcu_dereference(eth->woe_trap);
+-	if (!trap || trap->window)
++	if (!trap)
+ 		goto out;
++	if (trap->window) {
++		if (trap->window->probe_miss)
++			redirected = zx279133_woe_miss_trap(trap,
++				le32_to_cpu(READ_ONCE(desc->metadata[3])) & GENMASK(13, 0), desc);
++		goto out;
++	}
+ 	flags = le32_to_cpu(READ_ONCE(desc->length_flags));
+ 	if (trap->batch) {
+ 		redirected = zx279133_woe_batch_trap(trap, FIELD_GET(GENMASK(21, 16), flags),
+@@ -2992,19 +3031,26 @@
+ 	void __iomem *base = eth->base;
+ 	u32 pending, completed, rd, returned = 0, after;
+ 	__le32 *probe_reo = NULL;
++	bool probe;
+ 	unsigned int i, j;
+ 	int ret = -EINVAL;
+ 
+-	if (!window || !window->count || window->count > ZTE_NPPT_WOE_RX_BATCH ||
+-	    (window->probe_raw && window->count != 1))
++	if (!window || !window->count || window->count > ZTE_NPPT_WOE_RX_BATCH)
++		return -EINVAL;
++	probe = window->probe_raw || window->probe_miss;
++	if ((probe && window->count != 1) || (window->probe_raw && window->probe_miss))
+ 		return -EINVAL;
+ 	window->native = 0;
+ 	mutex_lock(&eth->datapath_lock);
+-	if (!lease->rx_started || lease->rx_probe != window->probe_raw ||
++	if (!lease->rx_started || lease->rx_probe != probe ||
+ 	    lease->rx_stop_fault || !eth->hardware_prepared ||
+ 	    window->head != ((lease->rx_head + window->count * dwords) &
+ 			     (lease->rx_entries * dwords - 1)))
+ 		goto unlock;
++	if (window->probe_miss && !eth->ppu_woe_miss_identity) {
++		ret = -EOPNOTSUPP;
++		goto unlock;
++	}
+ 	returns = eth->woe_returns;
+ 	if (!returns) {
+ 		returns = devm_kzalloc(eth->dev, struct_size(returns, slots, WOE_TEST_BATCH), GFP_KERNEL);
+@@ -3061,7 +3107,9 @@
+ 	ret = readl_poll_timeout(base + 0x2051ec, rd, rd == window->head, 50, 50000);
+ 	if (!ret)
+ 		ret = read_poll_timeout(zx279133_woe_rx_pending, completed,
+-					completed >= window->count, 50, 200000, false, eth, &trap, &pending);
++					completed >= window->count &&
++					(!window->probe_miss || READ_ONCE(trap.miss_seen)),
++					50, 200000, false, eth, &trap, &pending);
+ 	spin_lock_bh(&lease->provider->ap_lock);
+ 	trap.raw_open = false;
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+@@ -3076,16 +3124,23 @@
+ 	if (!ret && !after) {
+ 		ret = zx279133_woe_raw_finish(eth, returns, &trap);
+ 		if (ret >= 0 && !returns->outstanding && hash_empty(returns->owned) &&
+-		    (!probe_reo || trap.raw_seen == BIT(0))) {
+-			window->native = trap.raw_seen;
++		    (!probe_reo || trap.raw_seen == BIT(0)) &&
++		    (!window->probe_miss || (trap.miss_seen && !trap.miss_conflict && !trap.raw_seen))) {
++			window->native = window->probe_miss ? BIT(0) : trap.raw_seen;
+ 			lease->rx_head = window->head;
+ 			lease->rx_windows++;
+ 			lease->rx_window_frames += window->count;
+-			lease->rx_window_raw += hweight32(window->native);
++			lease->rx_window_raw += hweight32(trap.raw_seen);
++			lease->rx_window_misses += window->probe_miss;
+ 			ret = 0;
+ 			goto unlock;
+ 		}
+ 	}
++	if (window->probe_miss)
++		dev_err(eth->dev, "WOE CPU miss DMA/cookie %#x/%#x expected %#x/%#x, matched %u duplicate %u\n",
++			trap.metadata[4], trap.metadata[5], le32_to_cpu(window->reo[0][0]),
++			(le32_to_cpu(window->reo[0][1]) & GENMASK(31, 12)) | WOE_MISS_COOKIE_TAG,
++			trap.miss_seen, trap.miss_conflict);
+ 	returns->fault = true;
+ 	lease->rx_stop_fault = true;
+ 	ret = -EUCLEAN;
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1206,6 +1206,7 @@
+ 	bool se_age_done;
+ 	bool ppu_mcode_prepared;
+ 	bool ppu_qca9224;
++	bool ppu_woe_miss_identity;
+ 	bool ppu_qca_tx_csum_active;
+ 	u32 ppu_port_entry[64];
+ 	u32 ppu_firmware_crc32;
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 20
++#define ZTE_NPPT_WOE_API_VERSION 21
+ #define ZTE_NPPT_WOE_RX_BATCH 32
+ #define ZTE_NPPT_WOE_BATCH_PORT 49200
+ #define ZTE_NPPT_WOE_BATCH_MAGIC "G7715RXB"
+@@ -105,6 +105,7 @@
+ 	u8 count;
+ 	/* Publish a single diagnostic REO with the PPU's raw exception bit set. */
+ 	bool probe_raw;
++	bool probe_miss;
+ };
+ 
+ /* The caller holds a module reference acquired with symbol_get() on get_ops

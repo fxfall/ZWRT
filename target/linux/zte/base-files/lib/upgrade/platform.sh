@@ -684,6 +684,10 @@ zte_plugin_reset_overlay() {
 
 platform_check_image() {
 	case "$(zte_board_name)" in
+		zte,zx279133-g7715v5)
+			v "G7715V5 RAM diagnostics profile supports RAM boot only"
+			return 1
+			;;
 		zte,zx279133-sr1010)
 			zte-fwslot check "$1"
 			;;
@@ -713,6 +717,10 @@ platform_check_image() {
 
 platform_do_upgrade() {
 	case "$(zte_board_name)" in
+		zte,zx279133-g7715v5)
+			v "G7715V5 RAM diagnostics profile supports RAM boot only"
+			return 1
+			;;
 		zte,zx279133-sr1010)
 			zte-fwslot flash "$1" || {
 				v "firmware flash failed; the running slot is unchanged"

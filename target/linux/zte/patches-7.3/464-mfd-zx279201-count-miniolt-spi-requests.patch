@@ -1,0 +1,118 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mfd: zx279201: count mini-OLT SPI requests
+
+Expose the read, write and error counts for the optional factory
+mini-OLT SPI ABI and the last register and return code. This lets
+userspace confirm that the ARM32 helper reached the companion device.
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -86,6 +86,37 @@
+ /* The factory ABI has one fixed device node. Serialize ioctls with unbind. */
+ static DEFINE_MUTEX(zx201_miniolt_lock);
+ static struct regmap *zx201_miniolt_map;
++static struct {
++	u64 reads;
++	u64 writes;
++	u64 errors;
++	unsigned int last_reg;
++	int last_errno;
++} zx201_miniolt_stats;
++
++static ssize_t miniolt_spi_stats_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	ssize_t len;
++
++	mutex_lock(&zx201_miniolt_lock);
++	len = sysfs_emit(buf, "reads=%llu writes=%llu errors=%llu last_reg=0x%07x last_errno=%d\n",
++			 zx201_miniolt_stats.reads, zx201_miniolt_stats.writes,
++			 zx201_miniolt_stats.errors, zx201_miniolt_stats.last_reg,
++			 zx201_miniolt_stats.last_errno);
++	mutex_unlock(&zx201_miniolt_lock);
++	return len;
++}
++static DEVICE_ATTR_RO(miniolt_spi_stats);
++
++static struct attribute *zx201_miniolt_spi_attrs[] = {
++	&dev_attr_miniolt_spi_stats.attr,
++	NULL,
++};
++
++static const struct attribute_group zx201_miniolt_spi_group = {
++	.attrs = zx201_miniolt_spi_attrs,
++};
+ 
+ static bool zx201_miniolt_reg_allowed(unsigned int reg, bool write)
+ {
+@@ -116,26 +147,36 @@
+ 		return -EFAULT;
+ 
+ 	write = cmd == ZX201_IOC_WRITE;
++	reg = get_unaligned_be32(request.address) >> 7;
++
++	mutex_lock(&zx201_miniolt_lock);
++	if (write)
++		zx201_miniolt_stats.writes++;
++	else
++		zx201_miniolt_stats.reads++;
+ 	if (request.bus || request.mode ||
+ 	    (request.address[3] & 0x7f) != (write ? BIT(6) : 0))
+-		return -EINVAL;
+-	reg = get_unaligned_be32(request.address) >> 7;
+-	if (!zx201_miniolt_reg_allowed(reg, write))
+-		return -EACCES;
+-
+-	mutex_lock(&zx201_miniolt_lock);
+-	if (!zx201_miniolt_map)
++		ret = -EINVAL;
++	else if (!zx201_miniolt_reg_allowed(reg, write))
++		ret = -EACCES;
++	else if (!zx201_miniolt_map)
+ 		ret = -ENODEV;
+ 	else if (write)
+ 		ret = regmap_write(zx201_miniolt_map, reg, get_unaligned_be32(request.data));
+-	else
++	else {
+ 		ret = regmap_read(zx201_miniolt_map, reg, &value);
++		if (!ret) {
++			request.result = cpu_to_le32(value);
++			if (copy_to_user(buf, &request, sizeof(request)))
++				ret = -EFAULT;
++		}
++	}
++	if (ret)
++		zx201_miniolt_stats.errors++;
++	zx201_miniolt_stats.last_reg = reg;
++	zx201_miniolt_stats.last_errno = ret;
+ 	mutex_unlock(&zx201_miniolt_lock);
+-
+-	if (ret || write)
+-		return ret;
+-	request.result = cpu_to_le32(value);
+-	return copy_to_user(buf, &request, sizeof(request)) ? -EFAULT : 0;
++	return ret;
+ }
+ 
+ static const struct file_operations zx201_miniolt_fops = {
+@@ -169,13 +210,18 @@
+ 		return -EBUSY;
+ 	}
+ 	ret = misc_register(&zx201_miniolt_dev);
+-	if (!ret)
++	if (!ret) {
+ 		zx201_miniolt_map = map;
++		memset(&zx201_miniolt_stats, 0, sizeof(zx201_miniolt_stats));
++	}
+ 	mutex_unlock(&zx201_miniolt_lock);
+ 	if (ret)
+ 		return ret;
+ 
+-	return devm_add_action_or_reset(dev, zx201_miniolt_unregister, NULL);
++	ret = devm_add_action_or_reset(dev, zx201_miniolt_unregister, NULL);
++	if (ret)
++		return ret;
++	return devm_device_add_group(dev, &zx201_miniolt_spi_group);
+ }
+ 
+ /* Factory mode_gpon_syn_cfg_201() for chip 0x201d, in write order. */

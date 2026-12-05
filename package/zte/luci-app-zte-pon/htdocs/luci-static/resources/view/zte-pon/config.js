@@ -171,7 +171,7 @@ return view.extend({
 			uci.load('pon'),
 			uci.load('network')
 		]).then(function(res) {
-			if (!uci.get('pon', 'main'))
+			if (res[0].role !== 'mini-olt' && !uci.get('pon', 'main'))
 				uci.add('pon', 'pon', 'main');
 			return res[0] || {};
 		});
@@ -252,6 +252,18 @@ return view.extend({
 
 	render: function(data) {
 		this.statusData = data || {};
+		if (this.statusData.role === 'mini-olt') {
+			var map = new form.Map('pon', _('GPON Mini-OLT'));
+			var section = map.section(form.NamedSection, 'miniolt', 'miniolt');
+			section.anonymous = true;
+			section.addremove = false;
+			if (!uci.get('pon', 'miniolt'))
+				uci.add('pon', 'miniolt', 'miniolt');
+			var enabled = section.option(form.Flag, 'enabled', _('Start Mini-OLT at boot'));
+			enabled.default = enabled.disabled;
+			enabled.rmempty = false;
+			return map.render();
+		}
 		var fac = this.statusData.factory || {};
 		var netdevs = this.statusData.netdevs || {};
 		var ponName = (netdevs.pon && netdevs.pon.name) || 'pon';
@@ -521,6 +533,8 @@ return view.extend({
 	},
 
 	handleSaveApply: function(ev, mode) {
+		if (this.statusData && this.statusData.role === 'mini-olt')
+			return this.super('handleSaveApply', [ev, mode]);
 		return this.handleSave(ev).then(function() {
 			/*
 			 * Commit changed 'network' (PON device MAC) and 'pon' packages via

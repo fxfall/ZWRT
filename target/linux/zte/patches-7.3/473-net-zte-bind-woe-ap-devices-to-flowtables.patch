@@ -1,0 +1,466 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: bind WOE AP devices to nft flowtables
+
+Bind QCN9224 netdevs through the indirect flowtable API. Publish the
+live AP netdev against its lease and TID generation, revoking it before
+asynchronous table cleanup. Keep wireless flows in software until
+the wireless hardware forwarding path has been verified.
+
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -389,6 +389,7 @@
+ 	/* The flowtable's block; it is shared by all its devices. */
+ 	struct flow_block *fblock;
+ 	bool flowtable;
++	bool wireless;
+ };
+ 
+ static int zx279133_fast_index_alloc(unsigned long *used,
+@@ -2613,6 +2614,14 @@
+ #endif
+ 	switch (f->command) {
+ 	case FLOW_CLS_REPLACE:
++		if (block->wireless) {
++			if (zte_nppt_woe_ap_present(offload->np, block->ndev))
++				NL_SET_ERR_MSG_MOD(f->common.extack, "WOE flow programming unavailable");
++			else
++				NL_SET_ERR_MSG_MOD(f->common.extack, "WOE AP has no active generation");
++			ret = -EOPNOTSUPP;
++			break;
++		}
+ 		ret = zx279133_flow_replace(offload, block, f);
+ 		break;
+ 	case FLOW_CLS_DESTROY:
+@@ -2682,9 +2691,112 @@
+ {
+ 	struct zx279133_flow_block *block = cb_priv;
+ 
++	if (block->wireless)
++		dev_put(block->ndev);
+ 	kref_put(&block->offload->ref, zx279133_offload_release);
+ 	kfree(block);
+ 	module_put(THIS_MODULE);
++}
++
++static LIST_HEAD(zx279133_indr_block_list);
++
++static int zx279133_indr_flow_cb(enum tc_setup_type type, void *type_data,
++				  void *cb_priv)
++{
++	struct zx279133_flow_block *block = cb_priv;
++	struct flow_cls_offload *f = type_data;
++	struct flow_rule *rule;
++	struct flow_match_meta meta;
++
++	if (type != TC_SETUP_CLSFLOWER || f->command != FLOW_CLS_REPLACE ||
++	    READ_ONCE(block->offload->detached))
++		return -EOPNOTSUPP;
++
++	/* nft calls each block callback for both directions of each flow. */
++	rule = flow_cls_offload_flow_rule(f);
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
++		return -EOPNOTSUPP;
++	flow_rule_match_meta(rule, &meta);
++	if (meta.key->ingress_ifindex != block->ndev->ifindex)
++		return -EOPNOTSUPP;
++	return zx279133_flow_command(block->offload, block, f);
++}
++
++static int zx279133_indr_bind(struct net_device *dev, struct Qdisc *sch,
++			       struct flow_block_offload *bo, void *data,
++			       void *cb_priv, void (*cleanup)(struct flow_block_cb *))
++{
++	struct zx279133_flow_offload *offload;
++	struct zx279133_flow_block *block;
++	struct flow_block_cb *block_cb;
++	int ret = -EOPNOTSUPP;
++
++	mutex_lock(&zx279133_offload_instances_lock);
++	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
++		if (READ_ONCE(offload->detached) || !zte_nppt_woe_wifi_dev(offload->np, dev))
++			continue;
++		ret = -ENOMEM;
++		block = kzalloc(sizeof(*block), GFP_KERNEL);
++		if (!block)
++			break;
++		if (!try_module_get(THIS_MODULE)) {
++			kfree(block);
++			ret = -ENODEV;
++			break;
++		}
++		kref_get(&offload->ref);
++		dev_hold(dev);
++		block->offload = offload;
++		block->ndev = dev;
++		block->fblock = bo->block;
++		block->flowtable = true;
++		block->wireless = true;
++		block_cb = flow_indr_block_cb_alloc(zx279133_indr_flow_cb, dev, block,
++						    zx279133_flow_block_release, bo, dev,
++						    sch, data, cb_priv, cleanup);
++		if (IS_ERR(block_cb)) {
++			zx279133_flow_block_release(block);
++			ret = PTR_ERR(block_cb);
++			break;
++		}
++		flow_block_cb_add(block_cb, bo);
++		list_add_tail(&block_cb->driver_list, &zx279133_indr_block_list);
++		ret = 0;
++		break;
++	}
++	mutex_unlock(&zx279133_offload_instances_lock);
++	return ret;
++}
++
++static int zx279133_indr_setup(struct net_device *dev, struct Qdisc *sch, void *cb_priv,
++				enum tc_setup_type type, void *type_data, void *data,
++				void (*cleanup)(struct flow_block_cb *))
++{
++	struct flow_block_offload *bo = type_data;
++	struct nf_flowtable *flowtable = data;
++	struct flow_block_cb *block_cb;
++
++	/* Replay in flow_indr_dev_register() supplies no flow block. */
++	if (type != TC_SETUP_FT || !dev || !bo || !flowtable || !bo->block ||
++	    bo->block != &flowtable->flow_block ||
++	    bo->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++
++	switch (bo->command) {
++	case FLOW_BLOCK_BIND:
++		return zx279133_indr_bind(dev, sch, bo, data, cb_priv, cleanup);
++	case FLOW_BLOCK_UNBIND:
++		down_write(&flowtable->flow_block_lock);
++		block_cb = flow_block_cb_lookup(bo->block, zx279133_indr_flow_cb, dev);
++		if (block_cb) {
++			flow_indr_block_cb_remove(block_cb, bo);
++			list_del(&block_cb->driver_list);
++		}
++		up_write(&flowtable->flow_block_lock);
++		return block_cb ? 0 : -ENOENT;
++	default:
++		return -EOPNOTSUPP;
++	}
+ }
+ 
+ static int
+@@ -3961,6 +4073,11 @@
+ 		return ret;
+ 	}
+ 	ret = zte_nppt_register_client(&zx279133_offload_ops);
++	if (!ret) {
++		ret = flow_indr_dev_register(zx279133_indr_setup, NULL);
++		if (ret)
++			zte_nppt_unregister_client(&zx279133_offload_ops);
++	}
+ 	if (ret) {
+ 		flow_indr_dev_unregister(zx279133_offload_indr_setup_cb,
+ 					 &zx279133_indr_cookie,
+@@ -3976,6 +4093,7 @@
+ 	flow_indr_dev_unregister(zx279133_offload_indr_setup_cb,
+ 				 &zx279133_indr_cookie,
+ 				 zx279133_flow_block_release);
++	flow_indr_dev_unregister(zx279133_indr_setup, NULL, zx279133_flow_block_release);
+ 	misc_deregister(&zx279133_ctl_misc);
+ 	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
+ 	zte_nppt_unregister_client(&zx279133_offload_ops);
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -3,6 +3,7 @@
+ /* G7715V5 QCN9224 WOE shared DMA resources. */
+ #include <linux/dma-map-ops.h>
+ #include <linux/etherdevice.h>
++#include <linux/if_arp.h>
+ #include <linux/iopoll.h>
+ #include <linux/kref.h>
+ #include <linux/list.h>
+@@ -11,6 +12,7 @@
+ #include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/platform_device.h>
++#include <linux/rculist.h>
+ #include <linux/spinlock.h>
+ #include <linux/scatterlist.h>
+ #include <linux/seq_file.h>
+@@ -63,6 +65,9 @@
+ 	struct kref ref;
+ 	struct device *dev;
+ 	struct zx279133_eth *eth;
++	struct zte_nppt *np;
++	/* Protect the current lease and AP admission independently of PPUs. */
++	spinlock_t ap_lock;
+ 	struct zte_nppt_woe *owner;
+ 	/* Retain restoration records across wireless recovery. */
+ 	struct zx279133_woe_ap_row global;
+@@ -78,9 +83,15 @@
+ 	bool mapped;
+ };
+ 
++struct zx279133_woe_ap {
++	struct net_device *dev;
++	u64 generation;
++};
++
+ struct zte_nppt_woe {
+ 	struct zx279133_woe_provider *provider;
+ 	struct device *wifi;
++	struct zx279133_woe_ap aps[ZTE_NPPT_WOE_TID_GROUPS];
+ 	struct zx279133_woe_dma tx;
+ 	struct zx279133_woe_dma free;
+ 	struct zx279133_woe_dma payload[WOE_PAYLOAD_CHUNKS];
+@@ -112,6 +123,88 @@
+ static DEFINE_MUTEX(zx279133_woe_lock);
+ static LIST_HEAD(zx279133_woe_providers);
+ 
++static bool zx279133_woe_qcn_device(struct device *dev)
++{
++	return dev && dev_is_pci(dev) && to_pci_dev(dev)->vendor == 0x17cb &&
++	       to_pci_dev(dev)->device == 0x1109;
++}
++
++/* mac80211 sets the netdev parent to wiphy_dev(), which returns the
++ * radio's physical device. AP registration can precede AP start.
++ * Only a published AP generation can subsequently admit a rule.
++ */
++bool zte_nppt_woe_wifi_dev(struct zte_nppt *np, const struct net_device *dev)
++{
++#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	struct zx279133_woe_provider *provider;
++	struct device *parent = dev->dev.parent;
++	bool found = false;
++
++	if (!dev->ieee80211_ptr || dev->type != ARPHRD_ETHER ||
++	    !zx279133_woe_qcn_device(parent)) {
++		return false;
++	}
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(provider, &zx279133_woe_providers, node) {
++		if (provider->np == np) {
++			found = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++	return found;
++#else
++	return false;
++#endif
++}
++EXPORT_SYMBOL_GPL(zte_nppt_woe_wifi_dev);
++
++bool zte_nppt_woe_ap_present(struct zte_nppt *np, const struct net_device *dev)
++{
++	struct zx279133_woe_provider *provider;
++	bool found = false;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(provider, &zx279133_woe_providers, node) {
++		const struct zte_nppt_woe *lease;
++		unsigned int group;
++
++		if (provider->np != np)
++			continue;
++		spin_lock_bh(&provider->ap_lock);
++		lease = provider->owner;
++		if (lease) {
++			for (group = 0; group < ARRAY_SIZE(lease->aps); group++) {
++				if (lease->aps[group].dev == dev) {
++					found = true;
++					break;
++				}
++			}
++		}
++		spin_unlock_bh(&provider->ap_lock);
++		break;
++	}
++	rcu_read_unlock();
++	return found;
++}
++EXPORT_SYMBOL_GPL(zte_nppt_woe_ap_present);
++
++static void zx279133_woe_ap_revoke(struct zte_nppt_woe *lease, u16 group, u64 generation)
++{
++	struct zx279133_woe_ap *ap;
++
++	if (group >= ARRAY_SIZE(lease->aps))
++		return;
++	ap = &lease->aps[group];
++	spin_lock_bh(&lease->provider->ap_lock);
++	if (generation >= ap->generation) {
++		ap->generation = generation;
++		ap->dev = NULL;
++	}
++	spin_unlock_bh(&lease->provider->ap_lock);
++}
++
+ static void zx279133_woe_provider_free(struct kref *ref)
+ {
+ 	struct zx279133_woe_provider *provider;
+@@ -271,8 +364,7 @@
+ 		return -EINVAL;
+ 	*out = NULL;
+ 	memset(resources, 0, sizeof(*resources));
+-	if (!dev_is_pci(wifi) || to_pci_dev(wifi)->vendor != 0x17cb ||
+-	    to_pci_dev(wifi)->device != 0x1109)
++	if (!zx279133_woe_qcn_device(wifi))
+ 		return -ENODEV;
+ 	/* PCIe consumes frames written by NPU without a CPU cache transition. */
+ 	if (!dev_is_dma_coherent(wifi))
+@@ -309,7 +401,9 @@
+ 		goto free;
+ 	}
+ 	kref_get(&selected->ref);
++	spin_lock_bh(&selected->ap_lock);
+ 	selected->owner = lease;
++	spin_unlock_bh(&selected->ap_lock);
+ 	*resources = (struct zte_nppt_woe_resources) {
+ 		.tx_descriptors = lease->tx.cpu,
+ 		.tx_dma = lease->tx.dma,
+@@ -621,9 +715,28 @@
+ 
+ void zx279133_woe_show_rx_trace(struct zx279133_eth *eth, struct seq_file *s)
+ {
++	struct zx279133_woe_provider *provider;
+ 	unsigned int i;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
++	mutex_lock(&zx279133_woe_lock);
++	list_for_each_entry(provider, &zx279133_woe_providers, node) {
++		const struct zte_nppt_woe *lease = provider->owner;
++
++		if (provider->eth != eth || !lease)
++			continue;
++		spin_lock_bh(&provider->ap_lock);
++		for (i = 0; i < ARRAY_SIZE(lease->aps); i++) {
++			const struct zx279133_woe_ap *ap = &lease->aps[i];
++
++			if (ap->dev)
++				seq_printf(s, "ap_registry group %u ifindex %d generation %llu\n",
++					   i, ap->dev->ifindex, ap->generation);
++		}
++		spin_unlock_bh(&provider->ap_lock);
++		break;
++	}
++	mutex_unlock(&zx279133_woe_lock);
+ 	if (!eth->woe_rx_trace_valid)
+ 		return;
+ 	seq_puts(s, "WOE RX test counters (offset, name, before, after)\n");
+@@ -1257,7 +1370,7 @@
+ }
+ 
+ static int zx279133_woe_tid_set(struct zte_nppt_woe *lease, u16 group,
+-			       const struct zte_nppt_woe_peer *peer)
++			       const struct zte_nppt_woe_peer *peer, struct net_device *ap_dev)
+ {
+ 	struct zx279133_woe_provider *provider = lease->provider;
+ 	struct zx279133_eth *eth = provider->eth;
+@@ -1287,6 +1400,17 @@
+ 				ret = zx279133_woe_sta_add(provider, group, peer);
+ 			if (ret && zx279133_woe_group_restore(provider, group))
+ 				ret = -EUCLEAN;
++		}
++		if (!ret && peer->bssid && ap_dev) {
++			struct zx279133_woe_ap *ap = &lease->aps[group];
++
++			spin_lock_bh(&provider->ap_lock);
++			/* A peer deletion can race this sleeping table update. */
++			if (peer->generation > ap->generation) {
++				ap->generation = peer->generation;
++				ap->dev = ap_dev;
++			}
++			spin_unlock_bh(&provider->ap_lock);
+ 		}
+ 	}
+ 	mutex_unlock(&eth->datapath_lock);
+@@ -1371,7 +1495,9 @@
+ 			&lease->rx_held->dma);
+ 		return;
+ 	}
++	spin_lock_bh(&provider->ap_lock);
+ 	provider->owner = NULL;
++	spin_unlock_bh(&provider->ap_lock);
+ 	mutex_unlock(&zx279133_woe_lock);
+ 	put_device(lease->wifi);
+ 	kref_put(&provider->ref, zx279133_woe_provider_free);
+@@ -1389,6 +1515,7 @@
+ 	.rx_test_frame = zx279133_woe_test_frame,
+ 	.rx_unprepare = zx279133_woe_rx_unprepare,
+ 	.tid_set = zx279133_woe_tid_set,
++	.ap_revoke = zx279133_woe_ap_revoke,
+ 	.tid_clear = zx279133_woe_tid_clear,
+ 	.release = zx279133_woe_release,
+ };
+@@ -1404,8 +1531,9 @@
+ 	struct zx279133_woe_provider *provider = data;
+ 
+ 	mutex_lock(&zx279133_woe_lock);
+-	list_del(&provider->node);
++	list_del_rcu(&provider->node);
+ 	mutex_unlock(&zx279133_woe_lock);
++	synchronize_rcu();
+ 	kref_put(&provider->ref, zx279133_woe_provider_free);
+ }
+ 
+@@ -1421,9 +1549,11 @@
+ 		return -ENOMEM;
+ 	provider->dev = get_device(eth->dev);
+ 	provider->eth = eth;
++	provider->np = eth->flow_offload;
+ 	kref_init(&provider->ref);
++	spin_lock_init(&provider->ap_lock);
+ 	mutex_lock(&zx279133_woe_lock);
+-	list_add_tail(&provider->node, &zx279133_woe_providers);
++	list_add_tail_rcu(&provider->node, &zx279133_woe_providers);
+ 	mutex_unlock(&zx279133_woe_lock);
+ 	return devm_add_action_or_reset(eth->dev, zx279133_woe_unregister,
+ 				       provider);
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -129,6 +129,8 @@
+ void zte_nppt_get_info(struct zte_nppt *np, struct zte_nppt_info *info);
+ enum zx279133_flow_port zte_nppt_dev_port(struct zte_nppt *np,
+ 					struct net_device *dev, u16 *port);
++bool zte_nppt_woe_wifi_dev(struct zte_nppt *np, const struct net_device *dev);
++bool zte_nppt_woe_ap_present(struct zte_nppt *np, const struct net_device *dev);
+ enum zx279133_flow_port zte_nppt_dev_vlan_port(struct zte_nppt *np,
+ 					       struct net_device *dev,
+ 					       u16 vid, u16 *port);
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 9
++#define ZTE_NPPT_WOE_API_VERSION 10
+ #define ZTE_NPPT_WOE_RX_BYTES 2048
+ #define ZTE_NPPT_WOE_RX_PER_CHUNK 32
+ #define ZTE_NPPT_WOE_TID_GROUPS 150
+@@ -15,6 +15,7 @@
+ #define ZTE_NPPT_WOE_PAYLOAD_BYTES 1600
+ 
+ struct zte_nppt_woe;
++struct net_device;
+ 
+ struct zte_nppt_woe_rx_chunk {
+ 	void *cpu;
+@@ -79,11 +80,15 @@
+ 	int (*rx_prepare)(struct zte_nppt_woe *lease,
+ 			  const struct zte_nppt_woe_rx_ring *ring);
+ 	void (*rx_unprepare)(struct zte_nppt_woe *lease);
+-	/* Eight consecutive TIDs. Both calls sleep. Clear after peer removal
+-	 * before reusing its group. A failed clear leaves the group reserved.
++	/* Eight consecutive TIDs. Set and clear sleep. For an AP, the caller
++	 * holds ap_dev from set through ap_revoke. Clear before reusing the
++	 * group. A failed clear leaves it reserved.
+ 	 */
+ 	int (*tid_set)(struct zte_nppt_woe *lease, u16 group,
+-		       const struct zte_nppt_woe_peer *peer);
++		       const struct zte_nppt_woe_peer *peer,
++		       struct net_device *ap_dev);
++	/* Non-sleeping admission stop before scheduling hardware retirement. */
++	void (*ap_revoke)(struct zte_nppt_woe *lease, u16 group, u64 generation);
+ 	int (*tid_clear)(struct zte_nppt_woe *lease, u16 group);
+ 	/* Before RXDMA starts, allocate chunks shared with the PCI endpoint.
+ 	 * The caller owns the output array. Release tears down the mappings.

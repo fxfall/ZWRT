@@ -1,0 +1,64 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: drop per-PPDU host events when WOE forwards
+
+With WOE forwarding Wi-Fi traffic the host still takes two per-PPDU
+event streams: HTT PPDU stats (type 0x1d) on CE1 for every TX PPDU and
+an RXDMA monitor status entry for every RX PPDU. On v80 they cost 7190
+CE1 interrupts/s and CPU0 10.7% at 6000 pps downlink, and about 4000
+interrupts/s on DP group 9 for 100 Mb/s uplink.
+
+ppdu_stats and mon_status default to -1, which requests an empty PPDU
+stats mask and disables the default monitor status filter at radio
+start when the WOE REO8 handoff is in use. 1 restores them (station TX
+bitrate, RSSI and airtime). On v81 with both off: UDP 6000 pps uplink
+CPU0 1.5%, downlink 2.7%, TCP uplink 96.9 Mb/s at 1.7%, idle 0
+interrupts/s on the DP groups.
+
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -37,7 +37,25 @@
+ module_param(g7715v5_2ghz_cca, bool, 0444);
+ MODULE_PARM_DESC(g7715v5_2ghz_cca,
+ 		 "Apply the factory CCA threshold on G7715V5 2.4 GHz (default: true)");
++
++/* With WOE forwarding Wi-Fi traffic, firmware still reports every TX PPDU
++ * over HTT (PPDU stats) and every RX PPDU through the RXDMA monitor status
++ * filter. Both only feed station TX bitrate, RSSI and airtime, and cost
++ * about 7000 and 4000 interrupts/s at 100 Mb/s on G7715V5. -1 turns them
++ * off when the WOE REO8 handoff is in use. Applied at radio start.
++ */
++static int ppdu_stats = -1;
++module_param(ppdu_stats, int, 0644);
++MODULE_PARM_DESC(ppdu_stats, "Per-PPDU TX stats from firmware: 1 on, 0 off, -1 off with WOE (default)");
++static int mon_status = -1;
++module_param(mon_status, int, 0644);
++MODULE_PARM_DESC(mon_status, "Default RX monitor status filter: 1 on, 0 off, -1 off with WOE (default)");
+ 
++static bool ath12k_mac_ppdu_event_enabled(struct ath12k_base *ab, int param)
++{
++	return param < 0 ? !ath12k_woe_reo_host_requested(ab) : param;
++}
++
+ #define CHAN2G(_channel, _freq, _flags) { \
+ 	.band                   = NL80211_BAND_2GHZ, \
+ 	.hw_value               = (_channel), \
+@@ -9103,7 +9121,8 @@
+ 	}
+ 
+ 	ret = ath12k_dp_tx_htt_h2t_ppdu_stats_req(ar,
+-						  HTT_PPDU_STATS_TAG_DEFAULT);
++		ath12k_mac_ppdu_event_enabled(ab, READ_ONCE(ppdu_stats)) ?
++		HTT_PPDU_STATS_TAG_DEFAULT : 0);
+ 	if (ret) {
+ 		ath12k_err(ab, "failed to req ppdu stats: %d\n", ret);
+ 		goto err;
+@@ -9158,7 +9177,8 @@
+ 	/* Configure monitor status ring with default rx_filter to get rx status
+ 	 * such as rssi, rx_duration.
+ 	 */
+-	ret = ath12k_mac_config_mon_status_default(ar, true);
++	ret = ath12k_mac_config_mon_status_default(ar,
++		ath12k_mac_ppdu_event_enabled(ar->ab, READ_ONCE(mon_status)));
+ 	if (ret && (ret != -EOPNOTSUPP)) {
+ 		ath12k_err(ab, "failed to configure monitor status ring with default rx_filter: (%d)\n",
+ 			   ret);

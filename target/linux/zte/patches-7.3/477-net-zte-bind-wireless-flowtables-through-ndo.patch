@@ -1,0 +1,250 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: bind wireless flowtables through ndo_setup_tc
+
+Route the ath12k AP callback to the existing NPPT setup_tc client.
+Use the direct flowtable block lifecycle and keep the WOE AP generation
+check for wireless rules. Remove the unused indirect registration.
+
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -13,9 +13,11 @@
+ #include <linux/ktime.h>
+ #include <linux/rwsem.h>
+ #include <linux/zte_nppt_offload.h>
++#include <linux/zte_nppt_woe.h>
+ #include <uapi/linux/zte_npu_ctl.h>
+ #include <net/dsa.h>
+ #include <net/dsa_zx279133_rtl8372n.h>
++#include <net/flow_offload.h>
+ #include "zx279133.h"
+ #include "zx279133-host.h"
+ #include "zx279133-native.h"
+@@ -283,6 +285,39 @@
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+ }
++
++int zte_nppt_woe_setup_ft(struct net_device *dev, void *data)
++{
++	struct flow_block_offload *bo = data;
++	struct zte_nppt *np = NULL, *iter;
++	int ret = -EOPNOTSUPP;
++
++	mutex_lock(&zte_nppt_devices_lock);
++	list_for_each_entry(iter, &zte_nppt_devices, list) {
++		if (zte_nppt_woe_wifi_dev(iter, dev)) {
++			np = iter;
++			zte_nppt_get(np);
++			break;
++		}
++	}
++	mutex_unlock(&zte_nppt_devices_lock);
++	if (!np)
++		return ret;
++
++	/* Unregister the AP callbacks before the NPU supplier can detach. */
++	if (bo->command == FLOW_BLOCK_BIND &&
++	    !device_link_add(dev->dev.parent, np->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
++		goto put;
++
++	mutex_lock(&np->access);
++	if (np->eth)
++		ret = zx279133_flow_offload_setup_tc(np->eth, dev, TC_SETUP_FT, data);
++	mutex_unlock(&np->access);
++put:
++	zte_nppt_put(np);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_nppt_woe_setup_ft);
+ 
+ /* All hardware events are called with the supplier datapath lock held. */
+ bool zx279133_flow_offload_active(struct zx279133_eth *eth)
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -2657,6 +2657,20 @@
+ 
+ 	if (type != TC_SETUP_CLSFLOWER)
+ 		return -EOPNOTSUPP;
++	if (block->wireless) {
++		struct flow_rule *rule;
++		struct flow_match_meta meta;
++
++		if (f->command != FLOW_CLS_REPLACE || READ_ONCE(block->offload->detached))
++			return -EOPNOTSUPP;
++		rule = flow_cls_offload_flow_rule(f);
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
++			return -EOPNOTSUPP;
++		flow_rule_match_meta(rule, &meta);
++		if (meta.key->ingress_ifindex != block->ndev->ifindex)
++			return -EOPNOTSUPP;
++		return zx279133_flow_command(block->offload, block, f);
++	}
+ 	if (f->command == FLOW_CLS_STATS_AGGREGATE) {
+ 		if (!block->flowtable)
+ 			return -EOPNOTSUPP;
+@@ -2698,107 +2712,6 @@
+ 	module_put(THIS_MODULE);
+ }
+ 
+-static LIST_HEAD(zx279133_indr_block_list);
+-
+-static int zx279133_indr_flow_cb(enum tc_setup_type type, void *type_data,
+-				  void *cb_priv)
+-{
+-	struct zx279133_flow_block *block = cb_priv;
+-	struct flow_cls_offload *f = type_data;
+-	struct flow_rule *rule;
+-	struct flow_match_meta meta;
+-
+-	if (type != TC_SETUP_CLSFLOWER || f->command != FLOW_CLS_REPLACE ||
+-	    READ_ONCE(block->offload->detached))
+-		return -EOPNOTSUPP;
+-
+-	/* nft calls each block callback for both directions of each flow. */
+-	rule = flow_cls_offload_flow_rule(f);
+-	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
+-		return -EOPNOTSUPP;
+-	flow_rule_match_meta(rule, &meta);
+-	if (meta.key->ingress_ifindex != block->ndev->ifindex)
+-		return -EOPNOTSUPP;
+-	return zx279133_flow_command(block->offload, block, f);
+-}
+-
+-static int zx279133_indr_bind(struct net_device *dev, struct Qdisc *sch,
+-			       struct flow_block_offload *bo, void *data,
+-			       void *cb_priv, void (*cleanup)(struct flow_block_cb *))
+-{
+-	struct zx279133_flow_offload *offload;
+-	struct zx279133_flow_block *block;
+-	struct flow_block_cb *block_cb;
+-	int ret = -EOPNOTSUPP;
+-
+-	mutex_lock(&zx279133_offload_instances_lock);
+-	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
+-		if (READ_ONCE(offload->detached) || !zte_nppt_woe_wifi_dev(offload->np, dev))
+-			continue;
+-		ret = -ENOMEM;
+-		block = kzalloc(sizeof(*block), GFP_KERNEL);
+-		if (!block)
+-			break;
+-		if (!try_module_get(THIS_MODULE)) {
+-			kfree(block);
+-			ret = -ENODEV;
+-			break;
+-		}
+-		kref_get(&offload->ref);
+-		dev_hold(dev);
+-		block->offload = offload;
+-		block->ndev = dev;
+-		block->fblock = bo->block;
+-		block->flowtable = true;
+-		block->wireless = true;
+-		block_cb = flow_indr_block_cb_alloc(zx279133_indr_flow_cb, dev, block,
+-						    zx279133_flow_block_release, bo, dev,
+-						    sch, data, cb_priv, cleanup);
+-		if (IS_ERR(block_cb)) {
+-			zx279133_flow_block_release(block);
+-			ret = PTR_ERR(block_cb);
+-			break;
+-		}
+-		flow_block_cb_add(block_cb, bo);
+-		list_add_tail(&block_cb->driver_list, &zx279133_indr_block_list);
+-		ret = 0;
+-		break;
+-	}
+-	mutex_unlock(&zx279133_offload_instances_lock);
+-	return ret;
+-}
+-
+-static int zx279133_indr_setup(struct net_device *dev, struct Qdisc *sch, void *cb_priv,
+-				enum tc_setup_type type, void *type_data, void *data,
+-				void (*cleanup)(struct flow_block_cb *))
+-{
+-	struct flow_block_offload *bo = type_data;
+-	struct nf_flowtable *flowtable = data;
+-	struct flow_block_cb *block_cb;
+-
+-	/* Replay in flow_indr_dev_register() supplies no flow block. */
+-	if (type != TC_SETUP_FT || !dev || !bo || !flowtable || !bo->block ||
+-	    bo->block != &flowtable->flow_block ||
+-	    bo->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+-		return -EOPNOTSUPP;
+-
+-	switch (bo->command) {
+-	case FLOW_BLOCK_BIND:
+-		return zx279133_indr_bind(dev, sch, bo, data, cb_priv, cleanup);
+-	case FLOW_BLOCK_UNBIND:
+-		down_write(&flowtable->flow_block_lock);
+-		block_cb = flow_block_cb_lookup(bo->block, zx279133_indr_flow_cb, dev);
+-		if (block_cb) {
+-			flow_indr_block_cb_remove(block_cb, bo);
+-			list_del(&block_cb->driver_list);
+-		}
+-		up_write(&flowtable->flow_block_lock);
+-		return block_cb ? 0 : -ENOENT;
+-	default:
+-		return -EOPNOTSUPP;
+-	}
+-}
+-
+ static int
+ zx279133_flow_entries_clear(struct zx279133_flow_offload *offload,
+ 			    bool clear_hardware, bool retire)
+@@ -2853,8 +2766,9 @@
+ 	struct zx279133_flow_block *block;
+ 	struct flow_block_cb *block_cb;
+ 	flow_setup_cb_t *cb = zx279133_flow_block_cb;
+-
+-	if ((!tc_can_offload(ndev) &&
++	bool wireless = flowtable && zte_nppt_woe_wifi_dev(offload->np, ndev);
++
++	if ((!wireless && !tc_can_offload(ndev) &&
+ 	     !zte_nppt_is_wifi_dev(offload->np, ndev)) ||
+ 	    f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+ 		return -EOPNOTSUPP;
+@@ -2874,6 +2788,7 @@
+ 		block->ndev = ndev;
+ 		block->fblock = f->block;
+ 		block->flowtable = flowtable;
++		block->wireless = wireless;
+ 		if (indr_cleanup)
+ 			block_cb = flow_indr_block_cb_alloc(
+ 				cb, ndev, block, zx279133_flow_block_release,
+@@ -2896,6 +2811,8 @@
+ 			return -ENODEV;
+ 		}
+ 		kref_get(&offload->ref);
++		if (wireless)
++			dev_hold(ndev);
+ 		flow_block_cb_incref(block_cb);
+ 		flow_block_cb_add(block_cb, f);
+ 		mutex_lock(&offload->lock);
+@@ -4073,11 +3990,6 @@
+ 		return ret;
+ 	}
+ 	ret = zte_nppt_register_client(&zx279133_offload_ops);
+-	if (!ret) {
+-		ret = flow_indr_dev_register(zx279133_indr_setup, NULL);
+-		if (ret)
+-			zte_nppt_unregister_client(&zx279133_offload_ops);
+-	}
+ 	if (ret) {
+ 		flow_indr_dev_unregister(zx279133_offload_indr_setup_cb,
+ 					 &zx279133_indr_cookie,
+@@ -4093,7 +4005,6 @@
+ 	flow_indr_dev_unregister(zx279133_offload_indr_setup_cb,
+ 				 &zx279133_indr_cookie,
+ 				 zx279133_flow_block_release);
+-	flow_indr_dev_unregister(zx279133_indr_setup, NULL, zx279133_flow_block_release);
+ 	misc_deregister(&zx279133_ctl_misc);
+ 	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
+ 	zte_nppt_unregister_client(&zx279133_offload_ops);
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -124,5 +124,6 @@
+ };
+ 
+ const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void);
++int zte_nppt_woe_setup_ft(struct net_device *dev, void *data);
+ 
+ #endif

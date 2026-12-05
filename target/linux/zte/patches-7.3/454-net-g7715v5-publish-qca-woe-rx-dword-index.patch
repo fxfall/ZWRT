@@ -1,0 +1,106 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: publish QCA WOE RX pointers in DWORDs
+
+The QCA producer advances by eight DWORDs per 32-byte descriptor. Stock
+checks the shifted producer against the entry count and writes the raw
+producer. Configure the matching RX step for the isolated test and
+restore the original field after stopping. Sample the live RXQM and SIPC
+counters before disabling WOE to locate an incomplete transaction.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -540,6 +540,7 @@
+ #define WOE_TEST_RING ALIGN(ZX279133_IDM_REQUIRED_SIZE, SZ_64K)
+ #define WOE_TEST_PAYLOAD (WOE_TEST_RING + SZ_64K)
+ #define WOE_TEST_WRITEBACK (WOE_TEST_PAYLOAD + SZ_4K)
++#define WOE_RX_RING_STEP GENMASK(31, 23)
+ 
+ static int zx279133_woe_test_station(struct zx279133_eth *eth, unsigned int group,
+ 				      struct zte_nppt_woe_peer *peer)
+@@ -571,7 +572,8 @@
+ 	u32 writeback = eth->idm_base + WOE_TEST_WRITEBACK;
+ 	u32 config[] = { ring, SZ_64K / 32, 0, 0, writeback };
+ 	u32 saved[ARRAY_SIZE(woe_rx_registers)];
+-	u32 rd = 0, enters, exits, pending = 0, returned = 0, pending_after = 0;
++	u32 rd = 0, pending = 0, returned = 0, pending_after = 0;
++	u32 step, enters, exits, sop, eop, slices, throws;
+ 	struct ethhdr hdr = { .h_dest = { 0x01, 0x80, 0xc2, 0, 0, 0x0e },
+ 			      .h_proto = htons(ETH_P_802_EX1) };
+ 	__le32 reo[8] = {};
+@@ -589,7 +591,7 @@
+ 	ret = -EBUSY;
+ 	if (eth->woe_rx_test_used || readl(base + 0x204000) || readl(base + 0x205000) ||
+ 	    readl(base + 0x205004) || readl(base + 0x2051e8) || readl(base + 0x2051ec) ||
+-	    (readl(base + 0x204d8c) & (GENMASK(31, 23) | GENMASK(13, 8) | BIT(1))) ||
++	    (readl(base + 0x204d8c) & (GENMASK(13, 8) | BIT(1))) ||
+ 	    readl(base + 0x28008c) || readl(base + 0x28004c) ||
+ 	    readl(base + 0x280118) != eth->idm_base + ZX279133_IDM_FREE_RING2 ||
+ 	    ioread32be(eth->idm_mem + ZX279133_IDM_FREE_RING2) == payload)
+@@ -615,6 +617,16 @@
+ 	static_assert(ARRAY_SIZE(config) == ARRAY_SIZE(woe_rx_registers));
+ 	for (i = 0; i < ARRAY_SIZE(config); i++)
+ 		saved[i] = readl(base + woe_rx_registers[i]);
++	/* The native QCA producer publishes a DWORD offset. The stock
++	 * ring step is log2(8 DWORDs per descriptor). Depth counts entries.
++	 */
++	step = readl(base + 0x204d8c);
++	writel((step & ~WOE_RX_RING_STEP) | FIELD_PREP(WOE_RX_RING_STEP, 3),
++	       base + 0x204d8c);
++	if (FIELD_GET(WOE_RX_RING_STEP, readl(base + 0x204d8c)) != 3) {
++		ret = -EIO;
++		goto restore_step;
++	}
+ 	for (i = 0; i < ARRAY_SIZE(config); i++) {
+ 		writel(config[i], base + woe_rx_registers[i]);
+ 		if (readl(base + woe_rx_registers[i]) != config[i]) {
+@@ -624,18 +636,27 @@
+ 	}
+ 	enters = readl(base + 0x205914);
+ 	exits = readl(base + 0x205918);
++	slices = readl(base + 0x205948);
++	sop = readl(base + 0x2059c0);
++	eop = readl(base + 0x2059d8);
+ 	eth->woe_rx_test_used = true;
+ 	writel(BIT(0), base + 0x205000);
+ 	writel(BIT(1), base + 0x204000);
+ 	writel(BIT(1) | BIT(2), base + 0x204000);
+ 	ret = -EIO;
+ 	if (readl(base + 0x205000) == BIT(0) && readl(base + 0x204000) == 6) {
+-		/* This private ring uses unshifted WOE entry indices. */
+-		writel(1, base + 0x2051e8);
+-		ret = readl_poll_timeout(base + 0x2051ec, rd, rd == 1, 50, 50000);
++		writel(ARRAY_SIZE(reo), base + 0x2051e8);
++		ret = readl_poll_timeout(base + 0x2051ec, rd, rd == ARRAY_SIZE(reo),
++					 50, 50000);
+ 		if (!ret)
+ 			ret = readl_poll_timeout(base + 0x28008c, pending, pending, 50, 200000);
+ 	}
++	enters = readl(base + 0x205914) - enters;
++	exits = readl(base + 0x205918) - exits;
++	slices = readl(base + 0x205948) - slices;
++	sop = (readl(base + 0x2059c0) - sop) & 0xffff;
++	eop = (readl(base + 0x2059d8) - eop) & 0xffff;
++	throws = readl(base + 0x205054) & BIT(0);
+ 	writel(0, base + 0x205000);
+ 	writel(0, base + 0x204000);
+ 	if (readl(base + 0x204000) || readl(base + 0x205000)) {
+@@ -653,13 +674,15 @@
+ 			ret = -ESTALE;
+ 		}
+ 	}
+-	dev_info(eth->dev, "WOE RX test tid %u rd %u enter %u exit %u return %#x expected %#x pending %u after %u status %d\n",
+-		 tid, rd, readl(base + 0x205914) - enters, readl(base + 0x205918) - exits,
+-		 returned, payload, pending, pending_after, ret);
++	dev_info(eth->dev, "WOE RX test tid %u rd %u enter %u exit %u slices %u sipc %u/%u throw %u return %#x expected %#x pending %u after %u status %d\n",
++		 tid, rd, enters, exits, slices, sop, eop, throws, returned, payload,
++		 pending, pending_after, ret);
+ restore:
+ 	for (i = ARRAY_SIZE(config); i; i--)
+ 		writel(saved[i - 1], base + woe_rx_registers[i - 1]);
+-	readl(base + woe_rx_registers[0]);
++restore_step:
++	writel(step, base + 0x204d8c);
++	readl(base + 0x204d8c);
+ out:
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;

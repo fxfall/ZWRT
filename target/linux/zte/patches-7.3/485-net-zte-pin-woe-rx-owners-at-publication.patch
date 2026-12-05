@@ -1,0 +1,272 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: pin wireless RX owners at WOE head publication
+
+Serialize the final endpoint check and the hardware producer update with
+AP and station withdrawal. Track the shared DMA and both table groups for
+each held frame of a release batch. Withdrawing an endpoint before the
+doorbell rolls back the unpublished slots and leaves the cursor usable.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -29,6 +29,7 @@
+  */
+ #define WOE_BUFFERS_PER_CHUNK 40
+ #define WOE_PAYLOAD_CHUNKS DIV_ROUND_UP(ZTE_NPPT_WOE_ENTRIES, WOE_BUFFERS_PER_CHUNK)
++#define WOE_TEST_RELEASE_BATCH 32
+ 
+ static_assert(ZTE_NPPT_WOE_PAYLOAD_BYTES % 64 == 0);
+ 
+@@ -129,6 +130,12 @@
+ 
+ enum { WOE_TEST_NONE, WOE_TEST_RX, WOE_TEST_TX };
+ 
++struct zx279133_woe_rx_owner {
++	struct zx279133_woe_dma *chunk;
++	struct zte_nppt_woe_endpoint endpoint;
++	u32 dma;
++};
++
+ struct zte_nppt_woe {
+ 	struct zx279133_woe_provider *provider;
+ 	struct device *wifi;
+@@ -143,8 +150,8 @@
+ 	struct zx279133_woe_dma free;
+ 	struct zx279133_woe_dma payload[WOE_PAYLOAD_CHUNKS];
+ 	struct zx279133_woe_dma *rx_chunks;
+-	struct zx279133_woe_dma *rx_held;
+-	u16 held_sta_group, held_ap_group;
++	struct zx279133_woe_rx_owner rx_owners[WOE_TEST_RELEASE_BATCH];
++	u8 rx_held;
+ 	u32 rx_chunk_count;
+ 	dma_addr_t payload_dma[ZTE_NPPT_WOE_ENTRIES];
+ 	spinlock_t reclaim_lock;
+@@ -361,11 +368,15 @@
+ 
+ static void zx279133_woe_pool_free(struct zte_nppt_woe *lease)
+ {
+-	unsigned int i;
+-
+-	for (i = 0; i < lease->rx_chunk_count; i++)
+-		if (&lease->rx_chunks[i] != lease->rx_held)
++	unsigned int i, j;
++
++	for (i = 0; i < lease->rx_chunk_count; i++) {
++		for (j = 0; j < lease->rx_held; j++)
++			if (lease->rx_owners[j].chunk == &lease->rx_chunks[i])
++				break;
++		if (j == lease->rx_held)
+ 			zx279133_woe_dma_free(lease, &lease->rx_chunks[i]);
++	}
+ 	if (!lease->rx_held)
+ 		kvfree(lease->rx_chunks);
+ 	for (i = 0; i < WOE_PAYLOAD_CHUNKS; i++)
+@@ -934,7 +945,6 @@
+ #define WOE_TEST_RING ALIGN(ZX279133_IDM_REQUIRED_SIZE, SZ_64K)
+ #define WOE_TEST_PAYLOAD (WOE_TEST_RING + SZ_64K)
+ #define WOE_TEST_BATCH 129
+-#define WOE_TEST_RELEASE_BATCH 32
+ #define WOE_RETURN_ENTRIES (ZX279133_IDM_TX_FREE_RING_SIZE / sizeof(u32))
+ #define WOE_RX_RING_STEP GENMASK(31, 23)
+ 
+@@ -1071,6 +1081,12 @@
+ 					   i, ap->dev->ifindex, ap->generation);
+ 		}
+ 		spin_unlock_bh(&provider->ap_lock);
++		for (i = 0; i < lease->rx_held; i++) {
++			const struct zx279133_woe_rx_owner *owner = &lease->rx_owners[i];
++
++			seq_printf(s, "rx_owner dma %#x sta_group %u ap_group %u\n", owner->dma,
++				   owner->endpoint.sta_group, owner->endpoint.ap_group);
++		}
+ 		break;
+ 	}
+ 	mutex_unlock(&zx279133_woe_lock);
+@@ -1156,7 +1172,20 @@
+ 	return 0;
+ }
+ 
++/* ap_lock serializes peer withdrawal with both HP publication and trap delivery. */
++static bool zx279133_woe_rx_current(struct zte_nppt_woe *lease,
++				    const struct zte_nppt_woe_endpoint *endpoint)
++{
++	const struct zx279133_woe_ap *ap = &lease->aps[endpoint->ap_group];
++
++	lockdep_assert_held(&lease->provider->ap_lock);
++	return ap->dev && ap->dev->ifindex == endpoint->ifindex &&
++	       ap->tx_generation == endpoint->ap_generation &&
++	       lease->aps[endpoint->sta_group].tx_generation == endpoint->sta_generation;
++}
++
+ static int zx279133_woe_test_submit(struct zx279133_eth *eth, unsigned int count,
++				   struct zte_nppt_woe *lease, unsigned int real_count, bool *published,
+ 				   u32 *submitted, u32 *rd, u32 *pending)
+ {
+ 	static const u16 targets[] = { 1, 127, 128, WOE_TEST_BATCH };
+@@ -1190,9 +1219,24 @@
+ 			}
+ 			hash_add(r->owned, &slot->node, slot->dma >> 11);
+ 		}
++		if (real_count) {
++			spin_lock_bh(&lease->provider->ap_lock);
++			for (j = 0; j < real_count; j++) {
++				if (zx279133_woe_rx_current(lease, &lease->rx_owners[j].endpoint))
++					continue;
++				spin_unlock_bh(&lease->provider->ap_lock);
++				for (j = *submitted; j < target; j++)
++					hash_del(&r->slots[j].node);
++				return -ESTALE;
++			}
++			lease->rx_held = real_count;
++			*published = true;
++		}
+ 		r->outstanding += target - *submitted;
+ 		*submitted = target;
+ 		writel(hp, base + 0x2051e8);
++		if (real_count)
++			spin_unlock_bh(&lease->provider->ap_lock);
+ 		ret = readl_poll_timeout(base + 0x2051ec, *rd, *rd == hp, 50, 50000);
+ 		if (ret)
+ 			return ret;
+@@ -1223,6 +1267,7 @@
+ struct zx279133_woe_trap {
+ 	struct completion seen;
+ 	atomic_t claimed;
++	bool published;
+ 	struct zte_nppt_woe *lease;
+ 	struct zte_nppt_woe_endpoint endpoint;
+ 	u32 queue, flags, metadata[6];
+@@ -1235,7 +1280,6 @@
+ {
+ 	struct zx279133_woe_trap *trap;
+ 	const struct zte_nppt_woe_endpoint *endpoint;
+-	const struct zx279133_woe_ap *ap;
+ 	struct zte_nppt_woe *lease;
+ 	bool redirected = false;
+ 	u32 flags;
+@@ -1253,10 +1297,7 @@
+ 		goto out;
+ 	lease = trap->lease;
+ 	spin_lock_bh(&lease->provider->ap_lock);
+-	ap = &lease->aps[endpoint->ap_group];
+-	if (!ap->dev || ap->dev->ifindex != endpoint->ifindex ||
+-	    ap->tx_generation != endpoint->ap_generation ||
+-	    lease->aps[endpoint->sta_group].tx_generation != endpoint->sta_generation)
++	if (!trap->published || !zx279133_woe_rx_current(lease, endpoint))
+ 		goto unlock;
+ 	redirected = true;
+ 	/* Only the first copy can publish a wireless delivery. */
+@@ -1298,6 +1339,7 @@
+ 	u32 saved[ARRAY_SIZE(woe_rx_registers)];
+ 	u32 rd = 0, pending = 0, returned = 0, pending_after = 0;
+ 	u32 step, enters, exits, sop, eop, slices, throws;
++	bool withdrawn = false;
+ 	struct ethhdr hdr = { .h_dest = { 0x01, 0x80, 0xc2, 0, 0, 0x0e },
+ 			      .h_proto = htons(ETH_P_802_EX1) };
+ 	__le32 reo[8] = {};
+@@ -1411,8 +1453,9 @@
+ 			ret = -ESTALE;
+ 			goto out;
+ 		}
+-		lease->held_sta_group = tid / 8;
+-		lease->held_ap_group = i;
++		lease->rx_owners[0] = (struct zx279133_woe_rx_owner) {
++			.chunk = chunk, .dma = real_dma, .endpoint = trap.endpoint,
++		};
+ 		trap.lease = lease;
+ 		trap.result = result;
+ 		init_completion(&trap.seen);
+@@ -1493,11 +1536,11 @@
+ 	ret = -EIO;
+ 	if (readl(base + 0x205000) == BIT(0) && readl(base + 0x204000) == 6) {
+ 		zx279133_woe_capture_rx_trace(eth, eth->woe_rx_trace[0]);
+-		if (lease) {
+-			lease->rx_held = chunk;
++		if (lease)
+ 			rcu_assign_pointer(eth->woe_trap, &trap);
+-		}
+-		ret = zx279133_woe_test_submit(eth, count, &submitted, &rd, &pending);
++		ret = zx279133_woe_test_submit(eth, count, lease, !!real_reo, &trap.published,
++					     &submitted, &rd, &pending);
++		withdrawn = real_reo && !submitted && ret == -ESTALE;
+ 		zx279133_woe_capture_rx_trace(eth, eth->woe_rx_trace[1]);
+ 		eth->woe_rx_trace_valid = true;
+ 	}
+@@ -1547,16 +1590,17 @@
+ 	writel(step, base + 0x204d8c);
+ 	if (readl(base + 0x204d8c) != step)
+ 		ret = -EIO;
+-	if (ret) {
++	if (ret && !(withdrawn && ret == -ESTALE)) {
+ 		returns->fault = true;
+-	} else {
++	} else if (!ret) {
+ 		returns->batches++;
+ 		if (real_reo)
+-			lease->rx_held = NULL;
++			lease->rx_held = 0;
+ 	}
+ out:
+ 	if (rcu_access_pointer(eth->woe_trap)) {
+-		wait_for_completion_timeout(&trap.seen, msecs_to_jiffies(250));
++		if (submitted)
++			wait_for_completion_timeout(&trap.seen, msecs_to_jiffies(250));
+ 		rcu_assign_pointer(eth->woe_trap, NULL);
+ 		synchronize_rcu();
+ 		dev_info(eth->dev, "WOE IDM trap seen %d queue %u word1 %#x source %u second %u expected %u metadata %08x %08x %08x %08x %08x %08x redirected %u\n",
+@@ -1895,7 +1939,15 @@
+ 
+ static bool zx279133_woe_group_held(struct zte_nppt_woe *lease, u16 group)
+ {
+-	return lease->rx_held && (group == lease->held_sta_group || group == lease->held_ap_group);
++	unsigned int i;
++
++	for (i = 0; i < lease->rx_held; i++) {
++		const struct zte_nppt_woe_endpoint *ep = &lease->rx_owners[i].endpoint;
++
++		if (ep->sta_group == group || ep->ap_group == group)
++			return true;
++	}
++	return false;
+ }
+ 
+ /* Clear admission under the same lock used to reserve/publish a TX slot.
+@@ -1965,6 +2017,7 @@
+ 	struct zx279133_woe_provider *provider = lease->provider;
+ 	struct zx279133_eth *eth = provider->eth;
+ 	int ret = -EAGAIN;
++	unsigned int i;
+ 
+ 	if (group >= ARRAY_SIZE(provider->tids) || !peer || !peer->generation || !is_valid_ether_addr(peer->mac) ||
+ 	    peer->vdev_id > 15 || peer->peer_id > GENMASK(13, 0))
+@@ -1974,10 +2027,11 @@
+ 		mutex_unlock(&eth->datapath_lock);
+ 		return -EBUSY;
+ 	}
+-	if (lease->rx_held) {
+-		const struct zte_nppt_woe_peer *held = &provider->stations[lease->held_sta_group].peer;
+-
+-		if (zx279133_woe_group_held(lease, group) || peer->vdev_id == held->vdev_id ||
++	for (i = 0; i < lease->rx_held; i++) {
++		const struct zte_nppt_woe_endpoint *ep = &lease->rx_owners[i].endpoint;
++		const struct zte_nppt_woe_peer *held = &provider->stations[ep->sta_group].peer;
++
++		if (group == ep->sta_group || group == ep->ap_group || peer->vdev_id == held->vdev_id ||
+ 		    peer->peer_id == held->peer_id || ether_addr_equal(peer->mac, held->mac)) {
+ 			mutex_unlock(&eth->datapath_lock);
+ 			return -EBUSY;
+@@ -2100,12 +2154,12 @@
+ 	zx279133_woe_pool_free(lease);
+ 	if (lease->rx_held) {
+ 		/* Keep both mappings and the exclusive lease through driver teardown.
+-		 * Only a board reset ends unknown ownership of this one chunk.
++		 * Only a board reset ends unknown ownership of the held chunks.
+ 		 */
+ 		__module_get(THIS_MODULE);
+ 		mutex_unlock(&zx279133_woe_lock);
+-		dev_err(provider->dev, "WOE RX unresolved, retaining chunk %pad until reset\n",
+-			&lease->rx_held->dma);
++		dev_err(provider->dev, "WOE RX unresolved, retaining %u buffers until reset\n",
++			lease->rx_held);
+ 		return;
+ 	}
+ 	spin_lock_bh(&provider->ap_lock);

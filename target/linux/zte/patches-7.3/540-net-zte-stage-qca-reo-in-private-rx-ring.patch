@@ -1,0 +1,487 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: stage QCA REO descriptors in a private RX ring
+
+WOE initializes its active consumer at zero. QCA can hand a window to
+WOE at any REO tail, particularly after native NAPI handled an exception.
+Allocate a coherent WOE descriptor ring and start it at zero on every
+handover. Stage validated descriptors without copying packet data. Track
+QCA and WOE cursors separately across successive windows and wraparound.
+Keep PCIe tail updates disabled while the ring is prepared; the client
+commits its own REO tail after retiring a successful window (ABI 24).
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -61,6 +61,8 @@
+ } woe_rx_format[] = {
+ 	/* The host publishes bounded windows, so the PCIe producer timer stays off. */
+ 	{ 0x205040, BIT(31), 0 },
++	/* ath12k commits the QCA consumer after retiring the original buffers. */
++	{ WOE_RX_PCIE_TP_UPDATE, WOE_RX_PCIE_TP_RING0, 0 },
+ 	/* spa_woe_ring2band_sel_set(0, 0), used by the V2 station key. */
+ 	{ 0x008dec, GENMASK(1, 0), 0 },
+ 	{ 0x205048, BIT(31) | GENMASK(12, 0), BIT(31) },
+@@ -237,15 +239,15 @@
+ 	bool rx_stop_fault;
+ 	bool rx_start_reported;
+ 	u32 rx_entries;
+-	__le32 *rx_ring;
++	const __le32 *rx_ring;
++	__le32 *rx_shadow;
++	dma_addr_t rx_shadow_dma;
++	u32 rx_shadow_head;
+ 	u32 rx_step_saved;
+-	u32 rx_probe_tp_saved;
+ 	u32 rx_head;
+ 	u64 rx_windows, rx_window_frames, rx_window_raw;
+ 	u64 rx_window_misses;
+ 	struct zx279133_woe_trap *rx_async;
+-	struct sg_table rx_sgt;
+-	dma_addr_t rx_doorbell_dma;
+ 	u32 rx_saved[8];
+ 	u32 rx_format_saved[ARRAY_SIZE(woe_rx_format)];
+ };
+@@ -1810,6 +1812,7 @@
+ 	bool miss_conflict;
+ 	bool async;
+ 	unsigned long deadline;
++	u32 shadow_end;
+ 	struct zte_nppt_woe_endpoint endpoint;
+ 	u32 queue, flags, metadata[6];
+ 	/* The single-frame diagnostic's CPU copy may carry Ethernet padding. */
+@@ -2032,6 +2035,8 @@
+ 	if (i >= (trap->window ? trap->window->count : ZTE_NPPT_WOE_RX_BATCH))
+ 		goto unlock;
+ 	original = trap->window ? trap->window->reo[i] : trap->batch->frames[i].reo;
++	if (trap->window && trap->window->probe_raw)
++		original = lease->rx_shadow + lease->rx_shadow_head;
+ 	if (memcmp(original, reo, ZTE_NPPT_WOE_DESCRIPTOR_BYTES))
+ 		goto unlock;
+ 	if (slot->native_trap) {
+@@ -2674,10 +2679,12 @@
+ {
+ 	struct zx279133_eth *eth = lease->provider->eth;
+ 	struct pci_dev *pdev = to_pci_dev(lease->wifi);
++	size_t bytes;
+ 	unsigned int i;
+ 	int ret;
+ 
+-	if (!ring || !ring->allocation || ring->entries < 2 ||
++	if (!ring || !ring->allocation || !is_power_of_2(ring->entries) ||
++	    ring->entries <= ZTE_NPPT_WOE_RX_BATCH ||
+ 	    ring->entries > ZTE_NPPT_WOE_ENTRIES ||
+ 	    ring->offset > ring->allocation_bytes ||
+ 	    !IS_ALIGNED(ring->allocation_dma + ring->offset,
+@@ -2700,38 +2707,22 @@
+ 		ret = -EBUSY;
+ 		goto unlock;
+ 	}
+-	/* REO is a coherent allocation owned by PCIe. Import its pages for
+-	 * NPU without changing PCIe's mapping or allocation lifetime.
+-	 */
+-	ret = dma_get_sgtable(lease->wifi, &lease->rx_sgt, ring->allocation,
+-			     ring->allocation_dma, ring->allocation_bytes);
+-	if (ret)
+-		goto unlock;
+-	ret = dma_map_sgtable(eth->dev, &lease->rx_sgt, DMA_TO_DEVICE, 0);
+-	if (ret)
+-		goto free_sg;
+-	if (lease->rx_sgt.nents != 1 ||
+-	    sg_dma_address(lease->rx_sgt.sgl) != ring->allocation_dma ||
+-	    sg_dma_len(lease->rx_sgt.sgl) < ring->allocation_bytes ||
+-	    ring->allocation_dma > U32_MAX - (ring->allocation_bytes - 1)) {
++	bytes = ring->entries * ZTE_NPPT_WOE_DESCRIPTOR_BYTES;
++	lease->rx_shadow = dma_alloc_coherent(eth->dev, bytes, &lease->rx_shadow_dma,
++					      GFP_KERNEL);
++	if (!lease->rx_shadow) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++	if (lease->rx_shadow_dma > U32_MAX - (bytes - 1)) {
+ 		ret = -ERANGE;
+-		goto unmap_ring;
+-	}
+-	lease->rx_doorbell_dma = dma_map_resource(eth->dev, ring->doorbell,
+-						sizeof(u32), DMA_FROM_DEVICE, 0);
+-	if (dma_mapping_error(eth->dev, lease->rx_doorbell_dma)) {
+-		ret = -EIO;
+-		goto unmap_ring;
+-	}
+-	if (upper_32_bits(lease->rx_doorbell_dma)) {
+-		ret = -ERANGE;
+-		goto unmap_doorbell;
++		goto free_shadow;
+ 	}
+ 	/* Retry any incomplete restoration from the previous radio lease. */
+ 	if (lease->provider->global.dirty) {
+ 		ret = zx279133_woe_global_update(eth, &lease->provider->global, false);
+ 		if (ret)
+-			goto unmap_doorbell;
++			goto free_shadow;
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(woe_rx_format); i++) {
+ 		void __iomem *reg = eth->base + woe_rx_format[i].reg;
+@@ -2743,7 +2734,7 @@
+ 		if ((readl(reg) & mask) != woe_rx_format[i].value) {
+ 			zx279133_woe_rx_format_restore(lease, i + 1);
+ 			ret = -EIO;
+-			goto unmap_doorbell;
++			goto free_shadow;
+ 		}
+ 	}
+ 	ret = zx279133_woe_global_update(eth, &lease->provider->global, true);
+@@ -2752,16 +2743,14 @@
+ 		    zx279133_woe_global_update(eth, &lease->provider->global, false))
+ 			ret = -EUCLEAN;
+ 		zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
+-		goto unmap_doorbell;
++		goto free_shadow;
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
+ 		lease->rx_saved[i] = readl(eth->base + woe_rx_registers[i]);
+-	writel(lower_32_bits(ring->allocation_dma + ring->offset),
+-	       eth->base + 0x2052a8);
++	writel(lower_32_bits(lease->rx_shadow_dma), eth->base + 0x2052a8);
+ 	writel(ring->entries, eth->base + 0x205194);
+ 	writel(0, eth->base + 0x2051e8);
+ 	writel(0, eth->base + 0x2051ec);
+-	writel(lower_32_bits(lease->rx_doorbell_dma), eth->base + 0x20516c);
+ 	readl(eth->base + 0x205194);
+ 	lease->rx_entries = ring->entries;
+ 	lease->rx_ring = ring->allocation + ring->offset;
+@@ -2771,14 +2760,9 @@
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ 	ret = 0;
+ 	goto unlock;
+-unmap_doorbell:
+-	dma_unmap_resource(eth->dev, lease->rx_doorbell_dma, sizeof(u32),
+-			   DMA_FROM_DEVICE, 0);
+-unmap_ring:
+-	dma_unmap_sgtable(eth->dev, &lease->rx_sgt, DMA_TO_DEVICE, 0);
+-free_sg:
+-	sg_free_table(&lease->rx_sgt);
+-	memset(&lease->rx_sgt, 0, sizeof(lease->rx_sgt));
++free_shadow:
++	dma_free_coherent(eth->dev, bytes, lease->rx_shadow, lease->rx_shadow_dma);
++	lease->rx_shadow = NULL;
+ unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+@@ -3108,15 +3092,6 @@
+ 	ret = zx279133_woe_group_restore(provider, group);
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+-}
+-
+-static void zx279133_woe_probe_tp_restore(struct zte_nppt_woe *lease)
+-{
+-	void __iomem *reg = lease->provider->eth->base + WOE_RX_PCIE_TP_UPDATE;
+-	u32 val = readl(reg);
+-
+-	writel((val & ~WOE_RX_PCIE_TP_RING0) | lease->rx_probe_tp_saved, reg);
+-	readl(reg);
+ }
+ 
+ /* Ring-zero controls share registers with the other WOE rings. */
+@@ -3434,8 +3409,6 @@
+ 	zx279133_woe_rx_mask(base, 0x204ffc, BIT(12), 0);
+ 	writel(lease->rx_step_saved, base + 0x204d8c);
+ 	readl(base + 0x204d8c);
+-	if (lease->rx_probe)
+-		zx279133_woe_probe_tp_restore(lease);
+ 	lease->rx_started = false;
+ 	if (!lease->rx_stop_fault)
+ 		atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
+@@ -3448,7 +3421,7 @@
+ 	u32 enable, control;
+ 	struct zx279133_eth *eth = lease->provider->eth;
+ 	void __iomem *base = eth->base;
+-	u32 step, update, entered;
++	u32 step, entered;
+ 	int ret = -EBUSY;
+ 
+ 	mutex_lock(&eth->datapath_lock);
+@@ -3459,6 +3432,9 @@
+ 	    !IS_ALIGNED(index, dwords) || index >= lease->rx_entries * dwords ||
+ 	    control != (lease->tx_started ? WOE_ENABLE_TX | WOE_ENABLE_GLOBAL : 0) ||
+ 	    (control && (lease->tx_stopping || READ_ONCE(lease->tx_pool_fault))) ||
++	    readl(base + 0x2052a8) != lower_32_bits(lease->rx_shadow_dma) ||
++	    readl(base + 0x205194) != lease->rx_entries ||
++	    (readl(base + WOE_RX_PCIE_TP_UPDATE) & WOE_RX_PCIE_TP_RING0) ||
+ 	    readl(base + 0x205000) || readl(base + 0x205004) ||
+ 	    (eth->woe_returns && (eth->woe_returns->fault || eth->woe_returns->outstanding)) ||
+ 	    readl(base + 0x28008c) || readl(base + 0x2800e4))
+@@ -3466,16 +3442,6 @@
+ 	if (atomic_cmpxchg(&eth->woe_test_owner, WOE_TEST_NONE,
+ 			   probe ? WOE_PROBE_RX : WOE_DIRECT_RX) != WOE_TEST_NONE)
+ 		goto unlock;
+-	if (probe) {
+-		/* np.ko:woe_set_rx_pcie_rd_ptr_update_en. The temporary
+-		 * observer leaves the QCA tail with the host until completion.
+-		 */
+-		update = readl(base + WOE_RX_PCIE_TP_UPDATE);
+-		lease->rx_probe_tp_saved = update & WOE_RX_PCIE_TP_RING0;
+-		writel(update & ~WOE_RX_PCIE_TP_RING0, base + WOE_RX_PCIE_TP_UPDATE);
+-		if (readl(base + WOE_RX_PCIE_TP_UPDATE) & WOE_RX_PCIE_TP_RING0)
+-			goto restore_probe;
+-	}
+ 	if (!lease->rx_start_reported)
+ 		zx279133_woe_rx_stage(lease, "before-quiesce");
+ 	ret = zx279133_woe_rx_quiesce(lease);
+@@ -3509,17 +3475,13 @@
+ 		goto start_fault;
+ 	if (!lease->rx_start_reported)
+ 		zx279133_woe_rx_stage(lease, "ser-released");
+-	/* Follow the five full-width cursor writes at 0x12edc..0x12f28.
+-	 * The update-by-WOE register holds a cursor, not a trigger command.
++	/* Stock SER initializes an empty ring at zero. QCA may hand over at
++	 * any index, including after a native exception; only the host tracks it.
+ 	 */
+-	writel(index, base + 0x2051e8);
+-	writel(index, base + 0x2051ec);
+-	writel(index, base + 0x205354);
+-	writel(index, base + 0x205380);
+-	writel(index, base + 0x2051c0);
+-	if (readl(base + 0x204d8c) != step || readl(base + 0x2051ec) != index ||
+-	    readl(base + 0x2051e8) != index || readl(base + 0x205354) != index ||
+-	    readl(base + 0x205380) != index || readl(base + 0x2051c0) != index)
++	writel(0, base + 0x2051ec);
++	if (readl(base + 0x204d8c) != step || readl(base + 0x2051ec) ||
++	    readl(base + 0x2051e8) || readl(base + 0x205354) ||
++	    readl(base + 0x205380) || readl(base + 0x2051c0))
+ 		goto start_fault;
+ 	if (!lease->rx_start_reported)
+ 		zx279133_woe_rx_stage(lease, "cursors-loaded");
+@@ -3537,18 +3499,18 @@
+ 	 * with matching enter/SOP/EOP counters. Require the enter counter to
+ 	 * stay at its quiesced value as well as checking cursors and DMA idle.
+ 	 */
+-	ret = readl_poll_timeout(base + 0x2051ec, update, update == index, 1, 1000);
+-	if (ret || !(readl(base + 0x205000) & BIT(0)) ||
++	if (readl(base + 0x2051ec) || !(readl(base + 0x205000) & BIT(0)) ||
+ 	    readl(base + WOE_CONTROL) != enable || (readl(base + 0x205004) & BIT(0)) ||
+ 	    (readl(base + 0x204ffc) & BIT(12)) || (readl(base + 0x204d98) & BIT(0)) ||
+-	    readl(base + 0x2051e8) != index || readl(base + 0x205354) != index ||
+-	    readl(base + 0x205380) != index || readl(base + 0x2051c0) != index ||
++	    readl(base + 0x2051e8) || readl(base + 0x205354) ||
++	    readl(base + 0x205380) || readl(base + 0x2051c0) ||
+ 	    readl(base + 0x28008c) || readl(base + 0x2800e4) ||
+ 	    readl(base + 0x205914) != entered || !zx279133_woe_rx_idle(base))
+ 		goto start_fault;
+ 	lease->rx_started = true;
+ 	lease->rx_probe = probe;
+ 	lease->rx_head = index;
++	lease->rx_shadow_head = 0;
+ 	if (!lease->rx_start_reported) {
+ 		zx279133_woe_rx_stage(lease, "running-cursors-verified");
+ 		lease->rx_start_reported = true;
+@@ -3566,12 +3528,6 @@
+ 	}
+ 	lease->rx_stop_fault = true;
+ 	ret = -EUCLEAN;
+-	goto unlock;
+-restore_probe:
+-	if (probe)
+-		zx279133_woe_probe_tp_restore(lease);
+-	atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
+-	ret = -EIO;
+ unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+@@ -3596,8 +3552,8 @@
+ 	struct zte_nppt_woe_rx_window *window = trap->window;
+ 	struct zx279133_woe_returns *returns;
+ 	void __iomem *base = eth->base;
+-	__le32 *probe_reo = NULL;
+-	u32 pending;
++	const __le32 *probe_reo;
++	u32 pending, head;
+ 	bool probe;
+ 	unsigned int i, j;
+ 
+@@ -3613,6 +3569,13 @@
+ 	    window->head != ((lease->rx_head + window->count * dwords) &
+ 			     (lease->rx_entries * dwords - 1)))
+ 		return -EINVAL;
++	if (readl(base + 0x2051ec) != lease->rx_shadow_head ||
++	    (readl(base + WOE_RX_PCIE_TP_UPDATE) & WOE_RX_PCIE_TP_RING0)) {
++		lease->rx_stop_fault = true;
++		zx279133_woe_rx_retire_locked(lease);
++		zx279133_woe_rx_quiesce(lease);
++		return -EUCLEAN;
++	}
+ 	if ((window->probe_miss || trap->async) && !eth->ppu_woe_miss_identity)
+ 		return -EOPNOTSUPP;
+ 	returns = eth->woe_returns;
+@@ -3677,12 +3640,16 @@
+ 	}
+ 	returns->outstanding = window->count;
+ 	WRITE_ONCE(eth->woe_rx_test_used, true);
+-	if (probe_reo) {
+-		/* QCN9224 PPU examines DWORD 2 bit 31 before any payload fetch. */
+-		window->reo[0][2] |= cpu_to_le32(BIT(31));
+-		WRITE_ONCE(probe_reo[2], window->reo[0][2]);
+-		dma_wmb();
+-	}
++	head = lease->rx_shadow_head;
++	for (i = 0; i < window->count; i++) {
++		memcpy(lease->rx_shadow + head, window->reo[i], ZTE_NPPT_WOE_DESCRIPTOR_BYTES);
++		head = (head + dwords) & (lease->rx_entries * dwords - 1);
++	}
++	/* Set the raw injection bit only in the private descriptor. */
++	if (window->probe_raw)
++		lease->rx_shadow[lease->rx_shadow_head + 2] |= cpu_to_le32(BIT(31));
++	trap->shadow_end = head;
++	dma_wmb();
+ 	spin_lock_bh(&lease->provider->ap_lock);
+ 	trap->returns = returns;
+ 	trap->raw_seen = 0;
+@@ -3691,7 +3658,7 @@
+ 	trap->raw_open = true;
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ 	rcu_assign_pointer(eth->woe_trap, trap);
+-	writel(window->head, base + 0x2051e8);
++	writel(head, base + 0x2051e8);
+ 	return 0;
+ rollback:
+ 	while (i)
+@@ -3718,7 +3685,7 @@
+ 	if (ret)
+ 		goto unlock;
+ 	returns = trap.returns;
+-	ret = readl_poll_timeout(base + 0x2051ec, rd, rd == window->head, 50, 50000);
++	ret = readl_poll_timeout(base + 0x2051ec, rd, rd == trap.shadow_end, 50, 50000);
+ 	if (!ret)
+ 		ret = read_poll_timeout(zx279133_woe_rx_pending, completed,
+ 					completed >= window->count &&
+@@ -3729,8 +3696,6 @@
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ 	rcu_assign_pointer(eth->woe_trap, NULL);
+ 	synchronize_rcu();
+-	if (window->probe_raw)
+-		window->reo[0][2] &= ~cpu_to_le32(BIT(31));
+ 	if (!ret && completed == window->count)
+ 		ret = zx279133_woe_return_drain(eth, pending, &returned, &after);
+ 	else if (!ret)
+@@ -3742,6 +3707,7 @@
+ 		    (!window->probe_miss || (trap.miss_seen && !trap.miss_conflict && !trap.raw_seen))) {
+ 			window->native = window->probe_miss ? BIT(0) : trap.raw_seen;
+ 			lease->rx_head = window->head;
++			lease->rx_shadow_head = trap.shadow_end;
+ 			lease->rx_windows++;
+ 			lease->rx_window_frames += window->count;
+ 			lease->rx_window_raw += hweight32(trap.raw_seen);
+@@ -3823,7 +3789,7 @@
+ 	 */
+ 	if (trap->miss_conflict || pending > window->count - hweight_long(raw)) {
+ 		ret = -EUCLEAN;
+-	} else if (readl(eth->base + 0x2051ec) == window->head &&
++	} else if (readl(eth->base + 0x2051ec) == trap->shadow_end &&
+ 		   pending + hweight_long(raw) == window->count &&
+ 		   (!raw || !readl(eth->base + 0x2800e4))) {
+ 		ret = 0;
+@@ -3840,6 +3806,7 @@
+ 	    !returns->outstanding && hash_empty(returns->owned)) {
+ 		window->native = raw;
+ 		lease->rx_head = window->head;
++		lease->rx_shadow_head = trap->shadow_end;
+ 		lease->rx_windows++;
+ 		lease->rx_window_frames += window->count;
+ 		lease->rx_window_raw += hweight_long(raw);
+@@ -3849,8 +3816,9 @@
+ 	lease->rx_stop_fault = true;
+ 	zx279133_woe_rx_retire_locked(lease);
+ 	zx279133_woe_rx_quiesce(lease);
+-	dev_err(eth->dev, "WOE RX window retained: head=%#x rd=%#x return=%u raw=%#lx miss=%#lx conflict=%u\n",
+-		window->head, readl(eth->base + 0x2051ec), pending, raw, trap->miss_seen, trap->miss_conflict);
++	dev_err(eth->dev, "WOE RX window retained: qca=%#x shadow=%#x rd=%#x return=%u raw=%#lx miss=%#lx conflict=%u\n",
++		window->head, trap->shadow_end, readl(eth->base + 0x2051ec), pending,
++		raw, trap->miss_seen, trap->miss_conflict);
+ 	ret = -EUCLEAN;
+ unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+@@ -3911,15 +3879,19 @@
+ 		if (ret)
+ 			dev_err(eth->dev, "WOE TID group %u restoration failed: %d\n", i, ret);
+ 	}
+-	/* A test engine that failed to stop must keep pointing at reserved
+-	 * scratch memory, including after the WLAN lease is released.
+-	 */
+-	if (!(eth->woe_rx_test_used && (readl(eth->base + 0x204000) ||
+-				       readl(eth->base + 0x205000)))) {
+-		for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
+-			writel(lease->rx_saved[i], eth->base + woe_rx_registers[i]);
+-		zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
+-	}
++	/* A running test engine or a failed restore retains its DMA allocation. */
++	if ((readl(eth->base + WOE_CONTROL) & WOE_ENABLE_RX) ||
++	    readl(eth->base + 0x205000)) {
++		lease->rx_stop_fault = true;
++		goto unlock;
++	}
++	for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
++		writel(lease->rx_saved[i], eth->base + woe_rx_registers[i]);
++	if (readl(eth->base + 0x2052a8) != lease->rx_saved[0]) {
++		lease->rx_stop_fault = true;
++		goto unlock;
++	}
++	zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
+ 	if (lease->provider->global.dirty && !lease->rx_held && !lease->npu_tx_fault &&
+ 	    !(lease->tx_stopping && READ_ONCE(lease->tx_pool_fault)) &&
+ 	    READ_ONCE(lease->probe_state) != WOE_TX_PUBLISHED) {
+@@ -3929,11 +3901,10 @@
+ 			dev_err(eth->dev, "WOE global restoration failed: %d\n", ret);
+ 	}
+ 	lease->rx_prepared = false;
+-	dma_unmap_resource(eth->dev, lease->rx_doorbell_dma, sizeof(u32),
+-			   DMA_FROM_DEVICE, 0);
+-	dma_unmap_sgtable(eth->dev, &lease->rx_sgt, DMA_TO_DEVICE, 0);
+-	sg_free_table(&lease->rx_sgt);
+-	memset(&lease->rx_sgt, 0, sizeof(lease->rx_sgt));
++	dma_free_coherent(eth->dev, lease->rx_entries * ZTE_NPPT_WOE_DESCRIPTOR_BYTES,
++			  lease->rx_shadow, lease->rx_shadow_dma);
++	lease->rx_shadow = NULL;
++	lease->rx_ring = NULL;
+ unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ }
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 23
++#define ZTE_NPPT_WOE_API_VERSION 24
+ #define ZTE_NPPT_WOE_RX_BATCH 32
+ #define ZTE_NPPT_WOE_BATCH_PORT 49200
+ #define ZTE_NPPT_WOE_BATCH_MAGIC "G7715RXB"
+@@ -113,8 +113,9 @@
+ 	phys_addr_t doorbell;
+ };
+ 
+-/* Snapshot the descriptors before publishing their producer index in DWORDs.
+- * On success, native marks the raw REO exceptions and all payloads are returned.
++/* head is the QCA REO index in DWORDs following the last snapshot. The
++ * provider stages copies in its own ring and returns the original buffers.
++ * On success, native marks the raw REO exceptions for host delivery.
+  */
+ struct zte_nppt_woe_rx_window {
+ 	__le32 reo[ZTE_NPPT_WOE_RX_BATCH][ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(__le32)];
+@@ -202,13 +203,13 @@
+ 	 */
+ 	int (*rx_submit_batch)(struct zte_nppt_woe *lease, struct zte_nppt_woe_rx_batch *batch);
+ 	void (*rx_key_revoke)(struct zte_nppt_woe *lease, u64 epoch);
+-	/* Start at the current empty REO index, expressed in DWORDs. The
+-	 * client must stop writing its consumer doorbell before starting WOE.
+-	 * An -EUCLEAN result from start or stop pins the imported mappings.
++	/* Start a fresh provider ring and record the client's current REO tail
++	 * in DWORDs. The client alone advances the QCA doorbell after completing
++	 * and replenishing each successful window. -EUCLEAN pins DMA ownership.
+ 	 */
+ 	int (*rx_start)(struct zte_nppt_woe *lease, u32 index, bool probe);
+ 	int (*rx_stop)(struct zte_nppt_woe *lease);
+-	/* Sleeping. Complete a contiguous window from the imported ring.
++	/* Sleeping. Complete a contiguous window of QCA descriptor snapshots.
+ 	 * The client retains its original posted buffers until success.
+ 	 * native identifies slots completed by a raw REO trap.
+ 	 */

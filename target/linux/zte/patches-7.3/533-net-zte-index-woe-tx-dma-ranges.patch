@@ -1,0 +1,137 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: index WOE TX DMA ranges for completion lookup
+
+Sort an immutable DMA range index during pool allocation. Locate completed
+payloads in at most eight comparisons instead of scanning up to 205 chunks,
+while retaining exact buffer alignment and partial final chunk validation.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -18,6 +18,7 @@
+ #include <linux/scatterlist.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
++#include <linux/sort.h>
+ #include <linux/unaligned.h>
+ #include <linux/zte_nppt_offload.h>
+ #include <linux/zte_nppt_woe.h>
+@@ -170,6 +171,12 @@
+ 	u32 dma;
+ };
+ 
++struct woe_payload_range {
++	dma_addr_t base;
++	u16 first;
++	u16 count;
++};
++
+ struct zte_nppt_woe {
+ 	struct zx279133_woe_provider *provider;
+ 	struct device *wifi;
+@@ -185,6 +192,7 @@
+ 	struct zte_nppt_woe_endpoint npu_tx_endpoint;
+ 	struct zx279133_woe_dma free;
+ 	struct zx279133_woe_dma payload[WOE_PAYLOAD_CHUNKS];
++	struct woe_payload_range payload_index[WOE_PAYLOAD_CHUNKS];
+ 	struct zx279133_woe_dma *rx_chunks;
+ 	struct zx279133_woe_rx_owner rx_owners[WOE_TEST_RELEASE_BATCH];
+ 	u8 rx_held;
+@@ -530,6 +538,14 @@
+ 	return ret;
+ }
+ 
++static int woe_payload_range_compare(const void *left, const void *right)
++{
++	const struct woe_payload_range *a = left;
++	const struct woe_payload_range *b = right;
++
++	return (a->base > b->base) - (a->base < b->base);
++}
++
+ static int zx279133_woe_pool_alloc(struct zte_nppt_woe *lease)
+ {
+ 	unsigned int chunk, i, index = 0;
+@@ -553,6 +569,11 @@
+ 			count * ZTE_NPPT_WOE_PAYLOAD_BYTES);
+ 		if (ret)
+ 			return ret;
++		lease->payload_index[chunk] = (struct woe_payload_range) {
++			.base = lease->payload[chunk].dma,
++			.first = index,
++			.count = count,
++		};
+ 		for (i = 0; i < count; i++, index++) {
+ 			dma_addr_t dma = lease->payload[chunk].dma +
+ 				i * ZTE_NPPT_WOE_PAYLOAD_BYTES;
+@@ -564,6 +585,8 @@
+ 			addresses[index] = cpu_to_be32(lower_32_bits(dma));
+ 		}
+ 	}
++	sort(lease->payload_index, WOE_PAYLOAD_CHUNKS,
++	     sizeof(lease->payload_index[0]), woe_payload_range_compare, NULL);
+ 	dma_wmb();
+ 	return 0;
+ }
+@@ -1040,6 +1063,29 @@
+ 	mutex_unlock(&eth->datapath_lock);
+ }
+ 
++/* The DMA ranges are immutable after allocation and sorted by base. */
++static u16 woe_payload_index(const struct zte_nppt_woe *lease, dma_addr_t address)
++{
++	unsigned int low = 0, high = WOE_PAYLOAD_CHUNKS;
++
++	while (low < high) {
++		unsigned int middle = low + (high - low) / 2;
++		const struct woe_payload_range *range = &lease->payload_index[middle];
++		dma_addr_t offset = address - range->base;
++
++		if (address < range->base) {
++			high = middle;
++		} else if (offset >= range->count * ZTE_NPPT_WOE_PAYLOAD_BYTES) {
++			low = middle + 1;
++		} else {
++			if (offset % ZTE_NPPT_WOE_PAYLOAD_BYTES)
++				return ZTE_NPPT_WOE_ENTRIES;
++			return range->first + offset / ZTE_NPPT_WOE_PAYLOAD_BYTES;
++		}
++	}
++	return ZTE_NPPT_WOE_ENTRIES;
++}
++
+ /* QCN9224 WBM4 returns the DMA addresses of transmitted payloads. */
+ static int
+ zx279133_woe_tx_reclaim_batch(struct zte_nppt_woe *lease,
+@@ -1050,27 +1096,13 @@
+ 	u16 indices[ZTE_NPPT_WOE_TX_BATCH];
+ 	unsigned long flags;
+ 	u32 next, read_index;
+-	unsigned int i, chunk;
++	unsigned int i;
+ 	int ret = 0;
+ 
+ 	if (!count || count > ARRAY_SIZE(indices))
+ 		return -EINVAL;
+-	for (i = 0; i < count; i++) {
+-		indices[i] = ZTE_NPPT_WOE_ENTRIES;
+-		for (chunk = 0; chunk < WOE_PAYLOAD_CHUNKS; chunk++) {
+-			dma_addr_t base = lease->payload[chunk].dma;
+-			u32 entries = min_t(u32, WOE_BUFFERS_PER_CHUNK,
+-				ZTE_NPPT_WOE_ENTRIES - chunk * WOE_BUFFERS_PER_CHUNK);
+-
+-			if (address[i] >= base && address[i] - base <
+-			    entries * ZTE_NPPT_WOE_PAYLOAD_BYTES &&
+-			    !((address[i] - base) % ZTE_NPPT_WOE_PAYLOAD_BYTES)) {
+-				indices[i] = chunk * WOE_BUFFERS_PER_CHUNK +
+-					(address[i] - base) / ZTE_NPPT_WOE_PAYLOAD_BYTES;
+-				break;
+-			}
+-		}
+-	}
++	for (i = 0; i < count; i++)
++		indices[i] = woe_payload_index(lease, address[i]);
+ 	spin_lock_irqsave(&lease->reclaim_lock, flags);
+ 	if (!lease->tx_prepared) {
+ 		ret = -ENETDOWN;

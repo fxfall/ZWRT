@@ -1,0 +1,157 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: restore RX cursors in stock SER order
+
+Stock woe_rx_ring_ser_part2 clears SER before loading the producer,
+consumer, software ACK, update-by-WOE and counter producer. It then
+releases read-empty, enables the ring and clears ptr_set_en again.
+v49 loaded while SER was asserted and saw the consumer reset on enable.
+v50 enabled the ring with SER still asserted and consumer writes stayed
+at zero. Both differ from the stock restoration order.
+
+The stock runtime _woe_ser_reset_rx path preserves the global RX engine
+across the two SER phases. Establish that state behind the disabled ring
+and read-empty gate, then follow the recorded restoration sequence.
+The register table identifies 0x205380 as a full-width cursor.
+
+Check the running consumer after ring enable, along with the remaining
+cursors, control gates, pending queues and DMA idle counters. Quiesce and
+retain ownership on any mismatch. Add stage snapshots around the engine,
+SER and ring transitions so hardware verification covers the full handoff.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -3139,12 +3139,12 @@
+ 	void __iomem *base = eth->base;
+ 
+ 	dev_info(eth->dev,
+-		 "WOE RX stage %s: control=%#x ring=%#x ser=%#x empty_clear=%#x set=%#x release=%u/%u wr=%#x rd=%#x sw=%#x counter=%#x enter=%u sop=%u eop=%u producer=%u/%u consumer=%u/%u\n",
++		 "WOE RX stage %s: control=%#x ring=%#x ser=%#x empty_clear=%#x set=%#x release=%u/%u wr=%#x rd=%#x sw=%#x update=%#x counter=%#x enter=%u sop=%u eop=%u producer=%u/%u consumer=%u/%u\n",
+ 		 stage, readl(base + WOE_CONTROL), readl(base + 0x205000),
+ 		 readl(base + 0x205004), readl(base + 0x204ffc), readl(base + 0x204d98),
+ 		 readl(base + 0x28008c), readl(base + 0x2800e4),
+ 		 readl(base + 0x2051e8), readl(base + 0x2051ec),
+-		 readl(base + 0x205354), readl(base + 0x2051c0),
++		 readl(base + 0x205354), readl(base + 0x205380), readl(base + 0x2051c0),
+ 		 readl(base + 0x205914), readl(base + 0x2059c0) & 0xffff,
+ 		 readl(base + 0x2059d8) & 0xffff, readl(base + 0x205adc) & 0xffff,
+ 		 readl(base + 0x205af4) & 0xffff, readl(base + 0x205b14) & 0xffff,
+@@ -3284,61 +3284,83 @@
+ 	lease->rx_step_saved = readl(base + 0x204d8c);
+ 	step = (lease->rx_step_saved & ~WOE_RX_RING_STEP) | FIELD_PREP(WOE_RX_RING_STEP, ilog2(dwords));
+ 	writel(step, base + 0x204d8c);
+-	/* Restore the consumer before publishing its matching producer. Both
+-	 * SER and read-empty stay asserted while the five cursors are loaded.
++	/* Stock _woe_ser_reset_rx keeps the global RX engine running through
++	 * both SER phases. Start ours behind the disabled ring and read-empty
++	 * gate, then use ser_part2's order to load the hardware cursor domain.
++	 * The gate and disabled ring prevent descriptor reads during setup.
+ 	 */
+-	/* Enabling ring 0 resets its descriptor consumer to zero. Keep SER
+-	 * and read-empty asserted, then load the handover index after enable
+-	 * has completed. RX stays disabled while TX may remain active.
++	writel(control | WOE_ENABLE_RX, base + WOE_CONTROL);
++	writel(enable, base + WOE_CONTROL);
++	if (readl(base + WOE_CONTROL) != enable || readl(base + 0x205000) ||
++	    !(readl(base + 0x204ffc) & BIT(12)))
++		goto start_fault;
++	if (!lease->rx_start_reported)
++		zx279133_woe_rx_stage(lease, "engine-on-gated");
++	/* np.ko:woe_rx_ring_ser_part2 (0x12e84) clears SER before restoring
++	 * any pointer. v49 loaded with SER asserted and read back its saved
++	 * cursor, then observed zero after ring enable. Clear SER first.
+ 	 */
+-	zx279133_woe_rx_mask(base, 0x205000, BIT(0), BIT(0));
++	zx279133_woe_rx_mask(base, 0x205004, BIT(0), 0);
++	zx279133_woe_rx_mask(base, 0x204d98, BIT(0), 0);
++	if ((readl(base + 0x205004) & BIT(0)) || (readl(base + 0x204d98) & BIT(0)))
++		goto start_fault;
+ 	if (!lease->rx_start_reported)
+-		zx279133_woe_rx_stage(lease, "ring-enabled-gated");
+-	if (!(readl(base + 0x205000) & BIT(0))) {
+-		lease->rx_stop_fault = true;
+-		ret = -EUCLEAN;
+-		goto unlock;
+-	}
+-	zx279133_woe_rx_mask(base, 0x204d98, BIT(0), 0);
++		zx279133_woe_rx_stage(lease, "ser-released");
++	/* Follow the five full-width cursor writes at 0x12edc..0x12f28.
++	 * The update-by-WOE register holds a cursor, not a trigger command.
++	 */
++	writel(index, base + 0x2051e8);
+ 	writel(index, base + 0x2051ec);
+ 	writel(index, base + 0x205354);
+ 	writel(index, base + 0x205380);
+ 	writel(index, base + 0x2051c0);
+-	writel(index, base + 0x2051e8);
+ 	if (readl(base + 0x204d8c) != step || readl(base + 0x2051ec) != index ||
+ 	    readl(base + 0x2051e8) != index || readl(base + 0x205354) != index ||
+-	    readl(base + 0x2051c0) != index) {
+-		zx279133_woe_rx_stage(lease, "cursor-fault");
+-		lease->rx_stop_fault = true;
+-		ret = -EUCLEAN;
+-		goto unlock;
+-	}
++	    readl(base + 0x205380) != index || readl(base + 0x2051c0) != index)
++		goto start_fault;
+ 	if (!lease->rx_start_reported)
+ 		zx279133_woe_rx_stage(lease, "cursors-loaded");
+-	zx279133_woe_rx_mask(base, 0x205004, BIT(0), 0);
++	/* ser_part2 releases read-empty, enables the ring, then writes
++	 * ptr_set_en=0 again (0x12f38..0x12f60). The producer still equals
++	 * the consumer. Only rx_window_publish may expose new descriptors.
++	 */
+ 	zx279133_woe_rx_mask(base, 0x204ffc, BIT(12), 0);
+-	if ((readl(base + 0x205004) & BIT(0)) || (readl(base + 0x204ffc) & BIT(12))) {
+-		zx279133_woe_rx_stage(lease, "ungate-fault");
+-		lease->rx_stop_fault = true;
+-		ret = -EUCLEAN;
+-		goto unlock;
+-	}
++	zx279133_woe_rx_mask(base, 0x205000, BIT(0), BIT(0));
++	zx279133_woe_rx_mask(base, 0x204d98, BIT(0), 0);
+ 	if (!lease->rx_start_reported)
+-		zx279133_woe_rx_stage(lease, "ungated");
++		zx279133_woe_rx_stage(lease, "ring-enabled");
++	/* Validate the running consumer, including delayed register-domain
++	 * updates. A stopped shadow readback alone is insufficient here.
++	 */
++	ret = readl_poll_timeout(base + 0x2051ec, update, update == index, 1, 1000);
++	if (ret || !(readl(base + 0x205000) & BIT(0)) ||
++	    readl(base + WOE_CONTROL) != enable || (readl(base + 0x205004) & BIT(0)) ||
++	    (readl(base + 0x204ffc) & BIT(12)) || (readl(base + 0x204d98) & BIT(0)) ||
++	    readl(base + 0x2051e8) != index || readl(base + 0x205354) != index ||
++	    readl(base + 0x205380) != index || readl(base + 0x2051c0) != index ||
++	    readl(base + 0x28008c) || readl(base + 0x2800e4) ||
++	    !zx279133_woe_rx_idle(base))
++		goto start_fault;
+ 	lease->rx_started = true;
+ 	lease->rx_probe = probe;
+ 	lease->rx_head = index;
+-	/* A native RX exception handover leaves the downlink engine running. */
+-	writel(control | WOE_ENABLE_RX, base + WOE_CONTROL);
+-	writel(enable, base + WOE_CONTROL);
+-	if (!(readl(base + 0x205000) & BIT(0)) || readl(base + WOE_CONTROL) != enable)
+-		ret = zx279133_woe_rx_stop_locked(lease) ?: -EIO;
+-	else
+-		ret = 0;
+ 	if (!lease->rx_start_reported) {
+-		zx279133_woe_rx_stage(lease, "engine-enabled");
++		zx279133_woe_rx_stage(lease, "running-cursors-verified");
+ 		lease->rx_start_reported = true;
+ 	}
++	ret = 0;
++	goto unlock;
++start_fault:
++	zx279133_woe_rx_stage(lease, "start-fault");
++	/* Close admission before changing the engine control. Keep all DMA
++	 * mappings and ownership even if the bounded drain succeeds.
++	 */
++	if (!zx279133_woe_rx_quiesce(lease)) {
++		writel(control, base + WOE_CONTROL);
++		readl(base + WOE_CONTROL);
++	}
++	lease->rx_stop_fault = true;
++	ret = -EUCLEAN;
+ 	goto unlock;
+ restore_probe:
+ 	if (probe)

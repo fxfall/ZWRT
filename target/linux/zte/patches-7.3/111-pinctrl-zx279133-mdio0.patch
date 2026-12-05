@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Enceka <enceka@yeah.net>
+Date: Sun, 29 Nov 2026 18:20:45 +0800
+Subject: [PATCH] pinctrl: zte: add ZX279133 MDIO0 pin mux
+
+--- a/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
++++ b/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
+@@ -11,9 +11,8 @@
+ 
+ description: |
+   The ZX279133 pin controller contains 70 pins in six physical pin banks.
+-  This binding describes GPIO muxing, the SPI flash controller pins, and the
+-  PWM outputs. Other peripheral mux selections established by firmware remain
+-  unchanged.
++  This binding describes GPIO muxing and pin functions for I2C0, MDIO0,
++  the PON burst-enable signal, PWM outputs, and the SPI flash controller.
+ 
+ properties:
+   compatible:
+@@ -30,7 +29,7 @@
+ 
+     properties:
+       function:
+-        enum: [gpio, i2c0, pon_ben, pwm, spifc]
++        enum: [gpio, i2c0, mdio0, pon_ben, pwm, spifc]
+ 
+       pins:
+         minItems: 1
+@@ -112,6 +111,15 @@
+       - if:
+           properties:
+             function:
++              const: mdio0
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p2-10, p2-11]
++      - if:
++          properties:
++            function:
+               const: spifc
+         then:
+           properties:
+--- a/drivers/pinctrl/pinctrl-zx279133.c
++++ b/drivers/pinctrl/pinctrl-zx279133.c
+@@ -72,6 +72,7 @@
+ };
+ 
+ static const char * const zx279133_pon_ben_groups[] = { "p2-2" };
++static const char * const zx279133_mdio0_groups[] = { "p2-10", "p2-11" };
+ 
+ enum zx279133_mux_function {
+ 	ZX279133_MUX_GPIO,
+@@ -79,6 +80,7 @@
+ 	ZX279133_MUX_PWM,
+ 	ZX279133_MUX_I2C0,
+ 	ZX279133_MUX_PON_BEN,
++	ZX279133_MUX_MDIO0,
+ };
+ 
+ static const struct pinfunction zx279133_functions[] = {
+@@ -92,6 +94,8 @@
+ 			    ARRAY_SIZE(zx279133_i2c0_groups)),
+ 	PINCTRL_PINFUNCTION("pon_ben", zx279133_pon_ben_groups,
+ 			    ARRAY_SIZE(zx279133_pon_ben_groups)),
++	PINCTRL_PINFUNCTION("mdio0", zx279133_mdio0_groups,
++			    ARRAY_SIZE(zx279133_mdio0_groups)),
+ };
+ 
+ static const struct zx279133_mux_range zx279133_mux_ranges[][6] = {
+@@ -246,6 +250,10 @@
+ 		return zx279133_set_pin_mux(pctldev, group, 0);
+ 	case ZX279133_MUX_PON_BEN:
+ 		if (group != 27)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_MDIO0:
++		if (group != 35 && group != 36)
+ 			return -EINVAL;
+ 		return zx279133_set_pin_mux(pctldev, group, 0);
+ 	default:

@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Enceka <enceka@yeah.net>
+Date: Sun, 29 Nov 2026 18:21:20 +0800
+Subject: [PATCH] net: mdio: fix ZX279133 Clause 45 write sequencing
+
+--- a/drivers/net/mdio/mdio-zx279133.c
++++ b/drivers/net/mdio/mdio-zx279133.c
+@@ -20,7 +20,7 @@
+ #define ZX279133_MDIO_CONTROL_REG	GENMASK(4, 0)
+ #define ZX279133_MDIO_CONTROL_PHY	GENMASK(9, 5)
+ #define ZX279133_MDIO_CONTROL_OP	GENMASK(11, 10)
+-#define ZX279133_MDIO_CONTROL_C22	BIT(12)
++#define ZX279133_MDIO_CONTROL_FACTORY_BIT12	BIT(12)
+ #define ZX279133_MDIO_CONTROL_C45	BIT(13)
+ #define ZX279133_MDIO_CONTROL_START	BIT(14)
+ 
+@@ -65,7 +65,7 @@
+ 	if (addr < 0 || addr > 0x1f || regnum < 0 || regnum > 0x1f)
+ 		return -EINVAL;
+ 
+-	*control = ZX279133_MDIO_CONTROL_C22 |
++	*control = ZX279133_MDIO_CONTROL_FACTORY_BIT12 |
+ 		   FIELD_PREP(ZX279133_MDIO_CONTROL_OP, op) |
+ 		   FIELD_PREP(ZX279133_MDIO_CONTROL_PHY, addr) |
+ 		   FIELD_PREP(ZX279133_MDIO_CONTROL_REG, regnum);
+@@ -108,12 +108,19 @@
+ 	return zx279133_mdio_transfer(priv, control);
+ }
+ 
+-static int zx279133_mdio_c45_control(int addr, int devnum, u32 *control)
++static int zx279133_mdio_c45_control(struct zx279133_mdio *priv, int addr,
++				     int devnum, u32 *control)
+ {
+ 	if (addr < 0 || addr > 0x1f || devnum < 0 || devnum > 0x1f)
+ 		return -EINVAL;
+ 
+-	*control = ZX279133_MDIO_CONTROL_C45 |
++	/* The factory C45 sequence retains bit 12 and other non-command bits. */
++	*control = readl(priv->base + ZX279133_MDIO_CONTROL);
++	*control &= ~(ZX279133_MDIO_CONTROL_REG |
++		      ZX279133_MDIO_CONTROL_PHY |
++		      ZX279133_MDIO_CONTROL_OP |
++		      ZX279133_MDIO_CONTROL_START);
++	*control |= ZX279133_MDIO_CONTROL_C45 |
+ 		   FIELD_PREP(ZX279133_MDIO_CONTROL_PHY, addr) |
+ 		   FIELD_PREP(ZX279133_MDIO_CONTROL_REG, devnum);
+ 
+@@ -140,7 +147,7 @@
+ 	u32 control;
+ 	int ret;
+ 
+-	ret = zx279133_mdio_c45_control(addr, devnum, &control);
++	ret = zx279133_mdio_c45_control(priv, addr, devnum, &control);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -164,15 +171,19 @@
+ 	u32 control;
+ 	int ret;
+ 
+-	ret = zx279133_mdio_c45_control(addr, devnum, &control);
+-	if (ret)
+-		return ret;
++	if (regnum < 0 || regnum > 0xffff)
++		return -EINVAL;
++
++	ret = zx279133_mdio_c45_control(priv, addr, devnum, &control);
++	if (ret)
++		return ret;
++
++	/* Match the factory sequence by loading data before the address phase. */
++	writel(value, priv->base + ZX279133_MDIO_WRITE_DATA);
+ 
+ 	ret = zx279133_mdio_c45_address(priv, control, regnum);
+ 	if (ret)
+ 		return ret;
+-
+-	writel(value, priv->base + ZX279133_MDIO_WRITE_DATA);
+ 
+ 	control |= FIELD_PREP(ZX279133_MDIO_CONTROL_OP,
+ 			      ZX279133_MDIO_OP_WRITE);

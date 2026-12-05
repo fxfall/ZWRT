@@ -1,0 +1,101 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: synchronize WOE RX cursors before a live REO handover
+
+Restore the producer counter and both consumer acknowledgement cursors
+alongside the descriptor queue pointers, following the stock driver's
+woe_rx_ring_ser_part2 sequence. Verify the complete DWORD cursor state
+before enabling RX so a nonzero host tail starts with an empty WOE window.
+
+Disable automatic PCIe producer polling for the imported ring lifetime.
+Save and restore the added state with the RX lease, and expose pointer
+controls and all cursor copies through the existing WOE debugfs report.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -58,6 +58,8 @@
+ static const struct {
+ 	u32 reg, mask, value;
+ } woe_rx_format[] = {
++	/* The host publishes bounded windows, so the PCIe producer timer stays off. */
++	{ 0x205040, BIT(31), 0 },
+ 	/* spa_woe_ring2band_sel_set(0, 0), used by the V2 station key. */
+ 	{ 0x008dec, GENMASK(1, 0), 0 },
+ 	{ 0x205048, BIT(31) | GENMASK(12, 0), BIT(31) },
+@@ -228,7 +230,7 @@
+ 	struct zx279133_woe_trap *rx_async;
+ 	struct sg_table rx_sgt;
+ 	dma_addr_t rx_doorbell_dma;
+-	u32 rx_saved[5];
++	u32 rx_saved[8];
+ 	u32 rx_format_saved[ARRAY_SIZE(woe_rx_format)];
+ };
+ 
+@@ -1121,6 +1123,7 @@
+ 
+ static const u32 woe_rx_registers[] = {
+ 	0x2052a8, 0x205194, 0x2051e8, 0x2051ec, 0x20516c,
++	0x2051c0, 0x205354, 0x205380,
+ };
+ 
+ static bool zx279133_woe_tx_probe_current(struct zte_nppt_woe *lease)
+@@ -1343,6 +1346,15 @@
+ 	unsigned int i;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
++	seq_printf(s, "rx_cursor wr=%#x rd=%#x counter=%#x software=%#x update=%#x qca_wr=%#x qca_rd=%#x\n",
++		   readl(eth->base + 0x2051e8), readl(eth->base + 0x2051ec),
++		   readl(eth->base + 0x2051c0), readl(eth->base + 0x205354),
++		   readl(eth->base + 0x205380), readl(eth->base + 0x205400),
++		   readl(eth->base + 0x205404));
++	seq_printf(s, "rx_pointer_control timer=%#x mode=%#x pcie=%#x tail_update=%#x setup=%#x\n",
++		   readl(eth->base + 0x205040), readl(eth->base + 0x204ff8),
++		   readl(eth->base + 0x205154), readl(eth->base + 0x205030),
++		   readl(eth->base + 0x204d98));
+ 	seq_printf(s, "tx_free control=%#x write=%#x read=%#x fifo=%#x ser=%#x read_override=%#x\n",
+ 		   readl(eth->base + WOE_CONTROL), readl(eth->base + WOE_FREE_WRITE),
+ 		   readl(eth->base + WOE_FREE_READ), readl(eth->base + WOE_FREE_FIFO),
+@@ -2127,7 +2139,7 @@
+ 	u32 writeback = eth->idm_base + wb_offset;
+ 	void __iomem *release = eth->idm_mem + ZX279133_IDM_FREE_RING2;
+ 	u32 submitted = 0, ack = 0, start_acked = 0, cursor = 0;
+-	u32 config[] = { ring, SZ_64K / 32, 0, 0, writeback };
++	u32 config[] = { ring, SZ_64K / 32, 0, 0, writeback, 0, 0, 0 };
+ 	u32 saved[ARRAY_SIZE(woe_rx_registers)];
+ 	u32 rd = 0, pending = 0, returned = 0, pending_after = 0, completed;
+ 	u32 step, enters, exits, sop, eop, slices, throws;
+@@ -3040,12 +3052,24 @@
+ 	lease->rx_step_saved = readl(base + 0x204d8c);
+ 	step = (lease->rx_step_saved & ~WOE_RX_RING_STEP) | FIELD_PREP(WOE_RX_RING_STEP, ilog2(dwords));
+ 	writel(step, base + 0x204d8c);
++	/* np.ko:woe_rx_ring_ser_part2 restores the published producer,
++	 * consumer, software ACK, PCIe update and counter producer together.
++	 * All five use the saved DWORD indices. An old counter producer can
++	 * expose already consumed REO entries as soon as RX is enabled.
++	 */
++	writel(index, base + 0x2051e8);
+ 	writel(index, base + 0x2051ec);
+-	writel(index, base + 0x2051e8);
++	writel(index, base + 0x205354);
++	writel(index, base + 0x205380);
++	writel(index, base + 0x2051c0);
+ 	if (readl(base + 0x204d8c) != step || readl(base + 0x2051ec) != index ||
+-	    readl(base + 0x2051e8) != index) {
++	    readl(base + 0x2051e8) != index || readl(base + 0x205354) != index ||
++	    readl(base + 0x205380) != index || readl(base + 0x2051c0) != index) {
+ 		writel(0, base + 0x2051e8);
+ 		writel(0, base + 0x2051ec);
++		writel(0, base + 0x205354);
++		writel(0, base + 0x205380);
++		writel(0, base + 0x2051c0);
+ 		writel(lease->rx_step_saved, base + 0x204d8c);
+ 		goto restore_probe;
+ 	}
+@@ -3246,7 +3270,7 @@
+ 	if (window->probe_miss)
+ 		dev_err(eth->dev, "WOE CPU miss DMA/cookie %#x/%#x expected %#x/%#x, matched %u duplicate %u\n",
+ 			trap.metadata[4], trap.metadata[5], le32_to_cpu(window->reo[0][0]),
+-			(le32_to_cpu(window->reo[0][1]) & GENMASK(31, 12)) | WOE_MISS_COOKIE_TAG,
++			(u32)((le32_to_cpu(window->reo[0][1]) & GENMASK(31, 12)) | WOE_MISS_COOKIE_TAG),
+ 			!!trap.miss_seen, trap.miss_conflict);
+ 	returns->fault = true;
+ 	lease->rx_stop_fault = true;

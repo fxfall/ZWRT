@@ -1,0 +1,166 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: add WOE DMA pool setup and teardown hooks
+
+Add a separate WOE adapter with an opt-in woe_pool_probe parameter. Claim
+G7715V5 ring-0 DMA resources at successful datapath setup and release them
+on every datapath teardown, including firmware restart. Keep the supplier
+module pinned for the complete lease and leave other targets independent
+of the optional ZTE NPU module through symbol_get().
+
+This exercises two-master DMA mapping, exclusive ownership and lifecycle
+without transferring a live TCL/REO ring to hardware. The pool layout is
+retained for the following SRNG and completion adapter. The default does
+not allocate a WOE pool.
+
+--- /dev/null
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: BSD-3-Clause-Clear
++/* Copyright (C) 2026 Enceka <enceka@yeah.net> */
++#include <linux/module.h>
++#include "core.h"
++#include "debug.h"
++#include "woe.h"
++
++#if IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)
++#include <linux/zte_nppt_woe.h>
++
++static bool woe_pool_probe;
++module_param(woe_pool_probe, bool, 0444);
++MODULE_PARM_DESC(woe_pool_probe,
++	"Claim host-owned G7715V5 WOE DMA pools at datapath setup; no hardware handoff");
++
++struct ath12k_woe {
++	const struct zte_nppt_woe_ops *ops;
++	struct zte_nppt_woe *lease;
++	struct zte_nppt_woe_resources resources;
++};
++
++void ath12k_woe_pool_init(struct ath12k_base *ab)
++{
++	const struct zte_nppt_woe_ops *(*get_ops)(void);
++	struct ath12k_woe *woe;
++	int ret;
++
++	if (!woe_pool_probe)
++		return;
++	if (WARN_ON(ab->woe))
++		return;
++	get_ops = symbol_get(zte_nppt_woe_get_ops);
++	if (!get_ops) {
++		ath12k_warn(ab, "WOE pool probe: NPU supplier module unavailable\n");
++		return;
++	}
++	woe = kzalloc(sizeof(*woe), GFP_KERNEL);
++	if (!woe) {
++		ret = -ENOMEM;
++		goto put_symbol;
++	}
++	woe->ops = get_ops();
++	if (!woe->ops || woe->ops->version != ZTE_NPPT_WOE_API_VERSION ||
++	    !woe->ops->claim || !woe->ops->release) {
++		ret = -EOPNOTSUPP;
++		goto free;
++	}
++	ret = woe->ops->claim(ab->dev, &woe->lease, &woe->resources);
++	if (ret)
++		goto free;
++	ab->woe = woe;
++	ath12k_info(ab,
++		    "WOE host DMA pool claimed: entries %u descriptor %u payload %u TX %pad free %pad\n",
++		    woe->resources.entries, woe->resources.descriptor_bytes,
++		    woe->resources.payload_bytes, &woe->resources.tx_dma,
++		    &woe->resources.free_dma);
++	return;
++free:
++	kfree(woe);
++put_symbol:
++	symbol_put(zte_nppt_woe_get_ops);
++	ath12k_warn(ab, "WOE pool probe failed: %d\n", ret);
++}
++
++void ath12k_woe_pool_free(struct ath12k_base *ab)
++{
++	struct ath12k_woe *woe = ab->woe;
++
++	if (!woe)
++		return;
++	ab->woe = NULL;
++	woe->ops->release(woe->lease);
++	symbol_put(zte_nppt_woe_get_ops);
++	kfree(woe);
++	ath12k_info(ab, "WOE host DMA pool released\n");
++}
++#else
++void ath12k_woe_pool_init(struct ath12k_base *ab)
++{
++}
++
++void ath12k_woe_pool_free(struct ath12k_base *ab)
++{
++}
++#endif
+--- /dev/null
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: BSD-3-Clause-Clear */
++/* Copyright (C) 2026 Enceka <enceka@yeah.net> */
++#ifndef ATH12K_WOE_H
++#define ATH12K_WOE_H
++
++struct ath12k_base;
++
++void ath12k_woe_pool_init(struct ath12k_base *ab);
++void ath12k_woe_pool_free(struct ath12k_base *ab);
++
++#endif
+--- a/drivers/net/wireless/ath/ath12k/Makefile
++++ b/drivers/net/wireless/ath/ath12k/Makefile
+@@ -21,7 +21,8 @@
+ 	    pci.o \
+ 	    dp_mon.o \
+ 	    fw.o \
+-	    p2p.o
++	    p2p.o \
++	    woe.o
+ 
+ ath12k-$(CPTCFG_ATH12K_AHB) += ahb.o
+ ath12k-$(CPTCFG_ATH12K_DEBUGFS) += debugfs.o debugfs_htt_stats.o debugfs_sta.o
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -1055,6 +1055,7 @@
+ 	struct ath12k_htc htc;
+ 
+ 	struct ath12k_dp dp;
++	struct ath12k_woe *woe;
+ 
+ 	void __iomem *mem;
+ 	unsigned long mem_len;
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "core.h"
++#include "woe.h"
+ #include "dp_tx.h"
+ #include "hal_tx.h"
+ #include "hif.h"
+@@ -1305,6 +1306,8 @@
+ 	if (!dp->ab)
+ 		return;
+ 
++	ath12k_woe_pool_free(ab);
++
+ 	ath12k_dp_link_desc_cleanup(ab, dp->link_desc_banks,
+ 				    HAL_WBM_IDLE_LINK, &dp->wbm_idle_ring);
+ 
+@@ -1812,6 +1815,8 @@
+ 	if (ret)
+ 		goto fail_dp_rx_free;
+ 
++	ath12k_woe_pool_init(ab);
++
+ 	/* Init any SOC level resource for DP */
+ 
+ 	return 0;

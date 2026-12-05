@@ -1,0 +1,31 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: enable native SQM for QCA WOE fast flows
+
+Allow TM shaping and native 32-bucket policing without the Intel PPU
+extension. Keep the early return before all Intel hook writes and leave
+the extension inactive so the meter allocator retains its native limit.
+QCA fast responses already carry the queue and native policer fields;
+admit those actions on the existing Ethernet WAN path.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -7030,7 +7030,7 @@
+ 
+ 	if (!eth->ppu_mcode_prepared || !eth->ppu_sqm_ext_loaded) {
+ 		WRITE_ONCE(eth->ppu_sqm_ext_active, false);
+-		return arm && eth->ppu_qca9224 ? -EOPNOTSUPP : 0;
++		return 0;
+ 	}
+ 
+ 	mutex_lock(&eth->np_ind_lock);
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -1518,7 +1518,7 @@
+ 		if (!block->flowtable ||
+ 		    wireless_in == wireless_out || data->vlan.tagged ||
+ 		    data->vlan.edit != ZX_VLAN_KEEP ||
+-		    data->police_set || data->egress_queue || spec->tun_4in6 || *pppoe_sid ||
++		    spec->tun_4in6 || *pppoe_sid ||
+ 		    wan_port < 0 || wan_port >= 16 ||
+ 		    ep->logical_port < 16 || ep->logical_port > 63 || ep->peer_id > GENMASK(13, 0) ||
+ 		    (wireless_out && *ingress != ZX279133_FLOW_PORT_WAN)) {

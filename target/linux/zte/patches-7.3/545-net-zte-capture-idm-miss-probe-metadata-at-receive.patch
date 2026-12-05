@@ -1,0 +1,161 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: sample IDM miss-probe metadata before queue filtering
+
+On a single real miss v56 posts and receives all 32 DMA returns, but the
+identity matcher times out. Sample the received IDM descriptor before
+queue and source-port filtering. Prefer the original UDP test datagram
+and record its six metadata words, peer, flags and queue on failure.
+Scope the RCU observer to the synchronous probe. Admission and the real
+DMA, peer and tagged-cookie matching requirements remain identical.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1846,6 +1846,10 @@
+ 	u32 shadow_end;
+ 	struct zte_nppt_woe_endpoint endpoint;
+ 	u32 queue, flags, metadata[6];
++	const u8 *probe_frame;
++	u16 probe_len;
++	u32 probe_groups, probe_unicast, probe_matches, probe_calls;
++	u32 sample_flags, sample_queue, sample_meta[6];
+ 	/* The single-frame diagnostic's CPU copy may carry Ethernet padding. */
+ 	u8 packet[sizeof_field(struct zte_nppt_woe_rx_trap, ethernet)];
+ 	struct zte_nppt_woe_rx_trap *result;
+@@ -1970,6 +1974,44 @@
+ 	       !memcmp(a + id, b + id, len - id);
+ }
+ 
++/* Sample the actual IDM descriptor before queue dispatch, source-port
++ * filtering and skb construction. Only a synchronous probe publishes here.
++ * The UDP sequence selects the real frame even if IDM reports another port.
++ */
++void zx279133_woe_miss_sample(struct zx279133_eth *eth, unsigned int queue,
++			       const struct zx279133_idm_desc *desc, const u8 *data, u16 len)
++{
++	struct zx279133_woe_trap *trap = rcu_dereference(eth->woe_miss_probe);
++	u32 flags = le32_to_cpu(READ_ONCE(desc->length_flags));
++	u32 port = FIELD_GET(GENMASK(21, 16), flags);
++	bool wireless = (port >= 16 && port <= 20) || (port >= 27 && port <= 31);
++	unsigned int i;
++	bool exact;
++
++	lockdep_assert_in_rcu_read_lock();
++	if (!trap)
++		return;
++	exact = len >= trap->probe_len && len <= max_t(u16, trap->probe_len, ETH_ZLEN) &&
++		zx279133_woe_same_datagram(trap->probe_frame, data, trap->probe_len);
++	if (!wireless && !exact)
++		return;
++	spin_lock_bh(&trap->lease->provider->ap_lock);
++	if (is_multicast_ether_addr(data)) {
++		trap->probe_groups++;
++	} else {
++		trap->probe_unicast++;
++		trap->probe_matches += exact;
++		if ((!trap->probe_matches && trap->probe_unicast == 1) ||
++		    (exact && trap->probe_matches == 1)) {
++			trap->sample_queue = queue;
++			trap->sample_flags = flags;
++			for (i = 0; i < ARRAY_SIZE(trap->sample_meta); i++)
++				trap->sample_meta[i] = le32_to_cpu(READ_ONCE(desc->metadata[i]));
++		}
++	}
++	spin_unlock_bh(&trap->lease->provider->ap_lock);
++}
++
+ static bool zx279133_woe_batch_trap(struct zx279133_woe_trap *trap, u32 port, u32 peer,
+ 				  const struct sk_buff *skb)
+ {
+@@ -2018,6 +2060,7 @@
+ 	spin_lock_bh(&provider->ap_lock);
+ 	if (!trap->raw_open)
+ 		goto unlock;
++	trap->probe_calls++;
+ 	slot = zx279133_woe_return_lookup(trap->returns, dma);
+ 	if (trap->async && !slot)
+ 		goto unlock;
+@@ -3763,6 +3806,10 @@
+ 			if (slot->dma >= scratch && slot->dma - scratch < WOE_TEST_RELEASE_BATCH * SZ_2K)
+ 				goto rollback;
+ 			source = chunk->cpu + (slot->dma - chunk->dma) + 130 + ETH_ALEN;
++			trap->probe_frame = source - ETH_ALEN;
++			trap->probe_len = (le32_to_cpu(window->reo[i][4]) >> 3) & 0x3fff;
++			if (trap->probe_len > SZ_2K - 130 || trap->probe_len < ETH_HLEN)
++				goto rollback;
+ 		}
+ 		slot->cookie = le32_to_cpu(window->reo[i][1]) >> 12;
+ 		hash_add(returns->owned, &slot->node, slot->dma >> 11);
+@@ -3789,6 +3836,8 @@
+ 	trap->raw_open = true;
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ 	rcu_assign_pointer(eth->woe_trap, trap);
++	if (window->probe_miss)
++		rcu_assign_pointer(eth->woe_miss_probe, trap);
+ 	writel(head, base + 0x2051e8);
+ 	return 0;
+ rollback:
+@@ -3825,6 +3874,7 @@
+ 	spin_lock_bh(&lease->provider->ap_lock);
+ 	trap.raw_open = false;
+ 	spin_unlock_bh(&lease->provider->ap_lock);
++	RCU_INIT_POINTER(eth->woe_miss_probe, NULL);
+ 	rcu_assign_pointer(eth->woe_trap, NULL);
+ 	synchronize_rcu();
+ 	if (!ret && completed == returns->outstanding)
+@@ -3847,11 +3897,18 @@
+ 			goto unlock;
+ 		}
+ 	}
+-	if (window->probe_miss)
++	if (window->probe_miss) {
++		dev_err(eth->dev, "WOE miss sample: group=%u unicast=%u datagram=%u matcher=%u q=%u flags=%#x peer=%u/%u meta=%08x %08x %08x %08x %08x %08x\n",
++			trap.probe_groups, trap.probe_unicast, trap.probe_matches, trap.probe_calls,
++			trap.sample_queue, trap.sample_flags, trap.sample_meta[3] & 0x3fff,
++			le32_to_cpu(window->reo[0][3]) & 0x3fff, trap.sample_meta[0],
++			trap.sample_meta[1], trap.sample_meta[2], trap.sample_meta[3],
++			trap.sample_meta[4], trap.sample_meta[5]);
+ 		dev_err(eth->dev, "WOE CPU miss DMA/cookie %#x/%#x expected %#x/%#x, matched %u duplicate %u release0=%u shadow=%#x/%#x\n",
+ 			trap.metadata[4], trap.metadata[5], le32_to_cpu(window->reo[0][0]),
+ 			(u32)((le32_to_cpu(window->reo[0][1]) & GENMASK(31, 12)) | WOE_MISS_COOKIE_TAG),
+ 			!!trap.miss_seen, trap.miss_conflict, readl(base + 0x28008c), rd, trap.shadow_end);
++	}
+ 	returns->fault = true;
+ 	lease->rx_stop_fault = true;
+ 	zx279133_woe_rx_retire_locked(lease);
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1177,6 +1177,13 @@
+ 			page = buffer.page;
+ 			if (zx279133_rx_page_pool(page) != pool)
+ 				u64_stats_inc(&stats->foreign_pages);
++			if (unlikely(rcu_access_pointer(eth->woe_miss_probe)) &&
++			    len >= ETH_HLEN && len <= ZX279133_IDM_RX_FRAME_LIMIT) {
++				page_pool_dma_sync_for_cpu(zx279133_rx_page_pool(page), page, 0, len);
++				zx279133_woe_miss_sample(eth, queue, desc, page_address(page) +
++						        ZX279133_IDM_RX_PAYLOAD_OFFSET, len);
++				zx279133_idm_rx_sync_for_device(eth, page, len);
++			}
+ 		}
+ 		if (unlikely(wifi)) {
+ 			/* NP1 ring zero can trap the original REO descriptor before
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -8,6 +8,8 @@
+ struct sk_buff;
+ struct napi_struct;
+ 
++void zx279133_woe_miss_sample(struct zx279133_eth *eth, unsigned int queue,
++			       const struct zx279133_idm_desc *desc, const u8 *data, u16 len);
+ bool zx279133_woe_rx_copy(struct zx279133_eth *eth, struct napi_struct *napi,
+ 			 const struct zx279133_idm_desc *desc, struct sk_buff *skb);
+ 
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1023,6 +1023,7 @@
+ 	struct zx279133_woe_returns *woe_returns;
+ 	u64 idm_ring_generation;
+ 	struct zx279133_woe_trap __rcu *woe_trap;
++	struct zx279133_woe_trap __rcu *woe_miss_probe;
+ 	struct zte_nppt_woe __rcu *woe_rx_client;
+ 	atomic64_t woe_raw_matched;
+ 	atomic64_t woe_raw_dropped;

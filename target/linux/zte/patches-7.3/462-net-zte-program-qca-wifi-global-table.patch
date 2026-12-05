@@ -1,0 +1,146 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: publish the Wi-Fi global table for the QCA RX lease
+
+Restore the native SDT 100 queue, chip selection, station group count and
+MTU checked at PPU PC4405. Reserve and verify the 64-bit entry alongside
+the imported ring. Reuse an identical platform entry and preserve the
+adjacent ERAM lane on every write, including rollback after a timeout.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -21,6 +21,7 @@
+ #include <linux/regmap.h>
+ #include <linux/seq_file.h>
+ #include <linux/unaligned.h>
++#include <linux/zte_nppt_woe.h>
+ 
+ #include "zx279133.h"
+ #include "zx279133-native.h"
+@@ -9136,28 +9137,29 @@
+ 	return memcmp(check, data, sizeof(check)) ? -EIO : 0;
+ }
+ 
+-int zx279133_woe_ap_row_update(struct zx279133_eth *eth, u8 index,
+-			       struct zx279133_woe_ap_row *entry, bool bssid, bool add)
+-{
+-	u32 row[4], block, lane = bssid ? 0 : index % ARRAY_SIZE(row);
+-	u32 words = bssid ? ARRAY_SIZE(row) : 1;
++static int zx279133_woe_eram_update(struct zx279133_eth *eth, u8 table, u8 index,
++				  u8 words, struct zx279133_woe_ap_row *entry, bool add)
++{
++	u32 row[4], block, lane = index * words % ARRAY_SIZE(row);
+ 	size_t bytes = words * sizeof(*row);
+ 	int ret;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
+ 	if (index > 15 || add == entry->dirty)
+ 		return -EINVAL;
+-	ret = zx279133_sdt_block(eth, bssid ? 0x65 : 0x66, words * 32, index, 1, &block);
+-	if (ret)
+-		return ret;
+-	/* Four independent vdevs share each ERAM block. Snapshot only our
+-	 * lane and reread the block on removal to preserve its neighbours.
++	ret = zx279133_sdt_block(eth, table, words * 32, index, 1, &block);
++	if (ret)
++		return ret;
++	/* Snapshot only this entry. Other entries may share its ERAM block.
+ 	 */
+ 	mutex_lock(&eth->np_ind_lock);
+ 	ret = __zx279133_smmu0_read(eth, block << 7, row, 4, ZX279133_SMMU0_CMD_READ);
+ 	if (ret)
+ 		goto out;
+ 	if (add) {
++		/* Reuse an identical platform global without acquiring it. */
++		if (table == 0x64 && !memcmp(row + lane, entry->installed, bytes))
++			goto out;
+ 		if (row[lane + words - 1] & BIT(31)) {
+ 			ret = -EEXIST;
+ 			goto out;
+@@ -9180,6 +9182,25 @@
+ out:
+ 	mutex_unlock(&eth->np_ind_lock);
+ 	return ret;
++}
++
++int zx279133_woe_ap_row_update(struct zx279133_eth *eth, u8 index,
++			       struct zx279133_woe_ap_row *entry, bool bssid, bool add)
++{
++	return zx279133_woe_eram_update(eth, bssid ? 0x65 : 0x66, index, bssid ? 4 : 1,
++				       entry, add);
++}
++
++int zx279133_woe_global_update(struct zx279133_eth *eth,
++			       struct zx279133_woe_ap_row *entry, bool add)
++{
++	/* wlGlobalTblInit: MTU, Wi-Fi present, chip types, IDM queue and
++	 * number of station groups. PC4405 checks this before BSSID lookup.
++	 */
++	entry->installed[0] = FIELD_PREP(GENMASK(31, 16), ZTE_NPPT_WOE_PAYLOAD_BYTES);
++	entry->installed[1] = BIT(31) | BIT(25) | FIELD_PREP(GENMASK(13, 9), 16) |
++			      ZTE_NPPT_WOE_TID_GROUPS;
++	return zx279133_woe_eram_update(eth, 0x64, 0, 2, entry, add);
+ }
+ 
+ static int zx279133_woe_tid_restore(struct zx279133_eth *eth, u32 block,
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -61,6 +61,7 @@
+ 	struct zx279133_eth *eth;
+ 	struct zte_nppt_woe *owner;
+ 	/* Retain restoration records across wireless recovery. */
++	struct zx279133_woe_ap_row global;
+ 	struct zx279133_woe_tid tids[ZTE_NPPT_WOE_TID_GROUPS];
+ 	struct zx279133_woe_sta stations[ZTE_NPPT_WOE_TID_GROUPS];
+ };
+@@ -762,6 +763,12 @@
+ 		ret = -ERANGE;
+ 		goto unmap_doorbell;
+ 	}
++	/* Retry any incomplete restoration from the previous radio lease. */
++	if (lease->provider->global.dirty) {
++		ret = zx279133_woe_global_update(eth, &lease->provider->global, false);
++		if (ret)
++			goto unmap_doorbell;
++	}
+ 	for (i = 0; i < ARRAY_SIZE(woe_rx_format); i++) {
+ 		void __iomem *reg = eth->base + woe_rx_format[i].reg;
+ 		u32 mask = woe_rx_format[i].mask;
+@@ -774,6 +781,14 @@
+ 			ret = -EIO;
+ 			goto unmap_doorbell;
+ 		}
++	}
++	ret = zx279133_woe_global_update(eth, &lease->provider->global, true);
++	if (ret) {
++		if (lease->provider->global.dirty &&
++		    zx279133_woe_global_update(eth, &lease->provider->global, false))
++			ret = -EUCLEAN;
++		zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
++		goto unmap_doorbell;
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
+ 		lease->rx_saved[i] = readl(eth->base + woe_rx_registers[i]);
+@@ -1060,6 +1075,12 @@
+ 			writel(lease->rx_saved[i], eth->base + woe_rx_registers[i]);
+ 		zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
+ 	}
++	if (lease->provider->global.dirty) {
++		int ret = zx279133_woe_global_update(eth, &lease->provider->global, false);
++
++		if (ret)
++			dev_err(eth->dev, "WOE global restoration failed: %d\n", ret);
++	}
+ 	lease->rx_prepared = false;
+ 	dma_unmap_resource(eth->dev, lease->rx_doorbell_dma, sizeof(u32),
+ 			   DMA_FROM_DEVICE, 0);
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -18,6 +18,8 @@
+ 
+ int zx279133_woe_ap_row_update(struct zx279133_eth *eth, u8 index,
+ 			       struct zx279133_woe_ap_row *entry, bool bssid, bool add);
++int zx279133_woe_global_update(struct zx279133_eth *eth,
++			       struct zx279133_woe_ap_row *entry, bool add);
+ 
+ int zx279133_woe_tid_update(struct zx279133_eth *eth, u16 group,
+ 			    struct zx279133_woe_tid *tid, bool add, bool bssid);

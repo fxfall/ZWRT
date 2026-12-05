@@ -1,0 +1,356 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: prepare WOE TX ring and recycle payload DMA addresses
+
+Map both device MMIO destinations through the DMA API and prepare the
+QCN9224 ring-0 backing and IDM free ring while WOE is stopped. Preserve
+the register image for teardown, prevent NPU reinitialization while the
+queue is leased, and recycle bounded, aligned payload addresses from the
+reserved completion queue. Track IDM consumption before accepting a
+completion, reject duplicate addresses still held by the free ring, and
+report reclaimed/duplicate/invalid/full counters at teardown.
+
+Global WOE enable remains clear until RX and peer-table transactions are
+installed. The existing host-only pool probe retains its default behavior.
+
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 1
++#define ZTE_NPPT_WOE_API_VERSION 2
+ #define ZTE_NPPT_WOE_ENTRIES 8192
+ #define ZTE_NPPT_WOE_DESCRIPTOR_BYTES 32
+ #define ZTE_NPPT_WOE_PAYLOAD_BYTES 1600
+@@ -40,6 +40,13 @@
+ 	u32 version;
+ 	int (*claim)(struct device *wifi, struct zte_nppt_woe **lease,
+ 		     struct zte_nppt_woe_resources *resources);
++	/* Prepare ring 0 while WOE is stopped. No packet source is enabled.
++	 * Disable TCL and synchronize completion polling before unprepare.
++	 */
++	int (*tx_prepare)(struct zte_nppt_woe *lease, phys_addr_t doorbell,
++			  dma_addr_t *tail_writeback);
++	void (*tx_unprepare)(struct zte_nppt_woe *lease);
++	int (*tx_reclaim)(struct zte_nppt_woe *lease, dma_addr_t address);
+ 	void (*release)(struct zte_nppt_woe *lease);
+ };
+ 
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -8,6 +8,8 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/pci.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
+ #include <linux/scatterlist.h>
+ #include <linux/slab.h>
+ #include <linux/zte_nppt_woe.h>
+@@ -26,6 +28,7 @@
+ 	struct list_head node;
+ 	struct kref ref;
+ 	struct device *dev;
++	struct zx279133_eth *eth;
+ 	struct zte_nppt_woe *owner;
+ };
+ 
+@@ -44,6 +47,19 @@
+ 	struct zx279133_woe_dma free;
+ 	struct zx279133_woe_dma payload[WOE_PAYLOAD_CHUNKS];
+ 	dma_addr_t payload_dma[ZTE_NPPT_WOE_ENTRIES];
++	spinlock_t reclaim_lock;
++	u32 free_write;
++	u32 free_read;
++	u16 free_slots[ZTE_NPPT_WOE_ENTRIES];
++	bool payload_in_free[ZTE_NPPT_WOE_ENTRIES];
++	u64 tx_reclaimed;
++	u64 tx_duplicate;
++	u64 tx_invalid;
++	u64 tx_full;
++	u32 tx_saved[8];
++	dma_addr_t doorbell_dma;
++	dma_addr_t tail_dma;
++	bool tx_prepared;
+ };
+ 
+ static DEFINE_MUTEX(zx279133_woe_lock);
+@@ -188,6 +204,7 @@
+ 		ret = -ENOMEM;
+ 		goto unlock;
+ 	}
++	spin_lock_init(&lease->reclaim_lock);
+ 	lease->provider = selected;
+ 	lease->wifi = get_device(wifi);
+ 	ret = zx279133_woe_pool_alloc(lease);
+@@ -226,6 +243,215 @@
+ 	return ret;
+ }
+ 
++/* np.ko QCN9224 ring 0, byte offsets relative to NPPT. Hardware remains
++ * stopped while the wireless driver redirects its empty TCL queue.
++ */
++static const u32 woe_tx_registers[] = {
++	0x204040, 0x2044ac, 0x2044b0, 0x2044b4, 0x2044b8,
++	0x280440, 0x28044c, 0x280464,
++};
++
++static int zx279133_woe_tx_prepare(struct zte_nppt_woe *lease,
++				       phys_addr_t doorbell,
++				       dma_addr_t *tail_writeback)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	struct pci_dev *pdev = to_pci_dev(lease->wifi);
++	struct resource *res = platform_get_resource(to_platform_device(eth->dev),
++						      IORESOURCE_MEM, 0);
++	unsigned int i;
++	int ret = 0;
++
++	/* Only direct PCI shadow registers can be reached without the host's
++	 * dynamic PCI window programming. The caller supplies one such word.
++	 */
++	if (!tail_writeback || !res || !IS_ALIGNED(doorbell, sizeof(u32)) ||
++	    doorbell < pci_resource_start(pdev, 0) ||
++	    doorbell > pci_resource_end(pdev, 0) - sizeof(u32) + 1)
++		return -EINVAL;
++	mutex_lock(&eth->datapath_lock);
++	if (lease->tx_prepared) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	if (!eth->hardware_prepared || !eth->ppu_qca9224) {
++		ret = -ENETDOWN;
++		goto unlock;
++	}
++	/* Do not replace a running queue, including a bootloader-owned one. */
++	if ((readl(eth->base + 0x204000) & GENMASK(2, 0)) ||
++	    readl(eth->base + 0x280470)) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	lease->doorbell_dma = dma_map_resource(eth->dev, doorbell, sizeof(u32),
++					     DMA_FROM_DEVICE, 0);
++	if (dma_mapping_error(eth->dev, lease->doorbell_dma)) {
++		ret = -EIO;
++		goto unlock;
++	}
++	lease->tail_dma = dma_map_resource(lease->wifi, res->start + 0x2044b4,
++					 sizeof(u32), DMA_FROM_DEVICE, 0);
++	if (dma_mapping_error(lease->wifi, lease->tail_dma)) {
++		ret = -EIO;
++		goto unmap_doorbell;
++	}
++	if (upper_32_bits(lease->doorbell_dma) || upper_32_bits(lease->tail_dma)) {
++		ret = -ERANGE;
++		goto unmap_tail;
++	}
++	for (i = 0; i < ARRAY_SIZE(woe_tx_registers); i++)
++		lease->tx_saved[i] = readl(eth->base + woe_tx_registers[i]);
++	writel(lower_32_bits(lease->doorbell_dma), eth->base + 0x204040);
++	writel(lower_32_bits(lease->tx.dma), eth->base + 0x2044ac);
++	writel(0, eth->base + 0x2044b0);
++	writel(0, eth->base + 0x2044b4);
++	writel(ZTE_NPPT_WOE_ENTRIES, eth->base + 0x2044b8);
++	writel((lease->tx_saved[5] & ~GENMASK(31, 21)) |
++	       ((ZTE_NPPT_WOE_ENTRIES / 4096 - 1) << 21),
++	       eth->base + 0x280440);
++	writel(lower_32_bits(lease->free.dma), eth->base + 0x28044c);
++	dma_wmb();
++	writel(ZTE_NPPT_WOE_ENTRIES - 1, eth->base + 0x280464);
++	readl(eth->base + 0x2044b8);
++	lease->free_write = ZTE_NPPT_WOE_ENTRIES - 1;
++	lease->free_read = 0;
++	for (i = 0; i < ZTE_NPPT_WOE_ENTRIES; i++) {
++		lease->free_slots[i] = i;
++		lease->payload_in_free[i] = true;
++	}
++	WRITE_ONCE(lease->tx_prepared, true);
++	*tail_writeback = lease->tail_dma;
++	goto unlock;
++unmap_tail:
++	dma_unmap_resource(lease->wifi, lease->tail_dma, sizeof(u32),
++			   DMA_FROM_DEVICE, 0);
++unmap_doorbell:
++	dma_unmap_resource(eth->dev, lease->doorbell_dma, sizeof(u32),
++			   DMA_FROM_DEVICE, 0);
++unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static void zx279133_woe_tx_unprepare(struct zte_nppt_woe *lease)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	unsigned int i;
++
++	if (!READ_ONCE(lease->tx_prepared))
++		return;
++	mutex_lock(&eth->datapath_lock);
++	if (!lease->tx_prepared)
++		goto unlock;
++	/* The caller first disables its TCL source ring and stops completion
++	 * polling. This API publishes no WOE enable bit or peer-table entry.
++	 */
++	WRITE_ONCE(lease->tx_prepared, false);
++	dev_info(eth->dev, "WOE TX released: reclaimed=%llu duplicate=%llu invalid=%llu full=%llu\n",
++		 lease->tx_reclaimed, lease->tx_duplicate,
++		 lease->tx_invalid, lease->tx_full);
++	for (i = 0; i < ARRAY_SIZE(woe_tx_registers); i++)
++		writel(lease->tx_saved[i], eth->base + woe_tx_registers[i]);
++	readl(eth->base + 0x2044b8);
++	dma_unmap_resource(lease->wifi, lease->tail_dma, sizeof(u32),
++			   DMA_FROM_DEVICE, 0);
++	dma_unmap_resource(eth->dev, lease->doorbell_dma, sizeof(u32),
++			   DMA_FROM_DEVICE, 0);
++unlock:
++	mutex_unlock(&eth->datapath_lock);
++}
++
++/* Called from the reserved WBM completion ring before cookie conversion.
++ * QCN9224 recycles payload DMA addresses, rather than the unused token ring.
++ */
++static int zx279133_woe_tx_reclaim(struct zte_nppt_woe *lease,
++				       dma_addr_t address)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	__be32 *addresses = lease->free.cpu;
++	unsigned long flags;
++	u32 next, read_index, index = 0;
++	unsigned int chunk;
++	bool found = false;
++	int ret = 0;
++
++	for (chunk = 0; chunk < WOE_PAYLOAD_CHUNKS; chunk++) {
++		dma_addr_t base = lease->payload[chunk].dma;
++		u32 count = min_t(u32, WOE_BUFFERS_PER_CHUNK,
++			ZTE_NPPT_WOE_ENTRIES - chunk * WOE_BUFFERS_PER_CHUNK);
++
++		if (address >= base && address - base <
++		    count * ZTE_NPPT_WOE_PAYLOAD_BYTES &&
++		    !((address - base) % ZTE_NPPT_WOE_PAYLOAD_BYTES)) {
++			index = chunk * WOE_BUFFERS_PER_CHUNK +
++				(address - base) / ZTE_NPPT_WOE_PAYLOAD_BYTES;
++			found = true;
++			break;
++		}
++	}
++	spin_lock_irqsave(&lease->reclaim_lock, flags);
++	if (!lease->tx_prepared) {
++		ret = -ENETDOWN;
++		goto unlock;
++	}
++	if (!found) {
++		lease->tx_invalid++;
++		ret = -EINVAL;
++		goto unlock;
++	}
++	read_index = readl(eth->base + 0x280470);
++	if (read_index >= ZTE_NPPT_WOE_ENTRIES) {
++		lease->tx_invalid++;
++		ret = -EIO;
++		goto unlock;
++	}
++	/* IDM RD points at the next free-ring slot. Retire consumed slots
++	 * before accepting completions. At most N-1 addresses are published,
++	 * so hardware cannot lap this snapshot without CPU replenishment.
++	 */
++	while (lease->free_read != read_index) {
++		lease->payload_in_free[lease->free_slots[lease->free_read]] = false;
++		lease->free_read = (lease->free_read + 1) % ZTE_NPPT_WOE_ENTRIES;
++	}
++	if (lease->payload_in_free[index]) {
++		lease->tx_duplicate++;
++		ret = -EALREADY;
++		goto unlock;
++	}
++	next = (lease->free_write + 1) % ZTE_NPPT_WOE_ENTRIES;
++	if (next == read_index) {
++		lease->tx_full++;
++		ret = -ENOSPC;
++		goto unlock;
++	}
++	addresses[next] = cpu_to_be32(lower_32_bits(address));
++	lease->free_slots[next] = index;
++	lease->payload_in_free[index] = true;
++	dma_wmb();
++	writel(next, eth->base + 0x280464);
++	lease->free_write = next;
++	lease->tx_reclaimed++;
++unlock:
++	spin_unlock_irqrestore(&lease->reclaim_lock, flags);
++	return ret;
++}
++
++bool zx279133_woe_active(struct zx279133_eth *eth)
++{
++	struct zx279133_woe_provider *provider;
++	bool active = false;
++
++	/* Caller holds datapath_lock, which also serializes tx_prepare(). */
++	mutex_lock(&zx279133_woe_lock);
++	list_for_each_entry(provider, &zx279133_woe_providers, node) {
++		if (provider->eth == eth && provider->owner)
++			active = READ_ONCE(provider->owner->tx_prepared);
++	}
++	mutex_unlock(&zx279133_woe_lock);
++	return active;
++}
++
+ static void zx279133_woe_release(struct zte_nppt_woe *lease)
+ {
+ 	struct zx279133_woe_provider *provider;
+@@ -233,6 +459,7 @@
+ 	if (!lease)
+ 		return;
+ 	provider = lease->provider;
++	zx279133_woe_tx_unprepare(lease);
+ 	mutex_lock(&zx279133_woe_lock);
+ 	zx279133_woe_pool_free(lease);
+ 	provider->owner = NULL;
+@@ -245,6 +472,9 @@
+ static const struct zte_nppt_woe_ops zx279133_woe_ops = {
+ 	.version = ZTE_NPPT_WOE_API_VERSION,
+ 	.claim = zx279133_woe_claim,
++	.tx_prepare = zx279133_woe_tx_prepare,
++	.tx_unprepare = zx279133_woe_tx_unprepare,
++	.tx_reclaim = zx279133_woe_tx_reclaim,
+ 	.release = zx279133_woe_release,
+ };
+ 
+@@ -275,6 +505,7 @@
+ 	if (!provider)
+ 		return -ENOMEM;
+ 	provider->dev = get_device(eth->dev);
++	provider->eth = eth;
+ 	kref_init(&provider->ref);
+ 	mutex_lock(&zx279133_woe_lock);
+ 	list_add_tail(&provider->node, &zx279133_woe_providers);
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -6,4 +6,6 @@
+ 
+ int zx279133_woe_init(struct zx279133_eth *eth);
+ 
++bool zx279133_woe_active(struct zx279133_eth *eth);
++
+ #endif
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -294,6 +294,7 @@
+ 	if (np->ops)
+ 		active = np->ops->active(np->client);
+ 	active |= zx279133_hosts_active(np->hosts);
++	active |= zx279133_woe_active(eth);
+ 	up_read(&np->driver_lock);
+ 	return active;
+ }
+@@ -306,6 +307,8 @@
+ 
+ 	if (!np)
+ 		return 0;
++	if (zx279133_woe_active(eth))
++		return -EBUSY;
+ 	down_read(&np->driver_lock);
+ 	if (np->ops) {
+ 		/* Quarantined entries cannot be touched with supplier clocks off. */

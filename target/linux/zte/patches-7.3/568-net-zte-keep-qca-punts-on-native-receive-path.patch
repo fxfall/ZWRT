@@ -1,0 +1,18 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: keep QCA punts on their native receive path
+
+QCA WOE source ports overlap the MTK virtual port range. Dispatch QCA
+exceptions through the QCA receive handler before looking up MTK VAPs.
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1592,7 +1592,8 @@
+ 				}
+ 			}
+ 
+-			if (source_port >= ZX279133_WIFI_VPORT_BASE &&
++			if (!eth->ppu_qca9224 &&
++			    source_port >= ZX279133_WIFI_VPORT_BASE &&
+ 			    source_port <= ZX279133_WIFI_VPORT_MAX) {
+ 				rx_ndev = zx279133_wifi_vport_ndev_rcu(
+ 					eth, source_port);

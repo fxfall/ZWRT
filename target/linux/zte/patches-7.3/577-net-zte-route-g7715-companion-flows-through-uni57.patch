@@ -1,0 +1,252 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: preserve G7715 companion logical port in routed flows
+
+Enable the QCA native mode-2 companion parser and egress tag writer.
+Install the OEM SDT52 private-tag map, including 0x0703 to UNI57.
+Keep physical XMAC0 port 5 distinct from RJ45 logical UNI57 in source
+Hosts, fast-flow keys, WANID destinations and global WAN selection.
+Mirror port role changes to UNI57 and retain mini-OLT framing in SPA/MF
+for both LAN and routed WAN use. All changes require zx201_tagging.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -29,6 +29,10 @@
+ #include "zx279133-woe.h"
+ #include "zx279133-rx-hash.h"
+ #include "zx279133-rx-hash-ipv6.h"
++
++static int zx279133_sdt_block(struct zx279133_eth *eth, u32 sdt,
++			     u32 bits_per_entry, u32 index, u32 entries,
++			     u32 *block);
+ 
+ /* Cold-load only: key layout and SE mask must never change under live flows. */
+ static bool vlan_offload = true;
+@@ -2274,6 +2278,11 @@
+ 				      (active & 0x3fU));
+ 
+ 			data[0] = (u32)sdt_wan << 8;
++			if (eth->zx201_tagging) {
++				if (active == eth->primary_hw_port)
++					data[0] = 57U << 8;
++				data[0] |= (2U << 26) | (5U << 20);
++			}
+ 			if (!zx279133_qos_enabled())
+ 				data[3] &= ~BIT(26);
+ 		}
+@@ -2849,6 +2858,13 @@
+ 		return ret;
+ 	data[0] &= ~(GENMASK(29, 20) | GENMASK(13, 8));
+ 	data[0] |= (u32)sdt_wan << 8;
++	if (eth->zx201_tagging) {
++		if (hw_port == eth->primary_hw_port) {
++			data[0] &= ~GENMASK(13, 8);
++			data[0] |= 57U << 8;
++		}
++		data[0] |= (2U << 26) | (5U << 20);
++	}
+ 	data[1] &= ~GENMASK(5, 0);
+ 	{
+ 		u8 *bytes = (u8 *)data;
+@@ -2994,6 +3010,12 @@
+ 
+ 	if (eth->ppu_qca9224) {
+ 		u32 native_entry = eth->ppu_port_entry[wan ? 0 : hw_port];
++
++		if (eth->zx201_tagging && hw_port == eth->primary_hw_port) {
++			native_entry = eth->ppu_port_entry[hw_port];
++			attr19 |= BIT(13);
++			mf_entry[3] = attr19;
++		}
+ 
+ 		ret = zx279133_spa_indirect_write(eth, hw_port, 0,
+ 						 native_entry);
+@@ -3099,6 +3121,25 @@
+ 	ret = zx279133_mf_eram_entry_write(eth, hw_port, mf_entry);
+ 	if (ret)
+ 		return ret;
++
++	if (eth->zx201_tagging && hw_port == eth->primary_hw_port) {
++		ret = zx279133_proto_table_write(eth, 57, table);
++		if (ret)
++			return ret;
++		ret = zx279133_spa_indirect_write(eth, 57, 19, attr19);
++		if (ret)
++			return ret;
++		ret = zx279133_mf_eram_entry_write(eth, 57, mf_entry);
++		if (ret)
++			return ret;
++		ret = zx279133_smmu0_write(eth,
++			(zx279133_eram_post_qmg_block(eth,
++			 ZX279133_PORT_TYPE_ERAM_BASE_BLOCK) + 57) << 7,
++			sdt6_entry, ARRAY_SIZE(sdt6_entry),
++			ZX279133_SMMU0_CMD_WRITE);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = zx279133_smmu0_write(eth,
+ 				   (zx279133_eram_post_qmg_block(eth, ZX279133_PORT_TYPE_ERAM_BASE_BLOCK) +
+@@ -3588,6 +3629,7 @@
+ 	{ 0x6e, 3, 0x6, 0x88 },    { 0x6b, 3, 0x4, 0x45 },
+ 	{ 0x6f, 3, 0x4, 0x44 },
+ 	{ 0x69, 4, 0xa0, 0x40000000 },
++	{ 0x34, 1, 0x7, 0x8 },
+ };
+ 
+ static const u32 zx279133_se_sdt_bit_len[8] = {
+@@ -3866,6 +3908,8 @@
+ 		u32 a = zx279133_core_sdt_info[i][2];
+ 		u32 b = zx279133_core_sdt_info[i][3];
+ 
++		if (sdt_no == 0x34 && !eth->zx201_tagging)
++			continue;
+ 		switch (type) {
+ 		case 1:
+ 		case 5:
+@@ -6177,6 +6221,86 @@
+ 	0x0000000000000000ULL,
+ };
+ 
++static int zx279133_ppu_qca_companion_prepare(struct zx279133_eth *eth,
++					     const struct firmware *fw)
++{
++	static const u64 program[] = {
++		0x02909c7800098327ULL,
++		0x0298887800067607ULL,
++		0x010809c580a88520ULL,
++		0x0000000000000000ULL,
++		0x01100000072a8520ULL,
++		0x0103c0000a000525ULL,
++		0x010809c780a88520ULL,
++		0x0000000000000000ULL,
++		0x02909c78000a8327ULL,
++		0x0298887800067607ULL,
++		0x010809c981ba0520ULL,
++		0x0000000000000000ULL,
++		0x01100000072a8520ULL,
++		0x0103c0000a000525ULL,
++		0x010809cb81ba0520ULL,
++		0x0000000000000000ULL,
++		0x0290967000082325ULL,
++		0x0298967000003a05ULL,
++		0x010809cd895e8520ULL,
++		0x0000000000000000ULL,
++		0x02909670000c2325ULL,
++		0x0298967000043a05ULL,
++		0x010809cf896e8520ULL,
++		0x0000000000000000ULL,
++	};
++	static const struct {
++		u16 pc;
++		u64 original;
++		u64 replacement;
++	} hooks[] = {
++		{ 336, 0x0298887800067607ULL, 0x010800a889c40520ULL },
++		{ 883, 0x0298887800067607ULL, 0x010801ba09c80520ULL },
++		{ 4796, 0x0298967000003a05ULL, 0x0108095e89cc0520ULL },
++		{ 4828, 0x0298967000043a05ULL, 0x0108096e89ce0520ULL },
++	};
++	u64 block[4];
++	u32 tag_map[4] = { 0xc0450000U, 0x80398045U, 0x0000a045U, 0 };
++	u32 tag_block;
++	unsigned int index;
++	int ret;
++
++	if (!eth->zx201_tagging)
++		return 0;
++	ret = zx279133_sdt_block(eth, 0x34, 16, 0, 8, &tag_block);
++	if (ret)
++		return ret;
++	ret = zx279133_smmu0_write(eth, tag_block << 7, tag_map, 4,
++				   ZX279133_SMMU0_CMD_WRITE);
++	if (ret)
++		return ret;
++	for (index = 0; index < ARRAY_SIZE(program); index++)
++		if (get_unaligned_be64(fw->data + 16 + (5000 + index) * 8) !=
++		    0x0018000000000040ULL)
++			return -ESTALE;
++	for (index = 0; index < ARRAY_SIZE(program); index += 4) {
++		ret = zx279133_ppu_qca_sqm_block_write(eth, 5000 + index,
++						     program + index);
++		if (ret)
++			return ret;
++	}
++	for (index = 0; index < ARRAY_SIZE(hooks); index++) {
++		u32 pc = hooks[index].pc;
++
++		ret = zx279133_ppu_instruction_read(eth, pc & ~3U, block);
++		if (ret)
++			return ret;
++		if (block[pc & 3] != hooks[index].original)
++			return -ESTALE;
++		block[pc & 3] = hooks[index].replacement;
++		ret = zx279133_ppu_qca_sqm_block_write(eth, pc & ~3U, block);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
+ static int zx279133_ppu_qca_sqm_ext_prepare(struct zx279133_eth *eth,
+ 					   const struct firmware *fw)
+ {
+@@ -9196,6 +9320,9 @@
+ 		ret = zx279133_ppu_qca_sqm_ext_prepare(eth, fw);
+ 		if (ret)
+ 			goto out_gate;
++		ret = zx279133_ppu_qca_companion_prepare(eth, fw);
++		if (ret)
++			goto out_gate;
+ 	}
+ 	if (fw_crc == 0xef1d7647) {
+ 		ret = zx279133_ppu_sqm_ext_prepare(eth, fw);
+@@ -9813,6 +9940,8 @@
+ 
+ 		if (entry[1] != 1 && entry[1] != 5)
+ 			continue;
++		if (entry[0] == 0x34 && !eth->zx201_tagging)
++			continue;
+ 		bits = zx279133_se_sdt_bit_len[entry[2] & 7];
+ 		depth = DIV_ROUND_UP(bits * entry[3], 128);
+ 		sdt_base = zx279133_smmu0_eram_alloc(eth, &base, depth);
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -560,7 +560,8 @@
+ 	    port <= ZX279133_WIFI_VPORT_MAX)
+ 		return np && np->eth != NULL;
+ 	if (np && np->eth && np->eth->multi_port_mode)
+-		return (port >= 1 && port <= 5) ||
++		return (np->eth->zx201_tagging && port == 57) ||
++		       (port >= 1 && port <= 5) ||
+ 		       (port == 6 && np->eth->primary_hw_port == 6);
+ 	return port >= 59 && port <= 62;
+ }
+@@ -735,6 +736,8 @@
+ 			return ZX279133_FLOW_PORT_NONE;
+ 		}
+ 		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
++		if (eth->zx201_tagging && base_dev == eth->ndev)
++			*gemport = 57;
+ 		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
+ 			*pon_tcont = ZX279133_PON_TCONT_SSCH_WAN;
+ 		return role;
+@@ -801,7 +804,7 @@
+ 	    base_dev != dev || zx279133_is_pon_hw_port(eth, port) ||
+ 	    port != eth->active_global_wan_port)
+ 		return -EOPNOTSUPP;
+-	return port;
++	return eth->zx201_tagging && base_dev == eth->ndev ? 57 : port;
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_active_eth_wan_port);
+ 
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -1520,7 +1520,7 @@
+ 		    wireless_in == wireless_out || data->vlan.tagged ||
+ 		    data->vlan.edit != ZX_VLAN_KEEP ||
+ 		    spec->tun_4in6 || *pppoe_sid ||
+-		    wan_port < 0 || wan_port >= 16 ||
++		    wan_port < 0 || (wan_port >= 16 && wan_port != 57) ||
+ 		    ep->logical_port < 16 || ep->logical_port > 63 || ep->peer_id > GENMASK(13, 0) ||
+ 		    (wireless_out && *ingress != ZX279133_FLOW_PORT_WAN)) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,

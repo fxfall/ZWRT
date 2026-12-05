@@ -1,0 +1,59 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: carry AP station identity through WOE TID work
+
+Copy the MAC, vdev, V1B firmware peer ID and BSSID role under base_lock.
+The deferred worker now owns its association data across sleeping NPU
+operations and can retire both station indexes before recycling TIDs.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -31,7 +31,7 @@
+ struct ath12k_woe_tid {
+ 	enum ath12k_woe_tid_state state;
+ 	int error;
+-	bool bssid;
++	struct zte_nppt_woe_peer peer;
+ };
+ 
+ struct ath12k_woe {
+@@ -62,7 +62,7 @@
+ 	for (group = 0; woe->tids_enabled && group < ARRAY_SIZE(woe->tids); group++) {
+ 		struct ath12k_woe_tid *tid = &woe->tids[group];
+ 		enum ath12k_woe_tid_state state = tid->state;
+-		bool bssid = tid->bssid;
++		struct zte_nppt_woe_peer peer = tid->peer;
+ 		int previous = tid->error, ret = 0;
+ 
+ 		if (state != ATH12K_WOE_TID_PENDING && state != ATH12K_WOE_TID_RETIRING)
+@@ -74,7 +74,7 @@
+ 		if (state == ATH12K_WOE_TID_RETIRING || previous)
+ 			ret = woe->ops->tid_clear(woe->lease, group);
+ 		if (!ret && state == ATH12K_WOE_TID_PENDING)
+-			ret = woe->ops->tid_set(woe->lease, group, bssid);
++			ret = woe->ops->tid_set(woe->lease, group, &peer);
+ 		if (ret && ret != previous)
+ 			ath12k_warn(ab, "WOE TID group %u %s failed: %d\n", group,
+ 				    state == ATH12K_WOE_TID_PENDING ? "set" : "clear", ret);
+@@ -112,6 +112,10 @@
+ 	peer = ath12k_peer_find(ab, arvif->vdev_id, addr);
+ 	if (!peer || peer->woe_tid_group || peer->mlo || (peer->sta && !peer->is_authorized))
+ 		goto out;
++	if (ab->dp.peer_metadata_ver != ATH12K_PEER_METADATA_V1B ||
++	    peer->vdev_id < 0 || peer->vdev_id > 15 ||
++	    peer->peer_id < 0 || peer->peer_id > GENMASK(13, 0))
++		goto out;
+ 	for (group = 0; group < ARRAY_SIZE(woe->tids); group++) {
+ 		struct ath12k_woe_tid *tid = &woe->tids[group];
+ 
+@@ -119,7 +123,10 @@
+ 			continue;
+ 		peer->woe_tid_group = group + 1;
+ 		tid->state = ATH12K_WOE_TID_PENDING;
+-		tid->bssid = !peer->sta;
++		tid->peer.bssid = !peer->sta;
++		tid->peer.peer_id = peer->peer_id;
++		tid->peer.vdev_id = peer->vdev_id;
++		ether_addr_copy(tid->peer.mac, peer->addr);
+ 		tid->error = 0;
+ 		mod_delayed_work(system_unbound_wq, &woe->tid_work, 0);
+ 		break;

@@ -1,0 +1,185 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mfd: zx279201: expose G7715V5 Ethernet link and counters
+
+Read the companion CPU link and the RJ45-side SerDes separately
+from the external RTL8221B copper link. Report each MAC low frame
+counter and CRC errors to help localize loss along the path.
+
+The stock RTL8226 driver reads vendor MMD 31 link/status, and the
+stock xpondrv XMAC register table supplies the counter byte offsets.
+
+---
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -10,6 +10,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/of_mdio.h>
+ #include <linux/regmap.h>
+ #include <linux/spi/spi.h>
+ #include <linux/uaccess.h>
+@@ -40,6 +41,9 @@
+ #define ZX201_MAC_TX_JABBER	BIT(16)
+ #define ZX201_MAC_SPEED_MASK	GENMASK(31, 29)
+ #define ZX201_MAC_HALF_DUPLEX	BIT(24)
++#define ZX201_MAC_TX_FRAMES_LO	0x81c
++#define ZX201_MAC_RX_FRAMES_LO	0x900
++#define ZX201_MAC_RX_CRC_ERRORS	0x928
+ 
+ #define ZX201_UNI_BASE		0x070000
+ #define ZX201_UNI_CTRL		0x070054
+@@ -63,6 +67,12 @@
+ #define ZX201_RJ45_UNI_CTRL	0x080054
+ #define ZX201_RJ45_PLL_STATUS	0x0800cc
+ #define ZX201_RJ45_PLL_LOCK	GENMASK(2, 0)
++
++#define RTL8221B_LINK_STATUS	0xa402
++#define RTL8221B_LINK_UP		BIT(2)
++#define RTL8221B_PHY_STATUS	0xa434
++#define RTL8221B_FULL_DUPLEX	BIT(3)
++#define RTL8221B_SPEED_MASK	(GENMASK(10, 9) | GENMASK(5, 4))
+ 
+ static bool g7715v5_miniolt_serdes;
+ module_param(g7715v5_miniolt_serdes, bool, 0444);
+@@ -526,15 +536,123 @@
+ }
+ static DEVICE_ATTR_ADMIN_RO(miniolt_gpon_counters);
+ 
+-static struct attribute *zx201_pon_attrs[] = {
++static int zx201_rj45_phy_status(struct device *dev, unsigned int *speed,
++				bool *full_duplex)
++{
++	struct device_node *np;
++	struct phy_device *phydev;
++	bool link;
++	int ret;
++
++	np = of_parse_phandle(dev->of_node, "phy-handle", 0);
++	if (!np)
++		return -ENODEV;
++	phydev = of_phy_find_device(np);
++	of_node_put(np);
++	if (!phydev)
++		return -ENODEV;
++
++	/* The Realtek copper link bit is latched low. */
++	ret = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_LINK_STATUS);
++	if (ret >= 0 && !(ret & RTL8221B_LINK_UP))
++		ret = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_LINK_STATUS);
++	link = ret >= 0 && (ret & RTL8221B_LINK_UP);
++	if (link)
++		ret = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_PHY_STATUS);
++	put_device(&phydev->mdio.dev);
++	if (ret < 0)
++		return ret;
++	if (!link)
++		return 0;
++
++	*full_duplex = ret & RTL8221B_FULL_DUPLEX;
++	switch (ret & RTL8221B_SPEED_MASK) {
++	case 0x0000:
++		*speed = SPEED_10;
++		break;
++	case 0x0010:
++		*speed = SPEED_100;
++		break;
++	case 0x0020:
++		*speed = SPEED_1000;
++		break;
++	case 0x0210:
++		*speed = SPEED_2500;
++		break;
++	}
++
++	return 1;
++}
++
++static ssize_t ethernet_links_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct regmap *map = dev_get_drvdata(dev);
++	unsigned int cpu_pll, cpu_rx, rj45_pll, speed = 0;
++	bool full_duplex = false;
++	ssize_t len;
++	int ret;
++
++	ret = regmap_read(map, ZX201_UNI_PLL_STATUS, &cpu_pll);
++	if (!ret)
++		ret = regmap_read(map, ZX201_UNI_RX_STATUS, &cpu_rx);
++	if (!ret)
++		ret = regmap_read(map, ZX201_RJ45_PLL_STATUS, &rj45_pll);
++	if (ret)
++		return ret;
++
++	len = sysfs_emit(buf, "cpu_10g_pll_locked=%u cpu_10g_cdr_locked=%u rj45_2500basex_pll_locked=%u\n",
++			 !!(cpu_pll & ZX201_UNI_PLL_LOCK), !!(cpu_rx & ZX201_UNI_CDR_LOCK),
++			 (rj45_pll & ZX201_RJ45_PLL_LOCK) == ZX201_RJ45_PLL_LOCK);
++	ret = zx201_rj45_phy_status(dev, &speed, &full_duplex);
++	if (ret < 0)
++		return len + sysfs_emit_at(buf, len, "rj45_phy_error=%d\n", ret);
++	return len + sysfs_emit_at(buf, len, "rj45_link=%u rj45_speed_mbps=%u rj45_duplex=%s\n",
++				   !!ret, speed, ret ? (full_duplex ? "full" : "half") : "unknown");
++}
++static DEVICE_ATTR_RO(ethernet_links);
++
++static ssize_t ethernet_counters_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	static const struct {
++		const char *name;
++		unsigned int base;
++	} ports[] = {
++		{ "cpu_xmac2", ZX201_CPU_MAC },
++		{ "rj45_xmac3", ZX201_RJ45_MAC },
++	};
++	struct regmap *map = dev_get_drvdata(dev);
++	unsigned int i, rx, tx, crc;
++	ssize_t len = 0;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(ports); i++) {
++		ret = regmap_read(map, ports[i].base + ZX201_MAC_RX_FRAMES_LO, &rx);
++		if (!ret)
++			ret = regmap_read(map, ports[i].base + ZX201_MAC_TX_FRAMES_LO, &tx);
++		if (!ret)
++			ret = regmap_read(map, ports[i].base + ZX201_MAC_RX_CRC_ERRORS, &crc);
++		if (ret)
++			return ret;
++		len += sysfs_emit_at(buf, len, "%s rx_frames_lo=%u tx_frames_lo=%u rx_crc_errors=%u\n",
++				     ports[i].name, rx, tx, crc);
++	}
++	return len;
++}
++static DEVICE_ATTR_RO(ethernet_counters);
++
++static struct attribute *zx201_status_attrs[] = {
++	&dev_attr_ethernet_links.attr,
++	&dev_attr_ethernet_counters.attr,
+ 	&dev_attr_miniolt_serdes.attr,
+ 	&dev_attr_miniolt_gpon.attr,
+ 	&dev_attr_miniolt_gpon_counters.attr,
+ 	NULL,
+ };
+ 
+-static const struct attribute_group zx201_pon_group = {
+-	.attrs = zx201_pon_attrs,
++static const struct attribute_group zx201_status_group = {
++	.attrs = zx201_status_attrs,
+ };
+ 
+ /* The address and read data phases require separate chip-select cycles. */
+@@ -622,9 +740,9 @@
+ 			dev_info(&spi->dev, "mini-OLT GPON SerDes PLL locked\n");
+ 	}
+ 	spi_set_drvdata(spi, regmap);
+-	ret = devm_device_add_group(&spi->dev, &zx201_pon_group);
+-	if (ret)
+-		dev_warn(&spi->dev, "failed to expose mini-OLT SerDes status: %d\n", ret);
++	ret = devm_device_add_group(&spi->dev, &zx201_status_group);
++	if (ret)
++		dev_warn(&spi->dev, "failed to expose companion status: %d\n", ret);
+ 	if (g7715v5_miniolt_compat) {
+ 		ret = zx201_miniolt_register(&spi->dev, regmap);
+ 		if (ret)

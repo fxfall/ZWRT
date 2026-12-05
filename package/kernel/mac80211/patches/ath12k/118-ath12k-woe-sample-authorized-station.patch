@@ -1,0 +1,231 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: capture REO metadata for a selected AP station
+
+Accept an authorized station MAC in woe_rx_sample and snapshot its pdev,
+vdev, firmware peer ID and hardware peer ID under base_lock. Capture one
+linear Ethernet MSDU with that source address after DMA unmap and add its
+source, destination, raw metadata, negotiated format and decoded peer ID
+to the descriptor report. Protect reset, capture and the debugfs snapshot
+with a per-base lock. The default first-frame capture still works at boot.
+
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -1038,11 +1038,19 @@
+ enum ath12k_woe_sample_state {
+ 	ATH12K_WOE_SAMPLE_OFF,
+ 	ATH12K_WOE_SAMPLE_ARMED,
+-	ATH12K_WOE_SAMPLE_WRITING,
+ 	ATH12K_WOE_SAMPLE_READY,
+ };
+ 
+ struct ath12k_woe_rx_sample {
++	u8 filter[ETH_ALEN];
++	u8 ethernet_src[ETH_ALEN];
++	u8 ethernet_dst[ETH_ALEN];
++	u16 decoded_peer_id;
++	u16 expected_peer_id;
++	u16 expected_hw_peer_id;
++	u8 expected_vdev_id;
++	u8 expected_pdev_idx;
++	u8 metadata_version;
+ 	struct hal_reo_dest_ring descriptor;
+ 	dma_addr_t skb_dma;
+ 	u32 tlv_bytes;
+@@ -1156,6 +1164,7 @@
+ 	struct ath12k_device_dp_stats device_stats;
+ #ifdef CPTCFG_ATH12K_DEBUGFS
+ 	struct dentry *debugfs_soc;
++	spinlock_t woe_sample_lock;
+ 	struct ath12k_woe_rx_sample woe_sample;
+ #endif
+ 
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -2266,6 +2266,9 @@
+ 
+ 	mutex_init(&ab->core_lock);
+ 	spin_lock_init(&ab->base_lock);
++#ifdef CPTCFG_ATH12K_DEBUGFS
++	spin_lock_init(&ab->woe_sample_lock);
++#endif
+ 	init_completion(&ab->reset_complete);
+ 
+ 	INIT_LIST_HEAD(&ab->peers);
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -2935,6 +2935,7 @@
+ {
+ #ifdef CPTCFG_ATH12K_DEBUGFS
+ 	struct ath12k_woe_rx_sample *sample = &ab->woe_sample;
++	const struct ethhdr *hdr;
+ 	struct hal_rx_desc *rx = (void *)msdu->data;
+ 	u32 info = le32_to_cpu(reo->rx_msdu_info.info0);
+ 	u32 tlv = ab->hal.hal_desc_sz;
+@@ -2959,16 +2960,26 @@
+ 	if (len < ETH_HLEN || len + pad > capacity - tlv ||
+ 	    len != FIELD_GET(RX_MSDU_DESC_INFO0_MSDU_LENGTH, info))
+ 		return;
+-	if (cmpxchg(&sample->state, ATH12K_WOE_SAMPLE_ARMED,
+-		    ATH12K_WOE_SAMPLE_WRITING) != ATH12K_WOE_SAMPLE_ARMED)
+-		return;
++	hdr = (const void *)(msdu->data + tlv + pad);
++	spin_lock(&ab->woe_sample_lock);
++	if (sample->state != ATH12K_WOE_SAMPLE_ARMED ||
++	    (!is_zero_ether_addr(sample->filter) &&
++	     !ether_addr_equal(sample->filter, hdr->h_source)))
++		goto unlock;
++	ether_addr_copy(sample->ethernet_src, hdr->h_source);
++	ether_addr_copy(sample->ethernet_dst, hdr->h_dest);
++	sample->metadata_version = ab->dp.peer_metadata_ver;
++	sample->decoded_peer_id = ath12k_dp_rx_get_peer_id(ab, ab->dp.peer_metadata_ver,
++							 reo->rx_mpdu_info.peer_meta_data);
+ 	sample->descriptor = *reo;
+ 	sample->skb_dma = ATH12K_SKB_RXCB(msdu)->paddr;
+ 	sample->tlv_bytes = tlv;
+ 	sample->msdu_len = len;
+ 	sample->l3_pad = pad;
+ 	sample->reo_ring = reo_ring;
+-	smp_store_release(&sample->state, ATH12K_WOE_SAMPLE_READY);
++	WRITE_ONCE(sample->state, ATH12K_WOE_SAMPLE_READY);
++unlock:
++	spin_unlock(&ab->woe_sample_lock);
+ #endif
+ }
+ 
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -169,9 +169,12 @@
+ #ifdef CPTCFG_ATH12K_DEBUGFS
+ 	/* Host RX can identify the ABI even when a queue import is refused. */
+ 	if (woe_queue_probe && of_machine_is_compatible("zte,zx279133-g7715v5") &&
+-	    (ab->hw_rev == ATH12K_HW_QCN9274_HW20 || ab->hw_rev == ATH12K_HW_QCN9274_HW10))
+-		cmpxchg(&ab->woe_sample.state, ATH12K_WOE_SAMPLE_OFF,
+-			ATH12K_WOE_SAMPLE_ARMED);
++	    (ab->hw_rev == ATH12K_HW_QCN9274_HW20 || ab->hw_rev == ATH12K_HW_QCN9274_HW10)) {
++		spin_lock_bh(&ab->woe_sample_lock);
++		memset(&ab->woe_sample, 0, sizeof(ab->woe_sample));
++		WRITE_ONCE(ab->woe_sample.state, ATH12K_WOE_SAMPLE_ARMED);
++		spin_unlock_bh(&ab->woe_sample_lock);
++	}
+ #endif
+ 	if (!woe || !woe->queue_prepared)
+ 		return;
+@@ -213,8 +216,9 @@
+ 	struct ath12k_peer *peer;
+ 
+ #ifdef CPTCFG_ATH12K_DEBUGFS
+-	cmpxchg(&ab->woe_sample.state, ATH12K_WOE_SAMPLE_ARMED,
+-		ATH12K_WOE_SAMPLE_OFF);
++	spin_lock_bh(&ab->woe_sample_lock);
++	WRITE_ONCE(ab->woe_sample.state, ATH12K_WOE_SAMPLE_OFF);
++	spin_unlock_bh(&ab->woe_sample_lock);
+ #endif
+ 	if (!woe || !woe->rx_prepared)
+ 		return;
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1283,30 +1283,83 @@
+ static int ath12k_woe_rx_sample_show(struct seq_file *s, void *unused)
+ {
+ 	struct ath12k_base *ab = s->private;
+-	struct ath12k_woe_rx_sample *sample = &ab->woe_sample;
+-	struct ath12k_buffer_addr *buf = &sample->descriptor.buf_addr_info;
+-	int state = smp_load_acquire(&sample->state);
++	struct ath12k_woe_rx_sample sample;
++	struct ath12k_buffer_addr *buf = &sample.descriptor.buf_addr_info;
+ 	dma_addr_t addr;
+ 	s64 delta;
+ 	u32 cookie;
+ 	u8 rbm;
+ 
+-	if (state != ATH12K_WOE_SAMPLE_READY) {
+-		seq_puts(s, state == ATH12K_WOE_SAMPLE_OFF ? "inactive\n" : "waiting\n");
++	spin_lock_bh(&ab->woe_sample_lock);
++	sample = ab->woe_sample;
++	spin_unlock_bh(&ab->woe_sample_lock);
++	if (sample.state != ATH12K_WOE_SAMPLE_READY) {
++		seq_puts(s, sample.state == ATH12K_WOE_SAMPLE_OFF ? "inactive\n" : "waiting\n");
+ 		return 0;
+ 	}
+ 	ath12k_hal_rx_buf_addr_info_get(buf, &addr, &cookie, &rbm);
+-	delta = (s64)addr - (s64)sample->skb_dma;
++	delta = (s64)addr - (s64)sample.skb_dma;
+ 	seq_printf(s, "reo_ring %u\nbuf_addr %pad\nskb_dma %pad\nbuf_minus_skb %lld\n",
+-		   sample->reo_ring, &addr, &sample->skb_dma, delta);
++		   sample.reo_ring, &addr, &sample.skb_dma, delta);
+ 	seq_printf(s, "tlv_bytes %u\nl3_pad %u\nmsdu_len %u\nethernet_minus_buf %lld\n",
+-		   sample->tlv_bytes, sample->l3_pad, sample->msdu_len,
+-		   sample->tlv_bytes + sample->l3_pad - delta);
+-	seq_printf(s, "reo_descriptor %*phN\n", (int)sizeof(sample->descriptor),
+-		   &sample->descriptor);
++		   sample.tlv_bytes, sample.l3_pad, sample.msdu_len,
++		   sample.tlv_bytes + sample.l3_pad - delta);
++	seq_printf(s, "ethernet_src %pM\nethernet_dst %pM\nmetadata_version %u\npeer_metadata %#x\ndecoded_peer_id %u\n",
++		   sample.ethernet_src, sample.ethernet_dst, sample.metadata_version,
++		   le32_to_cpu(sample.descriptor.rx_mpdu_info.peer_meta_data),
++		   sample.decoded_peer_id);
++	if (!is_zero_ether_addr(sample.filter))
++		seq_printf(s, "armed_mac %pM\narmed_pdev %u\narmed_vdev %u\narmed_peer_id %u\narmed_hw_peer_id %u\n",
++			   sample.filter, sample.expected_pdev_idx, sample.expected_vdev_id,
++			   sample.expected_peer_id, sample.expected_hw_peer_id);
++	seq_printf(s, "reo_descriptor %*phN\n", (int)sizeof(sample.descriptor),
++		   &sample.descriptor);
+ 	return 0;
+ }
+-DEFINE_SHOW_ATTRIBUTE(ath12k_woe_rx_sample);
++
++static ssize_t ath12k_woe_rx_sample_write(struct file *file, const char __user *user,
++					  size_t count, loff_t *ppos)
++{
++	struct seq_file *seq = file->private_data;
++	struct ath12k_base *ab = seq->private;
++	struct ath12k_woe_rx_sample *sample = &ab->woe_sample;
++	struct ath12k_peer *peer;
++	char buf[3 * ETH_ALEN + 1];
++	u8 addr[ETH_ALEN];
++	int ret;
++
++	if (count != 3 * ETH_ALEN - 1 && count != 3 * ETH_ALEN)
++		return -EINVAL;
++	if (copy_from_user(buf, user, count))
++		return -EFAULT;
++	buf[count] = '\0';
++	if ((count == 3 * ETH_ALEN && buf[count - 1] != '\n') ||
++	    !mac_pton(buf, addr) || !is_valid_ether_addr(addr))
++		return -EINVAL;
++	spin_lock_bh(&ab->base_lock);
++	peer = ath12k_peer_find_by_addr(ab, addr);
++	if (!peer || !peer->sta || !peer->is_authorized || peer->mlo) {
++		ret = -ENOENT;
++		goto out;
++	}
++	spin_lock(&ab->woe_sample_lock);
++	if (sample->state == ATH12K_WOE_SAMPLE_OFF) {
++		ret = -ENODEV;
++	} else {
++		ether_addr_copy(sample->filter, addr);
++		sample->expected_peer_id = peer->peer_id;
++		sample->expected_hw_peer_id = peer->hw_peer_id;
++		sample->expected_pdev_idx = peer->pdev_idx;
++		sample->expected_vdev_id = peer->vdev_id;
++		WRITE_ONCE(sample->state, ATH12K_WOE_SAMPLE_ARMED);
++		ret = count;
++	}
++	spin_unlock(&ab->woe_sample_lock);
++out:
++	spin_unlock_bh(&ab->base_lock);
++	return ret;
++}
++DEFINE_SHOW_STORE_ATTRIBUTE(ath12k_woe_rx_sample);
+ 
+ static int ath12k_woe_peers_show(struct seq_file *s, void *unused)
+ {
+@@ -1340,7 +1393,7 @@
+ 	debugfs_create_file("srng_layout", 0400, ab->debugfs_soc, ab,
+ 			    &ath12k_srng_layout_fops);
+ 	if (IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)) {
+-		debugfs_create_file("woe_rx_sample", 0400, ab->debugfs_soc, ab,
++		debugfs_create_file("woe_rx_sample", 0600, ab->debugfs_soc, ab,
+ 				    &ath12k_woe_rx_sample_fops);
+ 		debugfs_create_file("woe_peers", 0400, ab->debugfs_soc, ab,
+ 				    &ath12k_woe_peers_fops);

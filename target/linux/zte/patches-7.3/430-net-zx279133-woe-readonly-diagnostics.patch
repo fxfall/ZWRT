@@ -1,0 +1,118 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: expose read-only WOE ring configuration
+
+Expose fixed WOE control and ring configuration words for comparing the
+QCN9224 SRNG ownership and doorbells during wireless offload bring-up.
+The offsets and ring strides follow the G7715V5 np.ko woe_reg_table and
+woe_get_phyaddr_of_woe_tx_dmadring_rd(), including ring 0 at 0x192044b4.
+
+Use the datapath lock without waiting so device removal can drain active
+debugfs readers. Keep this interface on ZX279133, whose WOE register
+layout was decoded. The snapshot uses readl() on control and ring words.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1658,6 +1658,75 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(zx279133_l2br_debug);
+ 
++/* np.ko woe_reg_table uses word offsets relative to NPPT. Read only the
++ * control and ring configuration words, avoiding FIFO and interrupt status.
++ */
++static int zx279133_woe_debug_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	static const u32 control[] = {
++		0x204000, 0x204070, 0x204074,
++		0x2040c0, 0x2040c4, 0x2040c8,
++		0x2041a0, 0x2041a4,
++		0x2042c0, 0x2042c4, 0x2042c8, 0x2042cc,
++		0x204300, 0x204304,
++		0x204d84, 0x204d8c, 0x204d90, 0x204d94,
++		0x205000, 0x205004, 0x205008, 0x20500c, 0x205010,
++	};
++	static const struct {
++		const char *name;
++		u32 offset;
++		u32 stride;
++	} ring_words[] = {
++		{ "tx_doorbell_write", 0x204040, 4 },
++		{ "tx_doorbell_read", 0x204058, 4 },
++		{ "tx_descriptor_base", 0x2043c8, 0x18 },
++		{ "tx_descriptor_depth", 0x2043d4, 0x18 },
++		{ "tx_dma_base", 0x2044ac, 0x1c },
++		{ "tx_dma_write", 0x2044b0, 0x1c },
++		{ "tx_dma_read", 0x2044b4, 0x1c },
++		{ "tx_dma_depth", 0x2044b8, 0x1c },
++		{ "rx_pcie_base", 0x205154, 4 },
++		{ "rx_doorbell_read", 0x20516c, 4 },
++		{ "rx_dma_depth", 0x205194, 4 },
++		{ "rx_dma_write", 0x2051e8, 8 },
++		{ "rx_dma_read", 0x2051ec, 8 },
++		{ "rx_read_threshold", 0x205280, 4 },
++		{ "rx_dma_base", 0x2052a8, 4 },
++		{ "rx_read_timeout", 0x2052d4, 4 },
++		{ "rx_read_software", 0x205354, 4 },
++		{ "rx_read_update", 0x205380, 4 },
++	};
++	unsigned int i, ring;
++
++	/* Removal may hold datapath_lock while waiting for debugfs readers. */
++	if (!mutex_trylock(&eth->datapath_lock))
++		return -EAGAIN;
++	if (!eth->hardware_prepared) {
++		seq_puts(s, "hardware not prepared\n");
++		goto out;
++	}
++	seq_puts(s, "WOE control words (NPPT byte offsets)\n");
++	for (i = 0; i < ARRAY_SIZE(control); i++)
++		seq_printf(s, "%06x %08x\n", control[i],
++			   readl(eth->base + control[i]));
++	for (ring = 0; ring < 6; ring++) {
++		seq_printf(s, "ring %u\n", ring);
++		for (i = 0; i < ARRAY_SIZE(ring_words); i++) {
++			u32 offset = ring_words[i].offset +
++				     ring * ring_words[i].stride;
++
++			seq_printf(s, "  %-22s %06x %08x\n",
++				   ring_words[i].name, offset,
++				   readl(eth->base + offset));
++		}
++	}
++out:
++	mutex_unlock(&eth->datapath_lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_woe_debug);
++
+ static void zx279133_wanid_debugfs_remove(void *data)
+ {
+ 	debugfs_remove(data);
+@@ -1665,7 +1734,7 @@
+ 
+ int zx279133_wanid_debugfs_init(struct zx279133_eth *eth)
+ {
+-	struct dentry *dentry, *tm_dentry, *l2_dentry;
++	struct dentry *dentry, *tm_dentry, *l2_dentry, *woe_dentry;
+ 	int ret;
+ 
+ 	dentry = debugfs_create_file("zx279133-wanid", 0400, NULL, eth,
+@@ -1685,9 +1754,17 @@
+ 
+ 	l2_dentry = debugfs_create_file("zx279133-l2br", 0400, NULL, eth,
+ 					&zx279133_l2br_debug_fops);
++	ret = devm_add_action_or_reset(eth->dev,
++					zx279133_wanid_debugfs_remove,
++					l2_dentry);
++	if (ret || eth->is_zx279132)
++		return ret;
++
++	woe_dentry = debugfs_create_file("zx279133-woe", 0400, NULL, eth,
++					 &zx279133_woe_debug_fops);
+ 	return devm_add_action_or_reset(eth->dev,
+ 					zx279133_wanid_debugfs_remove,
+-					l2_dentry);
++					woe_dentry);
+ }
+ #endif
+ 

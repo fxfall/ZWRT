@@ -1,0 +1,192 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: test G7715V5 2.4 GHz Smart Antenna setup
+
+The G7715V5 factory driver requests Smart Antenna resources in WMI INIT
+and configures serial antenna selection after creating the first AP on
+each radio. The 2.4 GHz AP on ath12k can report RX-busy resets and fail to
+transmit beacons while the 5 GHz AP operates normally.
+
+Add a default-off load-time parameter to try the factory WMI setup on
+the dedicated 2.4 GHz radio. Require the factory board, QCN9274 hw2.0
+and both firmware services before sending the command. Use the target
+pdev ID and factory GPIO TLV values. Reinitialize the experiment on
+firmware restart.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -9792,6 +9792,8 @@ int ath12k_mac_vdev_create(struct ath12k *ar, struct ath12k_link_vif *arvif)
+ 				    arvif->vdev_id, ret);
+ 			goto err_peer_del;
+ 		}
++		if (vif->type == NL80211_IFTYPE_AP)
++			ath12k_wmi_g7715v5_smart_ant_enable(ar, arvif->vdev_id);
+ 		ath12k_mac_11d_scan_stop_all(ar->ab);
+ 		break;
+ 	case WMI_VDEV_TYPE_STA:
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -8,6 +8,7 @@
+ #include <net/mac80211.h>
+ #include <net/cfg80211.h>
+ #include <linux/completion.h>
++#include <linux/moduleparam.h>
+ #include <linux/if_ether.h>
+ #include <linux/types.h>
+ #include <linux/pci.h>
+@@ -23,6 +24,11 @@
+ #include "p2p.h"
+ #include "testmode.h"
+ 
++static bool g7715v5_2ghz_smart_ant;
++module_param(g7715v5_2ghz_smart_ant, bool, 0444);
++MODULE_PARM_DESC(g7715v5_2ghz_smart_ant,
++		 "Test factory Smart Antenna initialization on G7715V5 2.4 GHz");
++
+ struct ath12k_wmi_svc_ready_parse {
+ 	bool wmi_svc_bitmap_done;
+ };
+@@ -3947,6 +3953,7 @@ ath12k_wmi_copy_resource_config(struct ath12k_base *ab,
+ 	wmi_cfg->num_ocb_vdevs = cpu_to_le32(tg_cfg->num_ocb_vdevs);
+ 	wmi_cfg->num_ocb_channels = cpu_to_le32(tg_cfg->num_ocb_channels);
+ 	wmi_cfg->num_ocb_schedules = cpu_to_le32(tg_cfg->num_ocb_schedules);
++	wmi_cfg->smart_ant_cap = cpu_to_le32(tg_cfg->smart_ant_cap);
+ 	wmi_cfg->bpf_instruction_size = cpu_to_le32(tg_cfg->bpf_instruction_size);
+ 	wmi_cfg->max_bssid_rx_filters = cpu_to_le32(tg_cfg->max_bssid_rx_filters);
+ 	wmi_cfg->use_pdev_id = cpu_to_le32(tg_cfg->use_pdev_id);
+@@ -4179,6 +4186,24 @@ int ath12k_wmi_cmd_init(struct ath12k_base *ab)
+ 		arg.res_cfg.is_reg_cc_ext_event_supported = true;
+ 
+ 	ab->hw_params->wmi_init(ab, &arg.res_cfg);
++	wmi_ab->g7715v5_smart_ant_configured = false;
++	wmi_ab->g7715v5_smart_ant_enabled = false;
++	if (g7715v5_2ghz_smart_ant &&
++	    ab->hif.bus == ATH12K_BUS_PCI &&
++	    ab->hw_params->hw_rev == ATH12K_HW_QCN9274_HW20 &&
++	    ab->fw_mode == ATH12K_FIRMWARE_MODE_NORMAL &&
++	    of_machine_is_compatible("zte,zx279133-g7715v5")) {
++		bool sw, hw;
++
++		sw = test_bit(WMI_TLV_SERVICE_SMART_ANTENNA_SW_SUPPORT, wmi_ab->svc_map);
++		hw = test_bit(WMI_TLV_SERVICE_SMART_ANTENNA_HW_SUPPORT, wmi_ab->svc_map);
++
++		wmi_ab->g7715v5_smart_ant_enabled = sw && hw;
++		arg.res_cfg.smart_ant_cap = sw && hw;
++		ath12k_info(ab,
++			    "G7715V5 Smart Antenna WMI init cap %u (SW %u HW %u)\n",
++			    arg.res_cfg.smart_ant_cap, sw, hw);
++	}
+ 	ab->wow.wmi_conf_rx_decap_mode = arg.res_cfg.rx_decap_mode;
+ 
+ 	arg.num_mem_chunks = wmi_ab->num_mem_chunks;
+@@ -4196,6 +4221,68 @@ int ath12k_wmi_cmd_init(struct ath12k_base *ab)
+ 	return ath12k_init_cmd_send(&wmi_ab->wmi[0], &arg);
+ }
+ 
++void ath12k_wmi_g7715v5_smart_ant_enable(struct ath12k *ar, u32 vdev_id)
++{
++	static const u32 gpio_pins[] = { 2, 3, 8, 9 };
++	struct ath12k_wmi_pdev *wmi = ar->wmi;
++	struct ath12k_wmi_base *wmi_ab = wmi->wmi_ab;
++	struct wmi_pdev_smart_ant_gpio_handle *gpio;
++	struct wmi_pdev_smart_ant_enable_cmd *cmd;
++	struct sk_buff *skb;
++	struct wmi_tlv *tlv;
++	size_t gpio_len = sizeof(*gpio) * ARRAY_SIZE(gpio_pins);
++	u32 pdev_id;
++	int i, ret;
++
++	if (ar->pdev->cap.supported_bands != WMI_HOST_WLAN_2GHZ_CAP ||
++	    !wmi_ab->g7715v5_smart_ant_enabled ||
++	    wmi_ab->g7715v5_smart_ant_configured)
++		return;
++
++	pdev_id = ath12k_mac_get_target_pdev_id(ar);
++	skb = ath12k_wmi_alloc_skb(wmi_ab, sizeof(*cmd) + TLV_HDR_SIZE + gpio_len);
++	if (!skb) {
++		ret = -ENOMEM;
++		goto warn;
++	}
++
++	cmd = (struct wmi_pdev_smart_ant_enable_cmd *)skb->data;
++	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_PDEV_SMART_ANT_ENABLE_CMD,
++						 sizeof(*cmd));
++	cmd->pdev_id = cpu_to_le32(pdev_id);
++	cmd->enable = cpu_to_le32(1);
++	/* The factory serial mode uses antenna 0 in both directions. */
++	cmd->mode = cpu_to_le32(0);
++	cmd->rx_antenna = cpu_to_le32(0);
++	cmd->tx_antenna = cpu_to_le32(0);
++
++	tlv = (struct wmi_tlv *)(cmd + 1);
++	tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_STRUCT, gpio_len);
++	gpio = (struct wmi_pdev_smart_ant_gpio_handle *)tlv->value;
++	for (i = 0; i < ARRAY_SIZE(gpio_pins); i++) {
++		gpio[i].tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_PDEV_SMART_ANT_GPIO_HANDLE,
++							    sizeof(*gpio));
++		gpio[i].gpio_pin = cpu_to_le32(gpio_pins[i]);
++		gpio[i].gpio_func = cpu_to_le32(0);
++		gpio[i].pdev_id = cpu_to_le32(pdev_id);
++	}
++
++	ret = ath12k_wmi_cmd_send(wmi, skb, WMI_PDEV_SMART_ANT_ENABLE_CMDID);
++	if (ret) {
++		dev_kfree_skb(skb);
++		goto warn;
++	}
++
++	wmi_ab->g7715v5_smart_ant_configured = true;
++	ath12k_info(ar->ab, "G7715V5 pdev %u vdev %u: queued Smart Antenna enable\n",
++		    pdev_id, vdev_id);
++	return;
++
++warn:
++	ath12k_warn(ar->ab, "G7715V5 pdev %u vdev %u: Smart Antenna send failed: %d\n",
++		    pdev_id, vdev_id, ret);
++}
++
+ int ath12k_wmi_vdev_spectral_conf(struct ath12k *ar,
+ 				  struct ath12k_wmi_vdev_spectral_conf_arg *arg)
+ {
+--- a/drivers/net/wireless/ath/ath12k/wmi.h
++++ b/drivers/net/wireless/ath/ath12k/wmi.h
+@@ -3275,6 +3275,22 @@ enum wmi_bss_chan_info_req_type {
+ 	WMI_BSS_SURVEY_REQ_TYPE_READ_CLEAR,
+ };
+ 
++struct wmi_pdev_smart_ant_gpio_handle {
++	__le32 tlv_header;
++	__le32 gpio_pin;
++	__le32 gpio_func;
++	__le32 pdev_id;
++} __packed;
++
++struct wmi_pdev_smart_ant_enable_cmd {
++	__le32 tlv_header;
++	__le32 pdev_id;
++	__le32 enable;
++	__le32 mode;
++	__le32 rx_antenna;
++	__le32 tx_antenna;
++} __packed;
++
+ struct wmi_pdev_set_param_cmd {
+ 	__le32 tlv_header;
+ 	__le32 pdev_id;
+@@ -5210,6 +5226,8 @@ struct ath12k_wmi_base {
+ 	struct completion cal_version_done;
+ 	struct ath12k_wmi_cal_version cal_version;
+ 	DECLARE_BITMAP(svc_map, WMI_MAX_EXT2_SERVICE);
++	bool g7715v5_smart_ant_enabled;
++	bool g7715v5_smart_ant_configured;
+ 	wait_queue_head_t tx_credits_wq;
+ 	u32 num_mem_chunks;
+ 	u32 rx_decap_mode;
+@@ -6341,6 +6359,7 @@ int ath12k_wmi_pdev_set_param(struct ath12k *ar, u32 param_id,
+ int ath12k_wmi_get_cal_version(struct ath12k_base *ab,
+ 			       struct ath12k_wmi_cal_version *version);
+ int ath12k_wmi_cmd_init(struct ath12k_base *ab);
++void ath12k_wmi_g7715v5_smart_ant_enable(struct ath12k *ar, u32 vdev_id);
+ int ath12k_wmi_wait_for_service_ready(struct ath12k_base *ab);
+ int ath12k_wmi_connect(struct ath12k_base *ab);
+ int ath12k_wmi_pdev_attach(struct ath12k_base *ab,

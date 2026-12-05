@@ -1,0 +1,63 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: derive QCA NP1 RX payload offset from REO padding
+
+ath12k uses 128 bytes of compact QCN9274 RX TLVs. The first Ethernet byte
+in both G7715V5 board samples was at DMA+130 with L3 padding set. REO
+word 4 bit 21 supplies the high bit of the two-bit L3 padding length.
+Its low bit is always zero.
+
+PC4563 emits the native 130-byte offset and PC4571..4572 pack its low
+eight bits into request bits 31:24 and its high two bits into bits 5:4.
+Copy the REO padding flag into request bit 25 after successful peer and
+TID lookups. Preserve the raw DMA base in r18 for refill/recycle and the
+native descriptor on every host trap. The global WOE enable stays off.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -6697,7 +6697,7 @@
+ static int zx279133_ppu_qca_reo_prepare(struct zx279133_eth *eth,
+ 				       const struct firmware *fw)
+ {
+-	static const u64 guard[] = {
++	static const u64 program[] = {
+ 		0x0700c00019380523ULL, /* ld r3, h3+156 | REO destination info */
+ 		0x02908e580007a462ULL, /* b.ne r11[2:0], 0x3, #4605 | first/last MSDU, no continuation */
+ 		0x0290901800002442ULL, /* b.ne r3[2:0], 0x2, #4609 | routing push to an MSDU buffer */
+@@ -6714,17 +6714,35 @@
+ 		0x029090200000201fULL, /* b.eq r4, 0x0, #4609 | missing buffer */
+ 		0x0108092d88e08520ULL, /* br #4545 | resume stock MPDU, length and station checks */
+ 		0x0000000000000000ULL, /* nop */
++
++		/* PC4700. IDM keeps the original DMA base in r18. Only bit 1
++		 * of the 10-bit payload offset varies between 128 and 130.
++		 */
++		0x0504f25d40000520ULL, /* mov r19[25], r11[21] */
++		0x0015c0000001001fULL, /* clr.hi r23 */
++		0x0108092f88f28520ULL, /* br #4581 */
++		0x0000000000000000ULL, /* nop */
+ 	};
+ 	u64 entry[4];
+ 	u32 i;
+ 	int ret;
+ 
+ 	/* The fingerprinted QCA program ends immediately before PC4684. */
+-	for (i = 0; i < ARRAY_SIZE(guard); i += 4) {
+-		ret = zx279133_ppu_hash_write(eth, 4684 + i, guard + i);
++	for (i = 0; i < ARRAY_SIZE(program); i += 4) {
++		ret = zx279133_ppu_hash_write(eth, 4684 + i, program + i);
+ 		if (ret)
+ 			return ret;
+ 	}
++	/* PC4563 supplies the native offset, which PC4571..4572 pack into
++	 * r19[31:24] and [5:4]. Apply REO's L3 pad after all trap branches,
++	 * immediately before the first store to the IDM request at PC4581.
++	 */
++	for (i = 0; i < ARRAY_SIZE(entry); i++)
++		entry[i] = get_unaligned_be64(fw->data + 16 + (4580 + i) * 8);
++	entry[0] = 0x010808f2892e0520ULL; /* br #4700 */
++	ret = zx279133_ppu_hash_write(eth, 4580, entry);
++	if (ret)
++		return ret;
+ 	for (i = 0; i < ARRAY_SIZE(entry); i++)
+ 		entry[i] = get_unaligned_be64(fw->data + 16 + (4544 + i) * 8);
+ 	entry[0] = 0x010808e089260520ULL; /* br #4684 */

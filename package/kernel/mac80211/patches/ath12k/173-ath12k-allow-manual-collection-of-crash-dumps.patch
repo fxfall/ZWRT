@@ -1,0 +1,40 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: allow manual collection of crash dumps
+
+Allow a second firmware crash during recovery to be collected explicitly
+after the recovery worker has stopped. Keep collection conditional on the
+existing optional coredump configuration.
+
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -13,6 +13,7 @@
+ #include "debugfs.h"
+ #include "debugfs_htt_stats.h"
++#include "coredump.h"
+ #include "peer.h"
+ #include "woe.h"
+ 
+ static ssize_t ath12k_write_simulate_radar(struct file *file,
+@@ -45,6 +46,7 @@
+ 	const char buf[] =
+ 		"To simulate firmware crash write one of the keywords to this file:\n"
+-		"`assert` - send WMI_FORCE_FW_HANG_CMDID to firmware to cause assert.\n";
++		"`assert` - send WMI_FORCE_FW_HANG_CMDID to firmware to cause assert.\n"
++		"`dump` - collect the current firmware crash dump.\n";
+ 
+ 	return simple_read_from_buffer(user_buf, count, ppos, buf, strlen(buf));
+ }
+@@ -78,6 +80,13 @@
+ 	if (!ar)
+ 		return -ENETDOWN;
+ 
++	if (!strcmp(buf, "dump")) {
++		if (!IS_ENABLED(CPTCFG_ATH12K_COREDUMP))
++			return -EOPNOTSUPP;
++		flush_work(&ab->reset_work);
++		ath12k_coredump_collect(ab);
++		return count;
++	}
+ 	if (!strcmp(buf, "assert")) {
+ 		ath12k_info(ab, "simulating firmware assert crash\n");
+ 		ret = ath12k_wmi_force_fw_hang_cmd(ar,

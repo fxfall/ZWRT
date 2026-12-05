@@ -1,0 +1,145 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: test G7715V5 QCA TX checksum writeback
+
+IDM passes the IPv4 TCP checksum result in the high half of h3+124.
+Intel CPU egress checks bit 15 of the low half and writes this result
+at the parsed transport offset plus 16. The QCA CPU egress program
+omits this step, leaving invalid TCP checksums on direct GE traffic.
+
+Add the writeback to the fingerprinted QCA program when the load-time
+parameter is enabled. Replay the replaced CPU egress instructions,
+restore the original header base, and verify the extension and entry
+by reading them back. Keep software checksums as the board default.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -449,6 +449,7 @@
+ 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+ 		hw_csum = !is_pon_tx && !zx201_tx && zx279133_tx_hw_csum &&
+ 			(ndev->features & NETIF_F_HW_CSUM) &&
++			(!eth->ppu_qca9224 || READ_ONCE(eth->ppu_qca_tx_csum_active)) &&
+ 			skb->len >= ETH_ZLEN &&
+ 			zx279133_tx_csum_supported(skb);
+ 		if (!hw_csum) {
+@@ -2511,6 +2512,12 @@
+ 	if (port_idx >= ARRAY_SIZE(eth->phys_ports))
+ 		return -EINVAL;
+ 
++	if (zx279133_qca_tx_csum_requested(eth)) {
++		ndev->hw_features |= NETIF_F_HW_CSUM;
++		ndev->features |= NETIF_F_HW_CSUM;
++		ndev->vlan_features |= NETIF_F_HW_CSUM;
++	}
++
+ 	mutex_lock(&eth->datapath_lock);
+ 	eth->phys_ports[port_idx].mac_index = mac_idx;
+ 	eth->phys_ports[port_idx].hw_port = hw_port;
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -44,6 +44,16 @@
+ static bool rx_hash_esp = true;
+ module_param(rx_hash_esp, bool, 0444);
+ MODULE_PARM_DESC(rx_hash_esp, "Enable dual-stack IPsec ESP (proto 50) multi-core RSS hashing on ZX279133");
++
++static bool g7715v5_tx_csum;
++module_param(g7715v5_tx_csum, bool, 0444);
++MODULE_PARM_DESC(g7715v5_tx_csum, "Test IPv4 TCP TX checksum writeback on G7715V5");
++
++bool zx279133_qca_tx_csum_requested(struct zx279133_eth *eth)
++{
++	return g7715v5_tx_csum && !eth->is_zx279132 &&
++		of_machine_is_compatible("zte,zx279133-g7715v5");
++}
+ 
+ bool zx279133_np_esp_rss_enabled(void)
+ {
+@@ -8189,6 +8199,47 @@
+ 	return zx279133_ppu_hash_write(eth, 4544, entry);
+ }
+ 
++/* Intel PC1982 tests the IDM writeback flag in h3+124. PC2021 uses
++ * the parser's L4 offset from h3+8 and stores the checksum at TCP+16.
++ * Insert the same writeback into QCA's normal CPU transmit path.
++ */
++static int zx279133_ppu_qca_tx_csum_prepare(struct zx279133_eth *eth,
++					    const struct firmware *fw)
++{
++	static const u64 program[] = {
++		/* PC4704 follows the QCA REO extension. Replay PC1868 and PC1869. */
++		0x0503802680000525ULL, /* mov r14[5:0], r4[31:26] */
++		0x068ae2782f4004a5ULL, /* cset.ne r11[17], r15[5:0], r47[13:8] */
++		0x0703400018f80523ULL, /* ld r13, h3+124 */
++		0x0000000000000000ULL, /* nop */
++		0x0108093283a775e0ULL, /* [!r13.15] br #1870 */
++		0x0503403400000527ULL, /* mov r13[7:0], r6[23:16] */
++		0x0101a00100000527ULL, /* movi r6[23:16], 0x80 */
++		0x0700c00018100523ULL, /* ld r3, h3+8 */
++		0x0000000000000000ULL, /* nop */
++		0x0501a01d40000526ULL, /* mov r6[22:16], r3[27:21] */
++		0x0000000000000000ULL, /* nop */
++		0x0400006c00010209ULL, /* st h5+16, r13[31:16] */
++		0x0501a06800000527ULL, /* mov r6[23:16], r13[7:0] */
++		0x0108093703a70520ULL, /* br #1870 */
++		0x0000000000000000ULL, /* nop */
++		0x0000000000000000ULL, /* nop */
++	};
++	u64 entry[4];
++	u32 i;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(program); i += 4) {
++		ret = zx279133_ppu_hash_write(eth, 4704 + i, program + i);
++		if (ret)
++			return ret;
++	}
++	for (i = 0; i < ARRAY_SIZE(entry); i++)
++		entry[i] = get_unaligned_be64(fw->data + 16 + (1868 + i) * 8);
++	entry[0] = 0x010803a689300520ULL; /* br #4704 */
++	return zx279133_ppu_hash_write(eth, 1868, entry);
++}
++
+ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ {
+ 	bool qca = !eth->is_zx279132 &&
+@@ -8220,6 +8271,7 @@
+ 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+ 	eth->ppu_qca9224 = qca;
++	WRITE_ONCE(eth->ppu_qca_tx_csum_active, false);
+ 	memset(eth->ppu_port_entry, 0, sizeof(eth->ppu_port_entry));
+ 	ret = request_firmware(&fw, firmware, eth->dev);
+ 	if (ret)
+@@ -8354,6 +8406,13 @@
+ 		ret = zx279133_ppu_qca_reo_prepare(eth, fw);
+ 		if (ret)
+ 			goto out_gate;
++		if (zx279133_qca_tx_csum_requested(eth)) {
++			ret = zx279133_ppu_qca_tx_csum_prepare(eth, fw);
++			if (ret)
++				goto out_gate;
++			WRITE_ONCE(eth->ppu_qca_tx_csum_active, true);
++			dev_info(eth->dev, "G7715V5 QCA PPU TCP TX checksum writeback installed\n");
++		}
+ 	}
+ 	if (hash) {
+ 		ret = zx279133_ppu_rx_hash_prepare(eth, fw, &esp_hash);
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1187,6 +1187,7 @@
+ 	bool se_age_done;
+ 	bool ppu_mcode_prepared;
+ 	bool ppu_qca9224;
++	bool ppu_qca_tx_csum_active;
+ 	u32 ppu_port_entry[64];
+ 	u32 ppu_firmware_crc32;
+ 	bool vid_key_active;
+@@ -1562,6 +1563,7 @@
+ void zx279133_xmac_stats_work(struct work_struct *work);
+ 
+ int zx279133_hardware_prepare(struct zx279133_eth *eth);
++bool zx279133_qca_tx_csum_requested(struct zx279133_eth *eth);
+ int zx279133_vlan_config_sync(struct zx279133_eth *eth,
+ 			      const unsigned long *vids);
+ int zx279133_vlan_config_replay(struct zx279133_eth *eth);

@@ -1,0 +1,22 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mfd: zx279201: filter RJ45 MAC control frames
+
+Receive-all overrides the MAC control-frame filter and sends every PAUSE
+frame through the companion tag to UNI57 and CPU queue 12. A routed Wi-Fi
+upload produces about 25,000 such frames and 4,400 IDM interrupts per second.
+Keep promiscuous data reception but clear receive-all on the RJ45 MAC so
+the existing PCF=0 control-frame filter takes effect. Keep the CPU-facing
+MAC profile, including mini-OLT traffic, unchanged.
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -367,7 +367,8 @@
+ 		{ base + ZX201_MAC_TX_CTRL, ZX201_MAC_TX_JABBER |
+ 			FIELD_PREP(ZX201_MAC_SPEED_MASK, speed) },
+ 		{ base + ZX201_MAC_RX_CTRL, 0x3e8000c6 },
+-		{ base + ZX201_MAC_FRAME_CFG, 0x80000001 },
++		{ base + ZX201_MAC_FRAME_CFG,
++			base == ZX201_RJ45_MAC ? 1 : 0x80000001 },
+ 		{ base + ZX201_MAC_MODE_CFG, 2 },
+ 	};
+ 	int ret;

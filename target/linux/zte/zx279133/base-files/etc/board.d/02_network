@@ -151,7 +151,9 @@ discover_direct_ports() {
 
 board_config_update
 
-if is_dsa_router_topology; then
+if [ "$(board_name)" = 'zte,zx279133-g7715v5' ]; then
+	ucidef_set_interface_lan "lan1 lan2 lan3 lan4"
+elif is_dsa_router_topology; then
 	wan_dev="$(dt_read_label "$NPPT_DT" "eth0")"
 	lan_devs="$(discover_dsa_lan_ports)"
 	ucidef_set_interfaces_lan_wan "$lan_devs" "$wan_dev"

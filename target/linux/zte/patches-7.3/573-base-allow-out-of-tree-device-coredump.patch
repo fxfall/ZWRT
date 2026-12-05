@@ -1,0 +1,19 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] driver core: allow device coredump for out-of-tree drivers
+
+The backported ath12k driver cannot select WANT_DEV_COREDUMP in the kernel
+Kconfig tree. Expose the existing device coredump switch so the optional
+OpenWrt ATH12K_COREDUMP setting can enable its kernel implementation.
+Keep the existing dependency and default for other drivers.
+
+--- a/drivers/base/Kconfig
++++ b/drivers/base/Kconfig
+@@ -132,7 +132,7 @@
+ 	  If unsure, say Y.
+ 
+ config DEV_COREDUMP
+-	bool
++	bool "Device coredump support"
+ 	default y if WANT_DEV_COREDUMP
+ 	depends on ALLOW_DEV_COREDUMP
+ 

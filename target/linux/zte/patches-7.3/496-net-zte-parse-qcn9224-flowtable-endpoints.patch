@@ -1,0 +1,88 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: resolve QCN9224 flowtable endpoints before policy
+
+Report host topology readiness independently of the active PPU profile.
+Parse wireless flowtable rules through ingress and egress station
+resolution and report the QCN9224 programming policy before allocating
+storage or publishing a rule. The profile bit also distinguishes QCA and
+Intel images that report the same firmware version.
+
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -165,6 +165,8 @@
+ 				 ZTE_NPPT_CAP_WAN_VID_KEY : 0) |
+ 				(np->eth && READ_ONCE(np->eth->ipv6_vid_key_active) ?
+ 				 ZTE_NPPT_CAP_IPV6_VID_KEY : 0) |
++				(np->eth && np->eth->ppu_qca9224 ?
++				 ZTE_NPPT_CAP_QCA9224_PPU : 0) |
+ 				(np->eth && np->eth->multi_port_mode ?
+ 				 ZTE_NPPT_CAP_MULTI_PORT : 0) |
+ 				(np->eth && np->eth->ppu_wifi_d15_loaded ?
+@@ -429,9 +431,6 @@
+ 
+ int zte_nppt_flow_ready(struct zte_nppt *np)
+ {
+-	/* The current flow constructor and Intel PC hooks form one ABI. */
+-	if (np->eth->ppu_qca9224)
+-		return -EOPNOTSUPP;
+ 	return zx279133_hosts_ready(np->hosts);
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_flow_ready);
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -1443,7 +1443,8 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 	if (spec->woe_egress.lease_id) {
+-		NL_SET_ERR_MSG_MOD(f->common.extack, "WOE flow programming unavailable");
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "WOE egress STA resolved, hardware flow unavailable");
+ 		return -EOPNOTSUPP;
+ 	}
+ 	/*
+@@ -1970,6 +1971,7 @@
+ 	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
+ 	unsigned int table_words;
+ 	bool pppoe, full;
++	struct zte_nppt_info info;
+ 	int ret;
+ 
+ 	ret = zte_nppt_flow_ready(offload->np);
+@@ -1997,6 +1999,11 @@
+ 		return ret;
+ 	}
+ 
++	zte_nppt_get_info(offload->np, &info);
++	if (info.capabilities & ZTE_NPPT_CAP_QCA9224_PPU) {
++		NL_SET_ERR_MSG_MOD(f->common.extack, "QCA9224 fast-flow programming unavailable");
++		return -EOPNOTSUPP;
++	}
+ 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+ 	if (!entry) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "cannot allocate NPPT flow state");
+@@ -2011,13 +2018,8 @@
+ 		zx279133_fast_key_vid(entry->key, spec.data.vlan.vid);
+ 	entry->spec = spec;
+ #ifdef CONFIG_DEBUG_FS
+-	{
+-		struct zte_nppt_info info;
+-
+-		zte_nppt_get_info(offload->np, &info);
+-		entry->debug_cookie = f->cookie;
+-		entry->debug_generation = info.generation;
+-	}
++	entry->debug_cookie = f->cookie;
++	entry->debug_generation = info.generation;
+ #endif
+ 	entry->nat_users = spec.nat_users;
+ 	entry->tun_4in6 = spec.tun_4in6;
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -47,6 +47,7 @@
+ #define ZTE_NPPT_CAP_TUN_4IN6		BIT_ULL(11)
+ #define ZTE_NPPT_CAP_IPV6_VID_KEY	BIT_ULL(12)
+ #define ZTE_NPPT_CAP_WIFI_OFFLOAD	BIT_ULL(13)
++#define ZTE_NPPT_CAP_QCA9224_PPU		BIT_ULL(14)
+ 
+ enum zx279133_flow_port {
+ 	ZX279133_FLOW_PORT_NONE,

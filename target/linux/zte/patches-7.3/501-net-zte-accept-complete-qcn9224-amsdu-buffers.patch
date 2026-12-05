@@ -1,0 +1,24 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: accept complete QCN9224 A-MSDU buffers
+
+The first and last MSDU flags describe an MPDU's subframe boundaries.
+Each hardware-decapsulated A-MSDU subframe has its own complete Ethernet
+buffer. Requiring both boundary flags sends those buffers to the native
+descriptor exception queue with reason 0x11, before IDM fetches the payload.
+
+Reject MSDU continuation buffers independently of the MPDU boundaries.
+Keep the fragment, BAR, raw MPDU, decapsulation, address and length guards.
+The ath12k batch producer validates the protected A-MSDU and each subframe
+before handing its original descriptor to WOE.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8233,7 +8233,7 @@
+ {
+ 	static const u64 program[] = {
+ 		0x0700c00019380523ULL, /* ld r3, h3+156 | REO destination info */
+-		0x02908e580007a462ULL, /* b.ne r11[2:0], 0x3, #4605 | first/last MSDU, no continuation */
++		0x02908e588007a400ULL, /* b.ne r11[2], 0x0, #4605 | no MSDU continuation */
+ 		0x0290901800002442ULL, /* b.ne r3[2:0], 0x2, #4609 | routing push to an MSDU buffer */
+ 		0x0290901b00002400ULL, /* b.ne r3[12], 0x0, #4609 | software exception */
+ 		0x02908e620007a400ULL, /* b.ne r12[8], 0x0, #4605 | fragment */

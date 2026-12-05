@@ -1,0 +1,97 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: program the WOE QCN9224 REO descriptor format
+
+Select the 32-byte native REO format, intercept one descriptor, and take
+SDP0 from its first word. Verify the format while stopped and restore
+the owned fields on readback failure and release. Include the SDP0
+location in the WOE register snapshot.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -26,6 +26,17 @@
+ #define WOE_PAYLOAD_CHUNKS DIV_ROUND_UP(ZTE_NPPT_WOE_ENTRIES, WOE_BUFFERS_PER_CHUNK)
+ 
+ static_assert(ZTE_NPPT_WOE_PAYLOAD_BYTES % 64 == 0);
++
++/* QCN9224 chip 6 supplies a single REO descriptor. Its first DWORD is
++ * the low 32 bits of the shared buffer address (SDP0).
++ */
++static const struct {
++	u32 reg, mask, value;
++} woe_rx_format[] = {
++	{ 0x205048, BIT(31) | GENMASK(12, 0), BIT(31) },
++	{ 0x205008, GENMASK(18, 0), ZTE_NPPT_WOE_DESCRIPTOR_BYTES << 1 },
++	{ 0x20500c, GENMASK(15, 8), ZTE_NPPT_WOE_DESCRIPTOR_BYTES << 8 },
++};
+ 
+ struct zx279133_woe_row {
+ 	u32 installed[8];
+@@ -84,6 +95,7 @@
+ 	struct sg_table rx_sgt;
+ 	dma_addr_t rx_doorbell_dma;
+ 	u32 rx_saved[5];
++	u32 rx_format_saved[ARRAY_SIZE(woe_rx_format)];
+ };
+ 
+ static DEFINE_MUTEX(zx279133_woe_lock);
+@@ -521,6 +533,20 @@
+ 	0x2052a8, 0x205194, 0x2051e8, 0x2051ec, 0x20516c,
+ };
+ 
++static void zx279133_woe_rx_format_restore(struct zte_nppt_woe *lease, unsigned int count)
++{
++	void __iomem *base = lease->provider->eth->base;
++
++	while (count) {
++		unsigned int i = --count;
++		u32 value = readl(base + woe_rx_format[i].reg);
++
++		writel((value & ~woe_rx_format[i].mask) | lease->rx_format_saved[i],
++		       base + woe_rx_format[i].reg);
++	}
++	readl(base + woe_rx_format[0].reg);
++}
++
+ static int zx279133_woe_rx_prepare(struct zte_nppt_woe *lease,
+ 				 const struct zte_nppt_woe_rx_ring *ring)
+ {
+@@ -577,6 +603,19 @@
+ 	if (upper_32_bits(lease->rx_doorbell_dma)) {
+ 		ret = -ERANGE;
+ 		goto unmap_doorbell;
++	}
++	for (i = 0; i < ARRAY_SIZE(woe_rx_format); i++) {
++		void __iomem *reg = eth->base + woe_rx_format[i].reg;
++		u32 mask = woe_rx_format[i].mask;
++		u32 value = readl(reg);
++
++		lease->rx_format_saved[i] = value & mask;
++		writel((value & ~mask) | woe_rx_format[i].value, reg);
++		if ((readl(reg) & mask) != woe_rx_format[i].value) {
++			zx279133_woe_rx_format_restore(lease, i + 1);
++			ret = -EIO;
++			goto unmap_doorbell;
++		}
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
+ 		lease->rx_saved[i] = readl(eth->base + woe_rx_registers[i]);
+@@ -783,7 +822,7 @@
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
+ 		writel(lease->rx_saved[i], eth->base + woe_rx_registers[i]);
+-	readl(eth->base + 0x205194);
++	zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
+ 	lease->rx_prepared = false;
+ 	dma_unmap_resource(eth->dev, lease->rx_doorbell_dma, sizeof(u32),
+ 			   DMA_FROM_DEVICE, 0);
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1860,7 +1860,7 @@
+ 		0x2042c0, 0x2042c4, 0x2042c8, 0x2042cc,
+ 		0x204300, 0x204304,
+ 		0x204d84, 0x204d8c, 0x204d90, 0x204d94,
+-		0x205000, 0x205004, 0x205008, 0x20500c, 0x205010,
++		0x205000, 0x205004, 0x205008, 0x20500c, 0x205010, 0x205048,
+ 		/* IDM interrupt mask, release selection, pending, pool config and base. */
+ 		0x280040, 0x28004c, 0x28008c, 0x28010c, 0x280118,
+ 	};

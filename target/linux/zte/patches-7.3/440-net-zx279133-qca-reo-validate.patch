@@ -1,0 +1,76 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: check QCN REO buffers before NP1 payload fetch
+
+WOE presents a 32-byte descriptor to QCA PPU ports 49..54. Validate the
+buffer type, push reason, fragment and decap flags, length and DMA address
+before the factory PC4540 path replaces the REO descriptor with the IDM
+request. Use the native original-descriptor traps for exceptional frames.
+
+The four PKT_TYPE entries used by CPU IDM stay at PC0. The patch only
+hooks the NP1 PORT_FLOW program of the fingerprinted G7715V5 firmware.
+Install and read back the extension before publishing the branch to it.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -6688,6 +6688,49 @@
+ 	return 0;
+ }
+ 
++/* G7715V5 QCA NP1 ports 49..54 receive a 32-byte QCN REO descriptor at
++ * h3+128. PC4541 loads peer metadata and MSDU info into r10/r11 and
++ * PC4542 loads MPDU info into r12. Route exceptional descriptors to the
++ * native NP1 host trap before the program builds the IDM payload request
++ * at PC4581. The host receives the original descriptor, including cookie.
++ */
++static int zx279133_ppu_qca_reo_prepare(struct zx279133_eth *eth,
++				       const struct firmware *fw)
++{
++	static const u64 guard[] = {
++		0x0700c00019380523ULL, /* ld r3, h3+156 | REO destination info */
++		0x02908e580007a462ULL, /* b.ne r11[2:0], 0x3, #4605 | first/last MSDU, no continuation */
++		0x0290901800002442ULL, /* b.ne r3[2:0], 0x2, #4609 | routing push to an MSDU buffer */
++		0x0290901b00002400ULL, /* b.ne r3[12], 0x0, #4609 | software exception */
++		0x02908e620007a400ULL, /* b.ne r12[8], 0x0, #4605 | fragment */
++		0x02908e638007a400ULL, /* b.ne r12[14], 0x0, #4605 | more fragments */
++		0x02908e62c007e400ULL, /* b.ne r12[11], 0x0, #4607 | BAR */
++		0x0290905c40002400ULL, /* b.ne r11[17], 0x0, #4609 | MSDU drop */
++		0x02908e5f4007e441ULL, /* b.ne r11[30:29], 0x2, #4607 | Ethernet II decapsulation */
++		0x02988e58c006f9cdULL, /* b.lt r11[16:3], 0xe, #4599 | Ethernet header fits */
++		0x0700c00019080523ULL, /* ld r3, h3+132 | buffer address high and cookie */
++		0x0701000019000523ULL, /* ld r4, h3+128 | buffer address low */
++		0x0290901800002407ULL, /* b.ne r3[7:0], 0x0, #4609 | IDM takes a 32-bit address */
++		0x029090200000201fULL, /* b.eq r4, 0x0, #4609 | missing buffer */
++		0x0108092d88e08520ULL, /* br #4545 | resume stock MPDU, length and station checks */
++		0x0000000000000000ULL, /* nop */
++	};
++	u64 entry[4];
++	u32 i;
++	int ret;
++
++	/* The fingerprinted QCA program ends immediately before PC4684. */
++	for (i = 0; i < ARRAY_SIZE(guard); i += 4) {
++		ret = zx279133_ppu_hash_write(eth, 4684 + i, guard + i);
++		if (ret)
++			return ret;
++	}
++	for (i = 0; i < ARRAY_SIZE(entry); i++)
++		entry[i] = get_unaligned_be64(fw->data + 16 + (4544 + i) * 8);
++	entry[0] = 0x010808e089260520ULL; /* br #4684 */
++	return zx279133_ppu_hash_write(eth, 4544, entry);
++}
++
+ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ {
+ 	bool qca = !eth->is_zx279132 &&
+@@ -6849,6 +6892,11 @@
+ 		p += 32;
+ 	}
+ 
++	if (qca) {
++		ret = zx279133_ppu_qca_reo_prepare(eth, fw);
++		if (ret)
++			goto out_gate;
++	}
+ 	if (hash) {
+ 		ret = zx279133_ppu_rx_hash_prepare(eth, fw, &esp_hash);
+ 		if (ret)

@@ -1,0 +1,362 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: post shared NPU buffers to the QCA refill ring
+
+With woe_queue_probe and woe_rx_pool enabled, prepare one shared 2 KiB
+buffer for every RX cookie before the initial refill. Post its DMA address
+and copy each host-bound completion into its skb before reusing the slot.
+Report its expected shared DMA address alongside the REO descriptor. Keep
+fragment reinjection on the existing streaming mapping and retain the host
+path when pool allocation fails. Packet steering remains under the host.
+
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -135,6 +135,7 @@
+ 
+ struct ath12k_skb_rxcb {
+ 	dma_addr_t paddr;
++	void *woe_data;
+ 	bool reinjected;
+ 	bool is_first_msdu;
+ 	bool is_last_msdu;
+@@ -1054,6 +1055,7 @@
+ 	u8 metadata_version;
+ 	struct hal_reo_dest_ring descriptor;
+ 	dma_addr_t skb_dma;
++	dma_addr_t shared_dma;
+ 	u32 tlv_bytes;
+ 	u16 msdu_len;
+ 	u8 l3_pad;
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1301,6 +1301,7 @@
+ 	delta = (s64)addr - (s64)sample.skb_dma;
+ 	seq_printf(s, "reo_ring %u\nbuf_addr %pad\nskb_dma %pad\nbuf_minus_skb %lld\n",
+ 		   sample.reo_ring, &addr, &sample.skb_dma, delta);
++	seq_printf(s, "shared_dma %pad\n", &sample.shared_dma);
+ 	seq_printf(s, "tlv_bytes %u\nl3_pad %u\nmsdu_len %u\nethernet_minus_buf %lld\n",
+ 		   sample.tlv_bytes, sample.l3_pad, sample.msdu_len,
+ 		   sample.tlv_bytes + sample.l3_pad - delta);
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -1175,7 +1175,7 @@
+ 					continue;
+ 				}
+ 
+-				skb = ath12k_dp_rx_take_buffer(ab, &desc_info[j]);
++				skb = ath12k_dp_rx_take_buffer(ab, &desc_info[j], false);
+ 				if (!skb)
+ 					continue;
+ 
+@@ -1808,17 +1808,17 @@
+ 	for (i = 0; i < HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX; i++)
+ 		ath12k_hal_tx_set_dscp_tid_map(ab, i);
+ 
++	ath12k_woe_pool_init(ab);
+ 	ret = ath12k_dp_rx_alloc(ab);
+ 	if (ret)
+ 		goto fail_dp_rx_free;
+ 
+-	ath12k_woe_pool_init(ab);
+-
+ 	/* Init any SOC level resource for DP */
+ 
+ 	return 0;
+ 
+ fail_dp_rx_free:
++	ath12k_woe_pool_free(ab);
+ 	ath12k_dp_rx_free(ab);
+ 
+ fail_cmn_reoq_cleanup:
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -306,7 +306,7 @@
+ }
+ 
+ struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
+-					struct ath12k_rx_desc_info *desc)
++					struct ath12k_rx_desc_info *desc, bool copy)
+ {
+ 	struct sk_buff *skb = xchg(&desc->skb, NULL);
+ 	struct ath12k_skb_rxcb *rxcb;
+@@ -314,8 +314,16 @@
+ 	if (!skb)
+ 		return NULL;
+ 	rxcb = ATH12K_SKB_RXCB(skb);
+-	dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb),
+-			 rxcb->reinjected ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
++	if (rxcb->woe_data) {
++		if (copy) {
++			dma_rmb();
++			memcpy(skb->data, rxcb->woe_data, DP_RX_BUFFER_SIZE);
++		}
++		rxcb->woe_data = NULL;
++	} else {
++		dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb),
++				 rxcb->reinjected ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
++	}
+ 	return skb;
+ }
+ 
+@@ -365,6 +373,12 @@
+ 	}
+ 
+ 	while (num_remain > 0) {
++		void *shared;
++
++		rx_desc = list_first_entry_or_null(used_list,
++						   struct ath12k_rx_desc_info, list);
++		if (!rx_desc)
++			break;
+ 		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
+ 				    DP_RX_BUFFER_ALIGN_SIZE);
+ 		if (!skb)
+@@ -377,26 +391,26 @@
+ 				    skb->data);
+ 		}
+ 
+-		paddr = dma_map_single(ab->dev, skb->data,
+-				       skb->len + skb_tailroom(skb),
+-				       DMA_FROM_DEVICE);
+-		if (dma_mapping_error(ab->dev, paddr))
++		cookie = rx_desc->cookie;
++		shared = ath12k_woe_rx_buffer(ab, cookie, &paddr);
++		if (!shared) {
++			paddr = dma_map_single(ab->dev, skb->data,
++					       skb->len + skb_tailroom(skb), DMA_FROM_DEVICE);
++			if (dma_mapping_error(ab->dev, paddr))
++				goto fail_free_skb;
++		}
++
++		desc = ath12k_hal_srng_src_get_next_entry(ab, srng);
++		if (!desc) {
++			if (!shared)
++				dma_unmap_single(ab->dev, paddr, skb->len + skb_tailroom(skb),
++						 DMA_FROM_DEVICE);
+ 			goto fail_free_skb;
+-
+-		rx_desc = list_first_entry_or_null(used_list,
+-						   struct ath12k_rx_desc_info,
+-						   list);
+-		if (!rx_desc)
+-			goto fail_dma_unmap;
+-
+-		cookie = rx_desc->cookie;
+-
+-		desc = ath12k_hal_srng_src_get_next_entry(ab, srng);
+-		if (!desc)
+-			goto fail_dma_unmap;
++		}
+ 
+ 		list_del(&rx_desc->list);
+ 		ATH12K_SKB_RXCB(skb)->paddr = paddr;
++		ATH12K_SKB_RXCB(skb)->woe_data = shared;
+ 		ATH12K_SKB_RXCB(skb)->reinjected = false;
+ 		rx_desc->skb = skb;
+ 
+@@ -407,9 +421,6 @@
+ 
+ 	goto out;
+ 
+-fail_dma_unmap:
+-	dma_unmap_single(ab->dev, paddr, skb->len + skb_tailroom(skb),
+-			 DMA_FROM_DEVICE);
+ fail_free_skb:
+ 	dev_kfree_skb_any(skb);
+ out:
+@@ -2946,7 +2957,7 @@
+ 
+ static inline void ath12k_dp_rx_woe_sample(struct ath12k_base *ab, u8 reo_ring,
+ 					   const struct hal_reo_dest_ring *reo,
+-					   struct sk_buff *msdu)
++					   struct sk_buff *msdu, u32 cookie)
+ {
+ #ifdef CPTCFG_ATH12K_DEBUGFS
+ 	struct ath12k_woe_rx_sample *sample = &ab->woe_sample;
+@@ -2988,6 +2999,9 @@
+ 							 reo->rx_mpdu_info.peer_meta_data);
+ 	sample->descriptor = *reo;
+ 	sample->skb_dma = ATH12K_SKB_RXCB(msdu)->paddr;
++	sample->shared_dma = 0;
++	if (!ATH12K_SKB_RXCB(msdu)->reinjected)
++		ath12k_woe_rx_buffer(ab, cookie, &sample->shared_dma);
+ 	sample->tlv_bytes = tlv;
+ 	sample->msdu_len = len;
+ 	sample->l3_pad = pad;
+@@ -3066,7 +3080,7 @@
+ 		if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
+ 			ath12k_warn(ab, "Check HW CC implementation");
+ 
+-		msdu = ath12k_dp_rx_take_buffer(partner_ab, desc_info);
++		msdu = ath12k_dp_rx_take_buffer(partner_ab, desc_info, true);
+ 		if (unlikely(!msdu))
+ 			continue;
+ 
+@@ -3088,7 +3102,7 @@
+ 
+ 		msdu_info = &desc->rx_msdu_info;
+ 		if (ab == partner_ab)
+-			ath12k_dp_rx_woe_sample(ab, srng->ring_id, desc, msdu);
++			ath12k_dp_rx_woe_sample(ab, srng->ring_id, desc, msdu, desc_info->cookie);
+ 		mpdu_info = &desc->rx_mpdu_info;
+ 
+ 		rxcb->is_first_msdu = !!(le32_to_cpu(msdu_info->info0) &
+@@ -3439,6 +3453,7 @@
+ 	}
+ 
+ 	ATH12K_SKB_RXCB(defrag_skb)->paddr = buf_paddr;
++	ATH12K_SKB_RXCB(defrag_skb)->woe_data = NULL;
+ 	ATH12K_SKB_RXCB(defrag_skb)->reinjected = true;
+ 	desc_info->skb = defrag_skb;
+ 	desc_info->in_use = true;
+@@ -3755,7 +3770,7 @@
+ 	if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
+ 		ath12k_warn(ab, " RX Exception, Check HW CC implementation");
+ 
+-	msdu = ath12k_dp_rx_take_buffer(ab, desc_info);
++	msdu = ath12k_dp_rx_take_buffer(ab, desc_info, !drop);
+ 	if (unlikely(!msdu))
+ 		return -ENOENT;
+ 
+@@ -3829,7 +3844,7 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	msdu = ath12k_dp_rx_take_buffer(ab, desc_info);
++	msdu = ath12k_dp_rx_take_buffer(ab, desc_info, false);
+ 	if (unlikely(!msdu))
+ 		return -ENOENT;
+ 	list_add_tail(&desc_info->list, list);
+@@ -4292,7 +4307,7 @@
+ 			continue;
+ 		}
+ 
+-		msdu = ath12k_dp_rx_take_buffer(partner_ab, desc_info);
++		msdu = ath12k_dp_rx_take_buffer(partner_ab, desc_info, true);
+ 		if (unlikely(!msdu))
+ 			continue;
+ 		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -13,7 +13,7 @@
+ #define DP_MAX_NWIFI_HDR_LEN	30
+ 
+ struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
+-					struct ath12k_rx_desc_info *desc);
++					struct ath12k_rx_desc_info *desc, bool copy);
+ 
+ struct ath12k_dp_rx_tid {
+ 	u8 tid;
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -17,6 +17,9 @@
+ 	"Prepare stopped G7715V5 WOE queues on TCL3/WBM4 and REO8");
+ 
+ static bool woe_pool_probe;
++static bool woe_rx_pool;
++module_param(woe_rx_pool, bool, 0444);
++MODULE_PARM_DESC(woe_rx_pool, "Post shared RX buffers with woe_queue_probe");
+ module_param(woe_pool_probe, bool, 0444);
+ MODULE_PARM_DESC(woe_pool_probe,
+ 	"Claim host-owned G7715V5 WOE DMA pools at datapath setup; no hardware handoff");
+@@ -43,12 +46,54 @@
+ 	const struct zte_nppt_woe_ops *ops;
+ 	struct zte_nppt_woe *lease;
+ 	struct zte_nppt_woe_resources resources;
++	struct zte_nppt_woe_rx_chunk *rx_chunks;
++	u32 first_cookie;
+ 	struct hal_srng_params original_tcl;
+ 	bool queue_prepared;
+ 	bool rx_prepared;
+ };
+ 
+ static_assert(ATH12K_WOE_TID_GROUPS == ZTE_NPPT_WOE_TID_GROUPS);
++static_assert(DP_RX_BUFFER_SIZE == ZTE_NPPT_WOE_RX_BYTES);
++static_assert(ATH12K_MAX_SPT_ENTRIES == BIT(ATH12K_CC_PPT_SHIFT));
++
++void *ath12k_woe_rx_buffer(struct ath12k_base *ab, u32 cookie, dma_addr_t *dma)
++{
++	struct ath12k_woe *woe = ab->woe;
++	struct zte_nppt_woe_rx_chunk *chunk;
++	u32 slot, offset;
++
++	if (!woe || !woe->rx_chunks)
++		return NULL;
++	slot = cookie - woe->first_cookie;
++	if (WARN_ON_ONCE(slot >= ATH12K_RX_DESC_COUNT(ab)))
++		return NULL;
++	chunk = &woe->rx_chunks[slot / ZTE_NPPT_WOE_RX_PER_CHUNK];
++	offset = (slot % ZTE_NPPT_WOE_RX_PER_CHUNK) * DP_RX_BUFFER_SIZE;
++	*dma = chunk->dma + offset;
++	return chunk->cpu + offset;
++}
++
++static void ath12k_woe_rx_pool_init(struct ath12k_base *ab, struct ath12k_woe *woe)
++{
++	struct zte_nppt_woe_rx_chunk *chunks;
++	u32 count = DIV_ROUND_UP(ATH12K_RX_DESC_COUNT(ab), ZTE_NPPT_WOE_RX_PER_CHUNK);
++	int ret = -ENOMEM;
++
++	chunks = kvcalloc(count, sizeof(*chunks), GFP_KERNEL);
++	if (chunks) {
++		ret = woe->ops->rx_pool_alloc(woe->lease, chunks, count);
++		if (!ret) {
++			woe->rx_chunks = chunks;
++			woe->first_cookie = ab->dp.rxbaddr[0][0].cookie;
++			ath12k_info(ab, "WOE RX pool ready: %u buffers of %u bytes, first DMA %pad\n",
++				    ATH12K_RX_DESC_COUNT(ab), DP_RX_BUFFER_SIZE, &chunks[0].dma);
++			return;
++		}
++		kvfree(chunks);
++	}
++	ath12k_warn(ab, "WOE RX pool setup failed: %d, using host RX buffers\n", ret);
++}
+ 
+ static void ath12k_woe_tid_work(struct work_struct *work)
+ {
+@@ -364,7 +409,8 @@
+ 	    !woe->ops->claim || !woe->ops->release ||
+ 	    !woe->ops->tx_prepare || !woe->ops->tx_unprepare ||
+ 	    !woe->ops->tx_reclaim || !woe->ops->rx_prepare ||
+-	    !woe->ops->rx_unprepare || !woe->ops->tid_set || !woe->ops->tid_clear) {
++	    !woe->ops->rx_unprepare || !woe->ops->tid_set || !woe->ops->tid_clear ||
++	    !woe->ops->rx_pool_alloc) {
+ 		ret = -EOPNOTSUPP;
+ 		goto free;
+ 	}
+@@ -379,6 +425,8 @@
+ 			woe->ops->release(woe->lease);
+ 			goto free;
+ 		}
++		if (woe_rx_pool)
++			ath12k_woe_rx_pool_init(ab, woe);
+ 	}
+ 	woe->ab = ab;
+ 	INIT_DELAYED_WORK(&woe->tid_work, ath12k_woe_tid_work);
+@@ -426,11 +474,17 @@
+ 	ab->woe = NULL;
+ 	spin_unlock_bh(&ab->base_lock);
+ 	woe->ops->release(woe->lease);
++	kvfree(woe->rx_chunks);
+ 	symbol_put(zte_nppt_woe_get_ops);
+ 	kfree(woe);
+ 	ath12k_info(ab, "WOE host DMA pool released\n");
+ }
+ #else
++void *ath12k_woe_rx_buffer(struct ath12k_base *ab, u32 cookie, dma_addr_t *dma)
++{
++	return NULL;
++}
++
+ void ath12k_woe_peer_release_tids(struct ath12k_base *ab, struct ath12k_peer *peer)
+ {
+ }
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -21,6 +21,7 @@
+ 
+ void ath12k_woe_rx_prepare(struct ath12k_base *ab);
+ void ath12k_woe_rx_unprepare(struct ath12k_base *ab);
++void *ath12k_woe_rx_buffer(struct ath12k_base *ab, u32 cookie, dma_addr_t *dma);
+ 
+ u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab);
+ u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask);

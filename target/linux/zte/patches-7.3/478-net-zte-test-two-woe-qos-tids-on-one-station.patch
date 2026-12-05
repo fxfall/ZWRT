@@ -1,0 +1,27 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: test two WOE QoS TIDs on the same station
+
+Accept one station group twice in the existing mixed diagnostic. Alternate
+QoS TIDs 0 and 1 as for two different stations, and record the number of
+participating stations before submitting either batch.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1122,7 +1122,7 @@
+ 
+ 	if (!IS_ALIGNED(tid, 8) || tid / 8 >= ZTE_NPPT_WOE_TID_GROUPS)
+ 		return -EINVAL;
+-	if (second_tid != U16_MAX && (!IS_ALIGNED(second_tid, 8) || second_tid == tid ||
++	if (second_tid != U16_MAX && (!IS_ALIGNED(second_tid, 8) ||
+ 				      second_tid / 8 >= ZTE_NPPT_WOE_TID_GROUPS))
+ 		return -EINVAL;
+ 	if (!mutex_trylock(&eth->datapath_lock))
+@@ -1173,6 +1173,8 @@
+ 		ret = zx279133_woe_test_station(eth, second_tid / 8, &second);
+ 		if (ret)
+ 			goto out;
++		dev_info(eth->dev, "WOE mixed sta_count=%u station_tids=%u,%u qos_tids=0,1\n",
++			 tid == second_tid ? 1U : 2U, tid, second_tid);
+ 	}
+ 	if (real_reo) {
+ 		ret = -ESTALE;

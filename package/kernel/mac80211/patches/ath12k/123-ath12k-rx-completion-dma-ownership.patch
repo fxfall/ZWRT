@@ -1,0 +1,219 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: unmap RX buffers once with their original direction
+
+REO reinjection maps a host-reassembled skb for device reads. Preserve its
+direction through REO completion, exceptional release and pool teardown.
+Detach the skb before unmapping it and return the descriptor to the refill
+list only when this completion actually held a buffer. Leave a removed
+partner's buffers to the owning device's cookie-conversion cleanup.
+
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -135,6 +135,7 @@
+ 
+ struct ath12k_skb_rxcb {
+ 	dma_addr_t paddr;
++	bool reinjected;
+ 	bool is_first_msdu;
+ 	bool is_last_msdu;
+ 	bool is_continuation;
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -1175,14 +1175,10 @@
+ 					continue;
+ 				}
+ 
+-				skb = desc_info[j].skb;
++				skb = ath12k_dp_rx_take_buffer(ab, &desc_info[j]);
+ 				if (!skb)
+ 					continue;
+ 
+-				dma_unmap_single(ab->dev,
+-						 ATH12K_SKB_RXCB(skb)->paddr,
+-						 skb->len + skb_tailroom(skb),
+-						 DMA_FROM_DEVICE);
+ 				dev_kfree_skb_any(skb);
+ 			}
+ 
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -304,7 +304,21 @@
+ 	list_splice_tail(used_list, &dp->rx_desc_free_list);
+ 	spin_unlock_bh(&dp->rx_desc_lock);
+ }
++
++struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
++					struct ath12k_rx_desc_info *desc)
++{
++	struct sk_buff *skb = xchg(&desc->skb, NULL);
++	struct ath12k_skb_rxcb *rxcb;
+ 
++	if (!skb)
++		return NULL;
++	rxcb = ATH12K_SKB_RXCB(skb);
++	dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb),
++			 rxcb->reinjected ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
++	return skb;
++}
++
+ /* Returns number of Rx buffers replenished */
+ int ath12k_dp_rx_bufs_replenish(struct ath12k_base *ab,
+ 				struct dp_rxdma_ring *rx_ring,
+@@ -382,8 +396,9 @@
+ 			goto fail_dma_unmap;
+ 
+ 		list_del(&rx_desc->list);
+-		rx_desc->skb = skb;
+ 		ATH12K_SKB_RXCB(skb)->paddr = paddr;
++		ATH12K_SKB_RXCB(skb)->reinjected = false;
++		rx_desc->skb = skb;
+ 
+ 		num_remain--;
+ 
+@@ -3034,14 +3049,9 @@
+ 
+ 		device_id = hw_links[hw_link_id].device_id;
+ 		partner_ab = ath12k_ag_to_ab(ag, device_id);
+-		if (unlikely(!partner_ab)) {
+-			if (desc_info->skb) {
+-				dev_kfree_skb_any(desc_info->skb);
+-				desc_info->skb = NULL;
+-			}
+-
++		/* A removed partner's pool is reclaimed by its own CC cleanup. */
++		if (unlikely(!partner_ab))
+ 			continue;
+-		}
+ 
+ 		/* retry manual desc retrieval */
+ 		if (!desc_info) {
+@@ -3056,15 +3066,13 @@
+ 		if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
+ 			ath12k_warn(ab, "Check HW CC implementation");
+ 
+-		msdu = desc_info->skb;
+-		desc_info->skb = NULL;
++		msdu = ath12k_dp_rx_take_buffer(partner_ab, desc_info);
++		if (unlikely(!msdu))
++			continue;
+ 
+ 		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
+ 
+ 		rxcb = ATH12K_SKB_RXCB(msdu);
+-		dma_unmap_single(partner_ab->dev, rxcb->paddr,
+-				 msdu->len + skb_tailroom(msdu),
+-				 DMA_FROM_DEVICE);
+ 
+ 		num_buffs_reaped[device_id]++;
+ 		ab->device_stats.reo_rx[ring_id][ab->device_id]++;
+@@ -3430,13 +3438,13 @@
+ 		goto err_unmap_dma;
+ 	}
+ 
++	ATH12K_SKB_RXCB(defrag_skb)->paddr = buf_paddr;
++	ATH12K_SKB_RXCB(defrag_skb)->reinjected = true;
+ 	desc_info->skb = defrag_skb;
+ 	desc_info->in_use = true;
+ 
+ 	list_del(&desc_info->list);
+ 	spin_unlock_bh(&dp->rx_desc_lock);
+-
+-	ATH12K_SKB_RXCB(defrag_skb)->paddr = buf_paddr;
+ 
+ 	ath12k_hal_rx_buf_addr_info_set(&msdu0->buf_addr_info, buf_paddr,
+ 					desc_info->cookie,
+@@ -3724,7 +3732,6 @@
+ {
+ 	struct ath12k_base *ab = ar->ab;
+ 	struct sk_buff *msdu;
+-	struct ath12k_skb_rxcb *rxcb;
+ 	struct hal_rx_desc *rx_desc;
+ 	u16 msdu_len;
+ 	u32 hal_rx_desc_sz = ab->hal.hal_desc_sz;
+@@ -3748,16 +3755,12 @@
+ 	if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
+ 		ath12k_warn(ab, " RX Exception, Check HW CC implementation");
+ 
+-	msdu = desc_info->skb;
+-	desc_info->skb = NULL;
++	msdu = ath12k_dp_rx_take_buffer(ab, desc_info);
++	if (unlikely(!msdu))
++		return -ENOENT;
+ 
+ 	list_add_tail(&desc_info->list, used_list);
+ 
+-	rxcb = ATH12K_SKB_RXCB(msdu);
+-	dma_unmap_single(ar->ab->dev, rxcb->paddr,
+-			 msdu->len + skb_tailroom(msdu),
+-			 DMA_FROM_DEVICE);
+-
+ 	if (drop) {
+ 		dev_kfree_skb_any(msdu);
+ 		return 0;
+@@ -3801,7 +3804,6 @@
+ 					struct hal_reo_dest_ring *desc)
+ {
+ 	struct ath12k_rx_desc_info *desc_info;
+-	struct ath12k_skb_rxcb *rxcb;
+ 	struct sk_buff *msdu;
+ 	u64 desc_va;
+ 
+@@ -3827,12 +3829,10 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	msdu = desc_info->skb;
+-	desc_info->skb = NULL;
++	msdu = ath12k_dp_rx_take_buffer(ab, desc_info);
++	if (unlikely(!msdu))
++		return -ENOENT;
+ 	list_add_tail(&desc_info->list, list);
+-	rxcb = ATH12K_SKB_RXCB(msdu);
+-	dma_unmap_single(ab->dev, rxcb->paddr, msdu->len + skb_tailroom(msdu),
+-			 DMA_FROM_DEVICE);
+ 	dev_kfree_skb_any(msdu);
+ 
+ 	return 0;
+@@ -4282,14 +4282,9 @@
+ 		if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
+ 			ath12k_warn(ab, "WBM RX err, Check HW CC implementation");
+ 
+-		msdu = desc_info->skb;
+-		desc_info->skb = NULL;
+-
+ 		device_id = desc_info->device_id;
+ 		partner_ab = ath12k_ag_to_ab(ag, device_id);
+ 		if (unlikely(!partner_ab)) {
+-			dev_kfree_skb_any(msdu);
+-
+ 			/* In any case continuation bit is set
+ 			 * in the previous record, cleanup scatter_msdu_list
+ 			 */
+@@ -4297,12 +4292,11 @@
+ 			continue;
+ 		}
+ 
++		msdu = ath12k_dp_rx_take_buffer(partner_ab, desc_info);
++		if (unlikely(!msdu))
++			continue;
+ 		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
+-
+ 		rxcb = ATH12K_SKB_RXCB(msdu);
+-		dma_unmap_single(partner_ab->dev, rxcb->paddr,
+-				 msdu->len + skb_tailroom(msdu),
+-				 DMA_FROM_DEVICE);
+ 
+ 		num_buffs_reaped[device_id]++;
+ 		total_num_buffs_reaped++;
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -12,6 +12,9 @@
+ 
+ #define DP_MAX_NWIFI_HDR_LEN	30
+ 
++struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
++					struct ath12k_rx_desc_info *desc);
++
+ struct ath12k_dp_rx_tid {
+ 	u8 tid;
+ 	u32 ba_win_sz;

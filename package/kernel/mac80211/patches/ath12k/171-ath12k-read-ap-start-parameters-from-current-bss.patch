@@ -1,0 +1,30 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: read AP start parameters from current BSS
+
+Firmware recovery clears the driver's vif cache before mac80211 restores
+channel contexts. The BSS change callbacks run after channel assignment, so
+starting an AP from that cache sends zero beacon interval, DTIM and SSID
+length to firmware. Read the current mac80211 configuration for AP start.
+
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -10706,9 +10706,16 @@
+ 	}
+ 
+ 	if (ahvif->vdev_type == WMI_VDEV_TYPE_AP) {
+-		arg.ssid = ahvif->u.ap.ssid;
+-		arg.ssid_len = ahvif->u.ap.ssid_len;
+-		arg.hidden_ssid = ahvif->u.ap.hidden_ssid;
++		arg.dtim_period = link_conf->dtim_period;
++		arg.bcn_intval = link_conf->beacon_int;
++		arg.ssid = ahvif->vif->cfg.ssid;
++		arg.ssid_len = ahvif->vif->cfg.ssid_len;
++		arg.hidden_ssid = link_conf->hidden_ssid;
++		ath12k_dbg(ab, ATH12K_DBG_MAC,
++			   "mac AP start beacon %u dtim %u ssid_len %u cached %u/%u/%u\n",
++			   arg.bcn_intval, arg.dtim_period, arg.ssid_len,
++			   arvif->beacon_interval, arvif->dtim_period,
++			   ahvif->u.ap.ssid_len);
+ 
+ 		/* For now allow DFS for AP mode */
+ 		arg.chan_radar = !!(chandef->chan->flags & IEEE80211_CHAN_RADAR);

@@ -1,0 +1,187 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: gate G7715V5 PON TX on configured interface
+
+The service calibrates the optical controller and configures the SN
+before opening the netdev. Keep the laser off while SET_CFG programs
+the MAC, and enable it only after the PON datapath is ready. Quiesce
+activation when the interface goes down.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ b/drivers/net/ethernet/zte/zx279133-pon.c
+@@ -873,12 +873,18 @@
+ 	wake_up_interruptible_all(&g_zte_pon_waitq);
+ }
+ 
++static bool zx279133_pon_activation_allowed(const struct zx279133_pon *pon)
++{
++	return !pon->is_g7715v5 ||
++	       ((pon->eth->datapath_users & ZX279133_DATAPATH_USER_PON) && pon->pon_sn[0]);
++}
++
+ static u32 zx279133_pon_target_irq_mask(const struct zx279133_pon *pon)
+ {
+ 	bool use_lp_rx = READ_ONCE(omci_rx_mode) != 0;
+ 
+ 	if (!pon || pon->irq <= 0 || pon->stopping || pon->disabled ||
+-	    !pon->pon_initialized)
++	    !pon->pon_initialized || !zx279133_pon_activation_allowed(pon))
+ 		return 0;
+ 
+ 	switch (pon->pon_mode) {
+@@ -952,6 +958,10 @@
+ 
+ static void zx279133_pon_set_tx_power(struct zx279133_pon *pon, bool enable)
+ {
++	if (pon->is_g7715v5 && enable)
++		enable = pon->pon_initialized && !pon->disabled && !pon->emergency_stop &&
++			 zx279133_pon_activation_allowed(pon);
++
+ 	if (pon->tx_power_configured && pon->tx_enabled == enable)
+ 		return;
+ 
+@@ -1484,7 +1494,9 @@
+ 		      pon->pon_mode == ZTE_PON_MODE_XGSPON);
+ 	unsigned int idx;
+ 
+-	zx279133_pon_set_tx_power(pon, !pon->disabled && !pon->emergency_stop);
++	/* Keep TX off across a G7715V5 reset started by credential or mode changes. */
++	if (!pon->is_g7715v5 || pon->tx_enabled)
++		zx279133_pon_set_tx_power(pon, !pon->disabled && !pon->emergency_stop);
+ 	if (xgmac) {
+ 		zx279133_pon_set_upstream(pon, false);
+ 		zx279133_pon_set_sn_alloc_en(pon, !pon->emergency_stop &&
+@@ -2820,12 +2832,14 @@
+ 	pon->init_stage = "pll";
+ 	pon->init_errno = 0;
+ 	pon->first_pll_status = 0;
++	if (pon->is_g7715v5)
++		zx279133_pon_set_tx_power(pon, false);
+ 	if (pon->pon_initialized)
+ 		zx279133_pon_reset_activation(pon);
+ 	zx279133_pon_epon_usch_quiesce(pon, false);
+ 	WRITE_ONCE(pon->pon_initialized, false);
+ 	zx279133_pon_apply_irq_mask(pon);
+-	zx279133_pon_clk_enable(pon, true);
++	zx279133_pon_clk_enable(pon, !pon->is_g7715v5);
+ 	saved_mux = readl(pon->topcrm_base + 0x0c);
+ 	saved_cfg0 = readl(pon->topcrm_base + 0xc0);
+ 
+@@ -3148,17 +3162,18 @@
+ 
+ 	zx279133_pon_reset_activation(pon);
+ 	zx279133_pon_apply_credentials(pon);
++	pon->sf_cnt_primed = false;
++	pon->init_stage = "ready";
++	WRITE_ONCE(pon->pon_initialized, true);
+ 	if (!pon->emergency_stop && !pon->disabled) {
+ 		zx279133_pon_set_tx_power(pon, true);
+ 		if (zx279133_pon_mode_is_epon(mode))
+ 			zx279133_pon_epon_set_connect(pon, true);
+ 	}
+-	pon->sf_cnt_primed = false;
+-	pon->init_stage = "ready";
+-	WRITE_ONCE(pon->pon_initialized, true);
+ 	zx279133_pon_apply_irq_mask(pon);
+ 	zx279133_pon_bump_state_seq(pon);
+-	if (!pon->disabled && !pon->stopping && pon->wq)
++	if (!pon->disabled && !pon->stopping && pon->wq &&
++	    zx279133_pon_activation_allowed(pon))
+ 		mod_delayed_work(pon->wq, &pon->pon_work, 0);
+ 
+ 	dev_info(pon->dev,
+@@ -5375,6 +5390,8 @@
+ 
+ 	mutex_lock(&eth->datapath_lock);
+ 	if (!eth->hardware_prepared && pon->pon_initialized) {
++		if (pon->is_g7715v5)
++			zx279133_pon_set_tx_power(pon, false);
+ 		WRITE_ONCE(pon->pon_initialized, false);
+ 		pon->init_stage = "parent";
+ 		pon->init_errno = -EIO;
+@@ -5382,7 +5399,8 @@
+ 		zx279133_pon_sync_carriers(pon);
+ 		zx279133_pon_bump_state_seq(pon);
+ 	}
+-	if (!pon->stopping && !pon->disabled && pon->pon_initialized) {
++	if (!pon->stopping && !pon->disabled && pon->pon_initialized &&
++	    zx279133_pon_activation_allowed(pon)) {
+ 		unsigned long flags;
+ 		u32 target_mask, still_asserted = 0;
+ 
+@@ -5532,6 +5550,10 @@
+ 		ret = -EACCES;
+ 		goto unlock;
+ 	}
++	if (pon->is_g7715v5 && !pon->pon_sn[0]) {
++		ret = -ENODATA;
++		goto unlock;
++	}
+ 	if (!eth->hardware_prepared)
+ 		WRITE_ONCE(pon->pon_initialized, false);
+ 	ret = zx279133_pon_prepare(eth, false);
+@@ -5551,14 +5573,14 @@
+ 		pon->init_errno = ret;
+ 		goto unlock;
+ 	}
+-	if (!pon->emergency_stop)
+-		zx279133_pon_set_tx_power(pon, true);
+ 	pon->init_stage = "ready";
+ 	pon->init_errno = 0;
+ 
+ 	eth->datapath_users |= ZX279133_DATAPATH_USER_PON;
+ 	if (eth->hardware_prepared)
+ 		zx279133_program_spa_uc_macs(eth);
++	if (!pon->emergency_stop)
++		zx279133_pon_set_tx_power(pon, true);
+ 	netif_tx_start_all_queues(ndev);
+ 	zx279133_pon_apply_irq_mask(pon);
+ 	zx279133_pon_sync_carriers(pon);
+@@ -5583,6 +5605,15 @@
+ 	netdev_info(ndev, "SG351 PON: interface DOWN\n");
+ 	mutex_lock(&eth->datapath_lock);
+ 	eth->datapath_users &= ~ZX279133_DATAPATH_USER_PON;
++	if (pon->is_g7715v5) {
++		zx279133_pon_set_tx_power(pon, false);
++		if (pon->pon_initialized && eth->hardware_prepared)
++			zx279133_pon_reset_activation(pon);
++		WRITE_ONCE(pon->pon_initialized, false);
++		zx279133_pon_apply_irq_mask(pon);
++		cancel_delayed_work(&pon->pon_work);
++		zx279133_pon_bump_state_seq(pon);
++	}
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return 0;
+ }
+@@ -6310,6 +6341,9 @@
+ 		strscpy(pon->pon_regid, clean_regid, sizeof(pon->pon_regid));
+ 	}
+ 
++	if (pon->is_g7715v5 && (cred_changed || rereg || !eth->hardware_prepared))
++		zx279133_pon_set_tx_power(pon, false);
++
+ 	if (!eth->hardware_prepared)
+ 		WRITE_ONCE(pon->pon_initialized, false);
+ 
+@@ -6332,7 +6366,7 @@
+ 	} else if (cred_changed || rereg) {
+ 		if (pon->ndev)
+ 			netif_carrier_off(pon->ndev);
+-		if (target_mode == ZTE_PON_MODE_GPON ||
++		if (pon->is_g7715v5 || target_mode == ZTE_PON_MODE_GPON ||
+ 		    target_mode == ZTE_PON_MODE_XGPON ||
+ 		    target_mode == ZTE_PON_MODE_XGSPON) {
+ 			zx279133_pon_reset_activation(pon);
+@@ -6354,7 +6388,10 @@
+ 			zx279133_pon_epon_set_connect(pon, true);
+ 	}
+ 
+-	if (!ret && !pon->disabled && !pon->stopping && pon->wq)
++	if (pon->is_g7715v5)
++		zx279133_pon_apply_irq_mask(pon);
++	if (!ret && !pon->disabled && !pon->stopping && pon->wq &&
++	    zx279133_pon_activation_allowed(pon))
+ 		mod_delayed_work(pon->wq, &pon->pon_work, 0);
+ 
+ unlock:

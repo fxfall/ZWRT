@@ -1,0 +1,99 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: add a read-only NPPT register window to debugfs
+
+Comparing ZWRT with stock register dumps needs MMIO reads, and the image
+has no /dev/mem. Add zx279133-peek: write "<offset> [count]" with a
+word-aligned byte offset and up to 512 words inside the NPPT resource,
+then read the values. The file never writes hardware.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -19,6 +19,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/regmap.h>
++#include <linux/platform_device.h>
+ #include <linux/seq_file.h>
+ #include <linux/unaligned.h>
+ #include <linux/zte_nppt_woe.h>
+@@ -2015,6 +2016,61 @@
+ }
+ DEFINE_SHOW_STORE_ATTRIBUTE(zx279133_woe_debug);
+ 
++/* Read-only NPPT register window for comparisons with stock devmem dumps.
++ * Write "<offset> [count]" (byte offset, 4-byte aligned, up to 512 words),
++ * then read. Some status words clear on read; avoid them during tests.
++ */
++static DEFINE_MUTEX(zx279133_peek_lock);
++static u32 zx279133_peek_offset;
++static u32 zx279133_peek_count = 1;
++
++static int zx279133_peek_debug_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	u32 i;
++
++	mutex_lock(&zx279133_peek_lock);
++	for (i = 0; i < zx279133_peek_count; i++) {
++		u32 off = zx279133_peek_offset + 4 * i;
++
++		seq_printf(s, "%06x %08x\n", off, readl(eth->base + off));
++	}
++	mutex_unlock(&zx279133_peek_lock);
++	return 0;
++}
++
++static ssize_t zx279133_peek_debug_write(struct file *file, const char __user *buf,
++					 size_t len, loff_t *pos)
++{
++	struct seq_file *s = file->private_data;
++	struct zx279133_eth *eth = s->private;
++	struct resource *res;
++	char cmd[32], *arg, *word;
++	u32 offset, count = 1;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!len || len >= sizeof(cmd))
++		return -EINVAL;
++	if (copy_from_user(cmd, buf, len))
++		return -EFAULT;
++	cmd[len] = '\0';
++	arg = strim(cmd);
++	word = strsep(&arg, " \t");
++	if (kstrtou32(word, 0, &offset) || (arg && kstrtou32(skip_spaces(arg), 0, &count)))
++		return -EINVAL;
++	res = platform_get_resource(to_platform_device(eth->dev), IORESOURCE_MEM, 0);
++	if (!res || !count || count > 512 || !IS_ALIGNED(offset, 4) ||
++	    (u64)offset + 4ULL * count > resource_size(res))
++		return -EINVAL;
++	mutex_lock(&zx279133_peek_lock);
++	zx279133_peek_offset = offset;
++	zx279133_peek_count = count;
++	mutex_unlock(&zx279133_peek_lock);
++	return len;
++}
++DEFINE_SHOW_STORE_ATTRIBUTE(zx279133_peek_debug);
++
+ static void zx279133_wanid_debugfs_remove(void *data)
+ {
+ 	debugfs_remove(data);
+@@ -2050,9 +2106,16 @@
+ 
+ 	woe_dentry = debugfs_create_file("zx279133-woe", 0600, NULL, eth,
+ 					 &zx279133_woe_debug_fops);
++	ret = devm_add_action_or_reset(eth->dev,
++				       zx279133_wanid_debugfs_remove,
++				       woe_dentry);
++	if (ret)
++		return ret;
++
++	dentry = debugfs_create_file("zx279133-peek", 0600, NULL, eth,
++				     &zx279133_peek_debug_fops);
+ 	return devm_add_action_or_reset(eth->dev,
+-					zx279133_wanid_debugfs_remove,
+-					woe_dentry);
++					zx279133_wanid_debugfs_remove, dentry);
+ }
+ #endif
+ 

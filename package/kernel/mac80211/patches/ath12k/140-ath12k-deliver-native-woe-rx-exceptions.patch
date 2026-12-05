@@ -1,0 +1,44 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: deliver native WOE RX exceptions
+
+Return the captured skb unchanged for a matched native REO exception.
+The original RX metadata and peer generation checks travel through the
+same REO8 NAPI delivery and refill used by the batch.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -706,20 +706,21 @@ static void ath12k_woe_batch_work(struct work_struct *work)
+ 	struct ath12k_woe *woe = container_of(work, struct ath12k_woe, batch_work);
+ 	struct ath12k_base *ab = woe->ab;
+ 	struct zte_nppt_woe_rx_batch *batch = &woe->batch;
+-	unsigned int i, redirected = 0;
++	unsigned int i, redirected = 0, native_fallback = 0;
+ 	LIST_HEAD(refill);
+ 	int ret;
+ 
+ 	ret = woe->ops->rx_submit_batch(woe->lease, batch);
+ 	for (i = 0; i < ARRAY_SIZE(batch->frames); i++) {
+ 		redirected += batch->frames[i].redirected;
++		native_fallback += batch->frames[i].native_fallback;
+ 		if (!batch->held)
+ 			list_add_tail(&woe->batch_descs[i]->list, &refill);
+ 	}
+ 	if (!batch->held)
+ 		ath12k_dp_rx_bufs_replenish(ab, &ab->dp.rx_refill_buf_ring, &refill, i);
+-	dev_info_ratelimited(ab->dev, "WOE RX batch published %u redirected %u/%u held %u status %d\n",
+-			     batch->published, redirected, i, batch->held, ret);
++	dev_info_ratelimited(ab->dev, "WOE RX batch published %u redirected %u/%u held %u status %d native fallback %u\n",
++			     batch->published, redirected, i, batch->held, ret, native_fallback);
+ 	spin_lock_bh(&ab->base_lock);
+ 	woe->batch_ready = true;
+ 	if (woe->tids_enabled)
+@@ -753,7 +754,8 @@ int ath12k_woe_batch_next(struct ath12k_base *ab, struct sk_buff **skb)
+ 	*skb = woe->batch_skbs[i];
+ 	woe->batch_skbs[i] = NULL;
+ 	woe->batch_next++;
+-	if (woe->batch.published && !woe->batch.frames[i].redirected) {
++	if (woe->batch.published && !woe->batch.frames[i].redirected &&
++	    !woe->batch.frames[i].native_fallback) {
+ 		dev_kfree_skb_any(*skb);
+ 		*skb = NULL;
+ 	}

@@ -1,0 +1,195 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: quarantine uncertain QCN9224 TX pools
+
+A WBM release error leaves ownership of the shared payload pool
+uncertain. Stop refilling the pool on an untrusted completion,
+unrecognized DMA address, duplicate address or inconsistent ring
+state. Block further probe and fast-flow admission and keep the
+TX ring and mappings until reset.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -177,6 +177,7 @@
+ 	u64 tx_duplicate;
+ 	u64 tx_invalid;
+ 	u64 tx_full;
++	bool tx_pool_fault;
+ 	u32 tx_saved[8];
+ 	u32 tx_format_saved[ARRAY_SIZE(woe_tx_format)];
+ 	u32 tx_default_saved[ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32)];
+@@ -326,7 +327,7 @@
+ 		 * entries require the sustained RX and TX datapath together.
+ 		 */
+ 		if (lease && lease->rx_prepared && lease->tx_prepared &&
+-		    !lease->npu_tx_fault &&
++		    !lease->npu_tx_fault && !READ_ONCE(lease->tx_pool_fault) &&
+ 		    atomic_read(&eth->woe_test_owner) == WOE_TEST_NONE &&
+ 		    readl(eth->base + WOE_CONTROL) == enable)
+ 			ret = 0;
+@@ -764,7 +765,8 @@
+ 		goto unlock;
+ 	spin_lock_bh(&lease->provider->ap_lock);
+ 	lease->probe_open = false;
+-	if (lease->npu_tx_fault || lease->probe_state == WOE_TX_RESERVED ||
++	if (lease->npu_tx_fault || READ_ONCE(lease->tx_pool_fault) ||
++	    lease->probe_state == WOE_TX_RESERVED ||
+ 	    lease->probe_state == WOE_TX_PUBLISHED) {
+ 		spin_unlock_bh(&lease->provider->ap_lock);
+ 		goto unlock;
+@@ -790,9 +792,17 @@
+ 	mutex_unlock(&eth->datapath_lock);
+ }
+ 
+-/* Called from the reserved WBM completion ring before cookie conversion.
+- * QCN9224 recycles payload DMA addresses, rather than the unused token ring.
+- */
++static void zx279133_woe_tx_reclaim_fault(struct zte_nppt_woe *lease)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&lease->reclaim_lock, flags);
++	lease->tx_invalid++;
++	WRITE_ONCE(lease->tx_pool_fault, true);
++	spin_unlock_irqrestore(&lease->reclaim_lock, flags);
++}
++
++/* QCN9224 WBM4 returns the DMA address of the transmitted payload. */
+ static int zx279133_woe_tx_reclaim(struct zte_nppt_woe *lease,
+ 				       dma_addr_t address)
+ {
+@@ -823,16 +833,20 @@
+ 		ret = -ENETDOWN;
+ 		goto unlock;
+ 	}
++	if (lease->tx_pool_fault) {
++		ret = -EIO;
++		goto unlock;
++	}
+ 	if (!found) {
+ 		lease->tx_invalid++;
+ 		ret = -EINVAL;
+-		goto unlock;
++		goto fault;
+ 	}
+ 	read_index = readl(eth->base + 0x280470);
+ 	if (read_index >= ZTE_NPPT_WOE_ENTRIES) {
+ 		lease->tx_invalid++;
+ 		ret = -EIO;
+-		goto unlock;
++		goto fault;
+ 	}
+ 	/* IDM RD points at the next free-ring slot. Retire consumed slots
+ 	 * before accepting completions. At most N-1 addresses are published,
+@@ -845,13 +859,13 @@
+ 	if (lease->payload_in_free[index]) {
+ 		lease->tx_duplicate++;
+ 		ret = -EALREADY;
+-		goto unlock;
++		goto fault;
+ 	}
+ 	next = (lease->free_write + 1) % ZTE_NPPT_WOE_ENTRIES;
+ 	if (next == read_index) {
+ 		lease->tx_full++;
+ 		ret = -ENOSPC;
+-		goto unlock;
++		goto fault;
+ 	}
+ 	addresses[next] = cpu_to_be32(lower_32_bits(address));
+ 	lease->free_slots[next] = index;
+@@ -861,6 +875,9 @@
+ 	lease->free_write = next;
+ 	lease->tx_reclaimed_dma = address;
+ 	WRITE_ONCE(lease->tx_reclaimed, lease->tx_reclaimed + 1);
++	goto unlock;
++fault:
++	WRITE_ONCE(lease->tx_pool_fault, true);
+ unlock:
+ 	spin_unlock_irqrestore(&lease->reclaim_lock, flags);
+ 	return ret;
+@@ -891,7 +908,8 @@
+ 	const struct zx279133_woe_ap *ap = &lease->aps[lease->probe_ap_group];
+ 
+ 	lockdep_assert_held(&lease->provider->ap_lock);
+-	return lease->probe_open && lease->provider->owner == lease &&
++	return lease->probe_open && !READ_ONCE(lease->tx_pool_fault) &&
++	       lease->provider->owner == lease &&
+ 	       !sta->dev && sta->tx_generation == lease->probe_sta_gen &&
+ 	       ap->dev && ap->tx_generation == lease->probe_ap_gen && ap->tx_vdev == sta->tx_vdev;
+ }
+@@ -1121,6 +1139,7 @@
+ 			   lease->aps[lease->probe_ap_group].tx_generation,
+ 			   lease->aps[lease->probe_sta_group].tx_vdev,
+ 			   lease->aps[lease->probe_ap_group].tx_vdev, readl(eth->base + 0x280470));
++		seq_printf(s, "tx_pool_fault %u\n", READ_ONCE(lease->tx_pool_fault));
+ 		for (i = 0; i < ARRAY_SIZE(lease->aps); i++) {
+ 			const struct zx279133_woe_ap *ap = &lease->aps[i];
+ 
+@@ -1336,7 +1355,8 @@
+ 		goto release;
+ 	old_head = readl(base + WOE_TCL_HEAD);
+ 	ret = -EBUSY;
+-	if (lease->npu_tx_fault || readl(base + WOE_CONTROL) ||
++	if (lease->npu_tx_fault || READ_ONCE(lease->tx_pool_fault) ||
++	    readl(base + WOE_CONTROL) ||
+ 	    old_head != readl(base + WOE_TCL_TAIL) ||
+ 	    !IS_ALIGNED(old_head, ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32)) ||
+ 	    old_head >= lease->tx.bytes / sizeof(u32) ||
+@@ -1396,8 +1416,9 @@
+ 	if (!ret) {
+ 		skb = NULL;
+ 		submitted = true;
+-		ret = read_poll_timeout(READ_ONCE, reclaimed, reclaimed != before, 100, 250000,
+-					false, lease->tx_reclaimed);
++		ret = read_poll_timeout(READ_ONCE, reclaimed,
++					reclaimed != before || READ_ONCE(lease->tx_pool_fault),
++					100, 250000, false, lease->tx_reclaimed);
+ 	}
+ stop:
+ 	writel(WOE_ENABLE_TX, base + WOE_CONTROL);
+@@ -1412,7 +1433,8 @@
+ 		dma_rmb();
+ 		dma = le32_to_cpu(((__le32 *)lease->tx.cpu)[old_head]);
+ 	}
+-	if (!ret && (head != expected || tail != expected || reclaimed != 1 ||
++	if (!ret && (READ_ONCE(lease->tx_pool_fault) ||
++		     head != expected || tail != expected || reclaimed != 1 ||
+ 		     !dma || dma != completion_dma))
+ 		ret = -EIO;
+ 	dev_info(eth->dev, "WOE TX ring0 txqm %#x trigger %#x threshold %u Q2 done %#x->%#x pool read %#x->%#x\n",
+@@ -2672,7 +2694,7 @@
+ 	zx279133_woe_rx_unprepare(lease);
+ 	zx279133_woe_tx_unprepare(lease);
+ 	mutex_lock(&zx279133_woe_lock);
+-	if (lease->npu_tx_fault) {
++	if (lease->npu_tx_fault || READ_ONCE(lease->tx_pool_fault)) {
+ 		__module_get(THIS_MODULE);
+ 		mutex_unlock(&zx279133_woe_lock);
+ 		dev_err(provider->dev, "WOE retaining unresolved NPU TX mappings until reset\n");
+@@ -2715,6 +2737,7 @@
+ 	.tx_prepare = zx279133_woe_tx_prepare,
+ 	.tx_unprepare = zx279133_woe_tx_unprepare,
+ 	.tx_reclaim = zx279133_woe_tx_reclaim,
++	.tx_reclaim_fault = zx279133_woe_tx_reclaim_fault,
+ 	.tx_probe_slot = zx279133_woe_tx_probe_slot,
+ 	.tx_probe_abort = zx279133_woe_tx_probe_abort,
+ 	.tx_probe_publish = zx279133_woe_tx_probe_publish,
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 14
++#define ZTE_NPPT_WOE_API_VERSION 15
+ #define ZTE_NPPT_WOE_RX_BATCH 32
+ #define ZTE_NPPT_WOE_BATCH_PORT 49200
+ #define ZTE_NPPT_WOE_BATCH_MAGIC "G7715RXB"
+@@ -111,6 +111,8 @@
+ 			  dma_addr_t *tail_writeback);
+ 	void (*tx_unprepare)(struct zte_nppt_woe *lease);
+ 	int (*tx_reclaim)(struct zte_nppt_woe *lease, dma_addr_t address);
++	/* Completion polling can report a record with no trustworthy address. */
++	void (*tx_reclaim_fault)(struct zte_nppt_woe *lease);
+ 	/* One host-produced TCL3 entry, using a separate coherent payload.
+ 	 * All four calls are atomic. Abort only before a successful publish.
+ 	 * Install the WBM4 cookie/PA match before ringing the PCI doorbell.

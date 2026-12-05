@@ -1,0 +1,133 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: read back allocated search engine ZCAM rows
+
+Use the same serialization and clock control as the row writer. Set the
+read command bit and collect the selected low slices from the reversed
+sixteen-word read window. Expose the allocated row in the existing live
+flow diagnostic and provide a readback primitive for WOE peer ownership.
+
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -152,6 +152,8 @@
+  */
+ int zte_nppt_zcam_write(struct zte_nppt *np, u8 block, u8 cell, u8 addr,
+ 			const u32 *words, unsigned int count);
++int zte_nppt_zcam_read(struct zte_nppt *np, u8 block, u8 cell, u8 addr,
++		       u32 *words, unsigned int count);
+ int zte_nppt_ddr_write(struct zte_nppt *np, u32 bucket, const u32 *words);
+ #ifdef CONFIG_DEBUG_FS
+ /* One 64-byte row in logical writer order; caller holds begin/end. */
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -24,6 +24,8 @@
+ #define ZX279133_SE_ALG_WR_DONE 0x50000
+ #define ZX279133_SE_ALG_WR_CMD  0x50004
+ #define ZX279133_SE_ALG_WR_DATA 0x50008
++#define ZX279133_SE_ALG_RD_DATA 0x50050
++#define ZX279133_SE_ALG_CMD_READ BIT(31)
+ #define ZX279133_SE_HASH_AGCLK BIT(2)
+ #define ZX279133_DDR_BUCKET_SHIFT 6
+ #define ZX279133_DDR_BUCKET_SIZE BIT(ZX279133_DDR_BUCKET_SHIFT)
+@@ -686,15 +688,16 @@
+ EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port_pon);
+ EXPORT_SYMBOL_GPL(zte_nppt_dev_port);
+ 
+-int zte_nppt_zcam_write(struct zte_nppt *np,
+-			       u8 zblock, u8 zcell, u8 zaddr,
+-			       const u32 *table, unsigned int words)
++static int zx279133_zcam_access(struct zte_nppt *np, u8 zblock, u8 zcell,
++			      u8 zaddr, const u32 *src, u32 *dst, unsigned int words)
+ {
+ 	struct zx279133_eth *eth = np->eth;
+ 	u32 agclk, cmd, status;
+ 	int i, ret;
+ 
+-	if (zblock >= 4 || zcell >= 5 || !words || words > 16 || words % 4)
++	lockdep_assert_held(&eth->datapath_lock);
++	if (zblock >= 4 || zcell >= 5 || !words || words > 16 || words % 4 ||
++	    (!src && !dst))
+ 		return -EINVAL;
+ 
+ 	agclk = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+@@ -707,14 +710,21 @@
+ 	if (ret)
+ 		goto out_restore_clock;
+ 
+-	for (i = 0; i < words; i++)
+-		writel(table[i], eth->pps_base + ZX279133_SE_ALG_WR_DATA + 4 * i);
+-
+ 	cmd = zaddr | (zblock >> 1) << 12 | (zblock & 1) << 11 |
+ 		zcell << 8 | ((BIT(words / 4) - 1) & 0xf) << 16;
++	if (src) {
++		for (i = 0; i < words; i++)
++			writel(src[i], eth->pps_base + ZX279133_SE_ALG_WR_DATA + 4 * i);
++	} else {
++		cmd |= ZX279133_SE_ALG_CMD_READ;
++	}
+ 	writel(cmd, eth->pps_base + ZX279133_SE_ALG_WR_CMD);
+ 	ret = readl_poll_timeout_atomic(eth->pps_base + ZX279133_SE_ALG_WR_DONE,
+ 					status, status & BIT(0), 1, 1000);
++	/* Logical word zero is the last of the sixteen readback registers. */
++	if (!ret && dst)
++		for (i = 0; i < words; i++)
++			dst[i] = readl(eth->pps_base + ZX279133_SE_ALG_RD_DATA + 4 * (15 - i));
+ 
+ out_restore_clock:
+ 	if (agclk & ZX279133_SE_HASH_AGCLK)
+@@ -722,7 +732,20 @@
+ 
+ 	return ret;
+ }
++
++int zte_nppt_zcam_write(struct zte_nppt *np, u8 block, u8 cell, u8 addr,
++			const u32 *words, unsigned int count)
++{
++	return zx279133_zcam_access(np, block, cell, addr, words, NULL, count);
++}
+ EXPORT_SYMBOL_GPL(zte_nppt_zcam_write);
++
++int zte_nppt_zcam_read(struct zte_nppt *np, u8 block, u8 cell, u8 addr,
++		       u32 *words, unsigned int count)
++{
++	return zx279133_zcam_access(np, block, cell, addr, NULL, words, count);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_zcam_read);
+ 
+ int zte_nppt_ddr_write(struct zte_nppt *np, u32 bucket, const u32 *table)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-offload-debug.h
++++ b/drivers/net/ethernet/zte/zx279133-offload-debug.h
+@@ -306,19 +306,25 @@
+ 	zx279133_diag_print(s, "expected_response=%*phN expected_table=%*phN\n",
+ 			    (int)sizeof(fast), fast, e->full ? (int)sizeof(table) :
+ 			    ZX279133_FAST_IKEY_SIZE * 2, table);
+-	if (live && e->in_ddr) {
++	if (live) {
+ 		u32 actual[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
+-
+-		ret = zte_nppt_debug_ddr_read(o->np, e->ddr_bucket, actual);
+-		zx279133_diag_print(s, "table_readback=ddr table_rc=%d", ret);
++		unsigned int words = e->full || e->in_ddr ? ARRAY_SIZE(actual) :
++			ARRAY_SIZE(actual) / 2;
++
++		if (e->in_ddr)
++			ret = zte_nppt_debug_ddr_read(o->np, e->ddr_bucket, actual);
++		else
++			ret = zte_nppt_zcam_read(o->np, e->zblock, e->zcell,
++						 e->zaddr, actual, words);
++		zx279133_diag_print(s, "table_readback=%s table_rc=%d",
++				    e->in_ddr ? "ddr" : "zcam", ret);
+ 		if (!ret)
+ 			zx279133_diag_print(s, " actual_table=%*phN exact_match=%u",
+-					    (int)sizeof(actual), actual,
+-					    !memcmp(actual, table, sizeof(actual)));
++					    (int)(words * sizeof(*actual)), actual,
++					    !memcmp(actual, table, words * sizeof(*actual)));
+ 		zx279133_diag_print(s, "\n");
+ 	} else {
+-		zx279133_diag_print(s, "table_readback=%s\n",
+-				    e->in_ddr ? "not_requested" : "zcam_unsupported");
++		zx279133_diag_print(s, "table_readback=not_requested\n");
+ 	}
+ 	if (live && e->has_stat) {
+ 		ret = zte_nppt_stats_read(o->np, e->stat, &packets, &bytes);

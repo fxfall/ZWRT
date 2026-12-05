@@ -34,6 +34,24 @@ endef
 
 $(eval $(call KernelPackage,zte-npu))
 
+define KernelPackage/zte-zx279201
+  SUBMENU:=Network Devices
+  TITLE:=ZTE ZX279201 companion management interface
+  DEPENDS:=@TARGET_zte
+  KCONFIG:=CONFIG_SPI_ZX279133_SSP=m CONFIG_MFD_ZX279201=m
+  FILES:= \
+	$(LINUX_DIR)/drivers/spi/spi-zx279133-ssp.ko \
+	$(LINUX_DIR)/drivers/mfd/zx279201.ko
+  AUTOLOAD:=$(call AutoLoad,29,spi-zx279133-ssp zx279201)
+endef
+
+define KernelPackage/zte-zx279201/description
+ SSP PIO controller and SPI register access for the G7715V5 ZX279201
+ Ethernet companion.
+endef
+
+$(eval $(call KernelPackage,zte-zx279201))
+
 define KernelPackage/zte-fnoffload
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279133 NPPT flowtable hardware offload
@@ -112,15 +130,11 @@ $(eval $(call KernelPackage,zte-npu-pon))
 define KernelPackage/npu-tun
   SUBMENU:=$(NETWORK_SUPPORT_MENU)
   TITLE:=NPU-accelerated universal TUN/TAP direct-injection driver
-  DEPENDS:=@TARGET_zte +kmod-zte-npu
-  PROVIDES:=kmod-tun
-  KCONFIG:=CONFIG_TUN
-  FILES:=$(LINUX_DIR)/drivers/net/tun.ko
-  AUTOLOAD:=$(call AutoLoad,30,tun)
+  DEPENDS:=@TARGET_zte +kmod-tun +kmod-zte-npu
 endef
 
 define KernelPackage/npu-tun/description
- NPU-accelerated drop-in replacement for kmod-tun providing zero-sk_buff
+ Enable the ZTE NPU alongside the platform's TUN/TAP driver, providing zero-sk_buff
  64-frame batched XDP direct-injection (ndo_xdp_xmit), hardware L4 checksum
  offload propagation, and automatic multi-TUN discovery for Mihomo, EasyTier,
  Tailscale, Sing-box, OpenVPN, and standard /dev/net/tun applications.

@@ -1,0 +1,82 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: pass A-MSDU subframes to WOE RX windows
+
+macOS uplink TCP and UDP arrive mostly as A-MSDUs. WOE capture required
+FIRST and LAST on every descriptor, so each subframe was refused, the
+window stopped at it and the whole run went to the host. On v65 only
+about 2-25% of REO8 frames entered WOE.
+
+Each hardware-decapsulated subframe owns a complete Ethernet buffer and
+the WOE PPU accepts it (zte 501). Let the production window capture
+subframes: refuse only continuation and drop descriptors and validate
+the subframe with the existing A-MSDU candidate checks. The single-frame
+probe path keeps the strict rule.
+
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -3095,7 +3095,7 @@
+ 
+ struct ath12k_rx_desc_info *ath12k_dp_rx_woe_capture(struct ath12k_base *ab,
+ 						      const struct hal_reo_dest_ring *reo,
+-						      u64 *generation, bool hold)
++						      u64 *generation, bool hold, bool allow_amsdu)
+ {
+ 	const u32 single = RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU |
+ 			   RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU;
+@@ -3107,9 +3107,14 @@
+ 	void *shared;
+ 	u16 length;
+ 
++	/* Each decapsulated A-MSDU subframe owns a complete Ethernet buffer,
++	 * which the WOE PPU accepts. The candidate check validates the
++	 * subframe against its MPDU TLVs. Split buffers stay on the host.
++	 */
+ 	if (le32_get_bits(reo->info0, HAL_REO_DEST_RING_INFO0_PUSH_REASON) !=
+ 	    HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION ||
+-	    (msdu & (single | RX_MSDU_DESC_INFO0_MSDU_CONTINUATION)) != single)
++	    (msdu & (RX_MSDU_DESC_INFO0_MSDU_CONTINUATION | RX_MSDU_DESC_INFO0_MSDU_DROP)) ||
++	    (!allow_amsdu && (msdu & single) != single))
+ 		return NULL;
+ 	*generation = ath12k_dp_rx_deferred_generation(ab, reo);
+ 	if (!*generation)
+@@ -3125,7 +3130,7 @@
+ 	shared = ath12k_woe_rx_buffer(ab, desc->cookie, &expected_dma);
+ 	if (!shared || ATH12K_SKB_RXCB(skb)->woe_data != shared ||
+ 	    expected_dma != le32_to_cpu(reo->buf_addr_info.info0) ||
+-	    !ath12k_woe_rx_candidate(ab, reo, desc, skb, shared, &length, false)) {
++	    !ath12k_woe_rx_candidate(ab, reo, desc, skb, shared, &length, allow_amsdu)) {
+ 		if (hold)
+ 			smp_store_release(&desc->skb, skb);
+ 		return NULL;
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -16,7 +16,7 @@
+ 					struct ath12k_rx_desc_info *desc, bool copy);
+ struct ath12k_rx_desc_info *ath12k_dp_rx_woe_capture(struct ath12k_base *ab,
+ 						      const struct hal_reo_dest_ring *reo,
+-						      u64 *generation, bool hold);
++						      u64 *generation, bool hold, bool allow_amsdu);
+ struct sk_buff *ath12k_dp_rx_woe_complete(struct ath12k_base *ab,
+ 					   const struct hal_reo_dest_ring *reo,
+ 					   struct ath12k_rx_desc_info *desc,
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -1098,7 +1098,8 @@
+ 		struct hal_reo_dest_ring *reo = (void *)window->reo[i];
+ 
+ 		memcpy(reo, ring->ring_base_vaddr + head, sizeof(*reo));
+-		woe->direct_descs[i] = ath12k_dp_rx_woe_capture(ab, reo, &woe->direct_generations[i], true);
++		woe->direct_descs[i] = ath12k_dp_rx_woe_capture(ab, reo, &woe->direct_generations[i],
++								true, true);
+ 		/* Capture validates this descriptor and its protected Ethernet
+ 		 * payload before this NAPI consumer can advance or recycle it.
+ 		 */
+@@ -1155,7 +1156,7 @@
+ 
+ 	if (!woe_rx_direct_peer || !woe || !woe->rx_prepared || READ_ONCE(woe->direct_fault) || !reo)
+ 		return false;
+-	desc = ath12k_dp_rx_woe_capture(ab, reo, &generation, false);
++	desc = ath12k_dp_rx_woe_capture(ab, reo, &generation, false, false);
+ 	if (!desc)
+ 		return false;
+ 	skb = READ_ONCE(desc->skb);

@@ -1,0 +1,59 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: expose the IDM Wi-Fi trap queue heads
+
+Read the dedicated queue 16/17 pending counter and all three return
+counters through the existing WOE debugfs file. Decode each pending
+Wi-Fi head using the stock IDM descriptor format. Leave its consumer
+index, queue acknowledgement and buffer ownership with the driver.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1685,7 +1685,7 @@
+ 		0x204d84, 0x204d8c, 0x204d90, 0x204d94,
+ 		0x205000, 0x205004, 0x205008, 0x20500c, 0x205010, 0x205048,
+ 		/* IDM interrupt mask, release selection, pending, pool config and base. */
+-		0x280040, 0x28004c, 0x28008c, 0x28010c, 0x280118,
++		0x280040, 0x28004c, 0x28008c, 0x2800f8, 0x28041c, 0x28010c, 0x280118,
+ 	};
+ 	static const struct {
+ 		const char *name;
+@@ -1712,6 +1712,7 @@
+ 		{ "rx_read_update", 0x205380, 4 },
+ 	};
+ 	unsigned int i, ring;
++	u32 pending;
+ 
+ 	/* Removal may hold datapath_lock while waiting for debugfs readers. */
+ 	if (!mutex_trylock(&eth->datapath_lock))
+@@ -1724,6 +1725,31 @@
+ 	for (i = 0; i < ARRAY_SIZE(control); i++)
+ 		seq_printf(s, "%06x %08x\n", control[i],
+ 			   readl(eth->base + control[i]));
++	/* Stock idm_net_poll reads both Wi-Fi queue counts in one word.
++	 * Their coherent descriptor rings are outside the Ethernet NAPI set.
++	 */
++	pending = readl(eth->base + 0x2800e4);
++	seq_printf(s, "2800e4 %08x\n", pending);
++	for (i = 0; eth->rx_descs && i < 2; i++) {
++		unsigned int queue = 16 + i;
++		u16 count = pending >> (i * 16);
++		u16 index = eth->rx_cons[queue];
++		struct zx279133_idm_desc *desc;
++		u32 flags, meta[6], address;
++		unsigned int j;
++
++		if (!count || index >= ZX279133_IDM_RX_RING_SIZE)
++			continue;
++		desc = &eth->rx_descs[queue * ZX279133_IDM_RX_RING_SIZE + index];
++		dma_rmb();
++		address = le32_to_cpu(READ_ONCE(desc->address));
++		flags = le32_to_cpu(READ_ONCE(desc->length_flags));
++		for (j = 0; j < ARRAY_SIZE(meta); j++)
++			meta[j] = le32_to_cpu(READ_ONCE(desc->metadata[j]));
++		seq_printf(s, "idm_wifi q%u pending %u index %u dma %08x flags %08x type %02x reason %02x meta %08x %08x %08x %08x %08x %08x\n",
++			   queue, count, index, address, flags, meta[0] & 0xff,
++			   (meta[0] >> 8) & 0xff, meta[0], meta[1], meta[2], meta[3], meta[4], meta[5]);
++	}
+ 	for (ring = 0; ring < 6; ring++) {
+ 		seq_printf(s, "ring %u\n", ring);
+ 		for (i = 0; i < ARRAY_SIZE(ring_words); i++) {

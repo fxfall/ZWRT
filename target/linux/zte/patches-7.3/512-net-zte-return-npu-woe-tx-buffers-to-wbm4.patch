@@ -1,0 +1,51 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: return NPU WOE TX buffers to WBM4
+
+The stock NP section selected for TCL word 1 supplies RBM 7, which routes
+WOE completions into the host WBM2 ring. Use the descriptor default for
+this word and select RBM 9, matching the dedicated WBM4 completion ring.
+Load defaults for each packet and preserve the existing metadata selectors.
+Save, verify and restore the default-load enable with the other TX format
+registers.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -69,7 +69,11 @@
+  * NP merge selectors occupy bits 31:25. Preserve the separate DMAD map.
+  */
+ static const u8 woe_tx_np_sections[] = {
+-	0x48, 0x42, 0, 0, 0x44, 0x47, 0, 0x4d, 0x4c, 0x4b, 0x4a,
++	0x48, 0, 0, 0, 0x44, 0x47, 0, 0x4d, 0x4c, 0x4b, 0x4a,
++};
++
++static const u32 woe_tx_default[ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32)] = {
++	[1] = FIELD_PREP_CONST(GENMASK(11, 8), 9),
+ };
+ 
+ static const struct {
+@@ -84,6 +88,7 @@
+ 	{ 0x2040c0, GENMASK(6, 0), ZTE_NPPT_WOE_DESCRIPTOR_BYTES },
+ 	{ 0x2040c4, GENMASK(7, 0), ZTE_NPPT_WOE_DESCRIPTOR_BYTES },
+ 	{ 0x2041a0, U32_MAX, 0 },
++	{ 0x2041a4, BIT(0), BIT(0) },
+ 	/* Payload address at bit 0, width 32. All other insertions disabled. */
+ 	{ 0x2042c0, U32_MAX, 0x801 },
+ 	{ 0x2042c4, U32_MAX, 0 },
+@@ -652,7 +657,7 @@
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(lease->tx_default_saved); i++) {
+ 		lease->tx_default_saved[i] = readl(base + 0x204100 + 4 * i);
+-		writel(0, base + 0x204100 + 4 * i);
++		writel(woe_tx_default[i], base + 0x204100 + 4 * i);
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(woe_tx_np_sections); i++) {
+ 		val = readl(base + 0x2041c0 + 4 * i);
+@@ -665,7 +670,7 @@
+ 		    woe_tx_format[i].value)
+ 			goto restore;
+ 	for (i = 0; i < ARRAY_SIZE(lease->tx_default_saved); i++)
+-		if (readl(base + 0x204100 + 4 * i))
++		if (readl(base + 0x204100 + 4 * i) != woe_tx_default[i])
+ 			goto restore;
+ 	for (i = 0; i < ARRAY_SIZE(woe_tx_np_sections); i++)
+ 		if (readl(base + 0x2041c0 + 4 * i) >> 25 != woe_tx_np_sections[i])

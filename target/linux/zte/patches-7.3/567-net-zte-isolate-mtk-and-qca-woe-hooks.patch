@@ -1,0 +1,50 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: keep MTK WOE hooks off the G7715V5 QCA datapath
+
+Keep the upstream MT7916 provider and G7715V5 provider independently
+selected. The QCA firmware owns its station tables and IDM exception
+format; do not register MTK VAP hooks or interpret QCA traps as MTK.
+
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -34,6 +34,7 @@
+ #include <linux/ipv6.h>
+ #include <linux/moduleparam.h>
+ #include <linux/netdevice.h>
++#include <linux/of.h>
+ #include <linux/rcupdate.h>
+ #include <linux/seq_file.h>
+ #include <linux/tcp.h>
+@@ -506,7 +506,7 @@
+ 	unsigned int i, b, t;
+ 	bool any_sta_dirty = false;
+ 
+-	if (!eth || !eth->hardware_prepared)
++	if (!eth || !eth->hardware_prepared || eth->ppu_qca9224)
+ 		return;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
+@@ -1996,6 +1996,9 @@
+ 	unsigned int i;
+ 	int ret;
+ 
++	if (of_machine_is_compatible("zte,zx279133-g7715v5"))
++		return 0;
++
+ 	spin_lock_init(&eth->wifi_sta_lock);
+ 	for (i = 0; i < ZX279133_WIFI_MAX_RLS_RINGS; i++)
+ 		spin_lock_init(&eth->wifi_rx_rls_lock[i]);
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1518,8 +1518,9 @@
+ 				READ_ONCE(eth->wifi_woe_hw_active) ||
+ 				READ_ONCE(eth->wifi_woe_ppu_armed));
+ 
+-			if (static_branch_unlikely(&zte_wifi_offload_needed_key) ||
+-			    woe_active) {
++			if (!eth->ppu_qca9224 &&
++			    (static_branch_unlikely(&zte_wifi_offload_needed_key) ||
++			     woe_active)) {
+ 				u32 meta0_wifi = le32_to_cpu(READ_ONCE(desc->metadata[0]));
+ 				u8 trap_type = meta0_wifi & 0xffU;
+ 				u8 trap_reason = (meta0_wifi >> 8) & 0xffU;

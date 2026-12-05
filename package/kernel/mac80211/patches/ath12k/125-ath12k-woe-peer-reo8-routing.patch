@@ -1,0 +1,167 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: steer authorized AP peers to host-polled REO8
+
+Enable REO8 MSI delivery on the existing group 0 NAPI before setting the
+peer routing parameter. The host consumes the ring and maintains the
+normal mac80211 receive path. Restore hash steering on deauthorization.
+Require an imported ring, its MSI and the shared RX pool before steering.
+The woe_reo_probe parameter selects this path on G7715V5.
+
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -1084,6 +1084,7 @@
+ 
+ 	struct ath12k_dp dp;
+ 	struct ath12k_woe *woe;
++	bool woe_reo_host;
+ 
+ 	void __iomem *mem;
+ 	unsigned long mem_len;
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -161,6 +161,9 @@
+ 		grp_mask = &ab->hw_params->ring_mask->rx_err[0];
+ 		break;
+ 	case HAL_REO_DST:
++		/* Group 0 already serves TCL0 and has no normal RX destination. */
++		if (ab->woe_reo_host && ring_num == ATH12K_WOE_REO_RING)
++			return 0;
+ 		grp_mask = &ab->hw_params->ring_mask->rx[0];
+ 		break;
+ 	case HAL_REO_STATUS:
+@@ -927,6 +930,13 @@
+ 		if (budget <= 0)
+ 			goto done;
+ 	}
++	if (ab->woe_reo_host && grp_id == 0 && budget > 0) {
++		work_done = ath12k_dp_rx_process(ab, ATH12K_WOE_REO_RING, napi, budget);
++		budget -= work_done;
++		tot_work_done += work_done;
++		if (budget <= 0)
++			goto done;
++	}
+ 
+ 	if (ab->hw_params->ring_mask->rx_mon_status[grp_id]) {
+ 		ring_mask = ab->hw_params->ring_mask->rx_mon_status[grp_id];
+@@ -1740,6 +1750,7 @@
+ 	int i;
+ 
+ 	dp->ab = ab;
++	ab->woe_reo_host = ath12k_woe_reo_host_requested(ab);
+ 
+ 	INIT_LIST_HEAD(&dp->reo_cmd_list);
+ 	INIT_LIST_HEAD(&dp->reo_cmd_cache_flush_list);
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -6267,6 +6267,7 @@
+ 	int ret;
+ 
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
++	ath12k_woe_peer_route(arvif, arsta->addr, false);
+ 
+ 	spin_lock_bh(&ar->ab->base_lock);
+ 
+@@ -6592,6 +6593,7 @@
+ 			goto exit;
+ 		}
+ 		ath12k_woe_peer_reserve_tids(arvif, arsta->addr);
++		ath12k_woe_peer_route(arvif, arsta->addr, true);
+ 
+ 		if (ath12k_wmi_supports_6ghz_cc_ext(ar) &&
+ 		    arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA) {
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -18,6 +18,9 @@
+ 
+ static bool woe_pool_probe;
+ static bool woe_rx_pool;
++static bool woe_reo_probe;
++module_param(woe_reo_probe, bool, 0444);
++MODULE_PARM_DESC(woe_reo_probe, "Route authorized G7715V5 AP stations through host-polled REO8");
+ module_param(woe_rx_pool, bool, 0444);
+ MODULE_PARM_DESC(woe_rx_pool, "Post shared RX buffers with woe_queue_probe");
+ module_param(woe_pool_probe, bool, 0444);
+@@ -54,6 +57,42 @@
+ };
+ 
+ static_assert(ATH12K_WOE_TID_GROUPS == ZTE_NPPT_WOE_TID_GROUPS);
++
++bool ath12k_woe_reo_host_requested(struct ath12k_base *ab)
++{
++	return woe_queue_probe && woe_rx_pool && woe_reo_probe &&
++		of_machine_is_compatible("zte,zx279133-g7715v5") &&
++		(ab->hw_rev == ATH12K_HW_QCN9274_HW20 || ab->hw_rev == ATH12K_HW_QCN9274_HW10);
++}
++
++void ath12k_woe_peer_route(struct ath12k_link_vif *arvif, const u8 *addr, bool enable)
++{
++	struct ath12k *ar = arvif->ar;
++	struct ath12k_base *ab = ar->ab;
++	struct ath12k_peer *peer;
++	u32 route;
++	bool eligible;
++	int ret;
++
++	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
++	if (!ab->woe_reo_host || arvif->ahvif->vdev_type != WMI_VDEV_TYPE_AP)
++		return;
++	spin_lock_bh(&ab->base_lock);
++	peer = ath12k_peer_find(ab, arvif->vdev_id, addr);
++	eligible = ab->woe && ab->woe->rx_prepared && ab->woe->rx_chunks && peer &&
++		peer->sta && !peer->mlo && peer->is_authorized && peer->woe_tid_group;
++	spin_unlock_bh(&ab->base_lock);
++	if (!eligible)
++		return;
++	route = enable ? HAL_RX_MSDU_DESC_REO_DEST_IND_SW8 << 1 :
++		DP_RX_HASH_ENABLE | ((ar->dp.mac_id + 1) << 1);
++	ret = ath12k_wmi_set_peer_param(ar, addr, arvif->vdev_id,
++					WMI_PEER_SET_DEFAULT_ROUTING, route);
++	if (ret)
++		ath12k_warn(ab, "WOE REO peer %pM vdev %u route %#x failed: %d\n",
++			    addr, arvif->vdev_id, route, ret);
++}
++
+ static_assert(DP_RX_BUFFER_SIZE == ZTE_NPPT_WOE_RX_BYTES);
+ static_assert(ATH12K_MAX_SPT_ENTRIES == BIT(ATH12K_CC_PPT_SHIFT));
+ 
+@@ -230,6 +269,10 @@
+ #endif
+ 	if (!woe || !woe->queue_prepared)
+ 		return;
++	if (ab->woe_reo_host && !(ring->flags & HAL_SRNG_FLAGS_MSI_INTR)) {
++		ath12k_warn(ab, "WOE REO8 host route unavailable: no ring MSI\n");
++		return;
++	}
+ 	if (ring->entry_size * sizeof(u32) != ZTE_NPPT_WOE_DESCRIPTOR_BYTES ||
+ 	    !ring->initialized || ring->ring_dir != HAL_SRNG_DIR_DST)
+ 		return;
+@@ -480,6 +523,15 @@
+ 	ath12k_info(ab, "WOE host DMA pool released\n");
+ }
+ #else
++bool ath12k_woe_reo_host_requested(struct ath12k_base *ab)
++{
++	return false;
++}
++
++void ath12k_woe_peer_route(struct ath12k_link_vif *arvif, const u8 *addr, bool enable)
++{
++}
++
+ void *ath12k_woe_rx_buffer(struct ath12k_base *ab, u32 cookie, dma_addr_t *dma)
+ {
+ 	return NULL;
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -13,7 +13,11 @@
+ /* wltbl's 1,200 SDT 0x67 entries, in eight-entry allocations. */
+ #define ATH12K_WOE_TID_GROUPS 150
+ #define ATH12K_WOE_TIDS_PER_GROUP 8
++#define ATH12K_WOE_REO_RING (HAL_SRNG_RING_ID_REO2SW8 - HAL_SRNG_RING_ID_REO2SW1)
+ 
++bool ath12k_woe_reo_host_requested(struct ath12k_base *ab);
++void ath12k_woe_peer_route(struct ath12k_link_vif *arvif, const u8 *addr, bool enable);
++
+ void ath12k_woe_peer_reserve_tids(struct ath12k_link_vif *arvif, const u8 *addr);
+ 
+ void ath12k_woe_peer_release_tids(struct ath12k_base *ab, struct ath12k_peer *peer);

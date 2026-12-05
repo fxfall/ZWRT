@@ -1,0 +1,398 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: split sustained WOE RX window publication and completion
+
+Track per-slot raw and CPU miss outcomes independently from release0.
+Retain one in-flight window until all events are observed or its
+deadline expires. Keep the synchronous diagnostic entry point.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -225,6 +225,7 @@
+ 	u32 rx_head;
+ 	u64 rx_windows, rx_window_frames, rx_window_raw;
+ 	u64 rx_window_misses;
++	struct zx279133_woe_trap *rx_async;
+ 	struct sg_table rx_sgt;
+ 	dma_addr_t rx_doorbell_dma;
+ 	u32 rx_saved[5];
+@@ -1712,8 +1713,10 @@
+ 	struct zte_nppt_woe_rx_window *window;
+ 	struct zx279133_woe_returns *returns;
+ 	unsigned long raw_seen;
+-	bool miss_seen;
++	unsigned long miss_seen;
+ 	bool miss_conflict;
++	bool async;
++	unsigned long deadline;
+ 	struct zte_nppt_woe_endpoint endpoint;
+ 	u32 queue, flags, metadata[6];
+ 	/* The single-frame diagnostic's CPU copy may carry Ethernet padding. */
+@@ -1878,23 +1881,30 @@
+ 				      const struct zx279133_idm_desc *desc)
+ {
+ 	struct zx279133_woe_provider *provider = trap->lease->provider;
+-	const __le32 *reo = trap->window->reo[0];
++	struct zx279133_woe_return *slot;
++	const __le32 *reo;
+ 	u32 dma = le32_to_cpu(READ_ONCE(desc->metadata[4]));
+ 	u32 info = le32_to_cpu(READ_ONCE(desc->metadata[5]));
+ 	bool matched = false;
++	unsigned int i;
+ 
+ 	spin_lock_bh(&provider->ap_lock);
+-	if (!trap->raw_open || (le32_to_cpu(reo[3]) & GENMASK(13, 0)) != peer)
++	if (!trap->raw_open)
++		goto unlock;
++	slot = zx279133_woe_return_lookup(trap->returns, dma);
++	if (trap->async && !slot)
++		goto unlock;
++	i = trap->async ? slot - trap->returns->slots : 0;
++	reo = trap->window->reo[i];
++	if ((le32_to_cpu(reo[3]) & GENMASK(13, 0)) != peer)
+ 		goto unlock;
+ 	trap->metadata[4] = dma;
+ 	trap->metadata[5] = info;
+ 	if (dma != le32_to_cpu(reo[0]) ||
+ 	    info != ((le32_to_cpu(reo[1]) & GENMASK(31, 12)) | WOE_MISS_COOKIE_TAG))
+ 		goto unlock;
+-	if (trap->miss_seen)
++	if (test_and_set_bit(i, &trap->miss_seen) || test_bit(i, &trap->raw_seen))
+ 		trap->miss_conflict = true;
+-	else
+-		WRITE_ONCE(trap->miss_seen, true);
+ 	matched = true;
+ unlock:
+ 	spin_unlock_bh(&provider->ap_lock);
+@@ -1923,7 +1933,7 @@
+ 	 * raw_open closes under ap_lock. The ring consumer can then retire it.
+ 	 */
+ 	slot = zx279133_woe_return_lookup(trap->returns, le32_to_cpu(reo[0]));
+-	if (!slot || slot->native_trap)
++	if (!slot)
+ 		goto unlock;
+ 	i = slot - trap->returns->slots;
+ 	if (i >= (trap->window ? trap->window->count : ZTE_NPPT_WOE_RX_BATCH))
+@@ -1931,6 +1941,13 @@
+ 	original = trap->window ? trap->window->reo[i] : trap->batch->frames[i].reo;
+ 	if (memcmp(original, reo, ZTE_NPPT_WOE_DESCRIPTOR_BYTES))
+ 		goto unlock;
++	if (slot->native_trap) {
++		if (trap->async)
++			trap->miss_conflict = true;
++		goto unlock;
++	}
++	if (test_bit(i, &trap->miss_seen))
++		trap->miss_conflict = true;
+ 	slot->native_trap = true;
+ 	set_bit(i, &trap->raw_seen);
+ 	matched = true;
+@@ -1998,7 +2015,7 @@
+ 	if (!trap)
+ 		goto out;
+ 	if (trap->window) {
+-		if (trap->window->probe_miss)
++		if (trap->async || trap->window->probe_miss)
+ 			redirected = zx279133_woe_miss_trap(trap,
+ 				le32_to_cpu(READ_ONCE(desc->metadata[3])) & GENMASK(13, 0), desc);
+ 		goto out;
+@@ -2956,6 +2973,21 @@
+ 	lockdep_assert_held(&eth->datapath_lock);
+ 	if (!lease->rx_started)
+ 		return lease->rx_stop_fault ? -EUCLEAN : 0;
++	if (lease->rx_async) {
++		struct zx279133_woe_trap *trap = lease->rx_async;
++
++		spin_lock_bh(&lease->provider->ap_lock);
++		if (trap->raw_open) {
++			trap->returns->fault = true;
++			lease->rx_stop_fault = true;
++			trap->raw_open = false;
++		}
++		spin_unlock_bh(&lease->provider->ap_lock);
++		rcu_assign_pointer(eth->woe_trap, NULL);
++		synchronize_rcu();
++		kfree(trap);
++		lease->rx_async = NULL;
++	}
+ 	control = readl(base + WOE_CONTROL);
+ 	if (control & WOE_ENABLE_TX)
+ 		stopped = control & (WOE_ENABLE_TX | WOE_ENABLE_GLOBAL);
+@@ -3049,57 +3081,49 @@
+ 	return ret;
+ }
+ 
+-static int zx279133_woe_rx_submit_window(struct zte_nppt_woe *lease,
+-				       struct zte_nppt_woe_rx_window *window)
++static int zx279133_woe_rx_publish_locked(struct zte_nppt_woe *lease,
++					  struct zx279133_woe_trap *trap)
+ {
+ 	const u32 dwords = ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32);
+ 	struct zx279133_eth *eth = lease->provider->eth;
+-	struct zx279133_woe_trap trap = { .lease = lease, .window = window };
++	struct zte_nppt_woe_rx_window *window = trap->window;
+ 	struct zx279133_woe_returns *returns;
+ 	void __iomem *base = eth->base;
+-	u32 pending, completed, rd, returned = 0, after;
+ 	__le32 *probe_reo = NULL;
+ 	bool probe;
+ 	unsigned int i, j;
+-	int ret = -EINVAL;
+-
++
++	lockdep_assert_held(&eth->datapath_lock);
+ 	if (!window || !window->count || window->count > ZTE_NPPT_WOE_RX_BATCH)
+ 		return -EINVAL;
+ 	probe = window->probe_raw || window->probe_miss;
+ 	if ((probe && window->count != 1) || (window->probe_raw && window->probe_miss))
+ 		return -EINVAL;
+ 	window->native = 0;
+-	mutex_lock(&eth->datapath_lock);
+ 	if (!lease->rx_started || lease->rx_probe != probe ||
+ 	    lease->rx_stop_fault || !eth->hardware_prepared ||
+ 	    window->head != ((lease->rx_head + window->count * dwords) &
+ 			     (lease->rx_entries * dwords - 1)))
+-		goto unlock;
+-	if (window->probe_miss && !eth->ppu_woe_miss_identity) {
+-		ret = -EOPNOTSUPP;
+-		goto unlock;
+-	}
++		return -EINVAL;
++	if ((window->probe_miss || trap->async) && !eth->ppu_woe_miss_identity)
++		return -EOPNOTSUPP;
+ 	returns = eth->woe_returns;
+ 	if (!returns) {
+ 		returns = devm_kzalloc(eth->dev, struct_size(returns, slots, WOE_TEST_BATCH), GFP_KERNEL);
+-		if (!returns) {
+-			ret = -ENOMEM;
+-			goto unlock;
+-		}
++		if (!returns)
++			return -ENOMEM;
+ 		hash_init(returns->owned);
+ 		returns->idm_generation = eth->idm_ring_generation;
+ 		eth->woe_returns = returns;
+ 	}
+-	ret = -ESTALE;
+ 	if (returns->fault || returns->outstanding || !hash_empty(returns->owned) ||
+ 	    returns->idm_generation != eth->idm_ring_generation || readl(base + 0x28008c))
+-		goto unlock;
+-	trap.returns = returns;
++		return -ESTALE;
+ 	if (window->probe_raw) {
+ 		probe_reo = lease->rx_ring + lease->rx_head;
+ 		if ((window->reo[0][2] & cpu_to_le32(BIT(31))) ||
+ 		    memcmp(probe_reo, window->reo[0], ZTE_NPPT_WOE_DESCRIPTOR_BYTES))
+-			goto unlock;
++			return -ESTALE;
+ 	}
+ 	memset(returns->slots, 0, window->count * sizeof(*returns->slots));
+ 	for (i = 0; i < window->count; i++) {
+@@ -3122,7 +3146,6 @@
+ 		hash_add(returns->owned, &slot->node, slot->dma >> 11);
+ 	}
+ 	returns->outstanding = window->count;
+-	trap.raw_open = true;
+ 	WRITE_ONCE(eth->woe_rx_test_used, true);
+ 	if (probe_reo) {
+ 		/* QCN9224 PPU examines DWORD 2 bit 31 before any payload fetch. */
+@@ -3130,8 +3153,41 @@
+ 		WRITE_ONCE(probe_reo[2], window->reo[0][2]);
+ 		dma_wmb();
+ 	}
+-	rcu_assign_pointer(eth->woe_trap, &trap);
++	spin_lock_bh(&lease->provider->ap_lock);
++	trap->returns = returns;
++	trap->raw_seen = 0;
++	trap->miss_seen = 0;
++	trap->miss_conflict = false;
++	trap->raw_open = true;
++	spin_unlock_bh(&lease->provider->ap_lock);
++	rcu_assign_pointer(eth->woe_trap, trap);
+ 	writel(window->head, base + 0x2051e8);
++	return 0;
++rollback:
++	while (i)
++		hash_del(&returns->slots[--i].node);
++	return -ESTALE;
++}
++
++static int zx279133_woe_rx_submit_window(struct zte_nppt_woe *lease,
++					 struct zte_nppt_woe_rx_window *window)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	struct zx279133_woe_trap trap = { .lease = lease, .window = window };
++	struct zx279133_woe_returns *returns;
++	void __iomem *base = eth->base;
++	u32 pending, completed, rd, returned = 0, after;
++	int ret;
++
++	mutex_lock(&eth->datapath_lock);
++	if (lease->rx_async) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	ret = zx279133_woe_rx_publish_locked(lease, &trap);
++	if (ret)
++		goto unlock;
++	returns = trap.returns;
+ 	ret = readl_poll_timeout(base + 0x2051ec, rd, rd == window->head, 50, 50000);
+ 	if (!ret)
+ 		ret = read_poll_timeout(zx279133_woe_rx_pending, completed,
+@@ -3143,7 +3199,7 @@
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ 	rcu_assign_pointer(eth->woe_trap, NULL);
+ 	synchronize_rcu();
+-	if (probe_reo)
++	if (window->probe_raw)
+ 		window->reo[0][2] &= ~cpu_to_le32(BIT(31));
+ 	if (!ret && completed == window->count)
+ 		ret = zx279133_woe_return_drain(eth, pending, &returned, &after);
+@@ -3152,7 +3208,7 @@
+ 	if (!ret && !after) {
+ 		ret = zx279133_woe_raw_finish(eth, returns, &trap);
+ 		if (ret >= 0 && !returns->outstanding && hash_empty(returns->owned) &&
+-		    (!probe_reo || trap.raw_seen == BIT(0)) &&
++		    (!window->probe_raw || trap.raw_seen == BIT(0)) &&
+ 		    (!window->probe_miss || (trap.miss_seen && !trap.miss_conflict && !trap.raw_seen))) {
+ 			window->native = window->probe_miss ? BIT(0) : trap.raw_seen;
+ 			lease->rx_head = window->head;
+@@ -3168,14 +3224,102 @@
+ 		dev_err(eth->dev, "WOE CPU miss DMA/cookie %#x/%#x expected %#x/%#x, matched %u duplicate %u\n",
+ 			trap.metadata[4], trap.metadata[5], le32_to_cpu(window->reo[0][0]),
+ 			(le32_to_cpu(window->reo[0][1]) & GENMASK(31, 12)) | WOE_MISS_COOKIE_TAG,
+-			trap.miss_seen, trap.miss_conflict);
++			!!trap.miss_seen, trap.miss_conflict);
+ 	returns->fault = true;
+ 	lease->rx_stop_fault = true;
+ 	ret = -EUCLEAN;
+-	goto unlock;
+-rollback:
+-	while (i)
+-		hash_del(&returns->slots[--i].node);
++unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static int zx279133_woe_rx_window_publish(struct zte_nppt_woe *lease,
++					   struct zte_nppt_woe_rx_window *window)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	struct zx279133_woe_trap *trap;
++	int ret;
++
++	if (!window || window->probe_raw || window->probe_miss)
++		return -EINVAL;
++	mutex_lock(&eth->datapath_lock);
++	trap = lease->rx_async;
++	if (!trap) {
++		trap = kzalloc(sizeof(*trap), GFP_KERNEL);
++		if (!trap) {
++			ret = -ENOMEM;
++			goto unlock;
++		}
++		trap->lease = lease;
++		trap->window = window;
++		trap->async = true;
++		lease->rx_async = trap;
++	}
++	if (trap->raw_open || trap->window != window) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	ret = zx279133_woe_rx_publish_locked(lease, trap);
++	if (!ret)
++		trap->deadline = jiffies + msecs_to_jiffies(250);
++unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static int zx279133_woe_rx_window_poll(struct zte_nppt_woe *lease)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	struct zx279133_woe_trap *trap;
++	struct zte_nppt_woe_rx_window *window;
++	struct zx279133_woe_returns *returns;
++	unsigned long raw, miss;
++	u32 pending, returned = 0, after;
++	int ret = -EINVAL;
++
++	mutex_lock(&eth->datapath_lock);
++	trap = lease->rx_async;
++	if (!trap || !trap->raw_open)
++		goto unlock;
++	window = trap->window;
++	returns = trap->returns;
++	zx279133_woe_rx_pending(eth, trap, &pending);
++	spin_lock_bh(&lease->provider->ap_lock);
++	raw = trap->raw_seen;
++	miss = trap->miss_seen;
++	/* A bare return0 entry confirms DMA ownership only. Until the PPU
++	 * reports a forwarding outcome, resolve each slot through a host trap.
++	 */
++	if (trap->miss_conflict || pending > window->count - hweight_long(raw)) {
++		ret = -EUCLEAN;
++	} else if (readl(eth->base + 0x2051ec) == window->head &&
++		   pending == hweight_long(miss) && hweight_long(raw | miss) == window->count &&
++		   !readl(eth->base + 0x2800e4)) {
++		ret = 0;
++	} else {
++		ret = time_before(jiffies, trap->deadline) ? -EAGAIN : -EUCLEAN;
++	}
++	if (ret != -EAGAIN)
++		trap->raw_open = false;
++	spin_unlock_bh(&lease->provider->ap_lock);
++	if (ret == -EAGAIN)
++		goto unlock;
++	if (!ret && !zx279133_woe_return_drain(eth, pending, &returned, &after) && !after &&
++	    zx279133_woe_raw_finish(eth, returns, trap) >= 0 &&
++	    !returns->outstanding && hash_empty(returns->owned)) {
++		window->native = raw | miss;
++		lease->rx_head = window->head;
++		lease->rx_windows++;
++		lease->rx_window_frames += window->count;
++		lease->rx_window_raw += hweight_long(raw);
++		lease->rx_window_misses += hweight_long(miss);
++		goto unlock;
++	}
++	returns->fault = true;
++	lease->rx_stop_fault = true;
++	dev_err(eth->dev, "WOE RX window retained: head=%#x rd=%#x return=%u raw=%#lx miss=%#lx conflict=%u\n",
++		window->head, readl(eth->base + 0x2051ec), pending, raw, miss, trap->miss_conflict);
++	ret = -EUCLEAN;
+ unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+@@ -3306,6 +3450,8 @@
+ 	.rx_start = zx279133_woe_rx_start,
+ 	.rx_stop = zx279133_woe_rx_stop,
+ 	.rx_submit_window = zx279133_woe_rx_submit_window,
++	.rx_window_publish = zx279133_woe_rx_window_publish,
++	.rx_window_poll = zx279133_woe_rx_window_poll,
+ 	.rx_unprepare = zx279133_woe_rx_unprepare,
+ 	.tid_set = zx279133_woe_tid_set,
+ 	.ap_revoke = zx279133_woe_ap_revoke,
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 21
++#define ZTE_NPPT_WOE_API_VERSION 22
+ #define ZTE_NPPT_WOE_RX_BATCH 32
+ #define ZTE_NPPT_WOE_BATCH_PORT 49200
+ #define ZTE_NPPT_WOE_BATCH_MAGIC "G7715RXB"
+@@ -184,6 +184,11 @@
+ 	 * native identifies slots completed by a raw REO trap.
+ 	 */
+ 	int (*rx_submit_window)(struct zte_nppt_woe *lease, struct zte_nppt_woe_rx_window *window);
++	/* Worker context. Keep one window and its buffers alive through poll
++	 * completion or rx_stop. A poll returning -EAGAIN leaves it in flight.
++	 */
++	int (*rx_window_publish)(struct zte_nppt_woe *lease, struct zte_nppt_woe_rx_window *window);
++	int (*rx_window_poll)(struct zte_nppt_woe *lease);
+ };
+ 
+ const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void);

@@ -1,0 +1,215 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: match the real WOE frame on the IDM CPU queue
+
+Compare the complete diagnostic frame and the registered logical source
+before taking ownership of an IDM copy. Return its actual Ethernet
+bytes to the Wi-Fi consumer. Report the descriptor metadata on mismatch
+and preserve ordinary delivery. Retire the bounded RCU watch before
+releasing the output and keep the shared DMA return independent.
+
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 10
++#define ZTE_NPPT_WOE_API_VERSION 11
+ #define ZTE_NPPT_WOE_RX_BYTES 2048
+ #define ZTE_NPPT_WOE_RX_PER_CHUNK 32
+ #define ZTE_NPPT_WOE_TID_GROUPS 150
+@@ -16,6 +16,11 @@
+ 
+ struct zte_nppt_woe;
+ struct net_device;
++
++struct zte_nppt_woe_rx_trap {
++	u8 ethernet[57]; /* Complete unpadded diagnostic UDP frame from IDM. */
++	bool redirected;
++};
+ 
+ struct zte_nppt_woe_rx_chunk {
+ 	void *cpu;
+@@ -100,7 +105,8 @@
+ 	 */
+ 	int (*rx_test_frame)(struct zte_nppt_woe *lease, u16 group,
+ 			     const struct zte_nppt_woe_peer *peer,
+-			     u64 ap_generation, const void *reo, dma_addr_t dma, bool *held);
++			     u64 ap_generation, const void *reo, dma_addr_t dma,
++			     bool *held, struct zte_nppt_woe_rx_trap *trap);
+ };
+ 
+ const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void);
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1016,6 +1016,7 @@
+ 	phys_addr_t idm_base;
+ 	phys_addr_t idm_size;
+ 	bool woe_rx_test_used;
++	struct zx279133_woe_trap __rcu *woe_trap;
+ 	bool woe_rx_trace_valid;
+ 	u32 woe_rx_trace[2][24];
+ 	void __iomem *idm_mem;
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -4,6 +4,11 @@
+ 
+ struct zx279133_eth;
+ struct seq_file;
++struct zx279133_idm_desc;
++struct sk_buff;
++
++bool zx279133_woe_rx_trap(struct zx279133_eth *eth, unsigned int queue,
++			 const struct zx279133_idm_desc *desc, const struct sk_buff *skb);
+ 
+ struct zx279133_woe_tid {
+ 	u32 saved[4][4];
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -810,10 +810,55 @@
+ 	return ret;
+ }
+ 
++/* A single real diagnostic datagram has 14 Ethernet, 20 IPv4, 8 UDP and
++ * 15 payload bytes. The IDM CPU copy may carry Ethernet padding.
++ */
++struct zx279133_woe_trap {
++	struct completion seen;
++	atomic_t claimed;
++	u32 port, queue, flags, metadata[6];
++	u8 packet[sizeof_field(struct zte_nppt_woe_rx_trap, ethernet)];
++	struct zte_nppt_woe_rx_trap *result;
++};
++
++bool zx279133_woe_rx_trap(struct zx279133_eth *eth, unsigned int queue,
++			 const struct zx279133_idm_desc *desc, const struct sk_buff *skb)
++{
++	struct zx279133_woe_trap *trap;
++	bool redirected = false;
++	u32 flags;
++	unsigned int i;
++
++	rcu_read_lock();
++	trap = rcu_dereference(eth->woe_trap);
++	if (!trap || skb_headlen(skb) < sizeof(trap->packet) || skb->len > ETH_ZLEN ||
++	    memcmp(skb->data, trap->packet, sizeof(trap->packet)))
++		goto out;
++	flags = le32_to_cpu(READ_ONCE(desc->length_flags));
++	redirected = FIELD_GET(GENMASK(21, 16), flags) == trap->port;
++	/* Only the first copy can publish a wireless delivery. */
++	if (atomic_cmpxchg(&trap->claimed, 0, 1))
++		goto out;
++	trap->queue = queue;
++	trap->flags = flags;
++	for (i = 0; i < ARRAY_SIZE(trap->metadata); i++)
++		trap->metadata[i] = le32_to_cpu(READ_ONCE(desc->metadata[i]));
++	if (redirected) {
++		memcpy(trap->result->ethernet, skb->data, sizeof(trap->packet));
++		trap->result->redirected = true;
++	}
++	complete(&trap->seen);
++out:
++	rcu_read_unlock();
++	return redirected;
++}
++
+ static int zx279133_woe_run_rx(struct zx279133_eth *eth, u16 tid, u32 count,
+ 				struct zte_nppt_woe *lease, const struct zte_nppt_woe_peer *station,
+-				u64 ap_generation, const void *real_reo, u32 real_dma)
+-{
++				u64 ap_generation, const void *real_reo, u32 real_dma,
++				struct zte_nppt_woe_rx_trap *result)
++{
++	struct zx279133_woe_trap trap = {};
+ 	struct zte_nppt_woe_peer peer;
+ 	void __iomem *base = eth->base;
+ 	u32 ring = eth->idm_base + WOE_TEST_RING;
+@@ -906,6 +951,11 @@
+ 			goto out;
+ 		lease->held_sta_group = tid / 8;
+ 		lease->held_ap_group = i;
++		trap.port = lease->provider->stations[i].logical_ssid;
++		trap.result = result;
++		init_completion(&trap.seen);
++		memcpy(trap.packet, chunk->cpu + (real_dma - chunk->dma) + 130,
++		       sizeof(trap.packet));
+ 	}
+ 	/* One Ethernet-II MSDU, 128-byte compact TLV and two bytes of padding.
+ 	 * Keep the virtual descriptor address zero in case firmware traps it.
+@@ -962,8 +1012,10 @@
+ 	ret = -EIO;
+ 	if (readl(base + 0x205000) == BIT(0) && readl(base + 0x204000) == 6) {
+ 		zx279133_woe_capture_rx_trace(eth, eth->woe_rx_trace[0]);
+-		if (lease)
++		if (lease) {
+ 			lease->rx_held = chunk;
++			rcu_assign_pointer(eth->woe_trap, &trap);
++		}
+ 		ret = zx279133_woe_test_submit(eth, count, &submitted, &rd, &pending);
+ 		zx279133_woe_capture_rx_trace(eth, eth->woe_rx_trace[1]);
+ 		eth->woe_rx_trace_valid = true;
+@@ -1012,26 +1064,38 @@
+ 	writel(step, base + 0x204d8c);
+ 	readl(base + 0x204d8c);
+ out:
++	if (rcu_access_pointer(eth->woe_trap)) {
++		wait_for_completion_timeout(&trap.seen, msecs_to_jiffies(250));
++		rcu_assign_pointer(eth->woe_trap, NULL);
++		synchronize_rcu();
++		dev_info(eth->dev, "WOE IDM trap seen %d queue %u word1 %#x source %u second %u expected %u metadata %08x %08x %08x %08x %08x %08x redirected %u\n",
++			 atomic_read(&trap.claimed), trap.queue, trap.flags,
++			 (trap.flags >> 16) & 63, (trap.flags >> 23) & 63, trap.port,
++			 trap.metadata[0], trap.metadata[1], trap.metadata[2], trap.metadata[3],
++			 trap.metadata[4], trap.metadata[5], result->redirected);
++	}
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+ }
+ 
+ int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid, bool batch)
+ {
+-	return zx279133_woe_run_rx(eth, tid, batch ? WOE_TEST_BATCH : 1, NULL, NULL, 0, NULL, 0);
++	return zx279133_woe_run_rx(eth, tid, batch ? WOE_TEST_BATCH : 1, NULL, NULL, 0, NULL, 0, NULL);
+ }
+ 
+ static int zx279133_woe_test_frame(struct zte_nppt_woe *lease, u16 group,
+ 				    const struct zte_nppt_woe_peer *peer,
+-				    u64 ap_generation, const void *reo, dma_addr_t dma, bool *held)
++				    u64 ap_generation, const void *reo, dma_addr_t dma,
++				    bool *held, struct zte_nppt_woe_rx_trap *result)
+ {
+ 	int ret;
+ 
+ 	*held = false;
++	result->redirected = false;
+ 	if (!reo || !peer || upper_32_bits(dma) || group >= ZTE_NPPT_WOE_TID_GROUPS)
+ 		return -EINVAL;
+ 	ret = zx279133_woe_run_rx(lease->provider->eth, group * 8, WOE_TEST_RELEASE_BATCH,
+-				lease, peer, ap_generation, reo, dma);
++				lease, peer, ap_generation, reo, dma, result);
+ 	*held = !!lease->rx_held;
+ 	return ret;
+ }
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -30,6 +30,7 @@
+ #include <net/xdp_sock_drv.h>
+ 
+ #include "zx279133.h"
++#include "zx279133-woe.h"
+ 
+ /* Keep BQL completions prompt even when no wired RX schedules NAPI. */
+ #define ZX279133_TX_RECLAIM_INTERVAL_NS	(50 * NSEC_PER_USEC)
+@@ -1545,6 +1546,12 @@
+ 				skb->zte_wifi_punted = 1;
+ 				zx279133_wifi_note_punt(eth, source_port);
+ 			}
++			if (unlikely(rcu_access_pointer(eth->woe_trap)) && !xdp_ran &&
++			    zx279133_woe_rx_trap(eth, queue, desc, skb)) {
++				consume_skb(skb);
++				goto release_desc;
++			}
++
+ 			if (zx201_rx && rcu_access_pointer(eth->miniolt_ndev) &&
+ 			    skb->len >= VLAN_ETH_HLEN &&
+ 			    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==

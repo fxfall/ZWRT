@@ -1,0 +1,45 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: capture the NPU-produced QCN9224 TCL descriptor
+
+The single-frame NPU TX probe can advance TCL3 without a WBM4 release.
+Capture the entire entry after its producer index advances by one so that
+the resulting address, return manager and TX fields can be compared to
+the known-good host-generated descriptor.
+
+Also record the WOE TX write status before restoring the format.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1399,6 +1399,7 @@
+ 	void __iomem *q2_done = base + ZX279133_IDM_BASE + zx279133_idm_tx_done_reg(2);
+ 	struct sk_buff *skb = NULL;
+ 	struct ethhdr *hdr;
++	__le32 tcl[ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32)];
+ 	dma_addr_t completion_dma;
+ 	unsigned long flags;
+ 	u32 old_head, head, tail, expected;
+@@ -1507,17 +1508,20 @@
+ 	reclaimed = lease->tx_reclaimed - before;
+ 	completion_dma = reclaimed ? lease->tx_reclaimed_dma : 0;
+ 	spin_unlock_irqrestore(&lease->reclaim_lock, flags);
+-	if (submitted && head != old_head) {
++	if (submitted && head == expected) {
+ 		dma_rmb();
+-		dma = le32_to_cpu(((__le32 *)lease->tx.cpu)[old_head]);
++		memcpy(tcl, (__le32 *)lease->tx.cpu + old_head, sizeof(tcl));
++		dma = le32_to_cpu(tcl[0]);
++		dev_info(eth->dev, "WOE NPU TX TCL3 descriptor %*phN\n", (int)sizeof(tcl), tcl);
+ 	}
+ 	if (!ret && (READ_ONCE(lease->tx_pool_fault) ||
+ 		     head != expected || tail != expected || reclaimed != 1 ||
+ 		     !dma || dma != completion_dma))
+ 		ret = -EIO;
+-	dev_info(eth->dev, "WOE TX ring0 txqm %#x trigger %#x threshold %u Q2 done %#x->%#x pool read %#x->%#x\n",
++	dev_info(eth->dev, "WOE TX ring0 txqm %#x trigger %#x threshold %u write status %#x Q2 done %#x->%#x pool read %#x->%#x\n",
+ 		 readl(base + 0x204754), readl(base + 0x204740), readl(base + 0x204644),
+-		 done_before, readl(q2_done) & 0xffff, free_before, readl(base + 0x280470));
++		 readl(base + WOE_TX_WR_IDLE), done_before, readl(q2_done) & 0xffff,
++		 free_before, readl(base + 0x280470));
+ 	if (submitted)
+ 		zx279133_woe_tx_counters_log(eth, &counters_before, counters_status);
+ 	if (readl(base + WOE_CONTROL)) {

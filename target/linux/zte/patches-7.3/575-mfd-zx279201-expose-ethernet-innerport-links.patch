@@ -1,0 +1,22 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mfd: zx279201: expose CPU and RJ45 innerport link status
+
+Read the companion global link word used by stock
+xmac_get_nppt_glb_link_status() alongside the SerDes and copper status.
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -519,6 +519,13 @@
+ 	len = sysfs_emit(buf, "cpu_10g_pll_locked=%u cpu_10g_cdr_locked=%u rj45_2500basex_pll_locked=%u\n",
+ 			 !!(cpu_pll & ZX201_UNI_PLL_LOCK), !!(cpu_rx & ZX201_UNI_CDR_LOCK),
+ 			 (rj45_pll & ZX201_RJ45_PLL_LOCK) == ZX201_RJ45_PLL_LOCK);
++	ret = regmap_read(map, 0x0b0021, &cpu_pll);
++	if (ret)
++		return ret;
++	len += sysfs_emit_at(buf, len,
++		"innerport_status=%#x cpu_xmac2_link=%u rj45_xmac3_link=%u\n",
++		cpu_pll, !!(cpu_pll & BIT(0)), !!(cpu_pll & BIT(1)));
++
+ 	ret = zx201_rj45_phy_status(dev, &speed, &full_duplex);
+ 	if (ret < 0)
+ 		return len + sysfs_emit_at(buf, len, "rj45_phy_error=%d\n", ret);

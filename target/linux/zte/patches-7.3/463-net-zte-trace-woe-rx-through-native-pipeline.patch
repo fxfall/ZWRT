@@ -1,0 +1,135 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: trace the WOE RX test through NP1 and IDM
+
+Snapshot the native ring-zero receive counters immediately before giving
+the descriptor to hardware and before stopping the engine or acknowledging
+a return. Keep both packed values for each stage of the G7715V5 receive
+path so debugfs can show the same observation after a timeout.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1900,6 +1900,7 @@
+ 		goto out;
+ 	}
+ 	seq_puts(s, "WOE control words (NPPT byte offsets)\n");
++	zx279133_woe_show_rx_trace(eth, s);
+ 	for (i = 0; i < ARRAY_SIZE(control); i++)
+ 		seq_printf(s, "%06x %08x\n", control[i],
+ 			   readl(eth->base + control[i]));
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -13,6 +13,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/spinlock.h>
+ #include <linux/scatterlist.h>
++#include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/unaligned.h>
+ #include <linux/zte_nppt_offload.h>
+@@ -567,6 +568,63 @@
+ 	return ret;
+ }
+ 
++/* Byte offsets used by stock woe_rx_statistics_dbg, wsch_debug_stats,
++ * sipc_stats_pkt_and_burst and smct_stats. Several counters pack two or
++ * more independently wrapping fields, so retain both raw observations.
++ */
++static const struct {
++	u32 offset;
++	const char *name;
++} woe_rx_trace_regs[] = {
++	{ 0x004048, "sipc_woe_packets_bursts" },
++	{ 0x004200, "sipc_rx_rings0_3" },
++	{ 0x004220, "sipc_woe_select_rings0_3" },
++	{ 0x004228, "sipc_woe_ring_errors0_3" },
++	{ 0x020190, "red_np1_rings0_1" },
++	{ 0x0201f0, "red_np1_in_forward" },
++	{ 0x0201f4, "red_np1_in_drop" },
++	{ 0x0201f8, "red_np1_out_forward" },
++	{ 0x0201fc, "red_np1_out_drop" },
++	{ 0x02c618, "qmg_wsch_queues" },
++	{ 0x02c614, "wsch_valid" },
++	{ 0x02c640, "wsch_bursts" },
++	{ 0x00c108, "smct_np1_bursts" },
++	{ 0x28020c, "idm_to_reorder" },
++	{ 0x280210, "reorder_to_idm" },
++	{ 0x018080, "reorder_ingress" },
++	{ 0x018084, "reorder_egress" },
++	{ 0x280214, "idm_reorder_sipc" },
++	{ 0x280218, "idm_direct_sipc" },
++	{ 0x280180, "idm_protocol_trap" },
++	{ 0x280184, "idm_wifi_trap" },
++	{ 0x28008c, "idm_release0" },
++	{ 0x2800f8, "idm_release1" },
++	{ 0x28041c, "idm_release2" },
++};
++
++static void zx279133_woe_capture_rx_trace(struct zx279133_eth *eth, u32 *sample)
++{
++	unsigned int i;
++
++	static_assert(ARRAY_SIZE(woe_rx_trace_regs) == ARRAY_SIZE(eth->woe_rx_trace[0]));
++	for (i = 0; i < ARRAY_SIZE(woe_rx_trace_regs); i++)
++		sample[i] = readl(eth->base + woe_rx_trace_regs[i].offset);
++}
++
++void zx279133_woe_show_rx_trace(struct zx279133_eth *eth, struct seq_file *s)
++{
++	unsigned int i;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!eth->woe_rx_trace_valid)
++		return;
++	seq_puts(s, "WOE RX test counters (offset, name, before, after)\n");
++	for (i = 0; i < ARRAY_SIZE(woe_rx_trace_regs); i++)
++		seq_printf(s, "trace %06x %-26s %08x %08x\n", woe_rx_trace_regs[i].offset,
++			   woe_rx_trace_regs[i].name, eth->woe_rx_trace[0][i],
++			   eth->woe_rx_trace[1][i]);
++}
++
+ int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid)
+ {
+ 	struct zte_nppt_woe_peer peer;
+@@ -649,11 +707,14 @@
+ 	writel(BIT(1) | BIT(2), base + 0x204000);
+ 	ret = -EIO;
+ 	if (readl(base + 0x205000) == BIT(0) && readl(base + 0x204000) == 6) {
++		zx279133_woe_capture_rx_trace(eth, eth->woe_rx_trace[0]);
+ 		writel(ARRAY_SIZE(reo), base + 0x2051e8);
+ 		ret = readl_poll_timeout(base + 0x2051ec, rd, rd == ARRAY_SIZE(reo),
+ 					 50, 50000);
+ 		if (!ret)
+ 			ret = readl_poll_timeout(base + 0x28008c, pending, pending, 50, 200000);
++		zx279133_woe_capture_rx_trace(eth, eth->woe_rx_trace[1]);
++		eth->woe_rx_trace_valid = true;
+ 	}
+ 	enters = readl(base + 0x205914) - enters;
+ 	exits = readl(base + 0x205918) - exits;
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -3,6 +3,7 @@
+ #define _ZTE_NPPT_WOE_INTERNAL_H
+ 
+ struct zx279133_eth;
++struct seq_file;
+ 
+ struct zx279133_woe_tid {
+ 	u32 saved[4][4];
+@@ -28,5 +29,6 @@
+ 
+ bool zx279133_woe_active(struct zx279133_eth *eth);
+ int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid);
++void zx279133_woe_show_rx_trace(struct zx279133_eth *eth, struct seq_file *s);
+ 
+ #endif
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1016,6 +1016,8 @@
+ 	phys_addr_t idm_base;
+ 	phys_addr_t idm_size;
+ 	bool woe_rx_test_used;
++	bool woe_rx_trace_valid;
++	u32 woe_rx_trace[2][24];
+ 	void __iomem *idm_mem;
+ 	phys_addr_t se_ddr_base;
+ 	phys_addr_t se_ddr_size;

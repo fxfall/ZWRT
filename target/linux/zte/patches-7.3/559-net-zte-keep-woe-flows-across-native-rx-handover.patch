@@ -1,0 +1,44 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: keep WOE flows across native REO8 handovers
+
+ath12k hands REO8 to native NAPI whenever the descriptor at the head is
+not a WOE candidate (ARP, multicast, a frame for the router) and takes
+it back once that frame is consumed. woe_rx_host() retired every flow
+of the lease on each handover, so with Wi-Fi to GE traffic the rules
+were gone within a second of installation and flowtable retried them
+in a loop. With fnoffload/npu flow_trace on v73 each removal followed a
+"woe rx host" event: 5 of 5 at 3000 pps, 10 of 12 at 6000 pps, leaving
+2387 of 24000 and 2588 of 48000 datagrams in hardware.
+
+During the handover WOE fetches nothing, so no frame reaches the PPU
+and the rules stay idle; ingress admission already waits while
+stream.host is set. Keep the rules. Stop, fault and receiver teardown
+still retire them. woe_rx_host_retire=1 restores the old behaviour.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -4536,6 +4536,15 @@
+ 	mutex_unlock(&eth->datapath_lock);
+ }
+ 
++/* A native handover lasts until NAPI has consumed one exception, about a
++ * millisecond. WOE fetches nothing meanwhile, so the PPU sees no frames and
++ * the installed rules stay idle. Retiring them here removed every Wi-Fi
++ * ingress rule on each ARP, mDNS or non-candidate frame.
++ */
++static bool woe_rx_host_retire;
++module_param(woe_rx_host_retire, bool, 0644);
++MODULE_PARM_DESC(woe_rx_host_retire, "Retire WOE flows on each temporary native REO8 handover");
++
+ /* Keep the shadow ring running and empty throughout native NAPI ownership.
+  * IDM can still return payloads from earlier QCA windows during that time.
+  */
+@@ -4559,7 +4568,7 @@
+ 		if (READ_ONCE(zx279133_flow_trace))
+ 			pr_info_ratelimited("zx279133 trace: woe rx %s tail %u\n",
+ 					    host ? "host" : "resume", tail);
+-		if (host)
++		if (host && READ_ONCE(woe_rx_host_retire))
+ 			ret = zx279133_woe_rx_retire_locked(lease);
+ 	}
+ 	mutex_unlock(&eth->datapath_lock);

@@ -1,11 +1,34 @@
 if TARGET_zte
 
-# Profile-role symbols derive automatically from each Device/*'s
-# DEVICE_PACKAGES (via target-metadata.pl's `select DEFAULT_<pkg>`), so adding
-# new routers or PON ONUs never requires editing image/Config.in.
+config ZTE_G7715V5_RAM_PROFILE
+	bool
+	default y if TARGET_zte_zx279133_DEVICE_zte_g7715v5
+
+config ZTE_G7715V5_RAM_IMAGE
+	bool
+	default y if ZTE_G7715V5_RAM_PROFILE || TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7715v5
+	select TARGET_ROOTFS_INITRAMFS
+
+config ZTE_G7715V5_DRIVERS
+	bool
+	default y if ZTE_G7715V5_RAM_PROFILE || (!TARGET_PER_DEVICE_ROOTFS && TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7715v5)
+	select KERNEL_DEBUG_FS
+	select PACKAGE_kmod-zte-npu
+	select PACKAGE_kmod-zte-direct-ge
+	select PACKAGE_kmod-zte-fnoffload
+	select PACKAGE_kmod-zte-npu-pon
+	select PACKAGE_kmod-zte-zx279201
+	select PACKAGE_kmod-npu-tun
+	select PACKAGE_npu-qos
+	select PACKAGE_sqm-npu-policy
+	select PACKAGE_luci-app-zte-sqm
+	select PACKAGE_luci-i18n-zte-sqm-zh-cn
+	select PACKAGE_zte-pon-tools
+	select PACKAGE_luci-app-zte-pon if PACKAGE_luci-mod-admin-full
+
 config ZTE_SEPARATE_INITRAMFS
 	bool
-	default y if !TARGET_MULTI_PROFILE && (DEFAULT_ubi-utils || DEFAULT_kmod-zte-npu-pon)
+	default y if ZTE_G7715V5_RAM_IMAGE || (!TARGET_MULTI_PROFILE && (DEFAULT_ubi-utils || DEFAULT_kmod-zte-npu-pon))
 
 config USES_SEPARATE_INITRAMFS
 	default y if ZTE_SEPARATE_INITRAMFS || TARGET_MULTI_PROFILE
@@ -90,7 +113,7 @@ config ZTE_ZX279133_ROUTER_UBI_DEPS
 
 config ZTE_ZX279133_ROUTER_SQM_DEPS
 	bool
-	depends on TARGET_zte_zx279133
+	depends on TARGET_zte_zx279133 && !ZTE_G7715V5_RAM_PROFILE
 	default y if DEFAULT_npu-qos
 	select PACKAGE_npu-qos
 	select PACKAGE_sqm-npu-policy

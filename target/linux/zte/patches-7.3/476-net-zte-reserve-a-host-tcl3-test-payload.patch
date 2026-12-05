@@ -1,0 +1,398 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: reserve a private payload for a host TCL3 diagnostic
+
+Allow one host-produced Wi-Fi descriptor on stopped WOE ring zero. Check
+its DMA cursors and AP/station generations at reservation and publication.
+Exclude the RX diagnostic and retain the coherent payload, descriptor ring
+and doorbells until the matching WBM4 completion, including during teardown.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -87,13 +87,29 @@
+ struct zx279133_woe_ap {
+ 	struct net_device *dev;
+ 	u64 generation;
++	u64 tx_generation;
++	u8 tx_vdev;
+ };
++
++enum zx279133_woe_probe_state {
++	WOE_TX_IDLE,
++	WOE_TX_RESERVED,
++	WOE_TX_PUBLISHED,
++	WOE_TX_COMPLETE,
++};
++
++enum { WOE_TEST_NONE, WOE_TEST_RX, WOE_TEST_TX };
+ 
+ struct zte_nppt_woe {
+ 	struct zx279133_woe_provider *provider;
+ 	struct device *wifi;
+ 	struct zx279133_woe_ap aps[ZTE_NPPT_WOE_TID_GROUPS];
+ 	struct zx279133_woe_dma tx;
++	struct zx279133_woe_dma probe_payload;
++	enum zx279133_woe_probe_state probe_state;
++	u16 probe_sta_group, probe_ap_group;
++	u64 probe_sta_gen, probe_ap_gen;
++	bool probe_open;
+ 	struct zx279133_woe_dma free;
+ 	struct zx279133_woe_dma payload[WOE_PAYLOAD_CHUNKS];
+ 	struct zx279133_woe_dma *rx_chunks;
+@@ -203,6 +219,8 @@
+ 		ap->generation = generation;
+ 		ap->dev = NULL;
+ 	}
++	if (generation >= ap->tx_generation)
++		ap->tx_generation = 0;
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ }
+ 
+@@ -275,6 +293,7 @@
+ 		zx279133_woe_dma_free(lease, &lease->payload[i]);
+ 	zx279133_woe_dma_free(lease, &lease->free);
+ 	zx279133_woe_dma_free(lease, &lease->tx);
++	zx279133_woe_dma_free(lease, &lease->probe_payload);
+ }
+ 
+ static int zx279133_woe_rx_pool_alloc(struct zte_nppt_woe *lease,
+@@ -506,6 +525,16 @@
+ 		lease->payload_in_free[i] = true;
+ 	}
+ 	WRITE_ONCE(lease->tx_prepared, true);
++	if (!lease->probe_payload.cpu &&
++	    (zx279133_woe_dma_alloc(lease, &lease->probe_payload, ZTE_NPPT_WOE_PAYLOAD_BYTES) ||
++	     sg_dma_is_swiotlb(lease->probe_payload.sgt.sgl) ||
++	     dma_need_sync(lease->wifi, lease->probe_payload.dma))) {
++		zx279133_woe_dma_free(lease, &lease->probe_payload);
++		memset(&lease->probe_payload, 0, sizeof(lease->probe_payload));
++	}
++	spin_lock_bh(&lease->provider->ap_lock);
++	lease->probe_open = !!lease->probe_payload.cpu;
++	spin_unlock_bh(&lease->provider->ap_lock);
+ 	*tail_writeback = lease->tail_dma;
+ 	goto unlock;
+ unmap_tail:
+@@ -529,6 +558,13 @@
+ 	mutex_lock(&eth->datapath_lock);
+ 	if (!lease->tx_prepared)
+ 		goto unlock;
++	spin_lock_bh(&lease->provider->ap_lock);
++	lease->probe_open = false;
++	if (lease->probe_state == WOE_TX_RESERVED || lease->probe_state == WOE_TX_PUBLISHED) {
++		spin_unlock_bh(&lease->provider->ap_lock);
++		goto unlock;
++	}
++	spin_unlock_bh(&lease->provider->ap_lock);
+ 	/* The caller first disables its TCL source ring and stops completion
+ 	 * polling. This API publishes no WOE enable bit or peer-table entry.
+ 	 */
+@@ -640,6 +676,98 @@
+ static const u32 woe_rx_registers[] = {
+ 	0x2052a8, 0x205194, 0x2051e8, 0x2051ec, 0x20516c,
+ };
++
++static bool zx279133_woe_tx_probe_current(struct zte_nppt_woe *lease)
++{
++	const struct zx279133_woe_ap *sta = &lease->aps[lease->probe_sta_group];
++	const struct zx279133_woe_ap *ap = &lease->aps[lease->probe_ap_group];
++
++	lockdep_assert_held(&lease->provider->ap_lock);
++	return lease->probe_open && lease->provider->owner == lease &&
++	       !sta->dev && sta->tx_generation == lease->probe_sta_gen &&
++	       ap->dev && ap->tx_generation == lease->probe_ap_gen && ap->tx_vdev == sta->tx_vdev;
++}
++
++static bool zx279133_woe_tx_probe_empty(struct zte_nppt_woe *lease)
++{
++	void __iomem *base = lease->provider->eth->base;
++
++	/* The host can publish only slot zero on a freshly imported TCL3. */
++	return !readl(base + 0x204000) && !readl(base + 0x2044b0) &&
++	       !readl(base + 0x2044b4) && !readl(base + 0x280470) &&
++	       readl(base + 0x2044ac) == lower_32_bits(lease->tx.dma) &&
++	       readl(base + 0x2044b8) == ZTE_NPPT_WOE_ENTRIES;
++}
++
++static int zx279133_woe_tx_probe_slot(struct zte_nppt_woe *lease, u16 sta_group,
++					u64 sta_gen, u16 ap_group, u64 ap_gen,
++					struct zte_nppt_woe_tx_probe *slot)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	int ret = -EBUSY;
++
++	if (!slot || !sta_gen || !ap_gen || sta_group == ap_group ||
++	    sta_group >= ARRAY_SIZE(lease->aps) || ap_group >= ARRAY_SIZE(lease->aps))
++		return -EINVAL;
++	spin_lock_bh(&lease->provider->ap_lock);
++	if (lease->probe_state != WOE_TX_IDLE ||
++	    atomic_cmpxchg(&eth->woe_test_owner, WOE_TEST_NONE, WOE_TEST_TX) != WOE_TEST_NONE)
++		goto out;
++	lease->probe_sta_group = sta_group;
++	lease->probe_ap_group = ap_group;
++	lease->probe_sta_gen = sta_gen;
++	lease->probe_ap_gen = ap_gen;
++	if (!zx279133_woe_tx_probe_current(lease) || !zx279133_woe_tx_probe_empty(lease)) {
++		atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
++		ret = -ESTALE;
++		goto out;
++	}
++	lease->probe_state = WOE_TX_RESERVED;
++	slot->cpu = lease->probe_payload.cpu;
++	slot->dma = lease->probe_payload.dma;
++	ret = 0;
++out:
++	spin_unlock_bh(&lease->provider->ap_lock);
++	return ret;
++}
++
++static void zx279133_woe_tx_probe_abort(struct zte_nppt_woe *lease)
++{
++	spin_lock_bh(&lease->provider->ap_lock);
++	if (lease->probe_state == WOE_TX_RESERVED) {
++		lease->probe_state = WOE_TX_IDLE;
++		atomic_set(&lease->provider->eth->woe_test_owner, WOE_TEST_NONE);
++	}
++	spin_unlock_bh(&lease->provider->ap_lock);
++}
++
++static int zx279133_woe_tx_probe_publish(struct zte_nppt_woe *lease)
++{
++	int ret = -ESTALE;
++
++	spin_lock_bh(&lease->provider->ap_lock);
++	if (lease->probe_state == WOE_TX_RESERVED && zx279133_woe_tx_probe_current(lease) &&
++	    zx279133_woe_tx_probe_empty(lease)) {
++		lease->probe_state = WOE_TX_PUBLISHED;
++		ret = 0;
++	}
++	spin_unlock_bh(&lease->provider->ap_lock);
++	return ret;
++}
++
++static int zx279133_woe_tx_probe_complete(struct zte_nppt_woe *lease, dma_addr_t dma)
++{
++	int ret = -ESTALE;
++
++	spin_lock_bh(&lease->provider->ap_lock);
++	if (lease->probe_state == WOE_TX_PUBLISHED && dma == lease->probe_payload.dma) {
++		lease->probe_state = WOE_TX_COMPLETE;
++		atomic_set(&lease->provider->eth->woe_test_owner, WOE_TEST_NONE);
++		ret = 0;
++	}
++	spin_unlock_bh(&lease->provider->ap_lock);
++	return ret;
++}
+ 
+ /* Board-reserved IDM DDR after the last CPU133 retrieval ring. A late
+  * WOE read, writeback or IDM release can only refer to this scratch area.
+@@ -765,6 +893,9 @@
+ 		if (provider->eth != eth || !lease)
+ 			continue;
+ 		spin_lock_bh(&provider->ap_lock);
++		seq_printf(s, "tx_probe state %u dma %pad sta_group %u ap_group %u sta_gen %llu ap_gen %llu\n",
++			   lease->probe_state, &lease->probe_payload.dma, lease->probe_sta_group,
++			   lease->probe_ap_group, lease->probe_sta_gen, lease->probe_ap_gen);
+ 		for (i = 0; i < ARRAY_SIZE(lease->aps); i++) {
+ 			const struct zx279133_woe_ap *ap = &lease->aps[i];
+ 
+@@ -996,6 +1127,10 @@
+ 		return -EINVAL;
+ 	if (!mutex_trylock(&eth->datapath_lock))
+ 		return -EAGAIN;
++	if (atomic_cmpxchg(&eth->woe_test_owner, WOE_TEST_NONE, WOE_TEST_RX) != WOE_TEST_NONE) {
++		mutex_unlock(&eth->datapath_lock);
++		return -EBUSY;
++	}
+ 	ret = -EOPNOTSUPP;
+ 	if (!eth->hardware_prepared || !eth->ppu_qca9224 || !eth->tx_prepared ||
+ 	    eth->idm_size < wb_offset + SZ_4K || eth->idm_base > U32_MAX - wb_offset - SZ_4K)
+@@ -1206,6 +1341,7 @@
+ 			 trap.metadata[0], trap.metadata[1], trap.metadata[2], trap.metadata[3],
+ 			 trap.metadata[4], trap.metadata[5], result->redirected);
+ 	}
++	atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+ }
+@@ -1274,7 +1410,8 @@
+ 	    ring->doorbell > pci_resource_end(pdev, 0) - sizeof(u32) + 1)
+ 		return -EINVAL;
+ 	mutex_lock(&eth->datapath_lock);
+-	if (lease->rx_held || lease->rx_prepared || !lease->tx_prepared) {
++	if (lease->rx_held || READ_ONCE(lease->probe_state) == WOE_TX_PUBLISHED ||
++	    lease->rx_prepared || !lease->tx_prepared) {
+ 		ret = -EBUSY;
+ 		goto unlock;
+ 	}
+@@ -1348,6 +1485,9 @@
+ 	writel(lower_32_bits(lease->rx_doorbell_dma), eth->base + 0x20516c);
+ 	readl(eth->base + 0x205194);
+ 	lease->rx_prepared = true;
++	spin_lock_bh(&lease->provider->ap_lock);
++	lease->probe_open = !!lease->probe_payload.cpu;
++	spin_unlock_bh(&lease->provider->ap_lock);
+ 	ret = 0;
+ 	goto unlock;
+ unmap_doorbell:
+@@ -1532,13 +1672,29 @@
+ 	return lease->rx_held && (group == lease->held_sta_group || group == lease->held_ap_group);
+ }
+ 
++/* Clear admission under the same lock used to reserve/publish a TX slot.
++ * Keep the selected rows until the caller aborts or WBM4 completes it.
++ */
++static bool zx279133_woe_tx_retire_group(struct zte_nppt_woe *lease, u16 group)
++{
++	bool held;
++
++	spin_lock_bh(&lease->provider->ap_lock);
++	lease->aps[group].tx_generation = 0;
++	held = (lease->probe_state == WOE_TX_RESERVED || lease->probe_state == WOE_TX_PUBLISHED) &&
++	       (group == lease->probe_sta_group || group == lease->probe_ap_group);
++	spin_unlock_bh(&lease->provider->ap_lock);
++	return held;
++}
++
+ static int zx279133_woe_group_restore(struct zx279133_woe_provider *provider, u16 group)
+ {
+ 	struct zx279133_eth *eth = provider->eth;
+ 	struct zx279133_woe_sta *sta = &provider->stations[group];
+ 	int ret;
+ 
+-	if (zx279133_woe_group_held(provider->owner, group))
++	if (zx279133_woe_group_held(provider->owner, group) ||
++	    zx279133_woe_tx_retire_group(provider->owner, group))
+ 		return -EBUSY;
+ 	if (!provider->tids[group].dirty && !sta->ssid.dirty && !sta->bssid.dirty &&
+ 	    !sta->ppuinit_dirty && !sta->mac.words && !sta->v2.words)
+@@ -1584,6 +1740,10 @@
+ 	    peer->vdev_id > 15 || peer->peer_id > GENMASK(13, 0))
+ 		return -EINVAL;
+ 	mutex_lock(&eth->datapath_lock);
++	if (zx279133_woe_tx_retire_group(lease, group)) {
++		mutex_unlock(&eth->datapath_lock);
++		return -EBUSY;
++	}
+ 	if (lease->rx_held) {
+ 		const struct zte_nppt_woe_peer *held = &provider->stations[lease->held_sta_group].peer;
+ 
+@@ -1605,14 +1765,18 @@
+ 			if (ret && zx279133_woe_group_restore(provider, group))
+ 				ret = -EUCLEAN;
+ 		}
+-		if (!ret && peer->bssid && ap_dev) {
++		if (!ret) {
+ 			struct zx279133_woe_ap *ap = &lease->aps[group];
+ 
+ 			spin_lock_bh(&provider->ap_lock);
+ 			/* A peer deletion can race this sleeping table update. */
+ 			if (peer->generation > ap->generation) {
+-				ap->generation = peer->generation;
+-				ap->dev = ap_dev;
++				ap->tx_generation = peer->generation;
++				ap->tx_vdev = peer->vdev_id;
++				if (peer->bssid && ap_dev) {
++					ap->generation = peer->generation;
++					ap->dev = ap_dev;
++				}
+ 			}
+ 			spin_unlock_bh(&provider->ap_lock);
+ 		}
+@@ -1643,6 +1807,9 @@
+ 	mutex_lock(&eth->datapath_lock);
+ 	if (!lease->rx_prepared)
+ 		goto unlock;
++	spin_lock_bh(&lease->provider->ap_lock);
++	lease->probe_open = false;
++	spin_unlock_bh(&lease->provider->ap_lock);
+ 	for (i = 0; i < ARRAY_SIZE(lease->provider->tids); i++) {
+ 		int ret;
+ 
+@@ -1662,7 +1829,8 @@
+ 			writel(lease->rx_saved[i], eth->base + woe_rx_registers[i]);
+ 		zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
+ 	}
+-	if (lease->provider->global.dirty && !lease->rx_held) {
++	if (lease->provider->global.dirty && !lease->rx_held &&
++	    READ_ONCE(lease->probe_state) != WOE_TX_PUBLISHED) {
+ 		int ret = zx279133_woe_global_update(eth, &lease->provider->global, false);
+ 
+ 		if (ret)
+@@ -1688,6 +1856,17 @@
+ 	zx279133_woe_rx_unprepare(lease);
+ 	zx279133_woe_tx_unprepare(lease);
+ 	mutex_lock(&zx279133_woe_lock);
++	/* ath12k has disabled TCL3 and synchronized WBM4 polling. Keep its
++	 * descriptor, private payload, tail writeback and doorbell together
++	 * if a completion never reached the client before radio shutdown.
++	 */
++	if (lease->probe_state == WOE_TX_RESERVED || lease->probe_state == WOE_TX_PUBLISHED) {
++		__module_get(THIS_MODULE);
++		mutex_unlock(&zx279133_woe_lock);
++		dev_err(provider->dev, "WOE retaining unresolved TCL3 DMA %pad until reset\n",
++			&lease->probe_payload.dma);
++		return;
++	}
+ 	zx279133_woe_pool_free(lease);
+ 	if (lease->rx_held) {
+ 		/* Keep both mappings and the exclusive lease through driver teardown.
+@@ -1714,6 +1893,10 @@
+ 	.tx_prepare = zx279133_woe_tx_prepare,
+ 	.tx_unprepare = zx279133_woe_tx_unprepare,
+ 	.tx_reclaim = zx279133_woe_tx_reclaim,
++	.tx_probe_slot = zx279133_woe_tx_probe_slot,
++	.tx_probe_abort = zx279133_woe_tx_probe_abort,
++	.tx_probe_publish = zx279133_woe_tx_probe_publish,
++	.tx_probe_complete = zx279133_woe_tx_probe_complete,
+ 	.rx_prepare = zx279133_woe_rx_prepare,
+ 	.rx_pool_alloc = zx279133_woe_rx_pool_alloc,
+ 	.rx_test_frame = zx279133_woe_test_frame,
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1016,6 +1016,7 @@
+ 	phys_addr_t idm_base;
+ 	phys_addr_t idm_size;
+ 	bool woe_rx_test_used;
++	atomic_t woe_test_owner;
+ 	struct zx279133_woe_returns *woe_returns;
+ 	struct zx279133_woe_trap __rcu *woe_trap;
+ 	bool woe_rx_trace_valid;
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 11
++#define ZTE_NPPT_WOE_API_VERSION 12
+ #define ZTE_NPPT_WOE_RX_BYTES 2048
+ #define ZTE_NPPT_WOE_RX_PER_CHUNK 32
+ #define ZTE_NPPT_WOE_TID_GROUPS 150
+@@ -20,6 +20,11 @@
+ struct zte_nppt_woe_rx_trap {
+ 	u8 ethernet[57]; /* Complete unpadded diagnostic UDP frame from IDM. */
+ 	bool redirected;
++};
++
++struct zte_nppt_woe_tx_probe {
++	void *cpu;
++	dma_addr_t dma;
+ };
+ 
+ struct zte_nppt_woe_rx_chunk {
+@@ -81,6 +86,15 @@
+ 			  dma_addr_t *tail_writeback);
+ 	void (*tx_unprepare)(struct zte_nppt_woe *lease);
+ 	int (*tx_reclaim)(struct zte_nppt_woe *lease, dma_addr_t address);
++	/* One host-produced TCL3 entry, using a separate coherent payload.
++	 * All four calls are atomic. Abort only before a successful publish.
++	 * Install the WBM4 cookie/PA match before ringing the PCI doorbell.
++	 */
++	int (*tx_probe_slot)(struct zte_nppt_woe *lease, u16 sta_group, u64 sta_generation,
++			     u16 ap_group, u64 ap_generation, struct zte_nppt_woe_tx_probe *slot);
++	void (*tx_probe_abort)(struct zte_nppt_woe *lease);
++	int (*tx_probe_publish)(struct zte_nppt_woe *lease);
++	int (*tx_probe_complete)(struct zte_nppt_woe *lease, dma_addr_t dma);
+ 	void (*release)(struct zte_nppt_woe *lease);
+ 	int (*rx_prepare)(struct zte_nppt_woe *lease,
+ 			  const struct zte_nppt_woe_rx_ring *ring);

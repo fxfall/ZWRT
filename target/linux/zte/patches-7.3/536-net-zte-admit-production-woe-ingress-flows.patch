@@ -1,0 +1,144 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: admit production WOE ingress flow leases
+
+Admit ingress rules only while the production REO consumer and independent
+IDM receiver are active. Probe windows and host handovers keep ingress
+admission closed. Preserve the existing TX checks for egress rules.
+
+Retire the lease's flows and quiesce RX before receiver replacement or
+host handover, and when a submitted window faults. Peer and AP removal
+already retire both flow endpoints by group and generation before releasing
+their rows.
+Retirement failures retain the DMA ownership and block further RX rules.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -371,26 +371,34 @@
+ 	struct zx279133_woe_provider *provider;
+ 	int ret = -EAGAIN;
+ 
+-	if (ingress)
+-		return -EAGAIN;
+-	if (!egress)
++	if (!ingress && !egress)
+ 		return 0;
+ 	rcu_read_lock();
+ 	list_for_each_entry_rcu(provider, &zx279133_woe_providers, node) {
+ 		struct zx279133_eth *eth = provider->eth;
+ 		struct zte_nppt_woe *lease;
++		u32 control;
+ 
+ 		if (provider->np != np)
+ 			continue;
+ 		lockdep_assert_held(&eth->datapath_lock);
+ 		lease = provider->owner;
+-		if (lease && lease->rx_prepared && lease->tx_prepared &&
+-		    !lease->tx_stopping && !lease->npu_tx_fault &&
+-		    !READ_ONCE(lease->tx_pool_fault) &&
+-		    lease->tx_started &&
+-		    (readl(eth->base + WOE_CONTROL) & WOE_ENABLE_TX) &&
+-		    (readl(eth->base + WOE_CONTROL) & WOE_ENABLE_GLOBAL))
+-			ret = 0;
++		if (!lease || !lease->rx_prepared || !lease->tx_prepared)
++			break;
++		control = readl(eth->base + WOE_CONTROL);
++		if (!(control & WOE_ENABLE_GLOBAL))
++			break;
++		if (ingress && (!lease->rx_started || lease->rx_probe ||
++				lease->rx_stop_fault || !lease->rx_receive || !lease->rx_private ||
++				rcu_access_pointer(eth->woe_rx_client) != lease ||
++				atomic_read(&eth->woe_test_owner) != WOE_DIRECT_RX ||
++				!(control & WOE_ENABLE_RX)))
++			break;
++		if (egress && (lease->tx_stopping || lease->npu_tx_fault ||
++			       READ_ONCE(lease->tx_pool_fault) || !lease->tx_started ||
++			       !(control & WOE_ENABLE_TX)))
++			break;
++		ret = 0;
+ 		break;
+ 	}
+ 	rcu_read_unlock();
+@@ -3194,22 +3202,44 @@
+ 	return -EUCLEAN;
+ }
+ 
++/* A stopped REO consumer or a detached IDM receiver ends the production
++ * RX lease. Retire both directions before handing its ring back to the host.
++ * The flowtable resync reinstalls eligible flows after the next RX start.
++ */
++static int zx279133_woe_rx_retire_locked(struct zte_nppt_woe *lease)
++{
++	int ret;
++
++	lockdep_assert_held(&lease->provider->eth->datapath_lock);
++	if (!lease->rx_receive || lease->rx_probe)
++		return 0;
++	ret = zte_nppt_woe_retire(lease->provider->np, lease->id,
++				  ZTE_NPPT_WOE_RETIRE_LEASE, 0);
++	if (ret) {
++		lease->rx_stop_fault = true;
++		dev_err(lease->provider->dev, "WOE RX flow retirement failed: %d\n", ret);
++	}
++	return ret;
++}
++
+ static int zx279133_woe_rx_stop_locked(struct zte_nppt_woe *lease)
+ {
+ 	struct zx279133_eth *eth = lease->provider->eth;
+ 	void __iomem *base = eth->base;
+ 	u32 control, stopped = 0;
++	int ret;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
+ 	if (!lease->rx_started)
+ 		return lease->rx_stop_fault ? -EUCLEAN : 0;
++	ret = zx279133_woe_rx_retire_locked(lease);
+ 	if (zx279133_woe_rx_quiesce(lease))
+ 		return -EUCLEAN;
+ 	control = readl(base + WOE_CONTROL);
+ 	if (control & WOE_ENABLE_TX)
+ 		stopped = control & (WOE_ENABLE_TX | WOE_ENABLE_GLOBAL);
+ 	writel(stopped, base + WOE_CONTROL);
+-	if ((readl(base + 0x205000) & BIT(0)) || readl(base + WOE_CONTROL) != stopped) {
++	if (ret || (readl(base + 0x205000) & BIT(0)) || readl(base + WOE_CONTROL) != stopped) {
+ 		lease->rx_stop_fault = true;
+ 		return -EUCLEAN;
+ 	}
+@@ -3552,6 +3582,8 @@
+ 			!!trap.miss_seen, trap.miss_conflict);
+ 	returns->fault = true;
+ 	lease->rx_stop_fault = true;
++	zx279133_woe_rx_retire_locked(lease);
++	zx279133_woe_rx_quiesce(lease);
+ 	ret = -EUCLEAN;
+ unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+@@ -3640,6 +3672,8 @@
+ 	}
+ 	returns->fault = true;
+ 	lease->rx_stop_fault = true;
++	zx279133_woe_rx_retire_locked(lease);
++	zx279133_woe_rx_quiesce(lease);
+ 	dev_err(eth->dev, "WOE RX window retained: head=%#x rd=%#x return=%u raw=%#lx miss=%#lx conflict=%u\n",
+ 		window->head, readl(eth->base + 0x2051ec), pending, raw, trap->miss_seen, trap->miss_conflict);
+ 	ret = -EUCLEAN;
+@@ -3659,8 +3693,17 @@
+ 		ret = -EINVAL;
+ 		goto unlock;
+ 	}
++	if (lease->rx_receive == receive && lease->rx_private == private)
++		goto unlock;
++	ret = lease->rx_started ? zx279133_woe_rx_stop_locked(lease) :
++		zx279133_woe_rx_retire_locked(lease);
+ 	RCU_INIT_POINTER(eth->woe_rx_client, NULL);
+ 	synchronize_rcu();
++	/* Always detach the old private pointer, including a failed teardown. */
++	if (ret) {
++		receive = NULL;
++		private = NULL;
++	}
+ 	lease->rx_receive = receive;
+ 	lease->rx_private = private;
+ 	if (receive)

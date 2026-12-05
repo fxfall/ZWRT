@@ -1,0 +1,191 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: start and stop the imported WOE RX ring
+
+Start the reader at an empty QCA REO index in DWORDs, with the
+existing descriptor mapping and consumer doorbell. Exclude test
+owners and keep the mappings when the hardware stop is uncertain.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -145,7 +145,7 @@
+ 	WOE_TX_COMPLETE,
+ };
+ 
+-enum { WOE_TEST_NONE, WOE_TEST_RX, WOE_TEST_TX };
++enum { WOE_TEST_NONE, WOE_TEST_RX, WOE_TEST_TX, WOE_DIRECT_RX };
+ 
+ struct zx279133_woe_rx_owner {
+ 	struct zx279133_woe_dma *chunk;
+@@ -196,6 +196,10 @@
+ 	dma_addr_t tail_dma;
+ 	bool tx_prepared;
+ 	bool rx_prepared;
++	bool rx_started;
++	bool rx_stop_fault;
++	u32 rx_entries;
++	u32 rx_step_saved;
+ 	struct sg_table rx_sgt;
+ 	dma_addr_t rx_doorbell_dma;
+ 	u32 rx_saved[5];
+@@ -2327,7 +2331,7 @@
+ 	    ring->doorbell > pci_resource_end(pdev, 0) - sizeof(u32) + 1)
+ 		return -EINVAL;
+ 	mutex_lock(&eth->datapath_lock);
+-	if (lease->rx_held || READ_ONCE(lease->probe_state) == WOE_TX_PUBLISHED ||
++	if (lease->rx_held || lease->rx_stop_fault || READ_ONCE(lease->probe_state) == WOE_TX_PUBLISHED ||
+ 	    lease->rx_prepared || !lease->tx_prepared) {
+ 		ret = -EBUSY;
+ 		goto unlock;
+@@ -2401,6 +2405,7 @@
+ 	writel(0, eth->base + 0x2051ec);
+ 	writel(lower_32_bits(lease->rx_doorbell_dma), eth->base + 0x20516c);
+ 	readl(eth->base + 0x205194);
++	lease->rx_entries = ring->entries;
+ 	lease->rx_prepared = true;
+ 	spin_lock_bh(&lease->provider->ap_lock);
+ 	lease->probe_open = !!lease->probe_payload.cpu;
+@@ -2737,6 +2742,89 @@
+ 	return ret;
+ }
+ 
++static int zx279133_woe_rx_stop_locked(struct zte_nppt_woe *lease)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	void __iomem *base = eth->base;
++	u32 control, stopped = 0;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!lease->rx_started)
++		return lease->rx_stop_fault ? -EUCLEAN : 0;
++	control = readl(base + WOE_CONTROL);
++	if (control & WOE_ENABLE_TX)
++		stopped = control & (WOE_ENABLE_TX | WOE_ENABLE_GLOBAL);
++	writel(0, base + 0x205000);
++	writel(stopped, base + WOE_CONTROL);
++	if (readl(base + 0x205000) || readl(base + WOE_CONTROL) != stopped) {
++		lease->rx_stop_fault = true;
++		return -EUCLEAN;
++	}
++	writel(lease->rx_step_saved, base + 0x204d8c);
++	readl(base + 0x204d8c);
++	lease->rx_started = false;
++	if (!lease->rx_stop_fault)
++		atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
++	return lease->rx_stop_fault ? -EUCLEAN : 0;
++}
++
++static int zx279133_woe_rx_start(struct zte_nppt_woe *lease, u32 index)
++{
++	const u32 dwords = ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32);
++	const u32 enable = WOE_ENABLE_RX | WOE_ENABLE_GLOBAL;
++	struct zx279133_eth *eth = lease->provider->eth;
++	void __iomem *base = eth->base;
++	u32 step;
++	int ret = -EBUSY;
++
++	mutex_lock(&eth->datapath_lock);
++	if (!lease->rx_prepared || lease->rx_started || lease->rx_held || lease->rx_stop_fault ||
++	    !eth->hardware_prepared || !eth->ppu_qca9224 || !is_power_of_2(lease->rx_entries) ||
++	    !IS_ALIGNED(index, dwords) || index >= lease->rx_entries * dwords ||
++	    readl(base + WOE_CONTROL) || readl(base + 0x205000) || readl(base + 0x205004) ||
++	    (eth->woe_returns && (eth->woe_returns->fault || eth->woe_returns->outstanding)) ||
++	    readl(base + 0x28008c) || readl(base + 0x2800e4))
++		goto unlock;
++	if (atomic_cmpxchg(&eth->woe_test_owner, WOE_TEST_NONE, WOE_DIRECT_RX) != WOE_TEST_NONE)
++		goto unlock;
++	lease->rx_step_saved = readl(base + 0x204d8c);
++	step = (lease->rx_step_saved & ~WOE_RX_RING_STEP) | FIELD_PREP(WOE_RX_RING_STEP, ilog2(dwords));
++	writel(step, base + 0x204d8c);
++	writel(index, base + 0x2051ec);
++	writel(index, base + 0x2051e8);
++	if (readl(base + 0x204d8c) != step || readl(base + 0x2051ec) != index ||
++	    readl(base + 0x2051e8) != index) {
++		writel(0, base + 0x2051e8);
++		writel(0, base + 0x2051ec);
++		writel(lease->rx_step_saved, base + 0x204d8c);
++		atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
++		ret = -EIO;
++		goto unlock;
++	}
++	lease->rx_started = true;
++	writel(BIT(0), base + 0x205000);
++	writel(WOE_ENABLE_RX, base + WOE_CONTROL);
++	writel(enable, base + WOE_CONTROL);
++	if (readl(base + 0x205000) != BIT(0) || readl(base + WOE_CONTROL) != enable)
++		ret = zx279133_woe_rx_stop_locked(lease) ?: -EIO;
++	else
++		ret = 0;
++unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static int zx279133_woe_rx_stop(struct zte_nppt_woe *lease)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	int ret;
++
++	mutex_lock(&eth->datapath_lock);
++	ret = zx279133_woe_rx_stop_locked(lease);
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
+ static void zx279133_woe_rx_unprepare(struct zte_nppt_woe *lease)
+ {
+ 	struct zx279133_eth *eth = lease->provider->eth;
+@@ -2744,6 +2832,8 @@
+ 
+ 	mutex_lock(&eth->datapath_lock);
+ 	if (!lease->rx_prepared)
++		goto unlock;
++	if (zx279133_woe_rx_stop_locked(lease))
+ 		goto unlock;
+ 	spin_lock_bh(&lease->provider->ap_lock);
+ 	lease->probe_open = false;
+@@ -2795,6 +2885,12 @@
+ 	zx279133_woe_rx_unprepare(lease);
+ 	zx279133_woe_tx_unprepare(lease);
+ 	mutex_lock(&zx279133_woe_lock);
++	if (lease->rx_stop_fault) {
++		__module_get(THIS_MODULE);
++		mutex_unlock(&zx279133_woe_lock);
++		dev_err(provider->dev, "WOE retaining the REO ring and RX mappings until reset\n");
++		return;
++	}
+ 	if (lease->npu_tx_fault || READ_ONCE(lease->tx_pool_fault)) {
+ 		__module_get(THIS_MODULE);
+ 		mutex_unlock(&zx279133_woe_lock);
+@@ -2849,6 +2945,8 @@
+ 	.rx_test_frame = zx279133_woe_test_frame,
+ 	.rx_submit_batch = zx279133_woe_submit_batch,
+ 	.rx_key_revoke = zx279133_woe_rx_key_revoke,
++	.rx_start = zx279133_woe_rx_start,
++	.rx_stop = zx279133_woe_rx_stop,
+ 	.rx_unprepare = zx279133_woe_rx_unprepare,
+ 	.tid_set = zx279133_woe_tid_set,
+ 	.ap_revoke = zx279133_woe_ap_revoke,
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 16
++#define ZTE_NPPT_WOE_API_VERSION 17
+ #define ZTE_NPPT_WOE_RX_BATCH 32
+ #define ZTE_NPPT_WOE_BATCH_PORT 49200
+ #define ZTE_NPPT_WOE_BATCH_MAGIC "G7715RXB"
+@@ -159,6 +159,12 @@
+ 	 */
+ 	int (*rx_submit_batch)(struct zte_nppt_woe *lease, struct zte_nppt_woe_rx_batch *batch);
+ 	void (*rx_key_revoke)(struct zte_nppt_woe *lease, u64 epoch);
++	/* Start at the current empty REO index, expressed in DWORDs. The
++	 * client must stop writing its consumer doorbell before starting WOE.
++	 * An -EUCLEAN result from start or stop pins the imported mappings.
++	 */
++	int (*rx_start)(struct zte_nppt_woe *lease, u32 index);
++	int (*rx_stop)(struct zte_nppt_woe *lease);
+ };
+ 
+ const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void);

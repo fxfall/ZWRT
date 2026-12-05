@@ -1,0 +1,65 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: exercise CPU misses through a real REO8 window
+
+Select the CPU miss diagnostic using a separate parameter. Preserve
+peer and pairwise-key checks at staging, handoff and NAPI delivery.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -34,6 +34,9 @@
+ static char *woe_rx_direct_peer;
+ module_param(woe_rx_direct_peer, charp, 0444);
+ MODULE_PARM_DESC(woe_rx_direct_peer, "Test one STA's fixed UDP flow with temporary WOE REO8 windows");
++static bool woe_rx_direct_miss;
++module_param(woe_rx_direct_miss, bool, 0444);
++MODULE_PARM_DESC(woe_rx_direct_miss, "Require an IDM CPU miss for the temporary REO8 window");
+ static bool woe_rx_batch_probe;
+ module_param(woe_rx_batch_probe, bool, 0644);
+ MODULE_PARM_DESC(woe_rx_batch_probe, "Batch sequenced G7715RXB datagrams to UDP 49200 on REO8");
+@@ -789,8 +792,9 @@
+ 	LIST_HEAD(refill);
+ 	unsigned int i;
+ 	int ret;
++	bool probe = window->probe_raw || window->probe_miss;
+ 
+-	if (window->probe_raw) {
++	if (probe) {
+ 		const struct hal_reo_dest_ring *reo = (const void *)window->reo[0];
+ 		struct sk_buff *skb = READ_ONCE(woe->direct_descs[0]->skb);
+ 
+@@ -804,11 +808,11 @@
+ 			goto fault;
+ 	}
+ 	ret = woe->ops->rx_submit_window(woe->lease, window);
+-	if (window->probe_raw && woe->ops->rx_stop(woe->lease))
++	if (probe && woe->ops->rx_stop(woe->lease))
+ 		ret = -EUCLEAN;
+ 	if (ret)
+ 		goto fault;
+-	if (window->probe_raw) {
++	if (probe) {
+ 		/* The worker has stopped WOE and NAPI can resume at its consumer index. */
+ 		spin_lock_bh(&ring->lock);
+ 		ring->u.dst_ring.tp = window->head;
+@@ -940,7 +944,8 @@
+ 	window = &woe->direct_window;
+ 	memcpy(window->reo[0], reo, sizeof(*reo));
+ 	window->count = 1;
+-	window->probe_raw = true;
++	window->probe_raw = !woe_rx_direct_miss;
++	window->probe_miss = woe_rx_direct_miss;
+ 	woe->direct_head = ring->u.dst_ring.tp;
+ 	window->head = (woe->direct_head + ring->entry_size) & ring->ring_size_mask;
+ 	woe->direct_descs[0] = desc;
+@@ -1693,8 +1698,9 @@
+ 		goto put_symbol;
+ 	}
+ 	xa_init(&woe->rx_dma_cookies);
+-	if (woe_rx_direct_peer && (!woe_rx_direct || !mac_pton(woe_rx_direct_peer, woe->direct_peer) ||
+-	    !is_valid_ether_addr(woe->direct_peer))) {
++	if ((woe_rx_direct_miss && !woe_rx_direct_peer) ||
++	    (woe_rx_direct_peer && (!woe_rx_direct ||
++	     !mac_pton(woe_rx_direct_peer, woe->direct_peer) || !is_valid_ether_addr(woe->direct_peer)))) {
+ 		ret = -EINVAL;
+ 		stage = "direct peer configuration";
+ 		goto free;

@@ -1,0 +1,99 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: use factory G7715V5 GPON SerDes sequence
+
+Program the SoC PON PLL and reset in factory order for GPON. The
+ZX279133 GPON profile from plat_132 has 0x55555555 at offset 0xa0.
+Allow the PLL up to two seconds to report lock, matching the factory
+driver, before falling back to the retained U-Boot mux selection.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ b/drivers/net/ethernet/zte/zx279133-pon.c
+@@ -2820,10 +2820,30 @@
+ 	}
+ }
+ 
++static void zx279133_pon_write_serdes_profile(struct zx279133_pon *pon,
++						 const u32 *profile, bool factory_gpon)
++{
++	unsigned int i;
++	u32 val;
++
++	for (i = 0; i < 49; i++) {
++		val = factory_gpon && i == 0xa0 / 4 ? 0x55555555 : profile[i];
++		writel(val, pon->pon_serdes_base + i * 4);
++	}
++
++	val = readl(pon->pon_serdes_base + 0x90);
++	writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
++	val = readl(pon->pon_serdes_base + 0x40);
++	writel(val | BIT(15), pon->pon_serdes_base + 0x40);
++	val = readl(pon->pon_serdes_base + 0x54);
++	writel(val | BIT(0), pon->pon_serdes_base + 0x54);
++}
++
+ static int zx279133_pon_hw_init(struct zx279133_pon *pon, u8 mode, bool force)
+ {
+ 	const u32 *profile;
+ 	u32 cfg0, cfg1, val, mac_mode, saved_mux, saved_cfg0;
++	bool factory_gpon = pon->is_g7715v5 && mode == ZTE_PON_MODE_GPON;
+ 	bool keep_profile;
+ 	unsigned int attempt, i;
+ 	int ret = 0;
+@@ -2953,7 +2973,7 @@
+ 		pon->serdes_sequence = keep_profile ? "retained" : "primary";
+ 		for (attempt = 0; !keep_profile &&
+ 		     attempt < (mode == ZTE_PON_MODE_XGPON ? 2U : 1U); attempt++) {
+-			bool legacy = (attempt == 0);
++			bool legacy = !factory_gpon && !attempt;
+ 
+ 			val = readl(pon->topcrm_base + 0x10);
+ 			writel((val & ~GENMASK(5, 4)) | BIT(5), pon->topcrm_base + 0x10);
+@@ -2973,7 +2993,7 @@
+ 				writel(val | GENMASK(1, 0), pon->topcrm_base + 0x70);
+ 				usleep_range(4300, 4800);
+ 			} else {
+-				pon->serdes_sequence = "cputype8-retry";
++				pon->serdes_sequence = factory_gpon ? "g7715v5-gpon" : "cputype8-retry";
+ 				val = readl(pon->topcrm_base + 0xc4);
+ 				writel(val | BIT(28), pon->topcrm_base + 0xc4);
+ 				writel(cfg0, pon->topcrm_base + 0xc0);
+@@ -2996,18 +3016,11 @@
+ 				usleep_range(10000, 11000);
+ 			}
+ 
+-			for (i = 0; i < 49; i++)
+-				writel(profile[i], pon->pon_serdes_base + i * 4);
+-
+-			val = readl(pon->pon_serdes_base + 0x90);
+-			writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
+-			val = readl(pon->pon_serdes_base + 0x40);
+-			writel(val | BIT(15), pon->pon_serdes_base + 0x40);
+-			val = readl(pon->pon_serdes_base + 0x54);
+-			writel(val | BIT(0), pon->pon_serdes_base + 0x54);
++			zx279133_pon_write_serdes_profile(pon, profile, factory_gpon);
+ 
+ 			ret = readl_poll_timeout(pon->pon_serdes_base + 0xd0, val,
+-						 val & BIT(0), 1000, 80000);
++						 val & BIT(0), 1000,
++						 factory_gpon ? 2000000 : 80000);
+ 			if (!attempt)
+ 				pon->first_pll_status = val;
+ 			if (!ret)
+@@ -3022,14 +3035,7 @@
+ 			val = readl(pon->topcrm_base + 0x70);
+ 			writel(val | GENMASK(1, 0), pon->topcrm_base + 0x70);
+ 			usleep_range(4300, 4800);
+-			for (i = 0; i < 49; i++)
+-				writel(profile[i], pon->pon_serdes_base + i * 4);
+-			val = readl(pon->pon_serdes_base + 0x90);
+-			writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
+-			val = readl(pon->pon_serdes_base + 0x40);
+-			writel(val | BIT(15), pon->pon_serdes_base + 0x40);
+-			val = readl(pon->pon_serdes_base + 0x54);
+-			writel(val | BIT(0), pon->pon_serdes_base + 0x54);
++			zx279133_pon_write_serdes_profile(pon, profile, factory_gpon);
+ 			pon->serdes_sequence = "uboot-fallback";
+ 			dev_warn(pon->dev,
+ 				 "PON SerDes PLL lock bit pending (%s, pll=%#x, rx=%#x), continuing XGMAC init\n",

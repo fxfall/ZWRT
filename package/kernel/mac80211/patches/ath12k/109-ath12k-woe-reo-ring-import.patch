@@ -1,0 +1,351 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: import REO8 and sample compact RX address layout
+
+Import REO8 only after the core creates REO rings and selects its RX
+TLV format. Remove the import before REO cleanup frees its allocation,
+with datapath IRQ/NAPI synchronization. Publish the WOE adapter only
+after its stopped TCL queue is prepared.
+
+When queue probing is requested, capture one Ethernet II MSDU on a host
+REO ring after skb DMA unmapping and before publishing the consumer tail.
+Expose the copied descriptor, original skb DMA, TLV length, L3 padding
+and offset to the Ethernet header through a root-readable debugfs file.
+The sample also works when the NPU declines the queue import.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -13,7 +13,7 @@
+ static bool woe_queue_probe;
+ module_param(woe_queue_probe, bool, 0444);
+ MODULE_PARM_DESC(woe_queue_probe,
+-	"Reserve TCL3/WBM4 and prepare a stopped G7715V5 WOE TX queue");
++	"Prepare stopped G7715V5 WOE queues on TCL3/WBM4 and REO8");
+ 
+ static bool woe_pool_probe;
+ module_param(woe_pool_probe, bool, 0444);
+@@ -26,15 +26,83 @@
+ 	struct zte_nppt_woe_resources resources;
+ 	struct hal_srng_params original_tcl;
+ 	bool queue_prepared;
++	bool rx_prepared;
+ };
++
++void ath12k_woe_rx_prepare(struct ath12k_base *ab)
++{
++	struct ath12k_woe *woe = ab->woe;
++	struct dp_srng *reo = &ab->dp.reo_dst_ring[HAL_SRNG_RING_ID_REO2SW8 -
++						  HAL_SRNG_RING_ID_REO2SW1];
++	struct hal_srng *ring = &ab->hal.srng_list[reo->ring_id];
++	struct pci_dev *pdev = to_pci_dev(ab->dev);
++	struct zte_nppt_woe_rx_ring config;
++	unsigned long shadow;
++	int ret;
++
++#ifdef CPTCFG_ATH12K_DEBUGFS
++	/* Host RX can identify the ABI even when a queue import is refused. */
++	if (woe_queue_probe && of_machine_is_compatible("zte,zx279133-g7715v5") &&
++	    (ab->hw_rev == ATH12K_HW_QCN9274_HW20 || ab->hw_rev == ATH12K_HW_QCN9274_HW10))
++		cmpxchg(&ab->woe_sample.state, ATH12K_WOE_SAMPLE_OFF,
++			ATH12K_WOE_SAMPLE_ARMED);
++#endif
++	if (!woe || !woe->queue_prepared)
++		return;
++	if (ring->entry_size * sizeof(u32) != ZTE_NPPT_WOE_DESCRIPTOR_BYTES ||
++	    !ring->initialized || ring->ring_dir != HAL_SRNG_DIR_DST)
++		return;
++	shadow = (unsigned long)ring->u.dst_ring.tp_addr -
++		 (unsigned long)ab->mem;
++	if (shadow < HAL_SHADOW_BASE_ADDR ||
++	    shadow >= HAL_SHADOW_REG(HAL_SHADOW_NUM_REGS))
++		return;
++	config = (struct zte_nppt_woe_rx_ring) {
++		.allocation = reo->vaddr_unaligned,
++		.allocation_dma = reo->paddr_unaligned,
++		.allocation_bytes = reo->size,
++		.offset = reo->paddr - reo->paddr_unaligned,
++		.entries = ring->num_entries,
++		.doorbell = pci_resource_start(pdev, 0) + shadow,
++	};
++	ret = woe->ops->rx_prepare(woe->lease, &config);
++	if (ret) {
++		ath12k_warn(ab, "WOE stopped RX preparation failed: %d\n", ret);
++		return;
++	}
++	woe->rx_prepared = true;
++	ath12k_info(ab,
++		    "WOE stopped RX queue prepared: REO8 DMA %pad entries %u descriptor %u RX TLV %u shadow 0x%lx\n",
++		    &reo->paddr, ring->num_entries,
++		    ZTE_NPPT_WOE_DESCRIPTOR_BYTES, ab->hal.hal_desc_sz, shadow);
++}
++
++void ath12k_woe_rx_unprepare(struct ath12k_base *ab)
++{
++	struct ath12k_woe *woe = ab->woe;
++
++#ifdef CPTCFG_ATH12K_DEBUGFS
++	cmpxchg(&ab->woe_sample.state, ATH12K_WOE_SAMPLE_ARMED,
++		ATH12K_WOE_SAMPLE_OFF);
++#endif
++	if (!woe || !woe->rx_prepared)
++		return;
++	/* REO allocation cleanup precedes dp_free on core-stop paths. Remove
++	 * the NPU import while its original allocation is still alive.
++	 */
++	ath12k_hif_irq_disable(ab);
++	WARN_ON(test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags));
++	woe->ops->rx_unprepare(woe->lease);
++	woe->rx_prepared = false;
++}
+ 
+ /* Reserve the last host TCL/WBM pair. The host keeps the first three TCL
+  * queues and their original retry order. WOE is still stopped during this
+  * handoff, before firmware/datapath start and any packet publication.
+  */
+-static int ath12k_woe_queue_prepare(struct ath12k_base *ab)
+-{
+-	struct ath12k_woe *woe = ab->woe;
++static int ath12k_woe_queue_prepare(struct ath12k_base *ab,
++				   struct ath12k_woe *woe)
++{
+ 	struct hal_srng *ring;
+ 	struct hal_srng_params params;
+ 	struct pci_dev *pdev = to_pci_dev(ab->dev);
+@@ -147,22 +215,22 @@
+ 	if (!woe->ops || woe->ops->version != ZTE_NPPT_WOE_API_VERSION ||
+ 	    !woe->ops->claim || !woe->ops->release ||
+ 	    !woe->ops->tx_prepare || !woe->ops->tx_unprepare ||
+-	    !woe->ops->tx_reclaim) {
++	    !woe->ops->tx_reclaim || !woe->ops->rx_prepare ||
++	    !woe->ops->rx_unprepare) {
+ 		ret = -EOPNOTSUPP;
+ 		goto free;
+ 	}
+ 	ret = woe->ops->claim(ab->dev, &woe->lease, &woe->resources);
+ 	if (ret)
+ 		goto free;
+-	ab->woe = woe;
+ 	if (woe_queue_probe) {
+-		ret = ath12k_woe_queue_prepare(ab);
++		ret = ath12k_woe_queue_prepare(ab, woe);
+ 		if (ret) {
+-			ab->woe = NULL;
+ 			woe->ops->release(woe->lease);
+ 			goto free;
+ 		}
+ 	}
++	ab->woe = woe;
+ 	ath12k_info(ab,
+ 		    "WOE host DMA pool claimed: entries %u descriptor %u payload %u TX %pad free %pad\n",
+ 		    woe->resources.entries, woe->resources.descriptor_bytes,
+@@ -197,6 +265,7 @@
+ 		ath12k_hif_write32(ab, base + HAL_TCL1_RING_MISC_OFFSET(ab),
+ 			value & ~HAL_TCL1_RING_MISC_SRNG_ENABLE);
+ 		ath12k_hif_read32(ab, base + HAL_TCL1_RING_MISC_OFFSET(ab));
++		ath12k_woe_rx_unprepare(ab);
+ 		woe->ops->tx_unprepare(woe->lease);
+ 	}
+ 	ab->woe = NULL;
+@@ -206,6 +275,14 @@
+ 	ath12k_info(ab, "WOE host DMA pool released\n");
+ }
+ #else
++void ath12k_woe_rx_prepare(struct ath12k_base *ab)
++{
++}
++
++void ath12k_woe_rx_unprepare(struct ath12k_base *ab)
++{
++}
++
+ u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab)
+ {
+ 	return ab->hw_params->max_tx_ring;
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -8,6 +8,9 @@
+ struct ath12k_base;
+ struct hal_wbm_completion_ring_tx;
+ 
++void ath12k_woe_rx_prepare(struct ath12k_base *ab);
++void ath12k_woe_rx_unprepare(struct ath12k_base *ab);
++
+ u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab);
+ u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask);
+ bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -1035,6 +1035,23 @@
+ 	struct ath12k_dp_profile_params dp_params;
+ };
+ 
++enum ath12k_woe_sample_state {
++	ATH12K_WOE_SAMPLE_OFF,
++	ATH12K_WOE_SAMPLE_ARMED,
++	ATH12K_WOE_SAMPLE_WRITING,
++	ATH12K_WOE_SAMPLE_READY,
++};
++
++struct ath12k_woe_rx_sample {
++	struct hal_reo_dest_ring descriptor;
++	dma_addr_t skb_dma;
++	u32 tlv_bytes;
++	u16 msdu_len;
++	u8 l3_pad;
++	u8 reo_ring;
++	int state;
++};
++
+ /* Master structure to hold the hw data which may be used in core module */
+ struct ath12k_base {
+ 	enum ath12k_hw_rev hw_rev;
+@@ -1139,6 +1156,7 @@
+ 	struct ath12k_device_dp_stats device_stats;
+ #ifdef CPTCFG_ATH12K_DEBUGFS
+ 	struct dentry *debugfs_soc;
++	struct ath12k_woe_rx_sample woe_sample;
+ #endif
+ 
+ 	unsigned long dev_flags;
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -9,6 +9,7 @@
+ #include <linux/kernel.h>
+ #include <linux/skbuff.h>
+ #include "core.h"
++#include "woe.h"
+ #include "debug.h"
+ #include "hal_desc.h"
+ #include "hw.h"
+@@ -531,6 +532,8 @@
+ {
+ 	struct ath12k_dp *dp = &ab->dp;
+ 	int i;
++
++	ath12k_woe_rx_unprepare(ab);
+ 
+ 	for (i = 0; i < DP_REO_DST_RING_MAX; i++)
+ 		ath12k_dp_srng_cleanup(ab, &dp->reo_dst_ring[i]);
+@@ -2926,6 +2929,49 @@
+ 	}
+ }
+ 
++static inline void ath12k_dp_rx_woe_sample(struct ath12k_base *ab, u8 reo_ring,
++					   const struct hal_reo_dest_ring *reo,
++					   struct sk_buff *msdu)
++{
++#ifdef CPTCFG_ATH12K_DEBUGFS
++	struct ath12k_woe_rx_sample *sample = &ab->woe_sample;
++	struct hal_rx_desc *rx = (void *)msdu->data;
++	u32 info = le32_to_cpu(reo->rx_msdu_info.info0);
++	u32 tlv = ab->hal.hal_desc_sz;
++	u32 capacity = skb_end_pointer(msdu) - msdu->data;
++	u16 len;
++	u8 pad;
++
++	if (likely(READ_ONCE(sample->state) != ATH12K_WOE_SAMPLE_ARMED))
++		return;
++	/* Use the first MSDU of an MPDU only when its full length fits this
++	 * buffer. A continuation's last buffer also clears CONTINUATION.
++	 */
++	if (!(info & RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU) ||
++	    info & (RX_MSDU_DESC_INFO0_MSDU_CONTINUATION | RX_MSDU_DESC_INFO0_MSDU_DROP) ||
++	    le32_get_bits(reo->info0, HAL_REO_DEST_RING_INFO0_BUFFER_TYPE) !=
++			  HAL_REO_DEST_RING_BUFFER_TYPE_MSDU ||
++	    tlv > capacity || !ath12k_dp_rx_h_msdu_done(ab, rx) ||
++	    ath12k_dp_rx_h_decap_type(ab, rx) != DP_RX_DECAP_TYPE_ETHERNET2_DIX)
++		return;
++	len = ath12k_dp_rx_h_msdu_len(ab, rx);
++	pad = ath12k_dp_rx_h_l3pad(ab, rx);
++	if (len < ETH_HLEN || len + pad > capacity - tlv ||
++	    len != FIELD_GET(RX_MSDU_DESC_INFO0_MSDU_LENGTH, info))
++		return;
++	if (cmpxchg(&sample->state, ATH12K_WOE_SAMPLE_ARMED,
++		    ATH12K_WOE_SAMPLE_WRITING) != ATH12K_WOE_SAMPLE_ARMED)
++		return;
++	sample->descriptor = *reo;
++	sample->skb_dma = ATH12K_SKB_RXCB(msdu)->paddr;
++	sample->tlv_bytes = tlv;
++	sample->msdu_len = len;
++	sample->l3_pad = pad;
++	sample->reo_ring = reo_ring;
++	smp_store_release(&sample->state, ATH12K_WOE_SAMPLE_READY);
++#endif
++}
++
+ int ath12k_dp_rx_process(struct ath12k_base *ab, int ring_id,
+ 			 struct napi_struct *napi, int budget)
+ {
+@@ -3022,6 +3068,8 @@
+ 		}
+ 
+ 		msdu_info = &desc->rx_msdu_info;
++		if (ab == partner_ab)
++			ath12k_dp_rx_woe_sample(ab, srng->ring_id, desc, msdu);
+ 		mpdu_info = &desc->rx_mpdu_info;
+ 
+ 		rxcb->is_first_msdu = !!(le32_to_cpu(msdu_info->info0) &
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -13,6 +13,7 @@
+ #include <linux/of_graph.h>
+ #include "ahb.h"
+ #include "core.h"
++#include "woe.h"
+ #include "dp_tx.h"
+ #include "dp_rx.h"
+ #include "debug.h"
+@@ -940,6 +941,7 @@
+ 	}
+ 
+ 	ath12k_dp_hal_rx_desc_init(ab);
++	ath12k_woe_rx_prepare(ab);
+ 
+ 	ret = ath12k_wmi_cmd_init(ab);
+ 	if (ret) {
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1278,6 +1278,34 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(ath12k_srng_layout);
+ 
++static int ath12k_woe_rx_sample_show(struct seq_file *s, void *unused)
++{
++	struct ath12k_base *ab = s->private;
++	struct ath12k_woe_rx_sample *sample = &ab->woe_sample;
++	struct ath12k_buffer_addr *buf = &sample->descriptor.buf_addr_info;
++	int state = smp_load_acquire(&sample->state);
++	dma_addr_t addr;
++	s64 delta;
++	u32 cookie;
++	u8 rbm;
++
++	if (state != ATH12K_WOE_SAMPLE_READY) {
++		seq_puts(s, state == ATH12K_WOE_SAMPLE_OFF ? "inactive\n" : "waiting\n");
++		return 0;
++	}
++	ath12k_hal_rx_buf_addr_info_get(buf, &addr, &cookie, &rbm);
++	delta = (s64)addr - (s64)sample->skb_dma;
++	seq_printf(s, "reo_ring %u\nbuf_addr %pad\nskb_dma %pad\nbuf_minus_skb %lld\n",
++		   sample->reo_ring, &addr, &sample->skb_dma, delta);
++	seq_printf(s, "tlv_bytes %u\nl3_pad %u\nmsdu_len %u\nethernet_minus_buf %lld\n",
++		   sample->tlv_bytes, sample->l3_pad, sample->msdu_len,
++		   sample->tlv_bytes + sample->l3_pad - delta);
++	seq_printf(s, "reo_descriptor %*phN\n", (int)sizeof(sample->descriptor),
++		   &sample->descriptor);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ath12k_woe_rx_sample);
++
+ void ath12k_debugfs_pdev_create(struct ath12k_base *ab)
+ {
+ 	debugfs_create_file("simulate_fw_crash", 0600, ab->debugfs_soc, ab,
+@@ -1288,6 +1316,9 @@
+ 
+ 	debugfs_create_file("srng_layout", 0400, ab->debugfs_soc, ab,
+ 			    &ath12k_srng_layout_fops);
++	if (IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH))
++		debugfs_create_file("woe_rx_sample", 0400, ab->debugfs_soc, ab,
++				    &ath12k_woe_rx_sample_fops);
+ }
+ 
+ void ath12k_debugfs_soc_create(struct ath12k_base *ab)

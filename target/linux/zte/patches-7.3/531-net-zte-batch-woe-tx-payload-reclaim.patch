@@ -1,0 +1,187 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: recycle WOE TX payloads in validated batches
+
+Validate each WBM address and its ownership before publishing a completion
+batch. Retire consumed free-ring slots under one lock and ring the IDM
+doorbell once per batch, matching the stock mark/commit interface. Reject
+malformed batches atomically and retain the existing TX fault handling.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1040,30 +1040,35 @@
+ 	mutex_unlock(&eth->datapath_lock);
+ }
+ 
+-/* QCN9224 WBM4 returns the DMA address of the transmitted payload. */
+-static int zx279133_woe_tx_reclaim(struct zte_nppt_woe *lease,
+-				       dma_addr_t address)
++/* QCN9224 WBM4 returns the DMA addresses of transmitted payloads. */
++static int
++zx279133_woe_tx_reclaim_batch(struct zte_nppt_woe *lease,
++			      const dma_addr_t *address, unsigned int count)
+ {
+ 	struct zx279133_eth *eth = lease->provider->eth;
+ 	__be32 *addresses = lease->free.cpu;
++	u16 indices[ZTE_NPPT_WOE_TX_BATCH];
+ 	unsigned long flags;
+-	u32 next, read_index, index = 0;
+-	unsigned int chunk;
+-	bool found = false;
++	u32 next, read_index;
++	unsigned int i, chunk;
+ 	int ret = 0;
+ 
+-	for (chunk = 0; chunk < WOE_PAYLOAD_CHUNKS; chunk++) {
+-		dma_addr_t base = lease->payload[chunk].dma;
+-		u32 count = min_t(u32, WOE_BUFFERS_PER_CHUNK,
+-			ZTE_NPPT_WOE_ENTRIES - chunk * WOE_BUFFERS_PER_CHUNK);
+-
+-		if (address >= base && address - base <
+-		    count * ZTE_NPPT_WOE_PAYLOAD_BYTES &&
+-		    !((address - base) % ZTE_NPPT_WOE_PAYLOAD_BYTES)) {
+-			index = chunk * WOE_BUFFERS_PER_CHUNK +
+-				(address - base) / ZTE_NPPT_WOE_PAYLOAD_BYTES;
+-			found = true;
+-			break;
++	if (!count || count > ARRAY_SIZE(indices))
++		return -EINVAL;
++	for (i = 0; i < count; i++) {
++		indices[i] = ZTE_NPPT_WOE_ENTRIES;
++		for (chunk = 0; chunk < WOE_PAYLOAD_CHUNKS; chunk++) {
++			dma_addr_t base = lease->payload[chunk].dma;
++			u32 entries = min_t(u32, WOE_BUFFERS_PER_CHUNK,
++				ZTE_NPPT_WOE_ENTRIES - chunk * WOE_BUFFERS_PER_CHUNK);
++
++			if (address[i] >= base && address[i] - base <
++			    entries * ZTE_NPPT_WOE_PAYLOAD_BYTES &&
++			    !((address[i] - base) % ZTE_NPPT_WOE_PAYLOAD_BYTES)) {
++				indices[i] = chunk * WOE_BUFFERS_PER_CHUNK +
++					(address[i] - base) / ZTE_NPPT_WOE_PAYLOAD_BYTES;
++				break;
++			}
+ 		}
+ 	}
+ 	spin_lock_irqsave(&lease->reclaim_lock, flags);
+@@ -1075,45 +1080,56 @@
+ 		ret = -EIO;
+ 		goto unlock;
+ 	}
+-	if (!found) {
+-		lease->tx_invalid++;
+-		ret = -EINVAL;
+-		goto fault;
+-	}
+-	read_index = readl(eth->base + 0x280470);
++	read_index = readl(eth->base + WOE_FREE_READ);
+ 	if (read_index >= ZTE_NPPT_WOE_ENTRIES) {
+ 		lease->tx_invalid++;
+ 		ret = -EIO;
+ 		goto fault;
+ 	}
+-	/* IDM RD points at the next free-ring slot. Retire consumed slots
+-	 * before accepting completions. At most N-1 addresses are published,
+-	 * so hardware cannot lap this snapshot without CPU replenishment.
++	/* IDM cannot lap this snapshot without a new CPU publication. Retire
++	 * consumed slots once, then reserve every returned address atomically.
+ 	 */
+ 	while (lease->free_read != read_index) {
+ 		lease->payload_in_free[lease->free_slots[lease->free_read]] = false;
+ 		lease->free_read = (lease->free_read + 1) % ZTE_NPPT_WOE_ENTRIES;
+ 	}
+-	if (lease->payload_in_free[index]) {
+-		lease->tx_duplicate++;
+-		ret = -EALREADY;
+-		goto fault;
+-	}
+-	next = (lease->free_write + 1) % ZTE_NPPT_WOE_ENTRIES;
+-	if (next == read_index) {
++	if (count > (read_index + ZTE_NPPT_WOE_ENTRIES - lease->free_write - 1) %
++	    ZTE_NPPT_WOE_ENTRIES) {
+ 		lease->tx_full++;
+ 		ret = -ENOSPC;
+ 		goto fault;
+ 	}
+-	addresses[next] = cpu_to_be32(lower_32_bits(address));
+-	lease->free_slots[next] = index;
+-	lease->payload_in_free[index] = true;
++	for (i = 0; i < count; i++) {
++		if (indices[i] >= ZTE_NPPT_WOE_ENTRIES) {
++			lease->tx_invalid++;
++			ret = -EINVAL;
++			goto rollback;
++		}
++		if (lease->payload_in_free[indices[i]]) {
++			lease->tx_duplicate++;
++			ret = -EALREADY;
++			goto rollback;
++		}
++		lease->payload_in_free[indices[i]] = true;
++	}
++	next = lease->free_write;
++	for (i = 0; i < count; i++) {
++		next = (next + 1) % ZTE_NPPT_WOE_ENTRIES;
++		addresses[next] = cpu_to_be32(lower_32_bits(address[i]));
++		lease->free_slots[next] = indices[i];
++	}
++	/* Match the stock mark/commit interface: one barrier and doorbell for
++	 * the whole completion batch. Invalid batches publish no addresses.
++	 */
+ 	dma_wmb();
+-	writel(next, eth->base + 0x280464);
++	writel(next, eth->base + WOE_FREE_WRITE);
+ 	lease->free_write = next;
+-	lease->tx_reclaimed_dma = address;
+-	WRITE_ONCE(lease->tx_reclaimed, lease->tx_reclaimed + 1);
++	lease->tx_reclaimed_dma = address[count - 1];
++	WRITE_ONCE(lease->tx_reclaimed, lease->tx_reclaimed + count);
+ 	goto unlock;
++rollback:
++	while (i)
++		lease->payload_in_free[indices[--i]] = false;
+ fault:
+ 	WRITE_ONCE(lease->tx_pool_fault, true);
+ 	if (READ_ONCE(lease->tx_started))
+@@ -1121,6 +1137,11 @@
+ unlock:
+ 	spin_unlock_irqrestore(&lease->reclaim_lock, flags);
+ 	return ret;
++}
++
++static int zx279133_woe_tx_reclaim(struct zte_nppt_woe *lease, dma_addr_t address)
++{
++	return zx279133_woe_tx_reclaim_batch(lease, &address, 1);
+ }
+ 
+ bool zx279133_woe_active(struct zx279133_eth *eth)
+@@ -3699,6 +3720,7 @@
+ 	.tx_stop = zx279133_woe_tx_stop,
+ 	.tx_unprepare = zx279133_woe_tx_unprepare,
+ 	.tx_reclaim = zx279133_woe_tx_reclaim,
++	.tx_reclaim_batch = zx279133_woe_tx_reclaim_batch,
+ 	.tx_reclaim_fault = zx279133_woe_tx_reclaim_fault,
+ 	.tx_probe_slot = zx279133_woe_tx_probe_slot,
+ 	.tx_probe_abort = zx279133_woe_tx_probe_abort,
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -14,6 +14,7 @@
+ #define ZTE_NPPT_WOE_RX_PER_CHUNK 32
+ #define ZTE_NPPT_WOE_TID_GROUPS 150
+ #define ZTE_NPPT_WOE_ENTRIES 8192
++#define ZTE_NPPT_WOE_TX_BATCH 64
+ #define ZTE_NPPT_WOE_DESCRIPTOR_BYTES 32
+ #define ZTE_NPPT_WOE_PAYLOAD_BYTES 1600
+ 
+@@ -146,6 +147,11 @@
+ 	void (*tx_stop)(struct zte_nppt_woe *lease, bool can_wait);
+ 	void (*tx_unprepare)(struct zte_nppt_woe *lease);
+ 	int (*tx_reclaim)(struct zte_nppt_woe *lease, dma_addr_t address);
++	/* Atomic. Validate and publish all addresses as one transaction. On a
++	 * malformed batch, retain the entire batch and stop TX admission.
++	 */
++	int (*tx_reclaim_batch)(struct zte_nppt_woe *lease, const dma_addr_t *address,
++				unsigned int count);
+ 	/* Completion polling can report a record with no trustworthy address. */
+ 	void (*tx_reclaim_fault)(struct zte_nppt_woe *lease);
+ 	/* One host-produced TCL3 entry, using a separate coherent payload.

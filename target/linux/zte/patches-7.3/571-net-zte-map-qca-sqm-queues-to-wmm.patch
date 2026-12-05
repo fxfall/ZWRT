@@ -1,0 +1,174 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: map QCA SQM queues through the native WMM classifier
+
+Map q0/1 to CS6, q2 to CS4, q3/4 to CS0 and q5..7 to CS1 before
+the QCA unicast TID lookup. Preserve ECN and update the IPv4 checksum,
+as in the Intel D-17 mapping. Mark only SQM flows admitted while
+wifi_wmm_qos and the upstream queue-split gate are enabled; its existing topology reset retires old flows.
+Fingerprint and read back the extra QCA IRAM and hook, and restore the
+original instruction when SQM is disabled. Keep descriptor mode 1 and
+WOE DMA pool handling unchanged.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -6110,6 +6110,73 @@
+ 	return memcmp(block, verify, sizeof(verify)) ? -EIO : 0;
+ }
+ 
++static const u64 zx279133_qca_sqm_wmm[64] = {
++	0x0500808400008528ULL,
++	0x0000000000000000ULL,
++	0x0108174d975c9500ULL,
++	0x0108174e17511040ULL,
++	0x0108174e974f9020ULL,
++	0x0106400060000525ULL,
++	0x0108174f97538520ULL,
++	0x0108175017521000ULL,
++	0x0106400040000525ULL,
++	0x0108175117538520ULL,
++	0x0108175197531020ULL,
++	0x0108175217531000ULL,
++	0x0106400000000525ULL,
++	0x0108175317538520ULL,
++	0x0106400010000525ULL,
++	0x050080180000053fULL,
++	0x010817549759a860ULL,
++	0x0701400028140521ULL,
++	0x0707c00028028520ULL,
++	0x0000000000000000ULL,
++	0x0507e0f80000052fULL,
++	0x0507c4c800000525ULL,
++	0x0000000000000000ULL,
++	0x068140281f80000fULL,
++	0x040000f800010028ULL,
++	0x0400002800010149ULL,
++	0x01081759975c0520ULL,
++	0x0700c00028000521ULL,
++	0x0000000000000000ULL,
++	0x0500ccc800000525ULL,
++	0x0000000000000000ULL,
++	0x0400001800010009ULL,
++	0x0500c0100000053fULL,
++	0x0701000028022880ULL,
++	0x0701000028002861ULL,
++	0x0000000000000000ULL,
++	0x0108175e88ac8520ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++	0x0000000000000000ULL,
++};
++
+ static int zx279133_ppu_qca_sqm_ext_prepare(struct zx279133_eth *eth,
+ 					   const struct firmware *fw)
+ {
+@@ -6129,15 +6196,16 @@
+ 	    get_unaligned_be64(fw->data + 16 + 777 * 8) != 0x029056e7c002c020ULL ||
+ 	    get_unaligned_be64(fw->data + 16 + 2154 * 8) != ZX279133_PPU_PC2334_ORIG ||
+ 	    get_unaligned_be64(fw->data + 16 + 2045 * 8) != 0x0018000000000000ULL ||
+-	    get_unaligned_be64(fw->data + 16 + 2097 * 8) != 0x0018000000000000ULL)
++	    get_unaligned_be64(fw->data + 16 + 2097 * 8) != 0x0018000000000000ULL ||
++	    get_unaligned_be64(fw->data + 16 + 4438 * 8) != 0x0701000028022880ULL)
+ 		return -ESTALE;
+ 
+-	for (index = 10800; index < 11928; index++)
++	for (index = 10800; index < 11992; index++)
+ 		if (get_unaligned_be64(fw->data + 16 + index * 8) !=
+ 		    0x0018000000000040ULL)
+ 			return -ESTALE;
+ 	memset(block, 0, sizeof(block));
+-	for (index = 10800; index < 11928; index += 4) {
++	for (index = 10800; index < 11992; index += 4) {
+ 		ret = zx279133_ppu_qca_sqm_block_write(eth, index, block);
+ 		if (ret)
+ 			return ret;
+@@ -6165,8 +6233,14 @@
+ 		if (ret)
+ 			goto out;
+ 	}
++	for (index = 0; index < ARRAY_SIZE(zx279133_qca_sqm_wmm); index += 4) {
++		ret = zx279133_ppu_qca_sqm_block_write(eth, 11928 + index,
++						     zx279133_qca_sqm_wmm + index);
++		if (ret)
++			goto out;
++	}
+ 	eth->ppu_sqm_ext_loaded = true;
+-	dev_info(eth->dev, "QCA SQM extension verified at PC10800..11927\n");
++	dev_info(eth->dev, "QCA SQM extension verified at PC10800..11991\n");
+ out:
+ 	kfree(program);
+ 	return ret;
+@@ -7237,4 +7311,5 @@
+ 		{ 2154, ZX279133_PPU_PC2334_ORIG, QCA_SQM_PLCR_HOOK },
++		{ 4438, 0x0701000028022880ULL, 0x010808ab974c0520ULL },
+ 	};
+ 	u64 original[ARRAY_SIZE(hooks)][4];
+ 	u64 block[ARRAY_SIZE(hooks)][4];
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -52,6 +52,12 @@
+ static DEFINE_MUTEX(zx279133_wifi_reg_lock);
+ static atomic_t zx279133_wifi_static_key_refs = ATOMIC_INIT(0);
+ static bool wifi_wmm_qos = true;
++
++bool zx279133_wifi_wmm_qos_enabled(void)
++{
++	return READ_ONCE(wifi_wmm_qos) && zx279133_qos_split_enabled();
++}
++EXPORT_SYMBOL_GPL(zx279133_wifi_wmm_qos_enabled);
+ 
+ static int zx279133_wifi_wmm_qos_set(const char *val,
+ 				     const struct kernel_param *kp)
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -9,6 +9,8 @@
+ #include <linux/zte_woe.h>
+ 
+ struct zx279133_eth;
++
++bool zx279133_wifi_wmm_qos_enabled(void);
+ 
+ /* Hardware SPA & SDT 6 WiFi logical ports: 16..47 (32 vports) */
+ #define ZX279133_WIFI_VPORT_BASE	16U
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -40,6 +40,7 @@
+ #include <linux/zte_nppt_native.h>
+ #include <uapi/linux/zte_npu_ctl.h>
+ #include "zx279133-policy.h"
++#include "zx279133-wifi.h"
+ 
+ /* Admission and the NPU cold-load key layout are enabled together by the
+  * platform package. Capability detection remains mandatory for every rule.
+@@ -1526,6 +1527,8 @@
+ 					   "QCA flow requires plain IPv4/IPv6 between WOE and Ethernet WAN");
+ 			return -EOPNOTSUPP;
+ 		}
++		spec->wifi_sqm_qos = wireless_out &&
++				     zx279133_wifi_wmm_qos_enabled();
+ 		spec->qca_wan_port = wan_port;
+ 		if (wireless_in) {
+ 			*ingress = ZX279133_FLOW_PORT_LAN;

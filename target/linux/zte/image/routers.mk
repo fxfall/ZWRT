@@ -49,3 +49,26 @@ define Device/zte_zxslc-sr1010-max
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += zte_zxslc-sr1010-max
+
+# RAM-only G7715V5 bring-up. Keep the factory partition map read-only while
+# the companion Ethernet topology and persistent layout are being validated.
+define Device/zte_g7715v5
+  DEVICE_VENDOR := ZTE
+  DEVICE_MODEL := G7715V5
+  DEVICE_VARIANT := RAM diagnostics
+  DEVICE_DTS := zx279133-g7715v5
+  SUPPORTED_DEVICES := zte,zx279133-g7715v5
+  KERNEL_LOADADDR := 0x80200000
+  KERNEL_ENTRY := 0x80200000
+  KERNEL_INITRAMFS = kernel-bin | gzip | fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
+  DEVICE_PACKAGES := $(ZTE_PLATFORM_PACKAGES) \
+	npu-qos sqm-npu-policy luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
+	kmod-zte-npu kmod-zte-fnoffload kmod-zte-npu-pon kmod-zte-direct-ge \
+	kmod-zte-zx279201 zte-pon-tools luci-app-zte-pon \
+	kmod-ath12k ath12k-firmware-qcn9274 wpad-openssl hostapd-utils wpa-cli \
+	iw ethtool iperf3 ip-full dnsmasq-full \
+	firewall4 nftables-json odhcp6c odhcpd-ipv6only
+  IMAGES :=
+  ARTIFACTS :=
+endef
+TARGET_DEVICES += zte_g7715v5

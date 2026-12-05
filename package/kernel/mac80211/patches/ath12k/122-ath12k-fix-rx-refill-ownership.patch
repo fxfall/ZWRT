@@ -1,0 +1,39 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: align empty RX skbs and publish after slot allocation
+
+Reserve alignment headroom before DMA mapping the empty skb. skb_pull()
+checks skb->len and cannot advance the data pointer here. Keep a failed
+ring reservation from leaving the freed skb attached to a descriptor that
+will be returned to the free list.
+
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -358,9 +358,9 @@
+ 
+ 		if (!IS_ALIGNED((unsigned long)skb->data,
+ 				DP_RX_BUFFER_ALIGN_SIZE)) {
+-			skb_pull(skb,
+-				 PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
+-				 skb->data);
++			skb_reserve(skb,
++				    PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
++				    skb->data);
+ 		}
+ 
+ 		paddr = dma_map_single(ab->dev, skb->data,
+@@ -375,7 +375,6 @@
+ 		if (!rx_desc)
+ 			goto fail_dma_unmap;
+ 
+-		rx_desc->skb = skb;
+ 		cookie = rx_desc->cookie;
+ 
+ 		desc = ath12k_hal_srng_src_get_next_entry(ab, srng);
+@@ -383,6 +382,7 @@
+ 			goto fail_dma_unmap;
+ 
+ 		list_del(&rx_desc->list);
++		rx_desc->skb = skb;
+ 		ATH12K_SKB_RXCB(skb)->paddr = paddr;
+ 
+ 		num_remain--;

@@ -1,0 +1,172 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: reclaim stock WOE DMA before firmware reset
+
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -1440,14 +1440,13 @@
+ 	idr_init(&ar->txmgmt_idr);
+ }
+ 
+-static void ath12k_core_pre_reconfigure_recovery(struct ath12k_base *ab)
++static int ath12k_core_pre_reconfigure_recovery(struct ath12k_base *ab)
+ {
+ 	struct ath12k_hw_group *ag = ab->ag;
+ 	struct ath12k *ar;
+ 	struct ath12k_hw *ah;
+ 	int i, j;
+ 
+-	ath12k_woe_tx_stop(ab, false);
+ 	spin_lock_bh(&ab->base_lock);
+ 	ab->stats.fw_crash_counter++;
+ 	spin_unlock_bh(&ab->base_lock);
+@@ -1509,6 +1508,7 @@
+ 
+ 	wake_up(&ab->wmi_ab.tx_credits_wq);
+ 	wake_up(&ab->peer_mapping_wq);
++	return ath12k_woe_ser_prepare(ab);
+ }
+ 
+ static void ath12k_update_11d(struct work_struct *work)
+@@ -1687,7 +1687,8 @@
+ 	atomic_set(&ab->recovery_count, 0);
+ 
+ 	ath12k_coredump_collect(ab);
+-	ath12k_core_pre_reconfigure_recovery(ab);
++	if (ath12k_core_pre_reconfigure_recovery(ab))
++		return;
+ 
+ 	ath12k_core_post_reconfigure_recovery(ab);
+ 
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ /* Copyright (C) 2026 Enceka <enceka@yeah.net> */
+ #include <linux/module.h>
++#include <linux/bitmap.h>
+ #include <linux/hrtimer.h>
+ #include <linux/if_vlan.h>
+ #include <linux/pci.h>
+@@ -2230,7 +2231,8 @@
+ 	    !woe->ops->rx_pool_alloc || !woe->ops->rx_test_frame ||
+ 	    !woe->ops->rx_submit_batch || !woe->ops->rx_key_revoke ||
+ 	    !woe->ops->rx_start || !woe->ops->rx_submit_window || !woe->ops->rx_stop ||
+-	    !woe->ops->rx_fetch || !woe->ops->rx_host || !woe->ops->rx_reap) {
++	    !woe->ops->rx_fetch || !woe->ops->rx_host || !woe->ops->rx_reap ||
++	    !woe->ops->ser_prepare) {
+ 		ret = -EOPNOTSUPP;
+ 		goto free;
+ 	}
+@@ -2274,6 +2276,90 @@
+ 	ath12k_warn(ab, "WOE %s failed: %d\n", stage, ret);
+ }
+ 
++struct ath12k_woe_ser_collect {
++	struct ath12k_base *ab;
++	unsigned long *seen;
++	struct ath12k_rx_desc_info **descs;
++	unsigned int count, duplicates;
++};
++
++static int ath12k_woe_ser_collect(void *private, u32 dma)
++{
++	struct ath12k_woe_ser_collect *collect = private;
++	struct ath12k_base *ab = collect->ab;
++	struct ath12k_woe *woe = ab->woe;
++	struct ath12k_rx_desc_info *desc = ath12k_woe_rx_desc(ab, dma);
++	void *index = xa_load(&woe->rx_dma_cookies, dma / DP_RX_BUFFER_SIZE);
++	unsigned long slot;
++
++	if (!desc || !xa_is_value(index))
++		return -ERANGE;
++	slot = xa_to_value(index);
++	if (slot >= ATH12K_RX_DESC_COUNT(ab) || !desc->in_use ||
++	    desc->device_id != ab->device_id || desc->magic != ATH12K_DP_RX_DESC_MAGIC ||
++	    !READ_ONCE(desc->skb) || ATH12K_SKB_RXCB(desc->skb)->paddr != dma)
++		return -ESTALE;
++	if (test_and_set_bit(slot, collect->seen)) {
++		collect->duplicates++;
++		return 0;
++	}
++	collect->descs[collect->count++] = desc;
++	return 0;
++}
++
++int ath12k_woe_ser_prepare(struct ath12k_base *ab)
++{
++	struct ath12k_woe *woe = ab->woe;
++	struct ath12k_woe_ser_collect collect = { .ab = ab };
++	unsigned int group, index;
++	int ret = -ENOMEM;
++
++	if (!woe || !woe->queue_prepared)
++		return 0;
++	if (!woe->rx_stock || !woe->ops->ser_prepare) {
++		ath12k_woe_tx_stop(ab, false);
++		return -EOPNOTSUPP;
++	}
++	collect.seen = bitmap_zalloc(ATH12K_RX_DESC_COUNT(ab), GFP_KERNEL);
++	collect.descs = kvcalloc(ATH12K_RX_DESC_COUNT(ab), sizeof(*collect.descs), GFP_KERNEL);
++	spin_lock_bh(&ab->base_lock);
++	woe->tids_enabled = false;
++	woe->direct_waiting = false;
++	ath12k_woe_tx_revoke(&woe->tx);
++	WRITE_ONCE(woe->frame_armed, false);
++	for (group = 0; group < ARRAY_SIZE(woe->tids); group++)
++		ath12k_woe_ap_revoke(woe, group);
++	spin_unlock_bh(&ab->base_lock);
++	ath12k_hif_irq_disable(ab);
++	hrtimer_cancel(&woe->direct_timer);
++	cancel_delayed_work_sync(&woe->direct_work);
++	cancel_delayed_work_sync(&woe->reap_work);
++	cancel_delayed_work_sync(&woe->tid_work);
++	flush_work(&woe->frame_work);
++	flush_work(&woe->batch_work);
++	if (!collect.seen || !collect.descs) {
++		ath12k_woe_tx_stop(ab, false);
++		goto out;
++	}
++	ret = woe->ops->ser_prepare(woe->lease, ath12k_woe_ser_collect, &collect);
++	if (ret)
++		goto out;
++	for (index = 0; index < collect.count; index++) {
++		struct ath12k_rx_desc_info *desc = collect.descs[index];
++		struct hal_reo_dest_ring reo = {};
++
++		ath12k_dp_rx_woe_complete(ab, &reo, desc, 0, false, false);
++	}
++	ath12k_info(ab, "WOE SER part1 ready: RX reclaimed=%u duplicates=%u pool=%u\n",
++		    collect.count, collect.duplicates, ATH12K_RX_DESC_COUNT(ab));
++out:
++	bitmap_free(collect.seen);
++	kvfree(collect.descs);
++	if (ret)
++		ath12k_err(ab, "WOE SER DMA quarantine: %d; radio reset withheld\n", ret);
++	return ret;
++}
++
+ void ath12k_woe_tx_stop(struct ath12k_base *ab, bool can_wait)
+ {
+ 	struct ath12k_woe *woe = ab->woe;
+@@ -2503,6 +2589,11 @@
+ {
+ }
+ 
++int ath12k_woe_ser_prepare(struct ath12k_base *ab)
++{
++	return 0;
++}
++
+ void ath12k_woe_tx_stop(struct ath12k_base *ab, bool can_wait)
+ {
+ }
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -86,6 +86,7 @@
+ 
+ void ath12k_woe_pool_init(struct ath12k_base *ab);
+ void ath12k_woe_tx_stop(struct ath12k_base *ab, bool can_wait);
++int ath12k_woe_ser_prepare(struct ath12k_base *ab);
+ void ath12k_woe_pool_free(struct ath12k_base *ab);
+ 
+ #endif

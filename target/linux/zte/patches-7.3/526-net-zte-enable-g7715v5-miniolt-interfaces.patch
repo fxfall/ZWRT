@@ -1,0 +1,47 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: enable G7715V5 mini-OLT control interfaces by default
+
+Prepare the companion SerDes, SPI ABI and management netdev on G7715V5
+without requiring diagnostic module options. The companion probe and
+netdev registration check the board identity. Explicit module options
+can still disable each interface. The UCI-controlled userspace service
+starts the GPON controller when requested.
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -74,12 +74,12 @@
+ #define RTL8221B_FULL_DUPLEX	BIT(3)
+ #define RTL8221B_SPEED_MASK	(GENMASK(10, 9) | GENMASK(5, 4))
+ 
+-static bool g7715v5_miniolt_serdes;
++static bool g7715v5_miniolt_serdes = true;
+ module_param(g7715v5_miniolt_serdes, bool, 0444);
+ MODULE_PARM_DESC(g7715v5_miniolt_serdes,
+ 		 "Initialize the G7715V5 companion mini-OLT GPON SerDes");
+ 
+-static bool g7715v5_miniolt_compat;
++static bool g7715v5_miniolt_compat = true;
+ module_param(g7715v5_miniolt_compat, bool, 0444);
+ MODULE_PARM_DESC(g7715v5_miniolt_compat,
+ 		 "Expose the factory G7715V5 mini-OLT SPI ioctl ABI");
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -29,7 +29,7 @@
+ #include "zx279133.h"
+ #include "zx279133-lan.h"
+ 
+-static bool g7715v5_miniolt_netdev;
++static bool g7715v5_miniolt_netdev = true;
+ module_param(g7715v5_miniolt_netdev, bool, 0444);
+ MODULE_PARM_DESC(g7715v5_miniolt_netdev,
+ 		 "Expose the G7715V5 companion mini-OLT management interface");
+@@ -750,7 +750,8 @@
+ 	struct net_device *ndev;
+ 	int ret;
+ 
+-	if (!g7715v5_miniolt_netdev || !eth->zx201_tagging)
++	if (!g7715v5_miniolt_netdev || !eth->zx201_tagging ||
++	    !of_machine_is_compatible("zte,zx279133-g7715v5"))
+ 		return 0;
+ 
+ 	ndev = devm_alloc_etherdev_mqs(eth->dev, sizeof(eth),

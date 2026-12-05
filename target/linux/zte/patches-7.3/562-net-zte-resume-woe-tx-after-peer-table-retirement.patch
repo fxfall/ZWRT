@@ -1,0 +1,56 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: resume WOE TX after peer table retirement
+
+Retiring any AP or station group drains and stops the shared TX engine.
+The next peer install previously left it stopped forever, so wifi cycling
+and station deauthentication lost hardware offload until manual tx-start.
+
+Track the requested TX state separately from the hardware running state.
+Resume after a successful peer install when TX is still requested. An
+explicit debugfs stop, client teardown or fault cancels that request.
+All transitions use datapath_lock and the existing drain/start checks.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -381,6 +381,7 @@
+ 	bool tx_pool_fault;
+ 	bool tx_stopping;
+ 	bool tx_started;
++	bool tx_enabled;
+ 	bool tx_format_active;
+ 	/* Diagnostic restore left some format registers at stock values. */
+ 	bool tx_format_partial;
+@@ -1156,6 +1157,7 @@
+ 	struct zx279133_eth *eth = lease->provider->eth;
+ 
+ 	mutex_lock(&eth->datapath_lock);
++	lease->tx_enabled = false;
+ 	zx279133_woe_tx_stop_locked(lease, can_wait);
+ 	mutex_unlock(&eth->datapath_lock);
+ }
+@@ -1205,6 +1207,7 @@
+ 		zx279133_woe_tx_reclaim_fault(lease);
+ 		return -EIO;
+ 	}
++	lease->tx_enabled = true;
+ 	lease->tx_status = 0;
+ 	return 0;
+ }
+@@ -1230,6 +1233,8 @@
+ 	list_for_each_entry(provider, &zx279133_woe_providers, node) {
+ 		if (provider->eth != eth || !provider->owner)
+ 			continue;
++		if (!start)
++			provider->owner->tx_enabled = false;
+ 		ret = start ? zx279133_woe_tx_start_locked(provider->owner) :
+ 			zx279133_woe_tx_stop_locked(provider->owner, true);
+ 		break;
+@@ -3691,6 +3696,8 @@
+ 			}
+ 			spin_unlock_bh(&provider->ap_lock);
+ 		}
++		if (!ret && lease->tx_enabled && !lease->tx_started)
++			ret = zx279133_woe_tx_start_locked(lease);
+ 	}
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;

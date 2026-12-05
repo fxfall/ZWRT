@@ -1,0 +1,115 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: allocate coherent buffers for QCN9224 RXDMA
+
+Export 64 KiB chunks through the existing WOE lease. Each chunk has the
+same 32-bit DMA address on both devices. Require a direct, cache-coherent
+PCI mapping that stays valid until teardown. Publish the chunk array only
+after the entire allocation succeeds.
+
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,13 +6,20 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 5
++#define ZTE_NPPT_WOE_API_VERSION 6
++#define ZTE_NPPT_WOE_RX_BYTES 2048
++#define ZTE_NPPT_WOE_RX_PER_CHUNK 32
+ #define ZTE_NPPT_WOE_TID_GROUPS 150
+ #define ZTE_NPPT_WOE_ENTRIES 8192
+ #define ZTE_NPPT_WOE_DESCRIPTOR_BYTES 32
+ #define ZTE_NPPT_WOE_PAYLOAD_BYTES 1600
+ 
+ struct zte_nppt_woe;
++
++struct zte_nppt_woe_rx_chunk {
++	void *cpu;
++	dma_addr_t dma;
++};
+ 
+ struct zte_nppt_woe_peer {
+ 	u16 peer_id;
+@@ -74,6 +81,11 @@
+ 	int (*tid_set)(struct zte_nppt_woe *lease, u16 group,
+ 		       const struct zte_nppt_woe_peer *peer);
+ 	int (*tid_clear)(struct zte_nppt_woe *lease, u16 group);
++	/* Before RXDMA starts, allocate chunks shared with the PCI endpoint.
++	 * The caller owns the output array. Release tears down the mappings.
++	 */
++	int (*rx_pool_alloc)(struct zte_nppt_woe *lease,
++			     struct zte_nppt_woe_rx_chunk *chunks, u32 count);
+ };
+ 
+ const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void);
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -64,6 +64,8 @@
+ 	struct zx279133_woe_dma tx;
+ 	struct zx279133_woe_dma free;
+ 	struct zx279133_woe_dma payload[WOE_PAYLOAD_CHUNKS];
++	struct zx279133_woe_dma *rx_chunks;
++	u32 rx_chunk_count;
+ 	dma_addr_t payload_dma[ZTE_NPPT_WOE_ENTRIES];
+ 	spinlock_t reclaim_lock;
+ 	u32 free_write;
+@@ -147,10 +149,51 @@
+ {
+ 	unsigned int i;
+ 
++	for (i = 0; i < lease->rx_chunk_count; i++)
++		zx279133_woe_dma_free(lease, &lease->rx_chunks[i]);
++	kvfree(lease->rx_chunks);
+ 	for (i = 0; i < WOE_PAYLOAD_CHUNKS; i++)
+ 		zx279133_woe_dma_free(lease, &lease->payload[i]);
+ 	zx279133_woe_dma_free(lease, &lease->free);
+ 	zx279133_woe_dma_free(lease, &lease->tx);
++}
++
++static int zx279133_woe_rx_pool_alloc(struct zte_nppt_woe *lease,
++					  struct zte_nppt_woe_rx_chunk *chunks, u32 count)
++{
++	struct zx279133_woe_dma *regions;
++	unsigned int i;
++	int ret;
++
++	if (!chunks || !count || count > 512 || lease->rx_chunks)
++		return -EINVAL;
++	regions = kvcalloc(count, sizeof(*regions), GFP_KERNEL);
++	if (!regions)
++		return -ENOMEM;
++	for (i = 0; i < count; i++) {
++		ret = zx279133_woe_dma_alloc(lease, &regions[i],
++				ZTE_NPPT_WOE_RX_PER_CHUNK * ZTE_NPPT_WOE_RX_BYTES);
++		if (ret)
++			goto unwind;
++		if (sg_dma_is_swiotlb(regions[i].sgt.sgl) ||
++		    dma_need_sync(lease->wifi, regions[i].dma)) {
++			ret = -EOPNOTSUPP;
++			goto unwind;
++		}
++	}
++	for (i = 0; i < count; i++) {
++		chunks[i].cpu = regions[i].cpu;
++		chunks[i].dma = regions[i].dma;
++	}
++	lease->rx_chunks = regions;
++	lease->rx_chunk_count = count;
++	return 0;
++
++unwind:
++	for (i++; i; i--)
++		zx279133_woe_dma_free(lease, &regions[i - 1]);
++	kvfree(regions);
++	return ret;
+ }
+ 
+ static int zx279133_woe_pool_alloc(struct zte_nppt_woe *lease)
+@@ -776,6 +819,7 @@
+ 	.tx_unprepare = zx279133_woe_tx_unprepare,
+ 	.tx_reclaim = zx279133_woe_tx_reclaim,
+ 	.rx_prepare = zx279133_woe_rx_prepare,
++	.rx_pool_alloc = zx279133_woe_rx_pool_alloc,
+ 	.rx_unprepare = zx279133_woe_rx_unprepare,
+ 	.tid_set = zx279133_woe_tid_set,
+ 	.tid_clear = zx279133_woe_tid_clear,

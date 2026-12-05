@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Enceka <enceka@yeah.net>
+Date: Sun, 29 Nov 2026 23:28:18 +0800
+Subject: [PATCH] wifi: ath12k: expose G7715V5 calibration versions
+
+Query the loaded calibration through CHECK_CAL_VERSION when the G7715V5
+SoC debugfs file is read. The stock QCN9224 sends a SoC-level request and
+returns the current meta and board calibration versions, raw status, and
+a 20-byte board MCN in the fixed TLV.
+---
+ drivers/net/wireless/ath/ath12k/debugfs.c | 43 ++++++++++++
+ drivers/net/wireless/ath/ath12k/wmi.c     | 85 +++++++++++++++++++++++
+ drivers/net/wireless/ath/ath12k/wmi.h     | 10 +++
+ 3 files changed, 138 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath12k/debugfs.c b/drivers/net/wireless/ath/ath12k/debugfs.c
+index 2f53597..471ccfa 100644
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -4,6 +4,7 @@
+  * Copyright (c) 2021-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
++#include <linux/of.h>
+ #include <linux/seq_file.h>
+ 
+ #include "core.h"
+@@ -103,6 +104,41 @@ static const struct file_operations fops_simulate_fw_crash = {
+ 	.llseek = default_llseek,
+ };
+ 
++static int ath12k_cal_version_show(struct seq_file *s, void *data)
++{
++	struct ath12k_base *ab = s->private;
++	struct ath12k_wmi_cal_version version;
++	const char *status;
++	int ret;
++
++	/* Device removal can remove debugfs while holding core_lock. */
++	if (!mutex_trylock(&ab->core_lock))
++		return -EBUSY;
++
++	if (!test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags) ||
++	    test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) ||
++	    test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
++		ret = -ENODEV;
++	else
++		ret = ath12k_wmi_get_cal_version(ab, &version);
++
++	mutex_unlock(&ab->core_lock);
++	if (ret)
++		return ret;
++
++	if (!version.status)
++		status = "not_calibrated_with_feature";
++	else
++		status = version.status == 1 ? "ok" : "not_ok";
++
++	seq_printf(s, "current_meta_cal_version %u\nboard_cal_version %u\nstatus %u\nstatus_text %s\n",
++		   version.current_meta_cal_version, version.board_cal_version,
++		   version.status, status);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ath12k_cal_version);
++
+ static ssize_t ath12k_write_tpc_stats_type(struct file *file,
+ 					   const char __user *user_buf,
+ 					   size_t count, loff_t *ppos)
+@@ -1280,6 +1316,13 @@ DEFINE_SHOW_ATTRIBUTE(ath12k_srng_layout);
+ 
+ void ath12k_debugfs_pdev_create(struct ath12k_base *ab)
+ {
++	if (ab->hif.bus == ATH12K_BUS_PCI &&
++	    ab->hw_params->hw_rev == ATH12K_HW_QCN9274_HW20 &&
++	    ab->fw_mode == ATH12K_FIRMWARE_MODE_NORMAL &&
++	    of_machine_is_compatible("zte,zx279133-g7715v5"))
++		debugfs_create_file("cal_version", 0400, ab->debugfs_soc, ab,
++				    &ath12k_cal_version_fops);
++
+ 	debugfs_create_file("simulate_fw_crash", 0600, ab->debugfs_soc, ab,
+ 			    &fops_simulate_fw_crash);
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/wmi.c b/drivers/net/wireless/ath/ath12k/wmi.c
+index 28d86af..1b3d8a0 100644
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -119,6 +119,18 @@ struct ath12k_wmi_tlv_policy {
+ 	size_t min_len;
+ };
+ 
++struct wmi_pdev_check_cal_version_cmd {
++	__le32 tlv_header;
++	__le32 pdev_id;
++} __packed;
++
++struct wmi_pdev_check_cal_version_event {
++	__le32 current_meta_cal_version;
++	__le32 board_cal_version;
++	__le32 status;
++	u8 board_mcn[20];
++} __packed;
++
+ struct wmi_tlv_mgmt_rx_parse {
+ 	const struct ath12k_wmi_mgmt_rx_params *fixed;
+ 	const u8 *frame_buf;
+@@ -172,6 +184,8 @@ static const struct ath12k_wmi_tlv_policy ath12k_wmi_tlv_policies[] = {
+ 		.min_len = sizeof(struct wmi_rfkill_state_change_event) },
+ 	[WMI_TAG_PDEV_CTL_FAILSAFE_CHECK_EVENT] = {
+ 		.min_len = sizeof(struct wmi_pdev_ctl_failsafe_chk_event) },
++	[WMI_TAG_PDEV_CHECK_CAL_VERSION_EVENT] = {
++		.min_len = sizeof(struct wmi_pdev_check_cal_version_event) },
+ 	[WMI_TAG_HOST_SWFDA_EVENT] = {
+ 		.min_len = sizeof(struct wmi_fils_discovery_event) },
+ 	[WMI_TAG_OFFLOAD_PRB_RSP_TX_STATUS_EVENT] = {
+@@ -4137,6 +4151,48 @@ int ath12k_wmi_wait_for_unified_ready(struct ath12k_base *ab)
+ 	return 0;
+ }
+ 
++int ath12k_wmi_get_cal_version(struct ath12k_base *ab,
++			       struct ath12k_wmi_cal_version *version)
++{
++	struct ath12k_wmi_base *wmi = &ab->wmi_ab;
++	struct wmi_pdev_check_cal_version_cmd *cmd;
++	struct sk_buff *skb;
++	int ret;
++
++	lockdep_assert_held(&ab->core_lock);
++
++	if (!test_bit(WMI_TLV_SERVICE_CHECK_CAL_VERSION, wmi->svc_map))
++		return -EOPNOTSUPP;
++
++	skb = ath12k_wmi_alloc_skb(wmi, sizeof(*cmd));
++	if (!skb)
++		return -ENOMEM;
++
++	cmd = (struct wmi_pdev_check_cal_version_cmd *)skb->data;
++	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_PDEV_CHECK_CAL_VERSION_CMD,
++						 sizeof(*cmd));
++	cmd->pdev_id = cpu_to_le32(WMI_PDEV_ID_SOC);
++
++	spin_lock_bh(&ab->base_lock);
++	reinit_completion(&wmi->cal_version_done);
++	spin_unlock_bh(&ab->base_lock);
++
++	ret = ath12k_wmi_cmd_send(&wmi->wmi[0], skb, WMI_PDEV_CHECK_CAL_VERSION_CMDID);
++	if (ret) {
++		dev_kfree_skb(skb);
++		return ret;
++	}
++
++	if (!wait_for_completion_timeout(&wmi->cal_version_done, HZ))
++		return -ETIMEDOUT;
++
++	spin_lock_bh(&ab->base_lock);
++	*version = wmi->cal_version;
++	spin_unlock_bh(&ab->base_lock);
++
++	return 0;
++}
++
+ int ath12k_wmi_set_hw_mode(struct ath12k_base *ab,
+ 			   enum wmi_host_hw_mode_config_type mode)
+ {
+@@ -9732,6 +9788,31 @@ out_unlock:
+ 	rcu_read_unlock();
+ }
+ 
++static void ath12k_wmi_event_cal_version(struct ath12k_base *ab,
++					 struct sk_buff *skb)
++{
++	struct ath12k_wmi_base *wmi = &ab->wmi_ab;
++	const struct wmi_pdev_check_cal_version_event *ev;
++	const void **tb;
++
++	tb = ath12k_wmi_tlv_parse_alloc(ab, skb, GFP_ATOMIC);
++	if (IS_ERR(tb))
++		return;
++
++	ev = tb[WMI_TAG_PDEV_CHECK_CAL_VERSION_EVENT];
++	if (ev) {
++		spin_lock_bh(&ab->base_lock);
++		wmi->cal_version.current_meta_cal_version =
++			le32_to_cpu(ev->current_meta_cal_version);
++		wmi->cal_version.board_cal_version = le32_to_cpu(ev->board_cal_version);
++		wmi->cal_version.status = le32_to_cpu(ev->status);
++		complete(&wmi->cal_version_done);
++		spin_unlock_bh(&ab->base_lock);
++	}
++
++	kfree(tb);
++}
++
+ static void ath12k_wmi_op_rx(struct ath12k_base *ab, struct sk_buff *skb)
+ {
+ 	struct wmi_cmd_hdr *cmd_hdr;
+@@ -9794,6 +9875,9 @@ static void ath12k_wmi_op_rx(struct ath12k_base *ab, struct sk_buff *skb)
+ 	case WMI_PDEV_BSS_CHAN_INFO_EVENTID:
+ 		ath12k_pdev_bss_chan_info_event(ab, skb);
+ 		break;
++	case WMI_PDEV_CHECK_CAL_VERSION_EVENTID:
++		ath12k_wmi_event_cal_version(ab, skb);
++		break;
+ 	case WMI_VDEV_INSTALL_KEY_COMPLETE_EVENTID:
+ 		ath12k_vdev_install_key_compl_event(ab, skb);
+ 		break;
+@@ -10148,6 +10232,7 @@ int ath12k_wmi_attach(struct ath12k_base *ab)
+ 	/* TODO: Init remaining wmi soc resources required */
+ 	init_completion(&ab->wmi_ab.service_ready);
+ 	init_completion(&ab->wmi_ab.unified_ready);
++	init_completion(&ab->wmi_ab.cal_version_done);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/net/wireless/ath/ath12k/wmi.h b/drivers/net/wireless/ath/ath12k/wmi.h
+index f3a9c5b..42f9c9b 100644
+--- a/drivers/net/wireless/ath/ath12k/wmi.h
++++ b/drivers/net/wireless/ath/ath12k/wmi.h
+@@ -5201,6 +5201,12 @@ struct ath12k_hw_mode_info {
+ 							    [MAX_RADIOS];
+ };
+ 
++struct ath12k_wmi_cal_version {
++	u32 current_meta_cal_version;
++	u32 board_cal_version;
++	u32 status;
++};
++
+ struct ath12k_wmi_base {
+ 	struct ath12k_base *ab;
+ 	struct ath12k_wmi_pdev wmi[MAX_RADIOS];
+@@ -5209,6 +5215,8 @@ struct ath12k_wmi_base {
+ 
+ 	struct completion service_ready;
+ 	struct completion unified_ready;
++	struct completion cal_version_done;
++	struct ath12k_wmi_cal_version cal_version;
+ 	DECLARE_BITMAP(svc_map, WMI_MAX_EXT2_SERVICE);
+ 	wait_queue_head_t tx_credits_wq;
+ 	u32 num_mem_chunks;
+@@ -6340,6 +6348,8 @@ int ath12k_wmi_pdev_set_param(struct ath12k *ar, u32 param_id,
+ 			      u32 param_value, u8 pdev_id);
+ int ath12k_wmi_pdev_set_ps_mode(struct ath12k *ar, int vdev_id, u32 enable);
+ int ath12k_wmi_wait_for_unified_ready(struct ath12k_base *ab);
++int ath12k_wmi_get_cal_version(struct ath12k_base *ab,
++			       struct ath12k_wmi_cal_version *version);
+ int ath12k_wmi_cmd_init(struct ath12k_base *ab);
+ int ath12k_wmi_wait_for_service_ready(struct ath12k_base *ab);
+ int ath12k_wmi_connect(struct ath12k_base *ab);

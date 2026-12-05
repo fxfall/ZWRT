@@ -1,0 +1,57 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: bind G7715V5 WOE flowtables
+
+Use mac80211 net_setup_tc to hand TC_SETUP_FT for an AP to the
+board NPU. Binds can precede AP start, and unbinds do not access vif
+private state during teardown.
+
+diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/ath12k/mac.c
+index 2e734d0..5d1fb0a 100644
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -9,6 +9,10 @@
+ #include <linux/etherdevice.h>
+ #include <linux/moduleparam.h>
+ #include <linux/of.h>
++#if IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)
++#include <linux/zte_nppt_woe.h>
++#include <net/flow_offload.h>
++#endif
+ 
+ #include "mac.h"
+ #include "core.h"
+@@ -13079,7 +13083,34 @@ static int ath12k_mac_op_net_fill_forward_path(struct ieee80211_hw *hw,
+ 	return 0;
+ }
+ 
++static int ath12k_mac_op_net_setup_tc(struct ieee80211_hw *hw,
++				      struct ieee80211_vif *vif,
++				      struct net_device *dev,
++				      enum tc_setup_type type, void *type_data)
++{
++#if IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)
++	struct flow_block_offload *bo = type_data;
++	int (*setup_ft)(struct net_device *dev, void *data);
++	int ret;
++
++	if (type != TC_SETUP_FT)
++		return -EOPNOTSUPP;
++	if (bo->command == FLOW_BLOCK_BIND &&
++	    (vif->type != NL80211_IFTYPE_AP || ieee80211_vif_to_wdev(vif)->netdev != dev))
++		return -EOPNOTSUPP;
++	setup_ft = symbol_get(zte_nppt_woe_setup_ft);
++	if (!setup_ft)
++		return -EOPNOTSUPP;
++	ret = setup_ft(dev, type_data);
++	symbol_put(zte_nppt_woe_setup_ft);
++	return ret;
++#else
++	return -EOPNOTSUPP;
++#endif
++}
++
+ static const struct ieee80211_ops ath12k_ops = {
++	.net_setup_tc			= ath12k_mac_op_net_setup_tc,
+ 	.net_fill_forward_path		= ath12k_mac_op_net_fill_forward_path,
+ 	.tx				= ath12k_mac_op_tx,
+ 	.wake_tx_queue			= ieee80211_handle_wake_tx_queue,

@@ -1,0 +1,17 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: report WOE client detach
+
+The provider logs whether it released or retained the DMA mappings.
+Report client detach independently of the DMA pool lifetime.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -1538,7 +1538,7 @@
+ 	kvfree(woe->rx_chunks);
+ 	symbol_put(zte_nppt_woe_get_ops);
+ 	kfree(woe);
+-	ath12k_info(ab, "WOE host DMA pool released\n");
++	ath12k_info(ab, "WOE host DMA client detached\n");
+ }
+ #else
+ bool ath12k_woe_batch_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,

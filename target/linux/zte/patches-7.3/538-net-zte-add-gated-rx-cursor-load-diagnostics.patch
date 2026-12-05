@@ -1,0 +1,215 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: add gated RX cursor-load diagnostics
+
+Add eight fixed cursor loading experiments to the WOE debug command.
+Require a prepared, idle lease with no RX receiver, TID, outstanding
+return, raw copy or TX activity. Hold read-empty throughout every case,
+keep producer zero while testing consumers, and disable PCIe tail updates.
+Cases 4 through 7 briefly enable the RX ring behind read-empty to sample
+the running consumer domain. Restore saved cursors and engine state with
+the ring disabled, and retain mappings on any unexpected DMA activity.
+
+The command accepts only a case number and an aligned ring index.
+Stage logs include the requested and saved read cursors, hardware cursor
+readbacks, gates and entry counts. No arbitrary register writes are exposed.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1969,6 +1969,16 @@
+ 		return -EINVAL;
+ 	cmd[len] = '\0';
+ 	arg = strim(cmd);
++	if (str_has_prefix(arg, "rx-cursor-test ")) {
++		char *rest = skip_spaces(arg + 15);
++		char *first = strsep(&rest, " \t");
++		u32 test, index;
++
++		if (!rest || kstrtou32(first, 0, &test) || kstrtou32(skip_spaces(rest), 0, &index))
++			return -EINVAL;
++		ret = zx279133_woe_rx_cursor_test(s->private, test, index);
++		return ret ? ret : len;
++	}
+ 	if (!strcmp(arg, "tx-start") || !strcmp(arg, "tx-stop")) {
+ 		ret = zx279133_woe_tx_control(s->private, !strcmp(arg, "tx-start"));
+ 		return ret ? ret : len;
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -3223,6 +3223,168 @@
+ 	return ret;
+ }
+ 
++/* Read-empty is asserted before SER and draining in stock ser_part1.
++ * Keep it asserted for the complete diagnostic, including active-ring cases.
++ */
++static bool zx279133_woe_cursor_gated(void __iomem *base, u32 entered)
++{
++	return (readl(base + 0x204ffc) & BIT(12)) &&
++	       readl(base + 0x205914) == entered &&
++	       !readl(base + 0x28008c) && !readl(base + 0x2800e4) &&
++	       zx279133_woe_rx_idle(base);
++}
++
++int zx279133_woe_rx_cursor_test(struct zx279133_eth *eth, u32 test, u32 index)
++{
++	static const u32 cursors[] = { 0x2051e8, 0x2051ec, 0x205354, 0x205380, 0x2051c0 };
++	const u32 dwords = ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32);
++	struct zx279133_woe_provider *provider;
++	struct zx279133_woe_returns *returns;
++	struct zte_nppt_woe *lease = NULL;
++	void __iomem *base = eth->base;
++	u32 saved[ARRAY_SIZE(cursors)], control, entered, step, set, tail_update;
++	unsigned int mode = test & 3, i;
++	int ret = -EBUSY;
++
++	if (test > 7 || !IS_ALIGNED(index, dwords))
++		return -EINVAL;
++	if (!mutex_trylock(&eth->datapath_lock))
++		return -EAGAIN;
++	/* Hold both locks through restoration so the selected lease stays alive. */
++	mutex_lock(&zx279133_woe_lock);
++	list_for_each_entry(provider, &zx279133_woe_providers, node) {
++		if (provider->eth == eth) {
++			lease = provider->owner;
++			break;
++		}
++	}
++	if (!lease || !lease->rx_prepared || !lease->tx_prepared ||
++	    !eth->hardware_prepared || !eth->ppu_qca9224)
++		goto unlock;
++	if (!is_power_of_2(lease->rx_entries) || index >= lease->rx_entries * dwords) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++	if (lease->rx_started || lease->rx_held || lease->rx_async || lease->rx_stop_fault ||
++	    lease->rx_receive || lease->tx_started || lease->npu_tx_fault ||
++	    READ_ONCE(lease->tx_pool_fault) || lease->probe_state != WOE_TX_IDLE ||
++	    !zx279133_woe_tx_drained(lease) ||
++	    rcu_access_pointer(eth->woe_rx_client) || rcu_access_pointer(eth->woe_trap))
++		goto unlock;
++	for (i = 0; i < ARRAY_SIZE(provider->tids); i++) {
++		if (provider->tids[i].dirty)
++			goto unlock;
++	}
++	returns = eth->woe_returns;
++	if (returns && (returns->fault || returns->outstanding || !hash_empty(returns->owned)))
++		goto unlock;
++	control = readl(base + WOE_CONTROL);
++	if (control || readl(base + 0x205000) || readl(base + 0x205004) ||
++	    readl(base + 0x28008c) || readl(base + 0x2800e4) ||
++	    (readl(base + 0x205040) & BIT(31)) || !zx279133_woe_rx_idle(base))
++		goto unlock;
++	if (atomic_cmpxchg(&eth->woe_test_owner, WOE_TEST_NONE, WOE_TEST_RX) != WOE_TEST_NONE)
++		goto unlock;
++
++	for (i = 0; i < ARRAY_SIZE(cursors); i++)
++		saved[i] = readl(base + cursors[i]);
++	step = readl(base + 0x204d8c);
++	set = readl(base + 0x204d98) & BIT(0);
++	tail_update = readl(base + WOE_RX_PCIE_TP_UPDATE) & WOE_RX_PCIE_TP_RING0;
++	entered = readl(base + 0x205914);
++	dev_info(eth->dev, "WOE RX cursor-test case=%u requested=%#x saved_rd=%#x ring_active=%u\n",
++		 test, index, saved[1], test >= 4);
++	zx279133_woe_rx_mask(base, 0x204ffc, BIT(12), BIT(12));
++	if (!(readl(base + 0x204ffc) & BIT(12)))
++		goto fault;
++	/* Keep the QCA-owned tail and producer isolated from the experiment. */
++	zx279133_woe_rx_mask(base, WOE_RX_PCIE_TP_UPDATE, WOE_RX_PCIE_TP_RING0, 0);
++	writel(0, base + 0x2051e8);
++	writel(0, base + 0x2051c0);
++	writel((step & ~WOE_RX_RING_STEP) | FIELD_PREP(WOE_RX_RING_STEP, ilog2(dwords)),
++	       base + 0x204d8c);
++	writel(WOE_ENABLE_RX | WOE_ENABLE_GLOBAL, base + WOE_CONTROL);
++	if (readl(base + WOE_CONTROL) != (WOE_ENABLE_RX | WOE_ENABLE_GLOBAL) ||
++	    readl(base + 0x205000) || readl(base + 0x2051e8) || readl(base + 0x2051c0) ||
++	    (readl(base + WOE_RX_PCIE_TP_UPDATE) & WOE_RX_PCIE_TP_RING0) ||
++	    !zx279133_woe_cursor_gated(base, entered))
++		goto fault;
++	zx279133_woe_rx_stage(lease, "cursor-test-gated");
++	/* Cases 0..3 sample the disabled ring. Cases 4..7 repeat those
++	 * sequences and then sample the active ring behind read-empty.
++	 * 0: clear, set=0, load, set=0
++	 * 1: clear, set=0, set=1, load, set=0
++	 * 2: clear, set=0, load, set=1, set=0
++	 * 3: set=0, set=1, load, clear, set=0
++	 */
++	if (mode != 3)
++		zx279133_woe_rx_mask(base, 0x204ffc, BIT(6), BIT(6));
++	zx279133_woe_rx_mask(base, 0x204d98, BIT(0), 0);
++	if (mode == 1 || mode == 3)
++		zx279133_woe_rx_mask(base, 0x204d98, BIT(0), BIT(0));
++	zx279133_woe_rx_stage(lease, "cursor-test-before-load");
++	writel(index, base + 0x2051ec);
++	writel(index, base + 0x205354);
++	writel(index, base + 0x205380);
++	zx279133_woe_rx_stage(lease, "cursor-test-loaded");
++	if (mode == 2)
++		zx279133_woe_rx_mask(base, 0x204d98, BIT(0), BIT(0));
++	if (mode == 3)
++		zx279133_woe_rx_mask(base, 0x204ffc, BIT(6), BIT(6));
++	zx279133_woe_rx_stage(lease, "cursor-test-before-set-release");
++	zx279133_woe_rx_mask(base, 0x204d98, BIT(0), 0);
++	zx279133_woe_rx_stage(lease, "cursor-test-set-released");
++	if (!zx279133_woe_cursor_gated(base, entered))
++		goto fault;
++	if (test >= 4) {
++		zx279133_woe_rx_mask(base, 0x205000, BIT(0), BIT(0));
++		if (!(readl(base + 0x205000) & BIT(0)) ||
++		    !zx279133_woe_cursor_gated(base, entered))
++			goto fault;
++		udelay(10);
++		zx279133_woe_rx_stage(lease, "cursor-test-ring-active-gated");
++		zx279133_woe_rx_mask(base, 0x205000, BIT(0), 0);
++	}
++	if (readl(base + 0x205000) || !zx279133_woe_cursor_gated(base, entered))
++		goto fault;
++	/* Synchronize the producer only after the ring is disabled again. */
++	writel(index, base + 0x2051e8);
++	writel(index, base + 0x2051c0);
++	zx279133_woe_rx_stage(lease, "cursor-test-disabled-synchronized");
++	writel(control, base + WOE_CONTROL);
++	for (i = 0; i < ARRAY_SIZE(cursors); i++)
++		writel(saved[i], base + cursors[i]);
++	zx279133_woe_rx_mask(base, 0x204d98, BIT(0), set);
++	writel(step, base + 0x204d8c);
++	zx279133_woe_rx_mask(base, WOE_RX_PCIE_TP_UPDATE, WOE_RX_PCIE_TP_RING0, tail_update);
++	if (readl(base + WOE_CONTROL) != control || readl(base + 0x205000) ||
++	    readl(base + 0x204d8c) != step || (readl(base + 0x204d98) & BIT(0)) != set ||
++	    (readl(base + WOE_RX_PCIE_TP_UPDATE) & WOE_RX_PCIE_TP_RING0) != tail_update ||
++	    !zx279133_woe_cursor_gated(base, entered))
++		goto fault;
++	for (i = 0; i < ARRAY_SIZE(cursors); i++) {
++		if (readl(base + cursors[i]) != saved[i])
++			goto fault;
++	}
++	zx279133_woe_rx_stage(lease, "cursor-test-restored-gated");
++	atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
++	ret = 0;
++	goto unlock;
++
++fault:
++	/* Keep DMA ownership and read-empty on any unexpected activity. */
++	zx279133_woe_rx_mask(base, 0x204ffc, BIT(12), BIT(12));
++	zx279133_woe_rx_mask(base, 0x205000, BIT(0), 0);
++	writel(control, base + WOE_CONTROL);
++	zx279133_woe_rx_stage(lease, "cursor-test-fault-gated");
++	lease->rx_stop_fault = true;
++	ret = -EUCLEAN;
++unlock:
++	mutex_unlock(&zx279133_woe_lock);
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
+ static int zx279133_woe_rx_stop_locked(struct zte_nppt_woe *lease)
+ {
+ 	struct zx279133_eth *eth = lease->provider->eth;
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -42,6 +42,7 @@
+ int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid, bool batch);
+ int zx279133_woe_test_mixed(struct zx279133_eth *eth, u16 first, u16 second);
+ int zx279133_woe_test_npu_tx(struct zx279133_eth *eth, u16 tid);
++int zx279133_woe_rx_cursor_test(struct zx279133_eth *eth, u32 test, u32 index);
+ int zx279133_woe_tx_control(struct zx279133_eth *eth, bool start);
+ int zx279133_woe_ppu_stat_read(struct zx279133_eth *eth, u8 index, u64 *counter);
+ int zx279133_idm_woe_xmit(struct zx279133_eth *eth, struct sk_buff *skb, u8 port);

@@ -1,0 +1,225 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: quiesce WOE RX before replacing its ring cursors
+
+Use the stock SER read-empty gate and bounded RXQM/PCIe drain before
+clearing the internal read pointer. Load the consumer before its producer
+under the gate and retain DMA ownership on any failed handover. Preserve
+TX and other ring controls. Report first-start stages to locate unexpected
+release entries without logging every native exception handover.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -227,6 +227,7 @@
+ 	bool rx_started;
+ 	bool rx_probe;
+ 	bool rx_stop_fault;
++	bool rx_start_reported;
+ 	u32 rx_entries;
+ 	__le32 *rx_ring;
+ 	u32 rx_step_saved;
+@@ -3057,6 +3058,89 @@
+ 	readl(reg);
+ }
+ 
++/* Ring-zero controls share registers with the other WOE rings. */
++static void zx279133_woe_rx_mask(void __iomem *base, u32 reg, u32 mask, u32 value)
++{
++	writel((readl(base + reg) & ~mask) | value, base + reg);
++	readl(base + reg);
++}
++
++static bool zx279133_woe_rx_idle(void __iomem *base)
++{
++	/* SOP/EOP and PCIe command counters wrap at 16 bits. */
++	u32 enter = readl(base + 0x205914) & 0xffff;
++	u32 sop = readl(base + 0x2059c0) & 0xffff;
++	u32 eop = readl(base + 0x2059d8) & 0xffff;
++	u32 producer_cmd = readl(base + 0x205adc) & 0xffff;
++	u32 producer_data = readl(base + 0x205af4) & 0xffff;
++	u32 consumer_cmd = readl(base + 0x205b14) & 0xffff;
++	u32 consumer_data = readl(base + 0x205b2c) & 0xffff;
++
++	return enter == sop && enter == eop && producer_cmd == producer_data &&
++	       consumer_cmd == consumer_data;
++}
++
++static void zx279133_woe_rx_stage(struct zte_nppt_woe *lease, const char *stage)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	void __iomem *base = eth->base;
++
++	dev_info(eth->dev,
++		 "WOE RX stage %s: control=%#x ring=%#x ser=%#x empty_clear=%#x set=%#x release=%u/%u wr=%#x rd=%#x sw=%#x counter=%#x enter=%u sop=%u eop=%u producer=%u/%u consumer=%u/%u\n",
++		 stage, readl(base + WOE_CONTROL), readl(base + 0x205000),
++		 readl(base + 0x205004), readl(base + 0x204ffc), readl(base + 0x204d98),
++		 readl(base + 0x28008c), readl(base + 0x2800e4),
++		 readl(base + 0x2051e8), readl(base + 0x2051ec),
++		 readl(base + 0x205354), readl(base + 0x2051c0),
++		 readl(base + 0x205914), readl(base + 0x2059c0) & 0xffff,
++		 readl(base + 0x2059d8) & 0xffff, readl(base + 0x205adc) & 0xffff,
++		 readl(base + 0x205af4) & 0xffff, readl(base + 0x205b14) & 0xffff,
++		 readl(base + 0x205b2c) & 0xffff);
++}
++
++static int zx279133_woe_rx_quiesce(struct zte_nppt_woe *lease)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	void __iomem *base = eth->base;
++	bool idle;
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	/* np.ko:woe_rx_ring_ser_part1 prevents descriptor prefetch before
++	 * draining RXQM and both PCIe pointer paths. Keep RX/global running
++	 * until in-flight requests finish, including when TX remains active.
++	 */
++	zx279133_woe_rx_mask(base, 0x204ffc, BIT(12), BIT(12));
++	zx279133_woe_rx_mask(base, 0x205004, BIT(0), BIT(0));
++	if (!(readl(base + 0x204ffc) & BIT(12)) ||
++	    !(readl(base + 0x205004) & BIT(0)))
++		goto fault;
++	ret = read_poll_timeout(zx279133_woe_rx_idle, idle, idle,
++				100, 1000000, false, base);
++	if (ret)
++		goto fault;
++	zx279133_woe_rx_mask(base, 0x205000, BIT(0), 0);
++	if (readl(base + 0x205000) & BIT(0))
++		goto fault;
++	/* Clear the internal descriptor read pointer only after DMA is idle.
++	 * The read-empty gate remains closed throughout cursor replacement.
++	 */
++	zx279133_woe_rx_mask(base, 0x204ffc, BIT(6), BIT(6));
++	zx279133_woe_rx_mask(base, 0x204ffc, BIT(6), 0);
++	writel(0, base + 0x205354);
++	writel(0, base + 0x205380);
++	writel(0, base + 0x2051e8);
++	writel(0, base + 0x2051c0);
++	readl(base + 0x2051c0);
++	return 0;
++
++fault:
++	zx279133_woe_rx_stage(lease, "quiesce-fault");
++	/* Leave the gate closed and all DMA mappings owned on a timeout. */
++	lease->rx_stop_fault = true;
++	return -EUCLEAN;
++}
++
+ static int zx279133_woe_rx_stop_locked(struct zte_nppt_woe *lease)
+ {
+ 	struct zx279133_eth *eth = lease->provider->eth;
+@@ -3066,6 +3150,16 @@
+ 	lockdep_assert_held(&eth->datapath_lock);
+ 	if (!lease->rx_started)
+ 		return lease->rx_stop_fault ? -EUCLEAN : 0;
++	if (zx279133_woe_rx_quiesce(lease))
++		return -EUCLEAN;
++	control = readl(base + WOE_CONTROL);
++	if (control & WOE_ENABLE_TX)
++		stopped = control & (WOE_ENABLE_TX | WOE_ENABLE_GLOBAL);
++	writel(stopped, base + WOE_CONTROL);
++	if ((readl(base + 0x205000) & BIT(0)) || readl(base + WOE_CONTROL) != stopped) {
++		lease->rx_stop_fault = true;
++		return -EUCLEAN;
++	}
+ 	if (lease->rx_async) {
+ 		struct zx279133_woe_trap *trap = lease->rx_async;
+ 
+@@ -3081,15 +3175,8 @@
+ 		kfree(trap);
+ 		lease->rx_async = NULL;
+ 	}
+-	control = readl(base + WOE_CONTROL);
+-	if (control & WOE_ENABLE_TX)
+-		stopped = control & (WOE_ENABLE_TX | WOE_ENABLE_GLOBAL);
+-	writel(0, base + 0x205000);
+-	writel(stopped, base + WOE_CONTROL);
+-	if (readl(base + 0x205000) || readl(base + WOE_CONTROL) != stopped) {
+-		lease->rx_stop_fault = true;
+-		return -EUCLEAN;
+-	}
++	zx279133_woe_rx_mask(base, 0x205004, BIT(0), 0);
++	zx279133_woe_rx_mask(base, 0x204ffc, BIT(12), 0);
+ 	writel(lease->rx_step_saved, base + 0x204d8c);
+ 	readl(base + 0x204d8c);
+ 	if (lease->rx_probe)
+@@ -3134,41 +3221,62 @@
+ 		if (readl(base + WOE_RX_PCIE_TP_UPDATE) & WOE_RX_PCIE_TP_RING0)
+ 			goto restore_probe;
+ 	}
++	if (!lease->rx_start_reported)
++		zx279133_woe_rx_stage(lease, "before-quiesce");
++	ret = zx279133_woe_rx_quiesce(lease);
++	if (ret)
++		goto unlock;
++	if (!lease->rx_start_reported)
++		zx279133_woe_rx_stage(lease, "quiesced");
+ 	lease->rx_step_saved = readl(base + 0x204d8c);
+ 	step = (lease->rx_step_saved & ~WOE_RX_RING_STEP) | FIELD_PREP(WOE_RX_RING_STEP, ilog2(dwords));
+ 	writel(step, base + 0x204d8c);
+-	/* np.ko:woe_rx_ring_ser_part2 restores the published producer,
+-	 * consumer, software ACK, PCIe update and counter producer together.
+-	 * All five use the saved DWORD indices. An old counter producer can
+-	 * expose already consumed REO entries as soon as RX is enabled.
++	/* Restore the consumer before publishing its matching producer. Both
++	 * SER and read-empty stay asserted while the five cursors are loaded.
+ 	 */
+-	writel(index, base + 0x2051e8);
++	zx279133_woe_rx_mask(base, 0x204d98, BIT(0), 0);
+ 	writel(index, base + 0x2051ec);
+ 	writel(index, base + 0x205354);
+ 	writel(index, base + 0x205380);
+ 	writel(index, base + 0x2051c0);
++	writel(index, base + 0x2051e8);
+ 	if (readl(base + 0x204d8c) != step || readl(base + 0x2051ec) != index ||
+ 	    readl(base + 0x2051e8) != index || readl(base + 0x205354) != index ||
+-	    readl(base + 0x205380) != index || readl(base + 0x2051c0) != index) {
+-		writel(0, base + 0x2051e8);
+-		writel(0, base + 0x2051ec);
+-		writel(0, base + 0x205354);
+-		writel(0, base + 0x205380);
+-		writel(0, base + 0x2051c0);
+-		writel(lease->rx_step_saved, base + 0x204d8c);
+-		goto restore_probe;
+-	}
++	    readl(base + 0x2051c0) != index) {
++		zx279133_woe_rx_stage(lease, "cursor-fault");
++		lease->rx_stop_fault = true;
++		ret = -EUCLEAN;
++		goto unlock;
++	}
++	if (!lease->rx_start_reported)
++		zx279133_woe_rx_stage(lease, "cursors-loaded");
++	zx279133_woe_rx_mask(base, 0x205004, BIT(0), 0);
++	zx279133_woe_rx_mask(base, 0x204ffc, BIT(12), 0);
++	if ((readl(base + 0x205004) & BIT(0)) || (readl(base + 0x204ffc) & BIT(12))) {
++		zx279133_woe_rx_stage(lease, "ungate-fault");
++		lease->rx_stop_fault = true;
++		ret = -EUCLEAN;
++		goto unlock;
++	}
++	if (!lease->rx_start_reported)
++		zx279133_woe_rx_stage(lease, "ungated");
+ 	lease->rx_started = true;
+ 	lease->rx_probe = probe;
+ 	lease->rx_head = index;
+-	writel(BIT(0), base + 0x205000);
++	zx279133_woe_rx_mask(base, 0x205000, BIT(0), BIT(0));
++	if (!lease->rx_start_reported)
++		zx279133_woe_rx_stage(lease, "ring-enabled");
+ 	/* A native RX exception handover leaves the downlink engine running. */
+ 	writel(control | WOE_ENABLE_RX, base + WOE_CONTROL);
+ 	writel(enable, base + WOE_CONTROL);
+-	if (readl(base + 0x205000) != BIT(0) || readl(base + WOE_CONTROL) != enable)
++	if (!(readl(base + 0x205000) & BIT(0)) || readl(base + WOE_CONTROL) != enable)
+ 		ret = zx279133_woe_rx_stop_locked(lease) ?: -EIO;
+ 	else
+ 		ret = 0;
++	if (!lease->rx_start_reported) {
++		zx279133_woe_rx_stage(lease, "engine-enabled");
++		lease->rx_start_reported = true;
++	}
+ 	goto unlock;
+ restore_probe:
+ 	if (probe)

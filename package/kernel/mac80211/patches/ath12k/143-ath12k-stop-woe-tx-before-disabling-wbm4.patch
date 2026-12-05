@@ -1,0 +1,114 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: stop WOE TX before disabling WBM4
+
+Call the WOE provider before unregistering peers or stopping DP
+interrupts and the firmware. On recovery or late teardown, close
+the producer without waiting for an unavailable consumer.
+
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+index e1be81c..66aceea 100644
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -165,6 +165,7 @@ int ath12k_core_suspend_late(struct ath12k_base *ab)
+ 	if (ret <= 0)
+ 		return ret;
+ 
++	ath12k_woe_tx_stop(ab, true);
+ 	ath12k_acpi_stop(ab);
+ 
+ 	ath12k_hif_irq_disable(ab);
+@@ -701,9 +702,12 @@ void ath12k_core_to_group_ref_put(struct ath12k_base *ab)
+ 
+ static void ath12k_core_stop(struct ath12k_base *ab)
+ {
++	bool crashed = test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
++
+ 	ath12k_core_to_group_ref_put(ab);
++	ath12k_woe_tx_stop(ab, !crashed);
+ 
+-	if (!test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
++	if (!crashed)
+ 		ath12k_qmi_firmware_stop(ab);
+ 
+ 	ath12k_acpi_stop(ab);
+@@ -1007,6 +1011,12 @@ static void ath12k_core_hw_group_stop(struct ath12k_hw_group *ag)
+ 
+ 	clear_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags);
+ 
++	/* mac80211 unregister can remove peers and release TX bank profiles. */
++	for (i = 0; i < ag->num_devices; i++) {
++		ab = ag->ab[i];
++		if (ab)
++			ath12k_woe_tx_stop(ab, !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags));
++	}
+ 	ath12k_mac_unregister(ag);
+ 
+ 	for (i = ag->num_devices - 1; i >= 0; i--) {
+@@ -1462,6 +1472,7 @@ static void ath12k_core_pre_reconfigure_recovery(struct ath12k_base *ab)
+ 	struct ath12k_hw *ah;
+ 	int i, j;
+ 
++	ath12k_woe_tx_stop(ab, false);
+ 	spin_lock_bh(&ab->base_lock);
+ 	ab->stats.fw_crash_counter++;
+ 	spin_unlock_bh(&ab->base_lock);
+diff --git a/drivers/net/wireless/ath/ath12k/woe.c b/drivers/net/wireless/ath/ath12k/woe.c
+index 13301a3..a680b6f 100644
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -1399,7 +1399,7 @@ void ath12k_woe_pool_init(struct ath12k_base *ab)
+ 	woe->ops = get_ops();
+ 	if (!woe->ops || woe->ops->version != ZTE_NPPT_WOE_API_VERSION ||
+ 	    !woe->ops->claim || !woe->ops->release ||
+-	    !woe->ops->tx_prepare || !woe->ops->tx_unprepare ||
++	    !woe->ops->tx_prepare || !woe->ops->tx_stop || !woe->ops->tx_unprepare ||
+ 	    !woe->ops->tx_reclaim || !woe->ops->tx_reclaim_fault || !woe->ops->rx_prepare ||
+ 	    !woe->ops->tx_probe_slot || !woe->ops->tx_probe_abort ||
+ 	    !woe->ops->tx_probe_publish || !woe->ops->tx_probe_complete || !woe->ops->ap_revoke ||
+@@ -1444,6 +1444,15 @@ put_symbol:
+ 	ath12k_warn(ab, "WOE %s failed: %d\n", stage, ret);
+ }
+ 
++void ath12k_woe_tx_stop(struct ath12k_base *ab, bool can_wait)
++{
++	struct ath12k_woe *woe = ab->woe;
++
++	if (woe && woe->queue_prepared)
++		woe->ops->tx_stop(woe->lease, can_wait &&
++				  test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags));
++}
++
+ void ath12k_woe_pool_free(struct ath12k_base *ab)
+ {
+ 	struct ath12k_woe *woe = ab->woe;
+@@ -1456,6 +1465,7 @@ void ath12k_woe_pool_free(struct ath12k_base *ab)
+ 		u32 base = ring->hwreg_base[HAL_SRNG_REG_GRP_R0];
+ 		u32 value = ath12k_hif_read32(ab, base + HAL_TCL1_RING_MISC_OFFSET(ab));
+ 
++		ath12k_woe_tx_stop(ab, false);
+ 		/* hif_stop() only stops CE on PCI. Explicitly synchronize all
+ 		 * datapath IRQ/NAPI users before removing this lease. The PCI
+ 		 * implementation is idempotent when IRQs were disabled earlier.
+@@ -1605,6 +1615,10 @@ void ath12k_woe_pool_init(struct ath12k_base *ab)
+ {
+ }
+ 
++void ath12k_woe_tx_stop(struct ath12k_base *ab, bool can_wait)
++{
++}
++
+ void ath12k_woe_pool_free(struct ath12k_base *ab)
+ {
+ }
+diff --git a/drivers/net/wireless/ath/ath12k/woe.h b/drivers/net/wireless/ath/ath12k/woe.h
+index daca90e..e8c1e49 100644
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -60,6 +60,7 @@ bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
+ 			    struct hal_wbm_completion_ring_tx *status, u32 *host_desc);
+ 
+ void ath12k_woe_pool_init(struct ath12k_base *ab);
++void ath12k_woe_tx_stop(struct ath12k_base *ab, bool can_wait);
+ void ath12k_woe_pool_free(struct ath12k_base *ab);
+ 
+ #endif

@@ -1,0 +1,110 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: defer G7715V5 PON startup until netdev open
+
+The G7715V5 factory firmware leaves p2-2 in its GPIO mux state and
+uses GPIO2_2 for TX power control. Keep that mux and hold TX power off
+at probe so the optical controller can be calibrated before link setup.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ b/drivers/net/ethernet/zte/zx279133-pon.c
+@@ -99,6 +99,7 @@
+ 	void __iomem *topcrm_base;
+ 	void __iomem *pinctrl_base;
+ 	bool is_zx279132;
++	bool is_g7715v5;
+ 	bool use_hw_i2c0;
+ 
+ 	struct workqueue_struct *wq;
+@@ -991,7 +992,7 @@
+ 		return;
+ 	}
+ 
+-	if (pon->pinctrl_base) {
++	if (pon->pinctrl_base && !pon->is_g7715v5) {
+ 		u32 val;
+ 
+ 		/* p2-2 (bank 2 @ +0x08, bit 4): mux 0 = pon_ben */
+@@ -1005,12 +1006,12 @@
+ 	pon->tx_power_configured = true;
+ }
+ 
+-static void zx279133_pon_clk_enable(struct zx279133_pon *pon)
++static void zx279133_pon_clk_enable(struct zx279133_pon *pon, bool enable_tx)
+ {
+ 	u32 val, mux_mask;
+ 	bool changed = false;
+ 
+-	if (!pon->disabled && !pon->emergency_stop && !pon->tx_enabled)
++	if (enable_tx && !pon->disabled && !pon->emergency_stop && !pon->tx_enabled)
+ 		zx279133_pon_set_tx_power(pon, true);
+ 
+ 	if (pon->is_zx279132) {
+@@ -1638,7 +1639,7 @@
+ 	    pon->pon_mode != ZTE_PON_MODE_XGSPON)
+ 		return;
+ 
+-	zx279133_pon_clk_enable(pon);
++	zx279133_pon_clk_enable(pon, true);
+ 	rx_stat = readl(pon->pon_serdes_base + 0xe4);
+ 	ds_synced = zx279133_pon_ds_synced(pon, &sync_reg, rx_stat);
+ 
+@@ -2824,7 +2825,7 @@
+ 	zx279133_pon_epon_usch_quiesce(pon, false);
+ 	WRITE_ONCE(pon->pon_initialized, false);
+ 	zx279133_pon_apply_irq_mask(pon);
+-	zx279133_pon_clk_enable(pon);
++	zx279133_pon_clk_enable(pon, true);
+ 	saved_mux = readl(pon->topcrm_base + 0x0c);
+ 	saved_cfg0 = readl(pon->topcrm_base + 0xc0);
+ 
+@@ -5035,7 +5036,7 @@
+ 	    pon->pon_mode == ZTE_PON_MODE_XGSPON)
+ 		return;
+ 
+-	zx279133_pon_clk_enable(pon);
++	zx279133_pon_clk_enable(pon, true);
+ 	rx_stat = readl(pon->pon_serdes_base + 0xe4);
+ 	opt_ok = (rx_stat & (BIT(1) | BIT(0))) == BIT(1);
+ 
+@@ -7700,7 +7701,9 @@
+ 	if (!pon->rx_ring)
+ 		return -ENOMEM;
+ 
+-	pon->txp = devm_gpiod_get_optional(dev, "txp", GPIOD_OUT_HIGH);
++	pon->is_g7715v5 = of_machine_is_compatible("zte,zx279133-g7715v5");
++	pon->txp = devm_gpiod_get_optional(dev, "txp", pon->is_g7715v5 ?
++					  GPIOD_OUT_LOW : GPIOD_OUT_HIGH);
+ 	if (IS_ERR(pon->txp))
+ 		return dev_err_probe(dev, PTR_ERR(pon->txp),
+ 				     "cannot request TX power GPIO\n");
+@@ -7757,8 +7760,8 @@
+ 	pon->last_loid_auth_status = 0xff;
+ 	INIT_DELAYED_WORK(&pon->pon_work, zx279133_pon_work_fn);
+ 
+-	/* Keep laser & upstream SN silent until real board SN is configured */
+-	zx279133_pon_set_tx_power(pon, true);
++	/* G7715V5 loads its optical calibration before bringing the netdev up. */
++	zx279133_pon_set_tx_power(pon, !pon->is_g7715v5);
+ 
+ 	ndev = alloc_etherdev_mqs(sizeof(struct zx279133_pon *),
+ 				  ZX279133_CPU_TX_QUEUES,
+@@ -7835,7 +7838,7 @@
+ 
+ 	pon->irq = platform_get_irq_optional(pdev, 0);
+ 	mutex_lock(&pon->eth->datapath_lock);
+-	zx279133_pon_clk_enable(pon);
++	zx279133_pon_clk_enable(pon, !pon->is_g7715v5);
+ 	writel(0xffffffffU, pon->pon_base + 0x44);
+ 	if (pon->irq > 0) {
+ 		int irq_ret = request_irq(pon->irq, zx279133_pon_irq,
+@@ -7849,7 +7852,7 @@
+ 			pon->irq_requested = true;
+ 		}
+ 	}
+-	if (!zx279133_pon_prepare(pon->eth, false))
++	if (!pon->is_g7715v5 && !zx279133_pon_prepare(pon->eth, false))
+ 		zx279133_pon_hw_init(pon, pon->pon_mode, false);
+ 	mutex_unlock(&pon->eth->datapath_lock);
+ 

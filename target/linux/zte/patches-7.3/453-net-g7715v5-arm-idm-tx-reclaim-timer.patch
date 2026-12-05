@@ -1,0 +1,232 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: reclaim G7715V5 IDM TX completions promptly
+
+Unidirectional UDP forwarding on G7715V5 relies on delayed work for
+IDM TX completions when wired RX does not schedule NAPI. At HZ=100,
+BQL can hold the qdisc for roughly 20 ms between batches of three
+frames. The same 100 Mbit/s stream reaches the wireless ingress intact.
+
+Use a 50 us soft hrtimer to run the existing reclaim routine while the
+shared TX rings have work outstanding. Cancel it when the shared TX
+path is paused or removed. The G7715V5 module parameter permits A/B
+tests with the delayed-work path. Retain that path for other boards.
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -13,6 +13,8 @@
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+ #include <linux/interrupt.h>
++#include <linux/moduleparam.h>
++#include <linux/of.h>
+ #include <linux/prefetch.h>
+ #include <linux/slab.h>
+ #include <linux/tcp.h>
+@@ -28,6 +30,14 @@
+ #include <net/xdp_sock_drv.h>
+ 
+ #include "zx279133.h"
++
++/* Keep BQL completions prompt even when no wired RX schedules NAPI. */
++#define ZX279133_TX_RECLAIM_INTERVAL_NS	(50 * NSEC_PER_USEC)
++
++static bool g7715v5_tx_reclaim_timer = true;
++module_param(g7715v5_tx_reclaim_timer, bool, 0444);
++MODULE_PARM_DESC(g7715v5_tx_reclaim_timer,
++		 "Use a high-resolution TX completion timer on G7715V5");
+ 
+ void zx279133_idm_set_masked(struct zx279133_eth *eth, u32 mask, bool masked)
+ {
+@@ -2214,11 +2224,25 @@
+ 	return reclaimed;
+ }
+ 
+-void zx279133_idm_tx_reclaim_work(struct work_struct *work)
+-{
+-	struct zx279133_eth *eth =
+-		container_of(to_delayed_work(work), struct zx279133_eth,
+-			     tx_reclaim_work);
++void zx279133_idm_tx_reclaim_schedule(struct zx279133_eth *eth)
++{
++	if (!eth->tx_reclaim_use_timer) {
++		if (!READ_ONCE(eth->tx_stopping))
++			mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
++					 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
++		return;
++	}
++
++	spin_lock_bh(&eth->tx_lock);
++	if (!READ_ONCE(eth->tx_stopping) && zx279133_idm_tx_pending(eth) &&
++	    !hrtimer_is_queued(&eth->tx_reclaim_timer))
++		hrtimer_start(&eth->tx_reclaim_timer, ZX279133_TX_RECLAIM_INTERVAL_NS,
++			      HRTIMER_MODE_REL_SOFT);
++	spin_unlock_bh(&eth->tx_lock);
++}
++
++static void zx279133_idm_tx_reclaim_run(struct zx279133_eth *eth)
++{
+ 	unsigned int reclaimed = 0;
+ 	bool rearm = false;
+ 
+@@ -2234,9 +2258,46 @@
+ 	spin_unlock_bh(&eth->tx_lock);
+ 	zx279133_xsk_tx(eth);
+ 
+-	if (rearm && !READ_ONCE(eth->tx_stopping))
+-		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+-				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
++	if (rearm)
++		zx279133_idm_tx_reclaim_schedule(eth);
++}
++
++static void zx279133_idm_tx_reclaim_work(struct work_struct *work)
++{
++	struct zx279133_eth *eth =
++		container_of(to_delayed_work(work), struct zx279133_eth,
++			     tx_reclaim_work);
++
++	zx279133_idm_tx_reclaim_run(eth);
++}
++
++static enum hrtimer_restart zx279133_idm_tx_reclaim_timer(struct hrtimer *timer)
++{
++	struct zx279133_eth *eth =
++		container_of(timer, struct zx279133_eth, tx_reclaim_timer);
++
++	zx279133_idm_tx_reclaim_run(eth);
++	return HRTIMER_NORESTART;
++}
++
++void zx279133_idm_tx_reclaim_init(struct zx279133_eth *eth)
++{
++	eth->tx_reclaim_use_timer = g7715v5_tx_reclaim_timer &&
++		IS_ENABLED(CONFIG_HIGH_RES_TIMERS) &&
++		of_machine_is_compatible("zte,zx279133-g7715v5");
++	if (eth->tx_reclaim_use_timer)
++		hrtimer_setup(&eth->tx_reclaim_timer, zx279133_idm_tx_reclaim_timer,
++			      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
++	else
++		INIT_DELAYED_WORK(&eth->tx_reclaim_work, zx279133_idm_tx_reclaim_work);
++}
++
++void zx279133_idm_tx_reclaim_cancel(struct zx279133_eth *eth)
++{
++	if (eth->tx_reclaim_use_timer)
++		hrtimer_cancel(&eth->tx_reclaim_timer);
++	else
++		cancel_delayed_work_sync(&eth->tx_reclaim_work);
+ }
+ 
+ bool zx279133_idm_tx_drain(struct zx279133_eth *eth)
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -378,7 +378,7 @@
+ {
+ 	struct zx279133_eth *eth = data;
+ 
+-	cancel_delayed_work_sync(&eth->tx_reclaim_work);
++	zx279133_idm_tx_reclaim_cancel(eth);
+ 	cancel_delayed_work_sync(&eth->rx_refill_work);
+ }
+ 
+@@ -1481,8 +1481,7 @@
+ 	spin_lock_init(&eth->irq_lock);
+ 	spin_lock_init(&eth->ptp_lock);
+ 	mutex_init(&eth->ptp_cmd_lock);
+-	INIT_DELAYED_WORK(&eth->tx_reclaim_work,
+-			  zx279133_idm_tx_reclaim_work);
++	zx279133_idm_tx_reclaim_init(eth);
+ 	INIT_DELAYED_WORK(&eth->rx_refill_work,
+ 			  zx279133_idm_rx_refill_work);
+ 	INIT_WORK(&eth->rx_mode_work, zx279133_rx_mode_work);
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -144,7 +144,7 @@
+ 				netif_tx_disable(pdev);
+ 		}
+ 	}
+-	cancel_delayed_work_sync(&eth->tx_reclaim_work);
++	zx279133_idm_tx_reclaim_cancel(eth);
+ 
+ 	return zx279133_idm_tx_drain(eth);
+ }
+@@ -158,8 +158,7 @@
+ 	rearm = zx279133_idm_tx_pending(eth);
+ 	spin_unlock_bh(&eth->tx_lock);
+ 	if (rearm)
+-		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+-				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
++		zx279133_idm_tx_reclaim_schedule(eth);
+ 	if ((eth->datapath_users & ZX279133_DATAPATH_USER_WAN) &&
+ 	    netif_running(eth->ndev))
+ 		netif_tx_wake_all_queues(eth->ndev);
+@@ -629,8 +628,7 @@
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+ 	if (arm_reclaim)
+-		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+-				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
++		zx279133_idm_tx_reclaim_schedule(eth);
+ 
+ 	return NETDEV_TX_OK;
+ 
+@@ -723,8 +721,7 @@
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+ 	if (arm_reclaim)
+-		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+-				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
++		zx279133_idm_tx_reclaim_schedule(eth);
+ 
+ 	return 0;
+ }
+@@ -789,8 +786,7 @@
+ 	spin_unlock_bh(&eth->tx_lock);
+ 
+ 	if (arm_reclaim)
+-		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+-				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
++		zx279133_idm_tx_reclaim_schedule(eth);
+ 
+ 	return 0;
+ }
+@@ -879,8 +875,7 @@
+ 			xsk_set_tx_need_wakeup(pool);
+ 	}
+ 	if (queued)
+-		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+-				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
++		zx279133_idm_tx_reclaim_schedule(eth);
+ }
+ 
+ void zx279133_xdp_flush(struct zx279133_eth *eth)
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -6,6 +6,7 @@
+ #include <linux/zte_nppt_offload.h>
+ #include <linux/clk.h>
+ #include <linux/dma-mapping.h>
++#include <linux/hrtimer.h>
+ #include <linux/interrupt.h>
+ #include <linux/mdio.h>
+ #include <linux/netdevice.h>
+@@ -1138,6 +1139,8 @@
+ 	struct napi_struct napi;
+ 	struct napi_struct lan_napi;
+ 	struct delayed_work tx_reclaim_work;
++	struct hrtimer tx_reclaim_timer;
++	bool tx_reclaim_use_timer;
+ 	struct delayed_work rx_refill_work;
+ 	/* Copies the WAN unicast list (macvlans) into the SPA ONU MAC slots. */
+ 	struct work_struct rx_mode_work;
+@@ -1523,7 +1526,9 @@
+ int zx279133_idm_rx_prepare(struct zx279133_eth *eth);
+ void zx279133_idm_rx_release(struct zx279133_eth *eth);
+ void zx279133_idm_tx_flush_locked(struct zx279133_eth *eth);
+-void zx279133_idm_tx_reclaim_work(struct work_struct *work);
++void zx279133_idm_tx_reclaim_init(struct zx279133_eth *eth);
++void zx279133_idm_tx_reclaim_schedule(struct zx279133_eth *eth);
++void zx279133_idm_tx_reclaim_cancel(struct zx279133_eth *eth);
+ bool zx279133_idm_tx_drain(struct zx279133_eth *eth);
+ int zx279133_idm_tx_prepare(struct zx279133_eth *eth);
+ void zx279133_idm_tx_deactivate(struct zx279133_eth *eth);

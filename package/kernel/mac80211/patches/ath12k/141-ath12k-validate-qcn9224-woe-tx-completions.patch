@@ -1,0 +1,102 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: validate QCN9224 WOE TX completions
+
+WBM4 returns raw payload DMA addresses for the host WOE pool.
+Accept TQM MSDU releases and count ACKs independently. Report
+cookie conversion, other release sources or descriptor types,
+and WBM internal errors to the supplier without recycling a
+potentially invalid address.
+
+diff --git a/drivers/net/wireless/ath/ath12k/woe.c b/drivers/net/wireless/ath/ath12k/woe.c
+index 6f746fc..8479f3a 100644
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -1289,32 +1289,33 @@ bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
+ 			    struct hal_wbm_completion_ring_tx *status, u32 *host_desc)
+ {
+ 	struct ath12k_woe *woe = ab->woe;
++	u32 info0 = le32_to_cpu(status->info0);
+ 	dma_addr_t address;
++	bool trusted;
+ 	int ret;
+ 
+ 	if (!woe || !woe->queue_prepared || ring_id != 3)
+ 		return false;
+-	if (le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE)) {
+-		ath12k_warn(ab, "WOE WBM4 completion unexpectedly cookie-converted\n");
+-		return true;
+-	}
++	if (info0 & HAL_WBM_COMPL_TX_INFO0_CC_DONE)
++		goto fault;
++	trusted = !(info0 & HAL_WBM_COMPL_TX_INFO0_WBM_INTERNAL_ERROR) &&
++		  FIELD_GET(HAL_WBM_COMPL_TX_INFO0_REL_SRC_MODULE, info0) == HAL_WBM_REL_SRC_MODULE_TQM &&
++		  FIELD_GET(HAL_WBM_COMPL_TX_INFO0_DESC_TYPE, info0) == HAL_WBM_REL_DESC_TYPE_REL_MSDU;
+ 	address = le32_to_cpu(status->buf_va_lo) |
+ 		((u64)le32_get_bits(status->buf_va_hi, BUFFER_ADDR_INFO1_ADDR) << 32);
+ 	spin_lock_bh(&ab->base_lock);
+ 	if (woe->tx.submitted && address == woe->tx.dma) {
+ 		struct ath12k_woe_tx_test *tx = &woe->tx;
+ 
+-		if (tx->released)
++		if (tx->released && trusted)
+ 			goto consumed;
+-		tx->completion_info[0] = le32_to_cpu(status->info0);
++		tx->completion_info[0] = info0;
+ 		tx->completion_info[1] = le32_to_cpu(status->info1);
+ 		tx->completion_info[2] = le32_to_cpu(status->info2);
+ 		tx->completion_info[3] = le32_to_cpu(status->info3);
+-		if (le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_WBM_INTERNAL_ERROR) ||
+-		    le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_REL_SRC_MODULE) !=
+-		    HAL_WBM_REL_SRC_MODULE_TQM) {
++		if (!trusted) {
+ 			tx->result = -EIO;
+-			goto consumed;
++			goto unlock_fault;
+ 		}
+ 		ret = woe->ops->tx_probe_complete(woe->lease, address);
+ 		if (ret) {
+@@ -1333,24 +1334,30 @@ bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
+ 		spin_unlock_bh(&ab->base_lock);
+ 		return false;
+ 	}
++	if (!trusted)
++		goto unlock_fault;
+ 	woe->payload_completed++;
+ 	woe->payload_completion_dma = address;
+-	woe->payload_completion_info[0] = le32_to_cpu(status->info0);
++	woe->payload_completion_info[0] = info0;
+ 	woe->payload_completion_info[1] = le32_to_cpu(status->info1);
+ 	woe->payload_completion_info[2] = le32_to_cpu(status->info2);
+ 	woe->payload_completion_info[3] = le32_to_cpu(status->info3);
+-	if (!le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_WBM_INTERNAL_ERROR) &&
+-	    le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_REL_SRC_MODULE) == HAL_WBM_REL_SRC_MODULE_TQM &&
+-	    le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON) == HAL_WBM_TQM_REL_REASON_FRAME_ACKED)
++	if (FIELD_GET(HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON, info0) == HAL_WBM_TQM_REL_REASON_FRAME_ACKED)
+ 		woe->payload_acked++;
+ 	spin_unlock_bh(&ab->base_lock);
+ 	ret = woe->ops->tx_reclaim(woe->lease, address);
+ 	if (ret)
+-		ath12k_warn(ab, "WOE payload reclaim %pad failed: %d\n", &address, ret);
++		dev_warn_ratelimited(ab->dev, "WOE payload reclaim %pad failed: %d\n", &address, ret);
+ 	return true;
+ consumed:
+ 	spin_unlock_bh(&ab->base_lock);
+ 	return true;
++unlock_fault:
++	spin_unlock_bh(&ab->base_lock);
++fault:
++	woe->ops->tx_reclaim_fault(woe->lease);
++	dev_warn_ratelimited(ab->dev, "WOE WBM4 invalid completion: info0 %#x\n", info0);
++	return true;
+ }
+ 
+ 
+@@ -1380,7 +1387,7 @@ void ath12k_woe_pool_init(struct ath12k_base *ab)
+ 	if (!woe->ops || woe->ops->version != ZTE_NPPT_WOE_API_VERSION ||
+ 	    !woe->ops->claim || !woe->ops->release ||
+ 	    !woe->ops->tx_prepare || !woe->ops->tx_unprepare ||
+-	    !woe->ops->tx_reclaim || !woe->ops->rx_prepare ||
++	    !woe->ops->tx_reclaim || !woe->ops->tx_reclaim_fault || !woe->ops->rx_prepare ||
+ 	    !woe->ops->tx_probe_slot || !woe->ops->tx_probe_abort ||
+ 	    !woe->ops->tx_probe_publish || !woe->ops->tx_probe_complete || !woe->ops->ap_revoke ||
+ 	    !woe->ops->rx_unprepare || !woe->ops->tid_set || !woe->ops->tid_clear ||

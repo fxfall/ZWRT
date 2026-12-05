@@ -1,0 +1,188 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: reserve WOE TID groups for APs and stations
+
+Reserve an eight-entry TID range for the AP self peer and another for each
+authorized single-link station during WOE queue probing. The 1,200-entry
+SDT is shared across both radios. Compute availability from the live peer
+list under base_lock so unmap, teardown and firmware recovery also retire
+the software reservation. Exhaustion leaves the station using host RX/TX.
+
+Expose the reservations and both firmware peer indices in woe_peers to
+correlate station association and removal with future NPU table updates.
+
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -11,6 +11,8 @@
+ #include "debug.h"
+ #include "debugfs.h"
+ #include "debugfs_htt_stats.h"
++#include "peer.h"
++#include "woe.h"
+ 
+ static ssize_t ath12k_write_simulate_radar(struct file *file,
+ 					   const char __user *user_buf,
+@@ -1306,6 +1308,26 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(ath12k_woe_rx_sample);
+ 
++static int ath12k_woe_peers_show(struct seq_file *s, void *unused)
++{
++	struct ath12k_base *ab = s->private;
++	struct ath12k_peer *peer;
++
++	seq_puts(s, "type pdev vdev peer hw_peer mac tid_first\n");
++	spin_lock_bh(&ab->base_lock);
++	list_for_each_entry(peer, &ab->peers, list) {
++		if (!peer->woe_tid_group)
++			continue;
++		seq_printf(s, "%s %u %d %d %u %pM %u\n",
++			   peer->sta ? "sta" : "bssid", peer->pdev_idx, peer->vdev_id,
++			   peer->peer_id, peer->hw_peer_id, peer->addr,
++			   (peer->woe_tid_group - 1) * ATH12K_WOE_TIDS_PER_GROUP);
++	}
++	spin_unlock_bh(&ab->base_lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ath12k_woe_peers);
++
+ void ath12k_debugfs_pdev_create(struct ath12k_base *ab)
+ {
+ 	debugfs_create_file("simulate_fw_crash", 0600, ab->debugfs_soc, ab,
+@@ -1316,9 +1338,12 @@
+ 
+ 	debugfs_create_file("srng_layout", 0400, ab->debugfs_soc, ab,
+ 			    &ath12k_srng_layout_fops);
+-	if (IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH))
++	if (IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)) {
+ 		debugfs_create_file("woe_rx_sample", 0400, ab->debugfs_soc, ab,
+ 				    &ath12k_woe_rx_sample_fops);
++		debugfs_create_file("woe_peers", 0400, ab->debugfs_soc, ab,
++				    &ath12k_woe_peers_fops);
++	}
+ }
+ 
+ void ath12k_debugfs_soc_create(struct ath12k_base *ab)
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -22,6 +22,7 @@
+ #include "debugfs.h"
+ #include "hif.h"
+ #include "wow.h"
++#include "woe.h"
+ #include "debugfs_sta.h"
+ 
+ static bool g7715v5_2ghz_he20;
+@@ -6268,8 +6269,10 @@
+ 	spin_lock_bh(&ar->ab->base_lock);
+ 
+ 	peer = ath12k_peer_find(ar->ab, arvif->vdev_id, arsta->addr);
+-	if (peer)
++	if (peer) {
+ 		peer->is_authorized = false;
++		peer->woe_tid_group = 0;
++	}
+ 
+ 	spin_unlock_bh(&ar->ab->base_lock);
+ 
+@@ -6586,6 +6589,7 @@
+ 				    arsta->addr);
+ 			goto exit;
+ 		}
++		ath12k_woe_peer_reserve_tids(arvif, arsta->addr);
+ 
+ 		if (ath12k_wmi_supports_6ghz_cc_ext(ar) &&
+ 		    arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA) {
+@@ -9862,6 +9866,8 @@
+ 	}
+ 
+ 	ath12k_dp_vdev_tx_attach(ar, arvif);
++	if (!ret && ahvif->vdev_type == WMI_VDEV_TYPE_AP)
++		ath12k_woe_peer_reserve_tids(arvif, arvif->bssid);
+ 
+ 	return ret;
+ 
+--- a/drivers/net/wireless/ath/ath12k/peer.h
++++ b/drivers/net/wireless/ath/ath12k/peer.h
+@@ -30,6 +30,8 @@
+ 	u16 ast_hash;
+ 	u8 pdev_idx;
+ 	u16 hw_peer_id;
++	/* One-based WOE TID group. The peer list and ab->base_lock own it. */
++	u8 woe_tid_group;
+ 
+ 	/* protected by ab->data_lock */
+ 	struct ieee80211_key_conf *keys[WMI_MAX_KEY_INDEX + 1];
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -5,6 +5,7 @@
+ #include "hif.h"
+ #include "core.h"
+ #include "debug.h"
++#include "peer.h"
+ #include "woe.h"
+ 
+ #if IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)
+@@ -28,6 +29,35 @@
+ 	bool queue_prepared;
+ 	bool rx_prepared;
+ };
++
++void ath12k_woe_peer_reserve_tids(struct ath12k_link_vif *arvif, const u8 *addr)
++{
++	DECLARE_BITMAP(used, ATH12K_WOE_TID_GROUPS);
++	struct ath12k_base *ab = arvif->ar->ab;
++	struct ath12k_peer *peer, *owner;
++	unsigned int group;
++
++	if (!woe_queue_probe || arvif->ahvif->vdev_type != WMI_VDEV_TYPE_AP ||
++	    !of_machine_is_compatible("zte,zx279133-g7715v5"))
++		return;
++	spin_lock_bh(&ab->base_lock);
++	owner = ath12k_peer_find(ab, arvif->vdev_id, addr);
++	if (!owner || owner->woe_tid_group || owner->mlo)
++		goto out;
++	/* Derive ownership from live peers so firmware unmap, vdev removal
++	 * and recovery release the range along with the peer itself.
++	 */
++	bitmap_zero(used, ATH12K_WOE_TID_GROUPS);
++	list_for_each_entry(peer, &ab->peers, list) {
++		if (peer->woe_tid_group)
++			__set_bit(peer->woe_tid_group - 1, used);
++	}
++	group = find_first_zero_bit(used, ATH12K_WOE_TID_GROUPS);
++	if (group < ATH12K_WOE_TID_GROUPS)
++		owner->woe_tid_group = group + 1;
++out:
++	spin_unlock_bh(&ab->base_lock);
++}
+ 
+ void ath12k_woe_rx_prepare(struct ath12k_base *ab)
+ {
+@@ -275,6 +305,10 @@
+ 	ath12k_info(ab, "WOE host DMA pool released\n");
+ }
+ #else
++void ath12k_woe_peer_reserve_tids(struct ath12k_link_vif *arvif, const u8 *addr)
++{
++}
++
+ void ath12k_woe_rx_prepare(struct ath12k_base *ab)
+ {
+ }
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -6,7 +6,14 @@
+ #include <linux/types.h>
+ 
+ struct ath12k_base;
++struct ath12k_link_vif;
+ struct hal_wbm_completion_ring_tx;
++
++/* wltbl's 1,200 SDT 0x67 entries, in eight-entry allocations. */
++#define ATH12K_WOE_TID_GROUPS 150
++#define ATH12K_WOE_TIDS_PER_GROUP 8
++
++void ath12k_woe_peer_reserve_tids(struct ath12k_link_vif *arvif, const u8 *addr);
+ 
+ void ath12k_woe_rx_prepare(struct ath12k_base *ab);
+ void ath12k_woe_rx_unprepare(struct ath12k_base *ab);

@@ -28,6 +28,12 @@
 				"/usr/sbin/zte-pon-mgr bind-context": [
 					"exec"
 				],
+				"/usr/sbin/zte-pon-mgr miniolt-counters": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr miniolt-service": [
+					"exec"
+				],
 				"/usr/sbin/zte-pon-mgr l2br": [
 					"exec"
 				],
@@ -116,6 +122,12 @@
 					"exec"
 				],
 				"/usr/sbin/zte-pon-mgr calibrate": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr miniolt-start": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr miniolt-stop": [
 					"exec"
 				],
 				"/usr/sbin/zte-pon-mgr sync-factory": [

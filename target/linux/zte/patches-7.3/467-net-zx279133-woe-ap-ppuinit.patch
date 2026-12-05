@@ -1,0 +1,126 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: initialize the PPU ingress port for each WOE AP
+
+The QCA PPU checks the MF port initialization bit on ingress. Station
+lookup supplies the AP's logical SSID port when IDM sends a packet to
+NP2. Set bit 18 in SPA word 19 and its SDT 0x32 mirror when publishing
+the AP. Track both copies separately and undo only changes owned by the
+AP, including a write which timed out before verification.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -9138,6 +9138,66 @@
+ 	return memcmp(check, data, sizeof(check)) ? -EIO : 0;
+ }
+ 
++enum woe_ppuinit_copy {
++	WOE_PPUINIT_SDT = BIT(0),
++	WOE_PPUINIT_SPA = BIT(1),
++};
++
++static int zx279133_woe_ppuinit_update(struct zx279133_eth *eth, u8 port, u32 block,
++				     enum woe_ppuinit_copy copy, u8 *dirty, bool add)
++{
++	u32 row[4], check;
++	int ret;
++
++	if (!add && !(*dirty & copy))
++		return 0;
++	if (copy == WOE_PPUINIT_SPA)
++		ret = __zx279133_spa_indirect_read(eth, port, 19, &row[3]);
++	else
++		ret = __zx279133_smmu0_read(eth, block << 7, row, 4, ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		return ret;
++	if (!!(row[3] & BIT(18)) != add) {
++		/* A timeout can occur after hardware accepted the write. */
++		*dirty |= copy;
++		row[3] ^= BIT(18);
++		if (copy == WOE_PPUINIT_SPA) {
++			ret = __zx279133_spa_indirect_write(eth, port, 19, row[3]);
++			if (!ret)
++				ret = __zx279133_spa_indirect_read(eth, port, 19, &check);
++			if (!ret && check != row[3])
++				ret = -EIO;
++		} else {
++			ret = zx279133_woe_row_write_verify(eth, block, row);
++		}
++	}
++	if (!ret && !add)
++		*dirty &= ~copy;
++	return ret;
++}
++
++int zx279133_woe_ap_ppuinit(struct zx279133_eth *eth, u8 port, u8 *dirty, bool add)
++{
++	u32 block;
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (port < 16 || port > 31 || (port > 20 && port < 27))
++		return -EINVAL;
++	ret = zx279133_sdt_block(eth, 0x32, 128, port, 1, &block);
++	if (ret)
++		return ret;
++	/* Publish the MF extension before enabling the SPA ingress port. */
++	mutex_lock(&eth->np_ind_lock);
++	ret = zx279133_woe_ppuinit_update(eth, port, block, add ? WOE_PPUINIT_SDT : WOE_PPUINIT_SPA,
++					 dirty, add);
++	if (!ret)
++		ret = zx279133_woe_ppuinit_update(eth, port, block, add ? WOE_PPUINIT_SPA : WOE_PPUINIT_SDT,
++						 dirty, add);
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
++}
++
+ static int zx279133_woe_eram_update(struct zx279133_eth *eth, u8 table, u8 index,
+ 				  u8 words, struct zx279133_woe_ap_row *entry, bool add)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -51,6 +51,7 @@
+ struct zx279133_woe_sta {
+ 	struct zte_nppt_woe_peer peer;
+ 	u8 logical_ssid;
++	u8 ppuinit_dirty;
+ 	bool ap_ready;
+ 	struct zx279133_woe_ap_row ssid, bssid;
+ 	struct zx279133_woe_row mac;
+@@ -1035,6 +1036,9 @@
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_woe_ap_row_update(provider->eth, peer->vdev_id, &sta->ssid, false, true);
++	if (!ret)
++		ret = zx279133_woe_ap_ppuinit(provider->eth, sta->logical_ssid,
++					       &sta->ppuinit_dirty, true);
+ 	sta->ap_ready = !ret;
+ 	return ret;
+ }
+@@ -1046,11 +1050,16 @@
+ 	int ret;
+ 
+ 	if (!provider->tids[group].dirty && !sta->ssid.dirty && !sta->bssid.dirty &&
+-	    !sta->mac.words && !sta->v2.words)
++	    !sta->ppuinit_dirty && !sta->mac.words && !sta->v2.words)
+ 		return 0;
+ 	sta->ap_ready = false;
+ 	if (!eth->hardware_prepared || !eth->ppu_qca9224 || !eth->flow_offload)
+ 		return -EAGAIN;
++	if (sta->ppuinit_dirty) {
++		ret = zx279133_woe_ap_ppuinit(eth, sta->logical_ssid, &sta->ppuinit_dirty, false);
++		if (ret)
++			return ret;
++	}
+ 	if (sta->ssid.dirty) {
+ 		ret = zx279133_woe_ap_row_update(eth, sta->peer.vdev_id, &sta->ssid, false, false);
+ 		if (ret)
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -19,6 +19,7 @@
+ 
+ int zx279133_woe_ap_row_update(struct zx279133_eth *eth, u8 index,
+ 			       struct zx279133_woe_ap_row *entry, bool bssid, bool add);
++int zx279133_woe_ap_ppuinit(struct zx279133_eth *eth, u8 port, u8 *dirty, bool add);
+ int zx279133_woe_global_update(struct zx279133_eth *eth,
+ 			       struct zx279133_woe_ap_row *entry, bool add);
+ 

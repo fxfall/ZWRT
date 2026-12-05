@@ -1,0 +1,46 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: show the last WOE IDM copy descriptor in debugfs
+
+Wireless ingress rules install but WOE frames still arrive at the CPU
+as IDM copies. Keep the length/flags word and the six metadata words of
+the last copy, which carry the source port, peer and trap reason, so the
+missed lookup can be compared with the installed key.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -401,6 +401,8 @@
+ 	bool rx_started;
+ 	/* WOE_FLOW_BLOCK_* bits of the last refused flow, for debugfs. */
+ 	u32 flow_block;
++	/* Length/flags and metadata of the last IDM copy, for debugfs. */
++	u32 rx_copy_last[7];
+ 	bool rx_probe;
+ 	bool rx_stop_fault;
+ 	bool rx_start_reported;
+@@ -1923,6 +1925,11 @@
+ 		seq_printf(s, "flow_ready block %#x rx_started %u rx_probe %u receiver %u owner %d\n",
+ 			   READ_ONCE(lease->flow_block), lease->rx_started, lease->rx_probe,
+ 			   !!lease->rx_receive, atomic_read(&eth->woe_test_owner));
++		seq_printf(s, "rx_copy_last %08x meta %08x %08x %08x %08x %08x %08x\n",
++			   READ_ONCE(lease->rx_copy_last[0]), READ_ONCE(lease->rx_copy_last[1]),
++			   READ_ONCE(lease->rx_copy_last[2]), READ_ONCE(lease->rx_copy_last[3]),
++			   READ_ONCE(lease->rx_copy_last[4]), READ_ONCE(lease->rx_copy_last[5]),
++			   READ_ONCE(lease->rx_copy_last[6]));
+ 		seq_printf(s, "rx_copy delivered %lld dropped %lld\n",
+ 			   atomic64_read(&lease->rx_copy_packets),
+ 			   atomic64_read(&lease->rx_copy_dropped));
+@@ -2657,6 +2664,14 @@
+ 	lease = rcu_dereference(eth->woe_rx_client);
+ 	if (!lease)
+ 		goto out;
++	{
++		unsigned int i;
++
++		WRITE_ONCE(lease->rx_copy_last[0], flags);
++		for (i = 1; i < ARRAY_SIZE(lease->rx_copy_last); i++)
++			WRITE_ONCE(lease->rx_copy_last[i],
++				   le32_to_cpu(READ_ONCE(desc->metadata[i - 1])));
++	}
+ 	spin_lock_bh(&lease->provider->ap_lock);
+ 	sta_group = lease->rx_peer_groups[peer];
+ 	ap_group = lease->rx_port_groups[port];

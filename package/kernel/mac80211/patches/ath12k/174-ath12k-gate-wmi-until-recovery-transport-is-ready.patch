@@ -1,0 +1,97 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: gate WMI until recovery transport is ready
+
+Survey and BSS requests can run while the recovery worker rebuilds CE and
+HTC. Keep CRASH_FLUSH asserted until CE/DP allocation finishes, and reject
+ordinary WMI commands until the new firmware acknowledges WMI init. Check
+the crash flag before CE polling touches a source ring.
+
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -284,6 +284,7 @@
+ 	ATH12K_FLAG_QMI_FW_READY_COMPLETE,
+ 	ATH12K_FLAG_FTM_SEGMENTED,
+ 	ATH12K_FLAG_FIXED_MEM_REGION,
++	ATH12K_FLAG_WMI_READY,
+ };
+ 
+ struct ath12k_tx_conf {
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -937,6 +937,7 @@
+ 		goto err_reo_cleanup;
+ 	}
+ 
++	set_bit(ATH12K_FLAG_WMI_READY, &ab->dev_flags);
+ 	/* put hardware to DBS mode */
+ 	if (ab->hw_params->single_pdev_only) {
+ 		ret = ath12k_wmi_set_hw_mode(ab, WMI_HOST_HW_MODE_DBS);
+@@ -1291,6 +1292,7 @@
+ 		goto err_firmware_stop;
+ 	}
+ 
++	clear_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+ 	mutex_lock(&ag->mutex);
+ 	mutex_lock(&ab->core_lock);
+ 
+@@ -1364,8 +1366,6 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	clear_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+-
+ 	ret = ath12k_core_qmi_firmware_ready(ab);
+ 	if (ret)
+ 		goto err_hal_srng_deinit;
+@@ -1451,6 +1451,7 @@
+ 	struct ath12k_hw *ah;
+ 	int i, j;
+ 
++	clear_bit(ATH12K_FLAG_WMI_READY, &ab->dev_flags);
+ 	spin_lock_bh(&ab->base_lock);
+ 	ab->stats.fw_crash_counter++;
+ 	spin_unlock_bh(&ab->base_lock);
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -430,6 +430,11 @@
+ 	struct wmi_cmd_hdr *cmd_hdr;
+ 	int ret;
+ 
++	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
++	    (cmd_id != WMI_INIT_CMDID &&
++	     !test_bit(ATH12K_FLAG_WMI_READY, &ab->dev_flags)))
++		return -ESHUTDOWN;
++
+ 	if (!skb_push(skb, sizeof(struct wmi_cmd_hdr)))
+ 		return -ENOMEM;
+ 
+@@ -10338,6 +10343,7 @@
+ {
+ 	int i;
+ 
++	clear_bit(ATH12K_FLAG_WMI_READY, &ab->dev_flags);
+ 	/* TODO: Deinit wmi resource specific to SOC as required */
+ 
+ 	for (i = 0; i < ab->htc.wmi_ep_count; i++)
+--- a/drivers/net/wireless/ath/ath12k/ce.c
++++ b/drivers/net/wireless/ath/ath12k/ce.c
+@@ -734,6 +734,9 @@
+ 	u8 byte_swap_data = 0;
+ 	int num_used;
+ 
++	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
++		return -ESHUTDOWN;
++
+ 	/* Check if some entries could be regained by handling tx completion if
+ 	 * the CE has interrupts disabled and the used entries is more than the
+ 	 * defined usage threshold.
+@@ -756,9 +759,6 @@
+ 			ath12k_ce_poll_send_completed(ab, pipe->pipe_num);
+ 	}
+ 
+-	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+-		return -ESHUTDOWN;
+-
+ 	spin_lock_bh(&ab->ce.ce_lock);
+ 
+ 	write_index = pipe->src_ring->write_index;

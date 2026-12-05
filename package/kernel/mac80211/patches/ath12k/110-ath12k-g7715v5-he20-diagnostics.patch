@@ -1,0 +1,45 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: allow G7715V5 HE20 PHY diagnostics
+
+On G7715V5 ath12k can select EHT20 for WMI vdev setup even when
+userspace configures an HE20 AP. Add a default-off module parameter
+to compare the two firmware PHY modes while using the same AP setup.
+The override applies on the next 2.4 GHz AP vdev start or restart.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -7,6 +7,8 @@
+ #include <net/mac80211.h>
+ #include <net/cfg80211.h>
+ #include <linux/etherdevice.h>
++#include <linux/moduleparam.h>
++#include <linux/of.h>
+ 
+ #include "mac.h"
+ #include "core.h"
+@@ -21,6 +23,10 @@
+ #include "hif.h"
+ #include "wow.h"
+ #include "debugfs_sta.h"
++
++static bool g7715v5_2ghz_he20;
++module_param(g7715v5_2ghz_he20, bool, 0644);
++MODULE_PARM_DESC(g7715v5_2ghz_he20, "Use HE20 for G7715V5 2.4 GHz AP vdev start or restart");
+ 
+ #define CHAN2G(_channel, _freq, _flags) { \
+ 	.band                   = NL80211_BAND_2GHZ, \
+@@ -10604,6 +10610,13 @@
+ 	arg.mode = ath12k_mac_check_down_grade_phy_mode(ar, arg.mode,
+ 							chandef->chan->band,
+ 							ahvif->vif->type);
++	if (READ_ONCE(g7715v5_2ghz_he20) && arg.mode == MODE_11BE_EHT20_2G &&
++	    ahvif->vdev_type == WMI_VDEV_TYPE_AP &&
++	    of_machine_is_compatible("zte,zx279133-g7715v5")) {
++		arg.mode = MODE_11AX_HE20_2G;
++		ath12k_info(ab, "G7715V5 pdev %u vdev %u: using 2.4 GHz HE20 PHY mode\n",
++			    ar->pdev->pdev_id, arg.vdev_id);
++	}
+ 	arg.min_power = 0;
+ 	arg.max_power = chandef->chan->max_power;
+ 	arg.max_reg_power = chandef->chan->max_reg_power;

@@ -1,0 +1,100 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: publish WOE AP netdevs
+
+Pass a referenced AP netdev to WOE TID setup and revoke its generation
+before retiring the TID. Hold a separate netdev reference across the
+sleeping table transaction.
+
+diff --git a/drivers/net/wireless/ath/ath12k/woe.c b/drivers/net/wireless/ath/ath12k/woe.c
+index 6c66b75..1cc286b 100644
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -41,6 +41,7 @@ struct ath12k_woe_tid {
+ 	enum ath12k_woe_tid_state state;
+ 	int error;
+ 	struct zte_nppt_woe_peer peer;
++	struct net_device *ap_dev;
+ };
+ 
+ struct ath12k_woe {
+@@ -342,12 +343,14 @@ static void ath12k_woe_tid_work(struct work_struct *work)
+ 		struct ath12k_woe_tid *tid = &woe->tids[group];
+ 		enum ath12k_woe_tid_state state = tid->state;
+ 		struct zte_nppt_woe_peer peer = tid->peer;
++		struct net_device *ap_dev = tid->ap_dev;
+ 		int previous = tid->error, ret = 0;
+ 
+ 		if (state != ATH12K_WOE_TID_PENDING && state != ATH12K_WOE_TID_RETIRING)
+ 			continue;
+ 		if ((woe->frame_desc || woe->frame_held) && ath12k_woe_frame_group(woe, group))
+ 			continue;
++		dev_hold(ap_dev);
+ 		spin_unlock_bh(&ab->base_lock);
+ 		/* An interrupted add can own a subset of the four physical rows.
+ 		 * Complete its rollback before another publication attempt.
+@@ -355,7 +358,8 @@ static void ath12k_woe_tid_work(struct work_struct *work)
+ 		if (state == ATH12K_WOE_TID_RETIRING || previous)
+ 			ret = woe->ops->tid_clear(woe->lease, group);
+ 		if (!ret && state == ATH12K_WOE_TID_PENDING)
+-			ret = woe->ops->tid_set(woe->lease, group, &peer);
++			ret = woe->ops->tid_set(woe->lease, group, &peer, ap_dev);
++		dev_put(ap_dev);
+ 		if (ret && ret != previous)
+ 			ath12k_warn(ab, "WOE TID group %u %s failed: %d\n", group,
+ 				    state == ATH12K_WOE_TID_PENDING ? "set" : "clear", ret);
+@@ -421,6 +425,12 @@ void ath12k_woe_peer_reserve_tids(struct ath12k_link_vif *arvif, const u8 *addr)
+ 		tid->peer.pdev_id = arvif->ar->pdev->pdev_id;
+ 		tid->peer.pmac_id = arvif->ar->dp.mac_id;
+ 		ether_addr_copy(tid->peer.mac, peer->addr);
++		if (tid->peer.bssid) {
++			struct ieee80211_vif *vif = ath12k_ahvif_to_vif(arvif->ahvif);
++
++			tid->ap_dev = ieee80211_vif_to_wdev(vif)->netdev;
++			dev_hold(tid->ap_dev);
++		}
+ 		tid->error = 0;
+ 		mod_delayed_work(system_unbound_wq, &woe->tid_work, 0);
+ 		break;
+@@ -429,6 +439,17 @@ out:
+ 	spin_unlock_bh(&ab->base_lock);
+ }
+ 
++static void ath12k_woe_ap_revoke(struct ath12k_woe *woe, unsigned int group)
++{
++	struct ath12k_woe_tid *tid = &woe->tids[group];
++
++	if (!tid->ap_dev)
++		return;
++	woe->ops->ap_revoke(woe->lease, group, tid->peer.generation);
++	dev_put(tid->ap_dev);
++	tid->ap_dev = NULL;
++}
++
+ void ath12k_woe_peer_release_tids(struct ath12k_base *ab, struct ath12k_peer *peer)
+ {
+ 	struct ath12k_woe *woe = ab->woe;
+@@ -440,6 +461,7 @@ void ath12k_woe_peer_release_tids(struct ath12k_base *ab, struct ath12k_peer *pe
+ 	peer->woe_tid_group = 0;
+ 	if (!woe || !woe->tids_enabled)
+ 		return;
++	ath12k_woe_ap_revoke(woe, id - 1);
+ 	if (ath12k_woe_frame_group(woe, id - 1))
+ 		WRITE_ONCE(woe->frame_armed, false);
+ 	woe->tids[id - 1].state = ATH12K_WOE_TID_RETIRING;
+@@ -523,6 +545,7 @@ void ath12k_woe_rx_unprepare(struct ath12k_base *ab)
+ {
+ 	struct ath12k_woe *woe = ab->woe;
+ 	struct ath12k_peer *peer;
++	unsigned int group;
+ 
+ #ifdef CPTCFG_ATH12K_DEBUGFS
+ 	spin_lock_bh(&ab->woe_sample_lock);
+@@ -539,6 +562,8 @@ void ath12k_woe_rx_unprepare(struct ath12k_base *ab)
+ 	spin_lock_bh(&ab->base_lock);
+ 	woe->tids_enabled = false;
+ 	WRITE_ONCE(woe->frame_armed, false);
++	for (group = 0; group < ARRAY_SIZE(woe->tids); group++)
++		ath12k_woe_ap_revoke(woe, group);
+ 	list_for_each_entry(peer, &ab->peers, list)
+ 		peer->woe_tid_group = 0;
+ 	spin_unlock_bh(&ab->base_lock);

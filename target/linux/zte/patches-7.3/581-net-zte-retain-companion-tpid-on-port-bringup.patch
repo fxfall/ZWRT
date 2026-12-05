@@ -1,0 +1,56 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: retain companion TPID on port bringup
+
+SPA initialization selects companion TPID 0x0703, but the subsequent
+LAN/direct-port bringup writes the generic outer-tag candidates back.
+A lan4 down/up or network reload therefore leaves both installed flow
+directions visible while companion ingress misses the hardware key.
+
+Keep candidate 3 at TPID index 6 in the runtime memory-5 and memory-10
+attributes, including direct port 5. The other tag candidates and boards
+retain their existing values. A live repair restored downlink hardware
+counters and 1.63 Gb/s TCP at 4.46 percent CPU.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -3058,6 +3058,9 @@
+ 
+ 			if (eth->ppu_qca9224 && comp_cfg[k].word == 0)
+ 				value = eth->ppu_port_entry[comp_mem];
++			if (eth->zx201_tagging && comp_mem == 10 &&
++			    comp_cfg[k].word == 13)
++				value |= 6U << 6;
+ 			ret = zx279133_spa_indirect_write(eth, comp_mem,
+ 							  comp_cfg[k].word, value);
+ 			if (ret)
+@@ -3372,7 +3375,8 @@
+ 	ret = zx279133_spa_indirect_write(eth, 10, 10, 0x01f4000c);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 10, 13, 0x00008008);
++	ret = zx279133_spa_indirect_write(eth, 10, 13,
++			eth->zx201_tagging ? 0x00008188 : 0x00008008);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_spa_indirect_write(eth, 10, 19, 0x00042000);
+@@ -3387,7 +3391,8 @@
+ 	ret = zx279133_spa_indirect_write(eth, 5, 10, 0x01f4000c);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_spa_indirect_write(eth, 5, 13, 0x00650650);
++	ret = zx279133_spa_indirect_write(eth, 5, 13,
++			eth->zx201_tagging ? 0x00650790 : 0x00650650);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_spa_indirect_write(eth, 5, 14, 0x00650650);
+@@ -3436,7 +3441,9 @@
+ 	ret = zx279133_spa_indirect_write(eth, hw_port, 10, 0x01f4000c);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_spa_indirect_write(eth, hw_port, 13, 0x00008008);
++	ret = zx279133_spa_indirect_write(eth, hw_port, 13,
++			eth->zx201_tagging && hw_port == 5 ?
++			0x00008188 : 0x00008008);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_spa_indirect_write(eth, hw_port, 17, 0x0e014400);

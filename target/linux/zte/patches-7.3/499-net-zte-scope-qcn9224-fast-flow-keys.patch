@@ -1,0 +1,259 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: scope QCN9224 IPv4 fast-flow keys to ingress
+
+Use the three spare bytes in the QCA fast-flow key for the packet input
+port and the full 14-bit QCN peer ID. Read EtherType before packing the
+scope and preserve the native key for other packet types. Two short
+PPU trampolines restore the transport offset and keep r1 intact.
+
+Construct the same tail for Linux rules and their reverse lookup keys.
+Require the key capability from the prepared QCA image before installing
+an entry and validate the port and peer ID widths in the rule parser.
+The existing default-off test parameter and sustained WOE gates apply.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8277,6 +8277,99 @@
+ 	return zx279133_ppu_hash_write(eth, 4544, entry);
+ }
+ 
++/* PC131/620 clear the last three bytes of the native fast-flow key.
++ * Add the descriptor's ingress port and the REO peer ID on native IPv4
++ * only. Preserve r1 and restore the L4 pointer in r6 before the lookup.
++ * The scope bit keeps the outer-tunnel key at PC3009 in its own domain.
++ */
++static int zx279133_ppu_qca_flow_key_prepare(struct zx279133_eth *eth,
++						   const struct firmware *fw)
++{
++	static const struct {
++		u16 hook_pc;
++		u16 code_pc;
++		u64 branch;
++		u64 code[20];
++	} patches[] = {
++		{
++			131, 4720, 0x0108004209380520ULL,
++			{
++				0x0010c0000000001fULL, /* clr r3 */
++				0x010809390042ac80ULL, /* [!r10.4] br #133 (non-IPv4) */
++				0x050180a400000527ULL, /* mov r6[7:0], r20[23:16] */
++				0x0000000000000000ULL, /* nop */
++				0x0700c00008180521ULL, /* ld r3[15:0], h1+12 (EtherType) */
++				0x06018090148000e7ULL, /* add r6[7:0], r18[7:0], r20[23:16] */
++				0x0000000000000000ULL, /* nop */
++				0x029094180200440fULL, /* b.ne r3[15:0], 0x800, #4738 */
++				0x029892700007ba05ULL, /* b.lt r14[5:0], 16, #4733 (wired) */
++				0x0700c00018d80523ULL, /* ld r3, h3+108 (QCA metadata) */
++				0x0000000000000000ULL, /* nop */
++				0x0010dc0000000011ULL, /* clr r3[31:14] (keep peer ID) */
++				0x0108093e893f0520ULL, /* br #4734 */
++				0x0010c0000000001fULL, /* clr r3 (wired peer ID) */
++				0x0500e07000000525ULL, /* mov r3[21:16], r14[5:0] */
++				0x0100ee0002000520ULL, /* movi r3[23], 1 (scope) */
++				0x0000000000000000ULL, /* nop */
++				0x0108094100428520ULL, /* br #133 (pack r3[23:0]) */
++				0x0010c0000000001fULL, /* clr r3 (other EtherType) */
++				0x0108094200428520ULL, /* br #133 */
++			},
++		}, {
++			620, 4740, 0x0108013689420520ULL,
++			{
++				0x0010c0000000001fULL,
++				0x0108094301372c80ULL, /* [!r10.4] br #622 */
++				0x050180a400000527ULL,
++				0x0000000000000000ULL,
++				0x0700c00008180521ULL,
++				0x06018090148000e7ULL,
++				0x0000000000000000ULL,
++				0x029094180202c40fULL, /* b.ne r3[15:0], 0x800, #4758 */
++				0x0298947000023a05ULL, /* b.lt r14[5:0], 16, #4753 */
++				0x0700c00018d80523ULL,
++				0x0000000000000000ULL,
++				0x0010dc0000000011ULL,
++				0x0108094889490520ULL, /* br #4754 */
++				0x0010c0000000001fULL,
++				0x0500e07000000525ULL,
++				0x0100ee0002000520ULL,
++				0x0000000000000000ULL,
++				0x0108094b01370520ULL, /* br #622 */
++				0x0010c0000000001fULL,
++				0x0108094c01370520ULL, /* br #622 */
++			},
++		},
++	};
++	u64 block[4];
++	unsigned int i, j;
++	int ret;
++
++	/* The QCA REO and checksum programs end at PC 4719. */
++	for (i = 0; i < ARRAY_SIZE(patches); i++) {
++		unsigned int pc = patches[i].hook_pc;
++		unsigned int base = round_down(pc, ARRAY_SIZE(block));
++
++		if (get_unaligned_be64(fw->data + 16 + pc * 8) != 0x0010c0000000001fULL ||
++		    get_unaligned_be64(fw->data + 16 + (pc + 1) * 8) ||
++		    get_unaligned_be64(fw->data + 16 + (pc + 2) * 8) != 0x0550d01800000522ULL)
++			return -ESTALE;
++		for (j = 0; j < ARRAY_SIZE(patches[i].code); j += 4) {
++			ret = zx279133_ppu_hash_write(eth, patches[i].code_pc + j,
++							 patches[i].code + j);
++			if (ret)
++				return ret;
++		}
++		for (j = 0; j < ARRAY_SIZE(block); j++)
++			block[j] = get_unaligned_be64(fw->data + 16 + (base + j) * 8);
++		block[pc - base] = patches[i].branch;
++		ret = zx279133_ppu_hash_write(eth, base, block);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
+ /* Intel PC1982 tests the IDM writeback flag in h3+124. PC2021 uses
+  * the parser's L4 offset from h3+8 and stores the checksum at TCP+16.
+  * Insert the same writeback into QCA's normal CPU transmit path.
+@@ -8482,6 +8575,9 @@
+ 
+ 	if (qca) {
+ 		ret = zx279133_ppu_qca_reo_prepare(eth, fw);
++		if (ret)
++			goto out_gate;
++		ret = zx279133_ppu_qca_flow_key_prepare(eth, fw);
+ 		if (ret)
+ 			goto out_gate;
+ 		if (zx279133_qca_tx_csum_requested(eth)) {
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -167,6 +167,8 @@
+ 				 ZTE_NPPT_CAP_IPV6_VID_KEY : 0) |
+ 				(np->eth && np->eth->ppu_qca9224 ?
+ 				 ZTE_NPPT_CAP_QCA9224_PPU : 0) |
++				(np->eth && np->eth->ppu_qca9224 && np->eth->ppu_mcode_prepared ?
++				 ZTE_NPPT_CAP_QCA9224_FLOW_KEY : 0) |
+ 				(np->eth && np->eth->multi_port_mode ?
+ 				 ZTE_NPPT_CAP_MULTI_PORT : 0) |
+ 				(np->eth && np->eth->ppu_wifi_d15_loaded ?
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -230,6 +230,7 @@
+ 	u8 ip_proto;
+ 	u8 tun_4in6;
+ 	u8 nat_users;
++	u8 qca_wan_port;
+ 	bool ipv6;
+ 	bool multi_port;
+ 	bool wan_egress_ssch;
+@@ -585,6 +586,13 @@
+ 	put_unaligned_le16(vid, key);
+ }
+ 
++static void zx279133_fast_key_qca(u8 *key, u8 port, u16 peer_id)
++{
++	/* PPU key bytes 13..15 carry r3[23:0], most-significant byte first. */
++	put_unaligned_le16(peer_id, key);
++	key[2] = BIT(7) | port;
++}
++
+ #define ZX279133_IPV6_CRC_POLY		0x04c11db7
+ 
+ static u32 zx279133_ipv6_crc32(u32 crc, const u8 *data, size_t len)
+@@ -1454,6 +1462,8 @@
+ 	}
+ 	wireless_out = spec->woe_egress.lease_id;
+ 	if (qca) {
++		const struct zte_nppt_woe_endpoint *ep = wireless_in ?
++			&spec->woe_ingress : &spec->woe_egress;
+ 		int wan_port;
+ 
+ 		if (!qca_woe_flow) {
+@@ -1465,18 +1475,18 @@
+ 				NL_SET_ERR_MSG_MOD(f->common.extack, "QCA fast-flow test requires a WOE endpoint");
+ 			return -EOPNOTSUPP;
+ 		}
+-		/* QCA's native 16-byte key has no input port, STA or VID. Keep
+-		 * this path on an isolated test setup using the active Ethernet WAN.
+-		 */
+ 		wan_port = wireless_in ? zte_nppt_active_eth_wan_port(offload->np, odev) : wan_in;
+ 		if (!block->flowtable || *ipv6 ||
+ 		    wireless_in == wireless_out || data->vlan.tagged ||
+ 		    data->vlan.edit != ZX_VLAN_KEEP ||
+ 		    data->police_set || data->egress_queue || spec->tun_4in6 || *pppoe_sid ||
+-		    wan_port < 0 || (wireless_out && *ingress != ZX279133_FLOW_PORT_WAN)) {
++		    wan_port < 0 || wan_port >= 16 ||
++		    ep->logical_port < 16 || ep->logical_port > 63 || ep->peer_id > GENMASK(13, 0) ||
++		    (wireless_out && *ingress != ZX279133_FLOW_PORT_WAN)) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack, "QCA flow test requires plain IPv4 between a WOE STA and the active Ethernet WAN");
+ 			return -EOPNOTSUPP;
+ 		}
++		spec->qca_wan_port = wan_port;
+ 		if (wireless_in) {
+ 			*ingress = ZX279133_FLOW_PORT_LAN;
+ 			*egress = ZX279133_FLOW_PORT_WAN;
+@@ -1717,6 +1727,7 @@
+ {
+ 	return zx279133_woe_endpoint_equal(&a->woe_ingress, &b->woe_ingress) &&
+ 	       zx279133_woe_endpoint_equal(&a->woe_egress, &b->woe_egress) &&
++	       a->qca_wan_port == b->qca_wan_port &&
+ 	       !memcmp(&a->data.eth, &b->data.eth, sizeof(a->data.eth)) &&
+ 	       !memcmp(&a->data.tuple, &b->data.tuple, sizeof(a->data.tuple)) &&
+ 	       !memcmp(&a->data.src_v6, &b->data.src_v6, sizeof(a->data.src_v6)) &&
+@@ -1831,6 +1842,7 @@
+ {
+ 	return zx279133_woe_endpoint_equal(&a->woe_ingress, &b->woe_ingress) &&
+ 	       zx279133_woe_endpoint_equal(&a->woe_egress, &b->woe_egress) &&
++	       a->qca_wan_port == b->qca_wan_port &&
+ 	       !memcmp(&a->data.eth, &b->data.eth, sizeof(a->data.eth)) &&
+ 	       !memcmp(&a->data.tuple, &b->data.tuple, sizeof(a->data.tuple)) &&
+ 	       !memcmp(&a->data.src_v6, &b->data.src_v6, sizeof(a->data.src_v6)) &&
+@@ -2020,6 +2032,10 @@
+ 	zte_nppt_get_info(offload->np, &info);
+ 	qca = info.capabilities & ZTE_NPPT_CAP_QCA9224_PPU;
+ 	ret = zx279133_flow_parse(offload, block, f, &spec, qca);
++	if (!ret && qca && !(info.capabilities & ZTE_NPPT_CAP_QCA9224_FLOW_KEY)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack, "QCA fast flow requires its PPU ingress key");
++		ret = -EOPNOTSUPP;
++	}
+ 	if (!ret && qca) {
+ 		ret = zte_nppt_woe_flow_ready(offload->np);
+ 		if (ret)
+@@ -2055,6 +2071,13 @@
+ 					spec.ip_proto);
+ 	if (spec.data.vlan.tagged)
+ 		zx279133_fast_key_vid(entry->key, spec.data.vlan.vid);
++	if (qca) {
++		if (spec.woe_ingress.lease_id)
++			zx279133_fast_key_qca(entry->key, spec.woe_ingress.logical_port,
++					      spec.woe_ingress.peer_id);
++		else
++			zx279133_fast_key_qca(entry->key, spec.qca_wan_port, 0);
++	}
+ 	entry->spec = spec;
+ #ifdef CONFIG_DEBUG_FS
+ 	entry->debug_cookie = f->cookie;
+@@ -2077,11 +2100,14 @@
+ 	entry->upstream = spec.ingress == ZX279133_FLOW_PORT_LAN;
+ 	entry->lan_routed = spec.ingress == ZX279133_FLOW_PORT_LAN &&
+ 			    spec.egress == ZX279133_FLOW_PORT_LAN;
+-	if (entry->upstream)
++	if (entry->upstream) {
+ 		zx279133_fast_reply_key_build(entry->reply_key, &entry->spec,
+ 			(spec.ipv6 ? zx279133_ipv6_vlan_enabled(offload->np) :
+ 				     zx279133_wan_vlan_enabled(offload->np)) ?
+ 			zx279133_vlan_egress_vid(&spec.data) : 0);
++		if (qca)
++			zx279133_fast_key_qca(entry->reply_key, spec.qca_wan_port, 0);
++	}
+ 
+ 	mutex_lock(&offload->lock);
+ 	peer = xa_load(&offload->flows, f->cookie);
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -48,6 +48,7 @@
+ #define ZTE_NPPT_CAP_IPV6_VID_KEY	BIT_ULL(12)
+ #define ZTE_NPPT_CAP_WIFI_OFFLOAD	BIT_ULL(13)
+ #define ZTE_NPPT_CAP_QCA9224_PPU		BIT_ULL(14)
++#define ZTE_NPPT_CAP_QCA9224_FLOW_KEY	BIT_ULL(15)
+ 
+ enum zx279133_flow_port {
+ 	ZX279133_FLOW_PORT_NONE,

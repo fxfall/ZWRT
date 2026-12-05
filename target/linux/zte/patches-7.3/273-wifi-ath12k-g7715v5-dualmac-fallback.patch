@@ -1,0 +1,35 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: use dual-MAC fallback on G7715V5 with invalid OTP
+
+The G7715V5 factory firmware loads qcn9224/amss_dualmac.bin and exposes
+2.4 GHz and 5 GHz radios from one PCI endpoint using one BDF/calibration
+pair. Mainline on this board reports an invalid OTP board ID and selects
+the single-MAC AMSS, whose HTC interface rejects the WMI MAC1 service as
+not found.
+
+Select the dual-MAC AMSS on this machine when the OTP board ID is invalid.
+Keep the existing selection for valid OTP IDs and log the board fallback.
+
+--- a/drivers/net/wireless/ath/ath12k/mhi.c
++++ b/drivers/net/wireless/ath/ath12k/mhi.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/msi.h>
++#include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/firmware.h>
+ 
+@@ -211,6 +212,12 @@
+ 		if (!board_id || (board_id == OTP_INVALID_BOARD_ID)) {
+ 			ath12k_dbg(ab, ATH12K_DBG_BOOT,
+ 				   "failed to read board id\n");
++			if (of_machine_is_compatible("zte,zx279133-g7715v5")) {
++				dualmac = true;
++				ath12k_info(ab,
++					    "invalid OTP board id 0x%x, using G7715V5 dual-MAC fallback\n",
++					    board_id);
++			}
+ 		} else if (board_id & OTP_VALID_DUALMAC_BOARD_ID_MASK) {
+ 			dualmac = true;
+ 			ath12k_dbg(ab, ATH12K_DBG_BOOT,

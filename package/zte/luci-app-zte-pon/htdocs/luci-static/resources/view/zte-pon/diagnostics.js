@@ -83,16 +83,43 @@ return view.extend({
 	load: function() {
 		var self = this;
 		api.ensureCss();
-		return Promise.all([
-			api.execMgrJson('status-json').then(function(st) {
-				self.loadError = null;
-				return st || {};
-			}).catch(function(err) {
-				self.loadError = err && err.message ? err.message : String(err);
-				return {};
-			}),
-			api.execMgrJson('capture-omci-json', { total_captured: 0, count: 0, frames: [] }),
-			api.execMgr('events').catch(function() { return '[]'; })
+		return api.execMgrJson('status-json').then(function(st) {
+			self.loadError = null;
+			return st || {};
+		}).catch(function(err) {
+			self.loadError = err && err.message ? err.message : String(err);
+			return {};
+		}).then(function(st) {
+			if (st.role === 'mini-olt')
+				return [st];
+			return Promise.all([
+				st,
+				api.execMgrJson('capture-omci-json', { total_captured: 0, count: 0, frames: [] }),
+				api.execMgr('events').catch(function() { return '[]'; })
+			]);
+		});
+	},
+
+	renderMinioltCounters: function() {
+		var output = E('pre', { 'class': 'zpon-mono', 'aria-live': 'polite' });
+		return E('div', { 'class': 'zpon-root' }, [
+			E('section', { 'class': 'zpon-card' }, [
+				E('div', { 'class': 'zpon-card-header' }, [
+					E('h3', { 'class': 'zpon-card-title' }, _('GPON Upstream Counters')),
+					E('button', { 'class': 'zpon-btn', 'click': function(ev) {
+						var button = ev.currentTarget;
+						button.disabled = true;
+						api.execMgr('miniolt-counters').then(function(text) {
+							output.textContent = text.trim().split(' ').join('\n');
+						}).catch(function(err) {
+							output.textContent = err.message || String(err);
+						}).finally(function() {
+							button.disabled = false;
+						});
+					} }, _('Read Counters'))
+				]),
+				output
+			])
 		]);
 	},
 
@@ -228,6 +255,8 @@ return view.extend({
 	render: function(res) {
 		var self = this;
 		var status = (res && res[0]) || {};
+		if (status.role === 'mini-olt')
+			return this.renderMinioltCounters();
 		var fac = status.factory || {};
 		var opt = status.optical || {};
 		this.omciData = (res && res[1]) || { total_captured: 0, count: 0, frames: [] };

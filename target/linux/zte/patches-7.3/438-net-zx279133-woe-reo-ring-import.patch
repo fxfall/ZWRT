@@ -1,0 +1,193 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: import a stopped QCN9224 REO ring for WOE
+
+Import the coherent REO descriptor allocation from PCIe into NPU with
+matching DMA addresses and map its consumer shadow word through the DMA
+API. Validate bounds, 32-bit reachability and mapping continuity before
+programming the stopped ring. Restore all five original ring words and
+remove the import before the owner frees the coherent allocation.
+
+Keep RX ring enable and global WOE enable untouched. Per-buffer RX
+ownership and peer routing are required before enabling the reader.
+
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 2
++#define ZTE_NPPT_WOE_API_VERSION 3
+ #define ZTE_NPPT_WOE_ENTRIES 8192
+ #define ZTE_NPPT_WOE_DESCRIPTOR_BYTES 32
+ #define ZTE_NPPT_WOE_PAYLOAD_BYTES 1600
+@@ -31,6 +31,15 @@
+ 	u32 free_write_index;
+ };
+ 
++struct zte_nppt_woe_rx_ring {
++	void *allocation;
++	dma_addr_t allocation_dma;
++	u32 allocation_bytes;
++	u32 offset;
++	u32 entries;
++	phys_addr_t doorbell;
++};
++
+ /* The caller holds a module reference acquired with symbol_get() on get_ops
+  * for the entire lease. Release follows removal of every consumer reference
+  * to resources, including reset/error paths. The returned layout belongs to
+@@ -48,6 +57,9 @@
+ 	void (*tx_unprepare)(struct zte_nppt_woe *lease);
+ 	int (*tx_reclaim)(struct zte_nppt_woe *lease, dma_addr_t address);
+ 	void (*release)(struct zte_nppt_woe *lease);
++	int (*rx_prepare)(struct zte_nppt_woe *lease,
++			  const struct zte_nppt_woe_rx_ring *ring);
++	void (*rx_unprepare)(struct zte_nppt_woe *lease);
+ };
+ 
+ const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void);
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -60,6 +60,10 @@
+ 	dma_addr_t doorbell_dma;
+ 	dma_addr_t tail_dma;
+ 	bool tx_prepared;
++	bool rx_prepared;
++	struct sg_table rx_sgt;
++	dma_addr_t rx_doorbell_dma;
++	u32 rx_saved[5];
+ };
+ 
+ static DEFINE_MUTEX(zx279133_woe_lock);
+@@ -452,6 +456,113 @@
+ 	return active;
+ }
+ 
++static const u32 woe_rx_registers[] = {
++	0x2052a8, 0x205194, 0x2051e8, 0x2051ec, 0x20516c,
++};
++
++static int zx279133_woe_rx_prepare(struct zte_nppt_woe *lease,
++				 const struct zte_nppt_woe_rx_ring *ring)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	struct pci_dev *pdev = to_pci_dev(lease->wifi);
++	unsigned int i;
++	int ret;
++
++	if (!ring || !ring->allocation || ring->entries < 2 ||
++	    ring->entries > ZTE_NPPT_WOE_ENTRIES ||
++	    ring->offset > ring->allocation_bytes ||
++	    !IS_ALIGNED(ring->allocation_dma + ring->offset,
++			ZTE_NPPT_WOE_DESCRIPTOR_BYTES) ||
++	    ring->entries * ZTE_NPPT_WOE_DESCRIPTOR_BYTES >
++					ring->allocation_bytes - ring->offset ||
++	    !IS_ALIGNED(ring->doorbell, sizeof(u32)) ||
++	    ring->doorbell < pci_resource_start(pdev, 0) ||
++	    ring->doorbell > pci_resource_end(pdev, 0) - sizeof(u32) + 1)
++		return -EINVAL;
++	mutex_lock(&eth->datapath_lock);
++	if (lease->rx_prepared || !lease->tx_prepared) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	if (!eth->hardware_prepared ||
++	    (readl(eth->base + 0x204000) & GENMASK(2, 0)) ||
++	    (readl(eth->base + 0x205000) & BIT(0))) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	/* REO is a coherent allocation owned by PCIe. Import its pages for
++	 * NPU without changing PCIe's mapping or allocation lifetime.
++	 */
++	ret = dma_get_sgtable(lease->wifi, &lease->rx_sgt, ring->allocation,
++			     ring->allocation_dma, ring->allocation_bytes);
++	if (ret)
++		goto unlock;
++	ret = dma_map_sgtable(eth->dev, &lease->rx_sgt, DMA_TO_DEVICE, 0);
++	if (ret)
++		goto free_sg;
++	if (lease->rx_sgt.nents != 1 ||
++	    sg_dma_address(lease->rx_sgt.sgl) != ring->allocation_dma ||
++	    sg_dma_len(lease->rx_sgt.sgl) < ring->allocation_bytes ||
++	    ring->allocation_dma > U32_MAX - (ring->allocation_bytes - 1)) {
++		ret = -ERANGE;
++		goto unmap_ring;
++	}
++	lease->rx_doorbell_dma = dma_map_resource(eth->dev, ring->doorbell,
++						sizeof(u32), DMA_FROM_DEVICE, 0);
++	if (dma_mapping_error(eth->dev, lease->rx_doorbell_dma)) {
++		ret = -EIO;
++		goto unmap_ring;
++	}
++	if (upper_32_bits(lease->rx_doorbell_dma)) {
++		ret = -ERANGE;
++		goto unmap_doorbell;
++	}
++	for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
++		lease->rx_saved[i] = readl(eth->base + woe_rx_registers[i]);
++	writel(lower_32_bits(ring->allocation_dma + ring->offset),
++	       eth->base + 0x2052a8);
++	writel(ring->entries, eth->base + 0x205194);
++	writel(0, eth->base + 0x2051e8);
++	writel(0, eth->base + 0x2051ec);
++	writel(lower_32_bits(lease->rx_doorbell_dma), eth->base + 0x20516c);
++	readl(eth->base + 0x205194);
++	lease->rx_prepared = true;
++	ret = 0;
++	goto unlock;
++unmap_doorbell:
++	dma_unmap_resource(eth->dev, lease->rx_doorbell_dma, sizeof(u32),
++			   DMA_FROM_DEVICE, 0);
++unmap_ring:
++	dma_unmap_sgtable(eth->dev, &lease->rx_sgt, DMA_TO_DEVICE, 0);
++free_sg:
++	sg_free_table(&lease->rx_sgt);
++	memset(&lease->rx_sgt, 0, sizeof(lease->rx_sgt));
++unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static void zx279133_woe_rx_unprepare(struct zte_nppt_woe *lease)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	unsigned int i;
++
++	mutex_lock(&eth->datapath_lock);
++	if (!lease->rx_prepared)
++		goto unlock;
++	for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
++		writel(lease->rx_saved[i], eth->base + woe_rx_registers[i]);
++	readl(eth->base + 0x205194);
++	lease->rx_prepared = false;
++	dma_unmap_resource(eth->dev, lease->rx_doorbell_dma, sizeof(u32),
++			   DMA_FROM_DEVICE, 0);
++	dma_unmap_sgtable(eth->dev, &lease->rx_sgt, DMA_TO_DEVICE, 0);
++	sg_free_table(&lease->rx_sgt);
++	memset(&lease->rx_sgt, 0, sizeof(lease->rx_sgt));
++unlock:
++	mutex_unlock(&eth->datapath_lock);
++}
++
+ static void zx279133_woe_release(struct zte_nppt_woe *lease)
+ {
+ 	struct zx279133_woe_provider *provider;
+@@ -459,6 +570,7 @@
+ 	if (!lease)
+ 		return;
+ 	provider = lease->provider;
++	zx279133_woe_rx_unprepare(lease);
+ 	zx279133_woe_tx_unprepare(lease);
+ 	mutex_lock(&zx279133_woe_lock);
+ 	zx279133_woe_pool_free(lease);
+@@ -475,6 +587,8 @@
+ 	.tx_prepare = zx279133_woe_tx_prepare,
+ 	.tx_unprepare = zx279133_woe_tx_unprepare,
+ 	.tx_reclaim = zx279133_woe_tx_reclaim,
++	.rx_prepare = zx279133_woe_rx_prepare,
++	.rx_unprepare = zx279133_woe_rx_unprepare,
+ 	.release = zx279133_woe_release,
+ };
+ 

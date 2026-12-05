@@ -1,0 +1,104 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: validate decapsulated A-MSDUs for WOE batches
+
+Mac clients aggregate the diagnostic datagrams. Accept each complete
+hardware-decapsulated subframe after checking the protected transmitter,
+QoS A-MSDU indication, BSSID, parser errors and matching REO/TLV boundary
+flags. Preserve the original descriptor and the ordered NAPI delivery.
+Keep the single-frame host probe on its original nonaggregate checks.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -460,13 +460,25 @@
+  * A three-address ToDS frame carries the Ethernet SA in A2 and DA in A3.
+  */
+ static bool ath12k_woe_rx_unicast(struct ath12k_base *ab, struct hal_rx_desc *rx,
+-				 const struct ethhdr *eth)
++				 const struct ethhdr *eth, bool amsdu)
+ {
+ 	const struct hal_rx_ops *ops = ab->hal_rx_ops;
+ 	struct rx_mpdu_start_qcn9274_compact *mpdu = &rx->u.qcn9274_compact.mpdu_start;
+ 	u32 valid = RX_MPDU_START_INFO4_MAC_ADDR1_VALID | RX_MPDU_START_INFO4_MAC_ADDR2_VALID |
+ 		    RX_MPDU_START_INFO4_MAC_ADDR3_VALID | RX_MPDU_START_INFO4_MPDU_SEQ_CTRL_VALID;
+ 	__le16 fc = mpdu->frame_ctrl;
++
++	/* For a ToDS A-MSDU, A3 is the BSSID. The hardware parser validates
++	 * each decapsulated subframe and its inner DA, while A2 still binds
++	 * the Ethernet source to the protected transmitter.
++	 */
++	if (amsdu && (!(le32_to_cpu(mpdu->info4) & RX_MPDU_START_INFO4_MPDU_QOS_CTRL_VALID) ||
++		      !ieee80211_is_data_qos(fc) ||
++		      !(le16_to_cpu(mpdu->qos_ctrl) & IEEE80211_QOS_CTL_A_MSDU_PRESENT) ||
++		      !ether_addr_equal(mpdu->addr3, mpdu->addr1) ||
++		      (le32_to_cpu(rx->u.qcn9274_compact.msdu_end.info13) &
++		       (RX_MSDU_END_INFO13_A_MSDU_ERROR | RX_MSDU_END_INFO13_AMSDU_ADDR_MISMATCH))))
++		return false;
+ 
+ 	return (le32_to_cpu(mpdu->info4) & valid) == valid && ops->rx_desc_get_mpdu_fc_valid(rx) &&
+ 	       ieee80211_is_data_present(fc) && ieee80211_has_protected(fc) && ieee80211_has_tods(fc) &&
+@@ -475,19 +487,21 @@
+ 	       ops->rx_desc_encrypt_valid(rx) && !ops->rx_desc_is_da_mcbc(rx) &&
+ 	       is_valid_ether_addr(eth->h_dest) &&
+ 	       is_valid_ether_addr(eth->h_source) && ether_addr_equal(mpdu->addr2, eth->h_source) &&
+-	       ether_addr_equal(mpdu->addr3, eth->h_dest) && !ops->dp_rx_h_mpdu_err(rx) &&
++	       (amsdu || ether_addr_equal(mpdu->addr3, eth->h_dest)) && !ops->dp_rx_h_mpdu_err(rx) &&
+ 	       ops->dp_rx_h_is_decrypted(rx) && !ops->dp_rx_h_ip_cksum_fail(rx) &&
+ 	       !ops->dp_rx_h_l4_cksum_fail(rx);
+ }
+ 
+ static bool ath12k_woe_rx_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
+ 				    struct ath12k_rx_desc_info *desc, struct sk_buff *skb,
+-				    u16 *length)
++				    u16 *length, bool allow_amsdu)
+ {
+ 	struct ath12k_skb_rxcb *rxcb = ATH12K_SKB_RXCB(skb);
+ 	struct hal_rx_desc *rx = (void *)skb->data;
+ 	u32 flags = le32_to_cpu(reo->rx_msdu_info.info0);
+ 	u32 required = RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU | RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU;
++	bool amsdu = allow_amsdu &&
++		(le32_to_cpu(rx->u.qcn9274_compact.mpdu_start.info6) & RX_MPDU_START_INFO6_AMSDU_PRESENT);
+ 
+ 	if (ab->hal_rx_ops != &hal_rx_qcn9274_compact_ops || ab->hal.hal_desc_sz != 128 ||
+ 	    ab->dp.peer_metadata_ver != ATH12K_PEER_METADATA_V1B || rxcb->reinjected ||
+@@ -497,8 +511,12 @@
+ 	    rxcb->paddr != le32_to_cpu(reo->buf_addr_info.info0) ||
+ 	    ath12k_woe_rx_desc(ab, rxcb->paddr) != desc ||
+ 	    le32_get_bits(reo->info0, HAL_REO_DEST_RING_INFO0_BUFFER_TYPE) != HAL_REO_DEST_RING_BUFFER_TYPE_MSDU ||
+-	    (flags & required) != required || flags & (RX_MSDU_DESC_INFO0_MSDU_CONTINUATION | RX_MSDU_DESC_INFO0_MSDU_DROP) ||
+-	    le32_get_bits(reo->rx_mpdu_info.info0, RX_MPDU_DESC_INFO0_MSDU_COUNT) != 1 ||
++	    flags & (RX_MSDU_DESC_INFO0_MSDU_CONTINUATION | RX_MSDU_DESC_INFO0_MSDU_DROP) ||
++	    (!amsdu && ((flags & required) != required ||
++		le32_get_bits(reo->rx_mpdu_info.info0, RX_MPDU_DESC_INFO0_MSDU_COUNT) != 1)) ||
++	    (amsdu && (!le32_get_bits(reo->rx_mpdu_info.info0, RX_MPDU_DESC_INFO0_MSDU_COUNT) ||
++		!!(flags & RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU) != ab->hal_rx_ops->rx_desc_get_first_msdu(rx) ||
++		!!(flags & RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU) != ab->hal_rx_ops->rx_desc_get_last_msdu(rx))) ||
+ 	    le32_get_bits(reo->rx_mpdu_info.info0, RX_MPDU_DESC_INFO0_TID) >= ATH12K_WOE_TIDS_PER_GROUP ||
+ 	    !ab->hal_rx_ops->dp_rx_h_msdu_done(rx) ||
+ 	    ab->hal_rx_ops->rx_desc_get_decap_type(rx) != DP_RX_DECAP_TYPE_ETHERNET2_DIX ||
+@@ -507,7 +525,7 @@
+ 	*length = FIELD_GET(RX_MSDU_DESC_INFO0_MSDU_LENGTH, flags);
+ 	return *length >= ETH_HLEN && *length <= ZTE_NPPT_WOE_PAYLOAD_BYTES &&
+ 	       ab->hal_rx_ops->rx_desc_get_msdu_len(rx) == *length &&
+-	       ath12k_woe_rx_unicast(ab, rx, (const struct ethhdr *)(skb->data + 130));
++	       ath12k_woe_rx_unicast(ab, rx, (const struct ethhdr *)(skb->data + 130), amsdu);
+ }
+ 
+ bool ath12k_woe_take_frame(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
+@@ -522,7 +540,7 @@
+ 	u16 len;
+ 
+ 	if (likely(!woe || !READ_ONCE(woe->frame_armed)) ||
+-	    !ath12k_woe_rx_candidate(ab, reo, desc, skb, &len) ||
++	    !ath12k_woe_rx_candidate(ab, reo, desc, skb, &len, false) ||
+ 	    len != sizeof_field(struct zte_nppt_woe_rx_trap, ethernet) ||
+ 	    !ath12k_woe_frame_marker(eth, len))
+ 		return false;
+@@ -609,7 +627,7 @@
+ 	if (!READ_ONCE(woe_rx_batch_probe) || !woe || READ_ONCE(woe->batch.held))
+ 		return false;
+ 	atomic64_inc(&woe->batch_stats[ATH12K_WOE_BATCH_SEEN]);
+-	if (!ath12k_woe_rx_candidate(ab, reo, desc, skb, &len)) {
++	if (!ath12k_woe_rx_candidate(ab, reo, desc, skb, &len, true)) {
+ 		atomic64_inc(&woe->batch_stats[ATH12K_WOE_BATCH_FRAME_REJECTED]);
+ 		if (le32_get_bits(reo->rx_mpdu_info.info0, RX_MPDU_DESC_INFO0_MSDU_COUNT) != 1)
+ 			atomic64_inc(&woe->batch_stats[ATH12K_WOE_BATCH_MSDU_COUNT_REJECTED]);

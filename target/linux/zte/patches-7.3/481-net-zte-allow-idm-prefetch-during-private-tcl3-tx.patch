@@ -1,0 +1,70 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: allow IDM prefetch before a private TCL3 transmission
+
+IDM prefetches 224 ordinary pool addresses with TCL3 still stopped. The
+private TX marker has its own DMA buffer which is never on that list.
+Keep the import-time check and both TCL3 ownership and generation checks
+at reservation and publication. Expose the current gate and distinguish
+stale peers from an occupied TCL3.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -745,9 +745,11 @@
+ {
+ 	void __iomem *base = lease->provider->eth->base;
+ 
+-	/* The host can publish only slot zero on a freshly imported TCL3. */
++	/* IDM prefetches the ordinary free pool even while TCL3 is stopped.
++	 * The private probe payload has never been advertised in that pool.
++	 */
+ 	return !readl(base + 0x204000) && !readl(base + 0x2044b0) &&
+-	       !readl(base + 0x2044b4) && !readl(base + 0x280470) &&
++	       !readl(base + 0x2044b4) &&
+ 	       readl(base + 0x2044ac) == lower_32_bits(lease->tx.dma) &&
+ 	       readl(base + 0x2044b8) == ZTE_NPPT_WOE_ENTRIES;
+ }
+@@ -770,9 +772,13 @@
+ 	lease->probe_ap_group = ap_group;
+ 	lease->probe_sta_gen = sta_gen;
+ 	lease->probe_ap_gen = ap_gen;
+-	if (!zx279133_woe_tx_probe_current(lease) || !zx279133_woe_tx_probe_empty(lease)) {
++	if (!zx279133_woe_tx_probe_current(lease)) {
+ 		atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
+ 		ret = -ESTALE;
++		goto out;
++	}
++	if (!zx279133_woe_tx_probe_empty(lease)) {
++		atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
+ 		goto out;
+ 	}
+ 	lease->probe_state = WOE_TX_RESERVED;
+@@ -799,10 +805,12 @@
+ 	int ret = -ESTALE;
+ 
+ 	spin_lock_bh(&lease->provider->ap_lock);
+-	if (lease->probe_state == WOE_TX_RESERVED && zx279133_woe_tx_probe_current(lease) &&
+-	    zx279133_woe_tx_probe_empty(lease)) {
+-		lease->probe_state = WOE_TX_PUBLISHED;
+-		ret = 0;
++	if (lease->probe_state == WOE_TX_RESERVED && zx279133_woe_tx_probe_current(lease)) {
++		ret = -EBUSY;
++		if (zx279133_woe_tx_probe_empty(lease)) {
++			lease->probe_state = WOE_TX_PUBLISHED;
++			ret = 0;
++		}
+ 	}
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ 	return ret;
+@@ -951,6 +959,12 @@
+ 		seq_printf(s, "tx_probe state %u dma %pad sta_group %u ap_group %u sta_gen %llu ap_gen %llu\n",
+ 			   lease->probe_state, &lease->probe_payload.dma, lease->probe_sta_group,
+ 			   lease->probe_ap_group, lease->probe_sta_gen, lease->probe_ap_gen);
++		seq_printf(s, "tx_gate open=%u owner=%u sta_gen=%llu ap_gen=%llu sta_vdev=%u ap_vdev=%u free_read=%#x\n",
++			   lease->probe_open, atomic_read(&eth->woe_test_owner),
++			   lease->aps[lease->probe_sta_group].tx_generation,
++			   lease->aps[lease->probe_ap_group].tx_generation,
++			   lease->aps[lease->probe_sta_group].tx_vdev,
++			   lease->aps[lease->probe_ap_group].tx_vdev, readl(eth->base + 0x280470));
+ 		for (i = 0; i < ARRAY_SIZE(lease->aps); i++) {
+ 			const struct zx279133_woe_ap *ap = &lease->aps[i];
+ 

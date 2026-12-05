@@ -1,0 +1,26 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: enable stock WOE ingress Hosts by default
+
+The stock REO handoff and SSCH forwarding now deliver WOE ingress frames
+to the wired port. Publish the station source Host by default, keeping
+the existing writable module parameter for load-time and runtime opt-out.
+Only admitted WOE leases acquire these Hosts.
+
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -96,13 +96,9 @@
+ module_param(qca_woe_flow, bool, 0444);
+ MODULE_PARM_DESC(qca_woe_flow, "Test QCN9224 IPv4/IPv6 Wi-Fi to Ethernet WAN fast flows with an active WOE datapath");
+ 
+-/* Hardware-forwarded WOE ingress frames do not yet reach the wired port.
+- * Until that is fixed, publish the station source Host only on request;
+- * without it the PPU traps WOE frames to the CPU, which forwards them.
+- */
+-static bool qca_woe_ingress_host;
++static bool qca_woe_ingress_host = true;
+ module_param(qca_woe_ingress_host, bool, 0644);
+-MODULE_PARM_DESC(qca_woe_ingress_host, "Publish WOE station source Hosts so wireless ingress rules hit (experimental)");
++MODULE_PARM_DESC(qca_woe_ingress_host, "Publish WOE station source Hosts for wireless ingress hardware flows");
+ 
+ /* On G7715V5 the global USCH path forces the egress port to zero and the
+  * frames do not reach the active GE WAN. SSCH keeps the GE port.

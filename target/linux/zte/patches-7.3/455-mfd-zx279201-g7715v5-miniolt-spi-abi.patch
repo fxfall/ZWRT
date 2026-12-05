@@ -1,0 +1,165 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mfd: zx279201: expose the G7715V5 mini-OLT SPI ABI
+
+The factory ARM32 xpondrv process uses two fixed-size /dev/peripheral
+commands for the companion GPON MAC. Its writes carry big-endian data
+for the SPI wire, and its reads return a little-endian result.
+
+Expose the observed commands through the board companion regmap. Gate
+the device node with an explicit module parameter on G7715V5 and allow
+the GPON blocks and shared registers observed during initialization.
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -1,13 +1,18 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Copyright (C) 2026 Enceka <enceka@yeah.net> */
+ #include <linux/bitfield.h>
++#include <linux/capability.h>
++#include <linux/compat.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/mdio.h>
++#include <linux/miscdevice.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/regmap.h>
+ #include <linux/spi/spi.h>
++#include <linux/uaccess.h>
+ #include <linux/unaligned.h>
+ 
+ #define ZX201_ID_REG 0x4c
+@@ -58,6 +63,120 @@
+ module_param(g7715v5_miniolt_serdes, bool, 0444);
+ MODULE_PARM_DESC(g7715v5_miniolt_serdes,
+ 		 "Initialize the G7715V5 companion mini-OLT GPON SerDes");
++
++static bool g7715v5_miniolt_compat;
++module_param(g7715v5_miniolt_compat, bool, 0444);
++MODULE_PARM_DESC(g7715v5_miniolt_compat,
++		 "Expose the factory G7715V5 mini-OLT SPI ioctl ABI");
++
++#define ZX201_IOC_READ	0x35
++#define ZX201_IOC_WRITE	0x36
++
++struct zx201_miniolt_request {
++	u8 bus;
++	u8 mode;
++	u8 address[4];
++	u8 data[4];
++	u8 reserved[2];
++	__le32 result;
++};
++
++static_assert(sizeof(struct zx201_miniolt_request) == 16);
++
++/* The factory ABI has one fixed device node. Serialize ioctls with unbind. */
++static DEFINE_MUTEX(zx201_miniolt_lock);
++static struct regmap *zx201_miniolt_map;
++
++static bool zx201_miniolt_reg_allowed(unsigned int reg, bool write)
++{
++	/* GPON control, GEM/DBA tables and management registers. */
++	if ((reg >= 0x030000 && reg <= 0x030fff) ||
++	    (reg >= 0x040000 && reg <= 0x041fff) ||
++	    (reg >= 0x050000 && reg <= 0x050fff) || reg == 0x0b0035)
++		return true;
++
++	return !write && (reg == ZX201_ID_REG || reg == ZX201_CPU_MAC ||
++			  reg == ZX201_CPU_MAC + 1 || reg == ZX201_CPU_MAC + 9);
++}
++
++static long zx201_miniolt_ioctl(struct file *file, unsigned int cmd,
++			       unsigned long arg)
++{
++	struct zx201_miniolt_request request;
++	void __user *buf = (void __user *)arg;
++	unsigned int reg, value;
++	bool write;
++	int ret;
++
++	if (cmd != ZX201_IOC_READ && cmd != ZX201_IOC_WRITE)
++		return -ENOTTY;
++	if (!capable(CAP_SYS_RAWIO))
++		return -EPERM;
++	if (copy_from_user(&request, buf, sizeof(request)))
++		return -EFAULT;
++
++	write = cmd == ZX201_IOC_WRITE;
++	if (request.bus || request.mode ||
++	    (request.address[3] & 0x7f) != (write ? BIT(6) : 0))
++		return -EINVAL;
++	reg = get_unaligned_be32(request.address) >> 7;
++	if (!zx201_miniolt_reg_allowed(reg, write))
++		return -EACCES;
++
++	mutex_lock(&zx201_miniolt_lock);
++	if (!zx201_miniolt_map)
++		ret = -ENODEV;
++	else if (write)
++		ret = regmap_write(zx201_miniolt_map, reg, get_unaligned_be32(request.data));
++	else
++		ret = regmap_read(zx201_miniolt_map, reg, &value);
++	mutex_unlock(&zx201_miniolt_lock);
++
++	if (ret || write)
++		return ret;
++	request.result = cpu_to_le32(value);
++	return copy_to_user(buf, &request, sizeof(request)) ? -EFAULT : 0;
++}
++
++static const struct file_operations zx201_miniolt_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = zx201_miniolt_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++};
++
++static struct miscdevice zx201_miniolt_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "peripheral",
++	.fops = &zx201_miniolt_fops,
++	.mode = 0600,
++};
++
++static void zx201_miniolt_unregister(void *unused)
++{
++	mutex_lock(&zx201_miniolt_lock);
++	misc_deregister(&zx201_miniolt_dev);
++	zx201_miniolt_map = NULL;
++	mutex_unlock(&zx201_miniolt_lock);
++}
++
++static int zx201_miniolt_register(struct device *dev, struct regmap *map)
++{
++	int ret;
++
++	mutex_lock(&zx201_miniolt_lock);
++	if (zx201_miniolt_map) {
++		mutex_unlock(&zx201_miniolt_lock);
++		return -EBUSY;
++	}
++	ret = misc_register(&zx201_miniolt_dev);
++	if (!ret)
++		zx201_miniolt_map = map;
++	mutex_unlock(&zx201_miniolt_lock);
++	if (ret)
++		return ret;
++
++	return devm_add_action_or_reset(dev, zx201_miniolt_unregister, NULL);
++}
+ 
+ /* Factory mode_gpon_syn_cfg_201() for chip 0x201d, in write order. */
+ static const struct reg_sequence zx201_pon_gpon_profile[] = {
+@@ -412,6 +531,11 @@
+ 	ret = devm_device_add_group(&spi->dev, &zx201_pon_group);
+ 	if (ret)
+ 		dev_warn(&spi->dev, "failed to expose mini-OLT SerDes status: %d\n", ret);
++	if (g7715v5_miniolt_compat) {
++		ret = zx201_miniolt_register(&spi->dev, regmap);
++		if (ret)
++			dev_warn(&spi->dev, "failed to expose mini-OLT SPI ioctl ABI: %d\n", ret);
++	}
+ 
+ 	return 0;
+ }

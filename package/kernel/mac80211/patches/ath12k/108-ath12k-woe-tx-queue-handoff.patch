@@ -1,0 +1,288 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: reserve TCL3 and WBM4 for WOE TX handoff
+
+Add opt-in woe_queue_probe to transfer the empty TCL3 source queue to
+the shared WOE pool and route its tail writes to NPU. Keep ordinary
+TX and retry on the first three queues. Clear WBM4 cookie conversion
+after merging the existing register value and default conversion mask.
+Intercept completion DMA addresses before the host cookie path.
+
+Explicitly disable/synchronize datapath IRQs and NAPI before disabling
+the source and releasing mappings, including core-start failure paths.
+This prepares a stopped queue without publishing WOE enable or peer
+entries. Leave the original pool-only probe available.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -1,12 +1,19 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ /* Copyright (C) 2026 Enceka <enceka@yeah.net> */
+ #include <linux/module.h>
++#include <linux/pci.h>
++#include "hif.h"
+ #include "core.h"
+ #include "debug.h"
+ #include "woe.h"
+ 
+ #if IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)
+ #include <linux/zte_nppt_woe.h>
++
++static bool woe_queue_probe;
++module_param(woe_queue_probe, bool, 0444);
++MODULE_PARM_DESC(woe_queue_probe,
++	"Reserve TCL3/WBM4 and prepare a stopped G7715V5 WOE TX queue");
+ 
+ static bool woe_pool_probe;
+ module_param(woe_pool_probe, bool, 0444);
+@@ -17,7 +24,104 @@
+ 	const struct zte_nppt_woe_ops *ops;
+ 	struct zte_nppt_woe *lease;
+ 	struct zte_nppt_woe_resources resources;
++	struct hal_srng_params original_tcl;
++	bool queue_prepared;
+ };
++
++/* Reserve the last host TCL/WBM pair. The host keeps the first three TCL
++ * queues and their original retry order. WOE is still stopped during this
++ * handoff, before firmware/datapath start and any packet publication.
++ */
++static int ath12k_woe_queue_prepare(struct ath12k_base *ab)
++{
++	struct ath12k_woe *woe = ab->woe;
++	struct hal_srng *ring;
++	struct hal_srng_params params;
++	struct pci_dev *pdev = to_pci_dev(ab->dev);
++	dma_addr_t tail;
++	unsigned long shadow;
++	u32 reg_base, value;
++	int ret;
++
++	if (ab->hw_params->max_tx_ring != 4 ||
++	    ab->hw_params->hal_ops->tcl_to_wbm_rbm_map[3].wbm_ring_num != 4 ||
++	    !ab->hw_params->supports_shadow_regs)
++		return -EOPNOTSUPP;
++	ring = &ab->hal.srng_list[ab->dp.tx_ring[3].tcl_data_ring.ring_id];
++	shadow = (unsigned long)ring->u.src_ring.hp_addr -
++		 (unsigned long)ab->mem;
++	if (shadow < HAL_SHADOW_BASE_ADDR ||
++	    shadow >= HAL_SHADOW_REG(HAL_SHADOW_NUM_REGS))
++		return -ERANGE;
++	ath12k_hal_srng_get_params(ab, ring, &woe->original_tcl);
++	ret = woe->ops->tx_prepare(woe->lease,
++		pci_resource_start(pdev, 0) + shadow, &tail);
++	if (ret)
++		return ret;
++
++	/* Stop the original, empty TCL before replacing its backing memory. */
++	reg_base = ring->hwreg_base[HAL_SRNG_REG_GRP_R0];
++	value = ath12k_hif_read32(ab, reg_base + HAL_TCL1_RING_MISC_OFFSET(ab));
++	ath12k_hif_write32(ab, reg_base + HAL_TCL1_RING_MISC_OFFSET(ab),
++			   value & ~HAL_TCL1_RING_MISC_SRNG_ENABLE);
++	params = woe->original_tcl;
++	params.ring_base_vaddr = woe->resources.tx_descriptors;
++	params.ring_base_paddr = woe->resources.tx_dma;
++	params.num_entries = woe->resources.entries;
++	ret = ath12k_hal_srng_setup(ab, HAL_TCL_DATA, 3, 0, &params);
++	if (ret < 0) {
++		ath12k_hal_srng_setup(ab, HAL_TCL_DATA, 3, 0, &woe->original_tcl);
++		woe->ops->tx_unprepare(woe->lease);
++		return ret;
++	}
++	/* Hardware tail writes directly to the WOE read index, as np.ko's
++	 * offload_register_port_to_woe() requires. Host never polls this TCL.
++	 */
++	ath12k_hif_write32(ab, reg_base + HAL_TCL1_RING_TP_ADDR_LSB_OFFSET(ab),
++			   lower_32_bits(tail));
++	ath12k_hif_write32(ab, reg_base + HAL_TCL1_RING_TP_ADDR_MSB_OFFSET(ab),
++			   upper_32_bits(tail));
++	woe->queue_prepared = true;
++	ath12k_info(ab,
++		    "WOE stopped TX queue prepared: TCL3 WBM4 TX %pad entries %u tail %pad shadow 0x%lx\n",
++		    &woe->resources.tx_dma, woe->resources.entries, &tail, shadow);
++	return 0;
++}
++
++u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab)
++{
++	return ab->hw_params->max_tx_ring -
++		(ab->woe && ab->woe->queue_prepared ? 1 : 0);
++}
++
++u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask)
++{
++	if (ab->woe && ab->woe->queue_prepared)
++		mask &= ~HAL_WBM_SW_COOKIE_CONV_CFG_WBM2SW4_EN;
++	return mask;
++}
++
++bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
++			    struct hal_wbm_completion_ring_tx *status)
++{
++	struct ath12k_woe *woe = ab->woe;
++	dma_addr_t address;
++	int ret;
++
++	if (!woe || !woe->queue_prepared || ring_id != 3)
++		return false;
++	if (le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE)) {
++		ath12k_warn(ab, "WOE WBM4 completion unexpectedly cookie-converted\n");
++		return true;
++	}
++	address = le32_to_cpu(status->buf_va_lo) |
++		((u64)le32_get_bits(status->buf_va_hi, BUFFER_ADDR_INFO1_ADDR) << 32);
++	ret = woe->ops->tx_reclaim(woe->lease, address);
++	if (ret)
++		ath12k_warn(ab, "WOE payload reclaim %pad failed: %d\n", &address, ret);
++	return true;
++}
++
+ 
+ void ath12k_woe_pool_init(struct ath12k_base *ab)
+ {
+@@ -25,7 +129,7 @@
+ 	struct ath12k_woe *woe;
+ 	int ret;
+ 
+-	if (!woe_pool_probe)
++	if (!woe_pool_probe && !woe_queue_probe)
+ 		return;
+ 	if (WARN_ON(ab->woe))
+ 		return;
+@@ -41,7 +145,9 @@
+ 	}
+ 	woe->ops = get_ops();
+ 	if (!woe->ops || woe->ops->version != ZTE_NPPT_WOE_API_VERSION ||
+-	    !woe->ops->claim || !woe->ops->release) {
++	    !woe->ops->claim || !woe->ops->release ||
++	    !woe->ops->tx_prepare || !woe->ops->tx_unprepare ||
++	    !woe->ops->tx_reclaim) {
+ 		ret = -EOPNOTSUPP;
+ 		goto free;
+ 	}
+@@ -49,6 +155,14 @@
+ 	if (ret)
+ 		goto free;
+ 	ab->woe = woe;
++	if (woe_queue_probe) {
++		ret = ath12k_woe_queue_prepare(ab);
++		if (ret) {
++			ab->woe = NULL;
++			woe->ops->release(woe->lease);
++			goto free;
++		}
++	}
+ 	ath12k_info(ab,
+ 		    "WOE host DMA pool claimed: entries %u descriptor %u payload %u TX %pad free %pad\n",
+ 		    woe->resources.entries, woe->resources.descriptor_bytes,
+@@ -68,6 +182,23 @@
+ 
+ 	if (!woe)
+ 		return;
++	if (woe->queue_prepared) {
++		struct hal_srng *ring = &ab->hal.srng_list[
++			ab->dp.tx_ring[3].tcl_data_ring.ring_id];
++		u32 base = ring->hwreg_base[HAL_SRNG_REG_GRP_R0];
++		u32 value = ath12k_hif_read32(ab, base + HAL_TCL1_RING_MISC_OFFSET(ab));
++
++		/* hif_stop() only stops CE on PCI. Explicitly synchronize all
++		 * datapath IRQ/NAPI users before removing this lease. The PCI
++		 * implementation is idempotent when IRQs were disabled earlier.
++		 */
++		ath12k_hif_irq_disable(ab);
++		WARN_ON(test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags));
++		ath12k_hif_write32(ab, base + HAL_TCL1_RING_MISC_OFFSET(ab),
++			value & ~HAL_TCL1_RING_MISC_SRNG_ENABLE);
++		ath12k_hif_read32(ab, base + HAL_TCL1_RING_MISC_OFFSET(ab));
++		woe->ops->tx_unprepare(woe->lease);
++	}
+ 	ab->woe = NULL;
+ 	woe->ops->release(woe->lease);
+ 	symbol_put(zte_nppt_woe_get_ops);
+@@ -75,6 +206,22 @@
+ 	ath12k_info(ab, "WOE host DMA pool released\n");
+ }
+ #else
++u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab)
++{
++	return ab->hw_params->max_tx_ring;
++}
++
++u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask)
++{
++	return mask;
++}
++
++bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
++			    struct hal_wbm_completion_ring_tx *status)
++{
++	return false;
++}
++
+ void ath12k_woe_pool_init(struct ath12k_base *ab)
+ {
+ }
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -3,7 +3,15 @@
+ #ifndef ATH12K_WOE_H
+ #define ATH12K_WOE_H
+ 
++#include <linux/types.h>
++
+ struct ath12k_base;
++struct hal_wbm_completion_ring_tx;
++
++u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab);
++u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask);
++bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
++			    struct hal_wbm_completion_ring_tx *status);
+ 
+ void ath12k_woe_pool_init(struct ath12k_base *ab);
+ void ath12k_woe_pool_free(struct ath12k_base *ab);
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "core.h"
++#include "woe.h"
+ #include "dp_tx.h"
+ #include "debug.h"
+ #include "debugfs.h"
+@@ -267,7 +268,7 @@
+ 
+ tcl_ring_sel:
+ 	tcl_ring_retry = false;
+-	ti.ring_id = ring_selector % ab->hw_params->max_tx_ring;
++	ti.ring_id = ring_selector % ath12k_woe_host_tx_rings(ab);
+ 
+ 	ring_map |= BIT(ti.ring_id);
+ 	ti.rbm_id = ab->hw_params->hal_ops->tcl_to_wbm_rbm_map[ti.ring_id].rbm_id;
+@@ -480,7 +481,7 @@
+ 		 * checking this ring earlier for each pkt tx.
+ 		 * Restart ring selection if some rings are not checked yet.
+ 		 */
+-		if (ring_map != (BIT(ab->hw_params->max_tx_ring) - 1) &&
++		if (ring_map != (BIT(ath12k_woe_host_tx_rings(ab)) - 1) &&
+ 		    ab->hw_params->tcl_ring_retry) {
+ 			tcl_ring_retry = true;
+ 			ring_selector++;
+@@ -1045,6 +1046,8 @@
+ 		tx_ring->tx_status_tail =
+ 			ATH12K_TX_COMPL_NEXT(ab, tx_ring->tx_status_tail);
+ 		tx_status = &tx_ring->tx_status[tx_ring->tx_status_tail];
++		if (ath12k_woe_tx_complete(ab, ring_id, tx_status))
++			continue;
+ 		ath12k_dp_tx_status_parse(ab, tx_status, &ts);
+ 
+ 		if (le32_get_bits(tx_status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE)) {
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -1377,6 +1377,7 @@
+ 	val = ath12k_hif_read32(ab, wbm_base + HAL_WBM_SW_COOKIE_CONVERT_CFG);
+ 	val |= u32_encode_bits(1, HAL_WBM_SW_COOKIE_CONV_CFG_GLOBAL_EN) |
+ 	       ab->hw_params->hal_params->wbm2sw_cc_enable;
++	val = ath12k_woe_wbm_cc_mask(ab, val);
+ 
+ 	ath12k_hif_write32(ab, wbm_base + HAL_WBM_SW_COOKIE_CONVERT_CFG, val);
+ }

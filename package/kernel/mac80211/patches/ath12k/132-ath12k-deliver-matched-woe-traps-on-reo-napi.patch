@@ -1,0 +1,366 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: deliver matched WOE CPU traps on REO8 NAPI
+
+Retain the RX metadata after sampling and clear the original Ethernet
+bytes. Restore only the Ethernet data received from IDM. Recheck the AP
+and station generations at delivery and use the native ath12k RX path
+for status, STA and mac80211 processing on the original NAPI group.
+
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -2708,7 +2708,7 @@
+ 
+ static void ath12k_dp_rx_deliver_msdu(struct ath12k *ar, struct napi_struct *napi,
+ 				      struct sk_buff *msdu,
+-				      struct ath12k_dp_rx_info *rx_info)
++				      struct ath12k_dp_rx_info *rx_info, bool woe_trap)
+ {
+ 	struct ath12k_base *ab = ar->ab;
+ 	struct ieee80211_rx_status *rx_status;
+@@ -2722,6 +2722,12 @@
+ 
+ 	spin_lock_bh(&ab->base_lock);
+ 	peer = ath12k_dp_rx_h_find_peer(ab, msdu, rx_info);
++
++	if (unlikely(woe_trap) && !ath12k_woe_frame_peer_valid(ab, peer)) {
++		spin_unlock_bh(&ab->base_lock);
++		dev_kfree_skb_any(msdu);
++		return;
++	}
+ 
+ 	pubsta = peer ? peer->sta : NULL;
+ 
+@@ -2879,7 +2885,7 @@
+ static void ath12k_dp_rx_process_received_packets(struct ath12k_base *ab,
+ 						  struct napi_struct *napi,
+ 						  struct sk_buff_head *msdu_list,
+-						  int ring_id)
++						  bool woe_trap)
+ {
+ 	struct ath12k_hw_group *ag = ab->ag;
+ 	struct ieee80211_rx_status rx_status = {};
+@@ -2926,7 +2932,7 @@
+ 			continue;
+ 		}
+ 
+-		ath12k_dp_rx_deliver_msdu(ar, napi, msdu, &rx_info);
++		ath12k_dp_rx_deliver_msdu(ar, napi, msdu, &rx_info, woe_trap);
+ 	}
+ 
+ 	rcu_read_unlock();
+@@ -3035,6 +3041,7 @@
+ 	struct sk_buff_head msdu_list;
+ 	struct ath12k_skb_rxcb *rxcb;
+ 	int total_msdu_reaped = 0;
++	int trap_work = 0;
+ 	u8 hw_link_id, device_id;
+ 	struct hal_srng *srng;
+ 	struct sk_buff *msdu;
+@@ -3042,6 +3049,16 @@
+ 	u64 desc_va;
+ 
+ 	__skb_queue_head_init(&msdu_list);
++	if (ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING && budget > 0) {
++		msdu = ath12k_woe_dequeue_frame(ab);
++		if (msdu) {
++			__skb_queue_tail(&msdu_list, msdu);
++			ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, true);
++			trap_work = 1;
++			if (!--budget)
++				return 1;
++		}
++	}
+ 
+ 	for (device_id = 0; device_id < ATH12K_MAX_DEVICES; device_id++)
+ 		INIT_LIST_HEAD(&rx_desc_used_list[device_id]);
+@@ -3116,23 +3133,10 @@
+ 
+ 		push_reason = le32_get_bits(desc->info0,
+ 					    HAL_REO_DEST_RING_INFO0_PUSH_REASON);
+-		if (push_reason == HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION && ab == partner_ab) {
+-			bool frame = ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING &&
+-				     ath12k_woe_take_frame(ab, desc, desc_info, msdu);
+-
+-			ath12k_dp_rx_woe_sample(ab, srng->ring_id, desc, msdu, cookie, frame);
+-			if (frame) {
+-				dev_kfree_skb_any(msdu);
+-				done = true;
+-				if (++total_msdu_reaped >= budget)
+-					break;
+-				continue;
+-			}
+-		}
+-		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
+-		num_buffs_reaped[device_id]++;
+ 		if (push_reason !=
+ 		    HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION) {
++			list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
++			num_buffs_reaped[device_id]++;
+ 			dev_kfree_skb_any(msdu);
+ 			ab->device_stats.hal_reo_error[ring_id]++;
+ 			continue;
+@@ -3153,6 +3157,21 @@
+ 		rxcb->tid = le32_get_bits(mpdu_info->info0,
+ 					  RX_MPDU_DESC_INFO0_TID);
+ 
++		if (ab == partner_ab) {
++			bool frame = ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING &&
++				     ath12k_woe_take_frame(ab, desc, desc_info, msdu);
++
++			ath12k_dp_rx_woe_sample(ab, srng->ring_id, desc, msdu, cookie, frame);
++			if (frame) {
++				ath12k_woe_submit_frame(ab, msdu);
++				done = true;
++				if (++total_msdu_reaped >= budget)
++					break;
++				continue;
++			}
++		}
++		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
++		num_buffs_reaped[device_id]++;
+ 		__skb_queue_tail(&msdu_list, msdu);
+ 
+ 		if (!rxcb->is_continuation) {
+@@ -3196,11 +3215,10 @@
+ 					    num_buffs_reaped[device_id]);
+ 	}
+ 
+-	ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list,
+-					      ring_id);
++	ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, false);
+ 
+ exit:
+-	return total_msdu_reaped;
++	return total_msdu_reaped + trap_work;
+ }
+ 
+ static void ath12k_dp_rx_frag_timer(struct timer_list *timer)
+@@ -4267,7 +4285,7 @@
+ 
+ 	rx_info.rx_status->flag |= RX_FLAG_SKIP_MONITOR;
+ 
+-	ath12k_dp_rx_deliver_msdu(ar, napi, msdu, &rx_info);
++	ath12k_dp_rx_deliver_msdu(ar, napi, msdu, &rx_info, false);
+ }
+ 
+ int ath12k_dp_rx_process_wbm_err(struct ath12k_base *ab,
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -31,6 +31,9 @@
+ void *ath12k_woe_rx_buffer(struct ath12k_base *ab, u32 cookie, dma_addr_t *dma);
+ struct ath12k_rx_desc_info *ath12k_woe_rx_desc(struct ath12k_base *ab, dma_addr_t dma);
+ int ath12k_woe_arm_frame(struct ath12k_base *ab, struct ath12k_peer *peer);
++void ath12k_woe_submit_frame(struct ath12k_base *ab, struct sk_buff *skb);
++struct sk_buff *ath12k_woe_dequeue_frame(struct ath12k_base *ab);
++bool ath12k_woe_frame_peer_valid(struct ath12k_base *ab, struct ath12k_peer *peer);
+ bool ath12k_woe_take_frame(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
+ 			   struct ath12k_rx_desc_info *desc, struct sk_buff *skb);
+ 
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -48,6 +48,8 @@
+ 	struct ath12k_base *ab;
+ 	struct delayed_work tid_work;
+ 	struct work_struct frame_work;
++	struct sk_buff *frame_skb;
++	struct sk_buff *frame_rx;
+ 	struct hal_reo_dest_ring frame_reo;
+ 	struct ath12k_rx_desc_info *frame_desc;
+ 	struct zte_nppt_woe_peer frame_peer;
+@@ -199,7 +201,7 @@
+ 	unsigned int group;
+ 
+ 	lockdep_assert_held(&ab->base_lock);
+-	if (!ab->woe_reo_host || !woe || !woe->rx_chunks || !woe->rx_prepared ||
++	if (!ab->woe_reo_host || !ab->hif.ops->schedule_rx || !woe || !woe->rx_chunks || !woe->rx_prepared ||
+ 	    !peer->sta || peer->mlo || !peer->is_authorized || ath12k_woe_peer_tid_status(ab, peer))
+ 		return -ENODEV;
+ 	if (woe->frame_used)
+@@ -271,7 +273,8 @@
+ 		return false;
+ 	len = FIELD_GET(RX_MSDU_DESC_INFO0_MSDU_LENGTH, flags);
+ 	eth = skb->data + 130;
+-	if (len > DP_RX_BUFFER_SIZE - 130 || ab->hal_rx_ops->rx_desc_get_msdu_len(rx) != len ||
++	if (len != sizeof_field(struct zte_nppt_woe_rx_trap, ethernet) ||
++	    ab->hal_rx_ops->rx_desc_get_msdu_len(rx) != len ||
+ 	    !ath12k_woe_frame_marker(eth, len))
+ 		return false;
+ 	spin_lock(&ab->base_lock);
+@@ -285,11 +288,39 @@
+ 		woe->frame_used = true;
+ 		woe->frame_desc = desc;
+ 		woe->frame_reo = *reo;
+-		queue_work(system_unbound_wq, &woe->frame_work);
+ 		take = true;
+ 	}
+ 	spin_unlock(&ab->base_lock);
+ 	return take;
++}
++
++void ath12k_woe_submit_frame(struct ath12k_base *ab, struct sk_buff *skb)
++{
++	/* Retain the CPU RX metadata. Only IDM can supply delivery bytes. */
++	memset(skb->data + 130, 0, sizeof_field(struct zte_nppt_woe_rx_trap, ethernet));
++	ab->woe->frame_skb = skb;
++	queue_work(system_unbound_wq, &ab->woe->frame_work);
++}
++
++struct sk_buff *ath12k_woe_dequeue_frame(struct ath12k_base *ab)
++{
++	struct ath12k_woe *woe = ab->woe;
++
++	if (likely(!woe || !READ_ONCE(woe->frame_rx)))
++		return NULL;
++	return xchg(&woe->frame_rx, NULL);
++}
++
++bool ath12k_woe_frame_peer_valid(struct ath12k_base *ab, struct ath12k_peer *peer)
++{
++	struct ath12k_woe *woe = ab->woe;
++
++	lockdep_assert_held(&ab->base_lock);
++	return peer && peer->sta && peer->is_authorized && !peer->mlo &&
++	       peer->woe_tid_group == woe->frame_group + 1 &&
++	       peer->peer_id == woe->frame_peer.peer_id && peer->hw_peer_id == woe->frame_hw_peer_id &&
++	       peer->vdev_id == woe->frame_peer.vdev_id && ether_addr_equal(peer->addr, woe->frame_peer.mac) &&
++	       ath12k_woe_frame_current(woe);
+ }
+ 
+ static void ath12k_woe_frame_work(struct work_struct *work)
+@@ -299,6 +330,8 @@
+ 	struct ath12k_rx_desc_info *desc = woe->frame_desc;
+ 	dma_addr_t dma = le32_to_cpu(woe->frame_reo.buf_addr_info.info0);
+ 	u32 cookie = desc->cookie;
++	struct sk_buff *skb = woe->frame_skb;
++	struct zte_nppt_woe_rx_trap trap = {};
+ 	bool ready, held = false;
+ 	int ret = -ESTALE;
+ 	LIST_HEAD(refill);
+@@ -308,7 +341,7 @@
+ 	spin_unlock_bh(&ab->base_lock);
+ 	if (ready)
+ 		ret = woe->ops->rx_test_frame(woe->lease, woe->frame_group, &woe->frame_peer,
+-					      woe->frame_ap_generation, &woe->frame_reo, dma, &held);
++					      woe->frame_ap_generation, &woe->frame_reo, dma, &held, &trap);
+ 	if (!held) {
+ 		list_add(&desc->list, &refill);
+ 		ath12k_dp_rx_bufs_replenish(ab, &ab->dp.rx_refill_buf_ring, &refill, 1);
+@@ -316,11 +349,19 @@
+ 	spin_lock_bh(&ab->base_lock);
+ 	woe->frame_held = held;
+ 	woe->frame_desc = NULL;
++	woe->frame_skb = NULL;
++	if (trap.redirected && ath12k_woe_frame_current(woe)) {
++		memcpy(skb->data + 130, trap.ethernet, sizeof(trap.ethernet));
++		smp_store_release(&woe->frame_rx, skb);
++		ab->hif.ops->schedule_rx(&ab->ext_irq_grp[0]);
++		skb = NULL;
++	}
+ 	if (!held && woe->tids_enabled &&
+ 	    (woe->tids[woe->frame_group].state == ATH12K_WOE_TID_RETIRING ||
+ 	     woe->tids[woe->frame_ap_group].state == ATH12K_WOE_TID_RETIRING))
+ 		mod_delayed_work(system_unbound_wq, &woe->tid_work, 0);
+ 	spin_unlock_bh(&ab->base_lock);
++	dev_kfree_skb_any(skb);
+ 	ath12k_info(ab, "WOE real RX peer %u vdev %u tid_first %u cookie %#x DMA %pad held %u status %d\n",
+ 		    woe->frame_peer.peer_id, woe->frame_peer.vdev_id, woe->frame_group * 8,
+ 		    cookie, &dma, held, ret);
+@@ -568,6 +609,7 @@
+ 		peer->woe_tid_group = 0;
+ 	spin_unlock_bh(&ab->base_lock);
+ 	flush_work(&woe->frame_work);
++	dev_kfree_skb_any(xchg(&woe->frame_rx, NULL));
+ 	cancel_delayed_work_sync(&woe->tid_work);
+ 	/* The provider restores all remaining rows before dropping REO8. */
+ 	woe->ops->rx_unprepare(woe->lease);
+@@ -771,6 +813,21 @@
+ 	ath12k_info(ab, "WOE host DMA pool released\n");
+ }
+ #else
++void ath12k_woe_submit_frame(struct ath12k_base *ab, struct sk_buff *skb)
++{
++	dev_kfree_skb_any(skb);
++}
++
++struct sk_buff *ath12k_woe_dequeue_frame(struct ath12k_base *ab)
++{
++	return NULL;
++}
++
++bool ath12k_woe_frame_peer_valid(struct ath12k_base *ab, struct ath12k_peer *peer)
++{
++	return false;
++}
++
+ int ath12k_woe_arm_frame(struct ath12k_base *ab, struct ath12k_peer *peer)
+ {
+ 	return -EOPNOTSUPP;
+--- a/drivers/net/wireless/ath/ath12k/hif.h
++++ b/drivers/net/wireless/ath/ath12k/hif.h
+@@ -15,6 +15,7 @@
+ 	int (*doorbell_resource)(struct ath12k_base *ab, u32 reg, phys_addr_t *addr);
+ 	void (*irq_enable)(struct ath12k_base *ab);
+ 	void (*irq_disable)(struct ath12k_base *ab);
++	void (*schedule_rx)(struct ath12k_ext_irq_grp *grp);
+ 	int (*start)(struct ath12k_base *ab);
+ 	void (*stop)(struct ath12k_base *ab);
+ 	int (*power_up)(struct ath12k_base *ab);
+--- a/drivers/net/wireless/ath/ath12k/pci.c
++++ b/drivers/net/wireless/ath/ath12k/pci.c
+@@ -575,8 +575,7 @@
+ 	int i;
+ 
+ 	work_done = ath12k_dp_service_srng(ab, irq_grp, budget);
+-	if (work_done < budget) {
+-		napi_complete_done(napi, work_done);
++	if (work_done < budget && napi_complete_done(napi, work_done)) {
+ 		for (i = 0; i < irq_grp->num_irq; i++)
+ 			enable_irq(irq_grp->ab->irq_num[irq_grp->irqs[i]]);
+ 	}
+@@ -587,24 +586,29 @@
+ 	return work_done;
+ }
+ 
+-static irqreturn_t ath12k_pci_ext_interrupt_handler(int irq, void *arg)
+-{
+-	struct ath12k_ext_irq_grp *irq_grp = arg;
++static void ath12k_pci_schedule_rx(struct ath12k_ext_irq_grp *irq_grp)
++{
+ 	struct ath12k_base *ab = irq_grp->ab;
+ 	int i;
+ 
+-	if (!test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
+-		return IRQ_HANDLED;
++	if (!test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags) ||
++	    !napi_schedule_prep(&irq_grp->napi))
++		return;
++	for (i = 0; i < irq_grp->num_irq; i++)
++		disable_irq_nosync(ab->irq_num[irq_grp->irqs[i]]);
++	__napi_schedule(&irq_grp->napi);
++}
++
++static irqreturn_t ath12k_pci_ext_interrupt_handler(int irq, void *arg)
++{
++	struct ath12k_ext_irq_grp *irq_grp = arg;
+ 
+ 	ath12k_dbg(irq_grp->ab, ATH12K_DBG_PCI, "ext irq:%d\n", irq);
+ 
+ 	/* last interrupt received for this group */
+ 	irq_grp->timestamp = jiffies;
+ 
+-	for (i = 0; i < irq_grp->num_irq; i++)
+-		disable_irq_nosync(irq_grp->ab->irq_num[irq_grp->irqs[i]]);
+-
+-	napi_schedule(&irq_grp->napi);
++	ath12k_pci_schedule_rx(irq_grp);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1565,6 +1569,7 @@
+ 	.resume = ath12k_pci_hif_resume,
+ 	.irq_enable = ath12k_pci_ext_irq_enable,
+ 	.irq_disable = ath12k_pci_ext_irq_disable,
++	.schedule_rx = ath12k_pci_schedule_rx,
+ 	.get_msi_address = ath12k_pci_get_msi_address,
+ 	.get_user_msi_vector = ath12k_pci_get_user_msi_assignment,
+ 	.map_service_to_pipe = ath12k_pci_map_service_to_pipe,

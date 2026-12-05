@@ -1,0 +1,75 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: identify rejected WOE RX window ownership
+
+Report the precise return-state, descriptor or DMA validation failure before
+publishing a window. Include live and captured descriptors to trace failed
+REO8 handovers without changing the ring on rejected submissions.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -3090,6 +3090,7 @@
+ 	struct zx279133_woe_returns *returns;
+ 	void __iomem *base = eth->base;
+ 	__le32 *probe_reo = NULL;
++	u32 pending;
+ 	bool probe;
+ 	unsigned int i, j;
+ 
+@@ -3116,14 +3117,27 @@
+ 		returns->idm_generation = eth->idm_ring_generation;
+ 		eth->woe_returns = returns;
+ 	}
++	pending = readl(base + 0x28008c);
+ 	if (returns->fault || returns->outstanding || !hash_empty(returns->owned) ||
+-	    returns->idm_generation != eth->idm_ring_generation || readl(base + 0x28008c))
++	    returns->idm_generation != eth->idm_ring_generation || pending) {
++		dev_warn_ratelimited(eth->dev,
++			"WOE RX publish return state: head=%#x fault=%u outstanding=%u owned=%u generation=%llu/%llu pending=%u rd=%#x wr=%#x\n",
++			lease->rx_head, returns->fault, returns->outstanding,
++			!hash_empty(returns->owned), returns->idm_generation,
++			eth->idm_ring_generation, pending,
++			readl(base + 0x2051ec), readl(base + 0x2051e8));
+ 		return -ESTALE;
++	}
+ 	if (window->probe_raw) {
+ 		probe_reo = lease->rx_ring + lease->rx_head;
+ 		if ((window->reo[0][2] & cpu_to_le32(BIT(31))) ||
+-		    memcmp(probe_reo, window->reo[0], ZTE_NPPT_WOE_DESCRIPTOR_BYTES))
++		    memcmp(probe_reo, window->reo[0], ZTE_NPPT_WOE_DESCRIPTOR_BYTES)) {
++			dev_warn_ratelimited(eth->dev,
++				"WOE RX publish descriptor: head=%#x live=%*phN snapshot=%*phN\n",
++				lease->rx_head, ZTE_NPPT_WOE_DESCRIPTOR_BYTES, probe_reo,
++				ZTE_NPPT_WOE_DESCRIPTOR_BYTES, window->reo[0]);
+ 			return -ESTALE;
++		}
+ 	}
+ 	memset(returns->slots, 0, window->count * sizeof(*returns->slots));
+ 	for (i = 0; i < window->count; i++) {
+@@ -3132,16 +3146,25 @@
+ 		slot->dma = le32_to_cpu(window->reo[i][0]);
+ 		if (!slot->dma || !IS_ALIGNED(slot->dma, SZ_2K) ||
+ 		    (le32_to_cpu(window->reo[i][1]) & 0xff) ||
+-		    zx279133_woe_return_lookup(returns, slot->dma))
++		    zx279133_woe_return_lookup(returns, slot->dma)) {
++			dev_warn_ratelimited(eth->dev,
++				"WOE RX publish DMA: head=%#x slot=%u dma=%#x info=%#x duplicate=%u\n",
++				lease->rx_head, i, slot->dma, le32_to_cpu(window->reo[i][1]),
++				!!zx279133_woe_return_lookup(returns, slot->dma));
+ 			goto rollback;
++		}
+ 		for (j = 0; j < lease->rx_chunk_count; j++) {
+ 			const struct zx279133_woe_dma *chunk = &lease->rx_chunks[j];
+ 
+ 			if (slot->dma >= chunk->dma && slot->dma - chunk->dma <= chunk->bytes - SZ_2K)
+ 				break;
+ 		}
+-		if (j == lease->rx_chunk_count)
++		if (j == lease->rx_chunk_count) {
++			dev_warn_ratelimited(eth->dev,
++				"WOE RX publish pool: head=%#x slot=%u dma=%#x chunks=%u\n",
++				lease->rx_head, i, slot->dma, lease->rx_chunk_count);
+ 			goto rollback;
++		}
+ 		slot->cookie = le32_to_cpu(window->reo[i][1]) >> 12;
+ 		hash_add(returns->owned, &slot->node, slot->dma >> 11);
+ 	}

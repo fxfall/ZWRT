@@ -1,0 +1,104 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: validate protected three-address input before WOE RX
+
+Use compact RX crypto and MPDU status before handing an Ethernet MSDU to
+WOE. Require the station transmitter and AP receiver, unfragmented ToDS
+unicast, and the pairwise cipher installed for this peer. Reject delivery
+of a held frame across a key change. Keep other frames on normal REO RX.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -82,6 +82,7 @@
+ 	bool frame_held;
+ 	bool frame_armed;
+ 	bool frame_used;
++	bool frame_key_revoked;
+ 	/* base_lock protects all TID state and queueing of tid_work. */
+ 	struct ath12k_woe_tid tids[ATH12K_WOE_TID_GROUPS];
+ 	struct ath12k_woe_tx_test tx;
+@@ -337,6 +338,11 @@
+ 	lockdep_assert_held(&ab->base_lock);
+ 	if (woe && peer->woe_tid_group && peer->woe_tid_group - 1 == woe->tx.sta_group)
+ 		ath12k_woe_tx_revoke(&woe->tx);
++	if (woe && peer->woe_tid_group && peer->woe_tid_group - 1 == woe->frame_group &&
++	    (woe->frame_armed || woe->frame_used)) {
++		woe->frame_key_revoked = true;
++		WRITE_ONCE(woe->frame_armed, false);
++	}
+ }
+ 
+ static bool ath12k_woe_frame_current(const struct ath12k_woe *woe)
+@@ -344,7 +350,7 @@
+ 	const struct ath12k_woe_tid *ap = &woe->tids[woe->frame_ap_group];
+ 	const struct ath12k_woe_tid *sta = &woe->tids[woe->frame_group];
+ 
+-	return woe->tids_enabled && ap->state == ATH12K_WOE_TID_READY &&
++	return woe->tids_enabled && !woe->frame_key_revoked && ap->state == ATH12K_WOE_TID_READY &&
+ 	       sta->state == ATH12K_WOE_TID_READY && ap->peer.generation == woe->frame_ap_generation &&
+ 	       sta->peer.generation == woe->frame_peer.generation;
+ }
+@@ -356,7 +362,8 @@
+ 
+ 	lockdep_assert_held(&ab->base_lock);
+ 	if (!ab->woe_reo_host || !ab->hif.ops->schedule_rx || !woe || !woe->rx_chunks || !woe->rx_prepared ||
+-	    !peer->sta || peer->mlo || !peer->is_authorized || ath12k_woe_peer_tid_status(ab, peer))
++	    !peer->sta || peer->mlo || !peer->is_authorized || !peer->woe_pairwise_key ||
++	    ath12k_woe_peer_tid_status(ab, peer))
+ 		return -ENODEV;
+ 	if (woe->frame_used)
+ 		return -EBUSY;
+@@ -373,6 +380,7 @@
+ 	woe->frame_hw_peer_id = peer->hw_peer_id;
+ 	woe->frame_group = peer->woe_tid_group - 1;
+ 	woe->frame_peer = woe->tids[woe->frame_group].peer;
++	woe->frame_key_revoked = false;
+ 	WRITE_ONCE(woe->frame_armed, true);
+ 	return 0;
+ }
+@@ -392,6 +400,30 @@
+ 	       !(get_unaligned_be16(ip + 6) & 0x3fff) && ip[9] == IPPROTO_UDP &&
+ 	       get_unaligned_be16(udp + 2) == 49199 && get_unaligned_be16(udp + 4) == udp_len &&
+ 	       !memcmp(udp + 8, marker, sizeof(marker) - 1);
++}
++
++/* Reject exceptions before handing the descriptor to another consumer.
++ * A three-address ToDS frame carries the Ethernet SA in A2 and DA in A3.
++ */
++static bool ath12k_woe_rx_unicast(struct ath12k_base *ab, struct hal_rx_desc *rx,
++				 const struct ethhdr *eth)
++{
++	const struct hal_rx_ops *ops = ab->hal_rx_ops;
++	struct rx_mpdu_start_qcn9274_compact *mpdu = &rx->u.qcn9274_compact.mpdu_start;
++	u32 valid = RX_MPDU_START_INFO4_MAC_ADDR1_VALID | RX_MPDU_START_INFO4_MAC_ADDR2_VALID |
++		    RX_MPDU_START_INFO4_MAC_ADDR3_VALID | RX_MPDU_START_INFO4_MPDU_SEQ_CTRL_VALID;
++	__le16 fc = mpdu->frame_ctrl;
++
++	return (le32_to_cpu(mpdu->info4) & valid) == valid && ops->rx_desc_get_mpdu_fc_valid(rx) &&
++	       ieee80211_is_data_present(fc) && ieee80211_has_protected(fc) && ieee80211_has_tods(fc) &&
++	       !ieee80211_has_fromds(fc) && !ieee80211_has_morefrags(fc) &&
++	       !(le16_to_cpu(mpdu->seq_ctrl) & IEEE80211_SCTL_FRAG) &&
++	       ops->rx_desc_encrypt_valid(rx) && !ops->rx_desc_is_da_mcbc(rx) &&
++	       is_valid_ether_addr(eth->h_dest) &&
++	       is_valid_ether_addr(eth->h_source) && ether_addr_equal(mpdu->addr2, eth->h_source) &&
++	       ether_addr_equal(mpdu->addr3, eth->h_dest) && !ops->dp_rx_h_mpdu_err(rx) &&
++	       ops->dp_rx_h_is_decrypted(rx) && !ops->dp_rx_h_ip_cksum_fail(rx) &&
++	       !ops->dp_rx_h_l4_cksum_fail(rx);
+ }
+ 
+ bool ath12k_woe_take_frame(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
+@@ -429,11 +461,15 @@
+ 	eth = skb->data + 130;
+ 	if (len != sizeof_field(struct zte_nppt_woe_rx_trap, ethernet) ||
+ 	    ab->hal_rx_ops->rx_desc_get_msdu_len(rx) != len ||
++	    !ath12k_woe_rx_unicast(ab, rx, (const struct ethhdr *)eth) ||
+ 	    !ath12k_woe_frame_marker(eth, len))
+ 		return false;
+ 	spin_lock(&ab->base_lock);
+ 	peer = ath12k_peer_find(ab, woe->frame_peer.vdev_id, eth + ETH_ALEN);
+ 	if (woe->frame_armed && !woe->frame_used && peer && peer->sta && peer->is_authorized &&
++	    ab->hal_rx_ops->rx_desc_get_encrypt_type(rx) == peer->sec_type &&
++	    peer->woe_pairwise_key && ether_addr_equal(rx->u.qcn9274_compact.mpdu_start.addr1,
++						      woe->tids[woe->frame_ap_group].peer.mac) &&
+ 	    !peer->mlo && peer->woe_tid_group == woe->frame_group + 1 &&
+ 	    peer->peer_id == FIELD_GET(RX_MPDU_DESC_META_DATA_V1B_PEER_ID, meta) &&
+ 	    peer->vdev_id == FIELD_GET(RX_MPDU_DESC_META_DATA_V1B_VDEV_ID, meta) &&

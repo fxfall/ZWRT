@@ -1,0 +1,96 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: retain the WOE TX pool while IDM owns free addresses
+
+Completed Wi-Fi transmissions do not flush the IDM free-address FIFO.
+Keep the lease and its DMA resources pinned when the read cursor or
+FIFO still holds state. Report the band 0 registers through debugfs.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -39,6 +39,12 @@
+ #define WOE_TX_WR_IDLE		0x204750
+ #define WOE_QMG_ENQUEUE		0x24088
+ #define WOE_QMG_SCHEDULE	0x24094
++#define WOE_FREE_WRITE		0x280464
++#define WOE_FREE_READ		0x280470
++#define WOE_FREE_SER		0x28047c
++#define WOE_FREE_READ_OVERRIDE	0x2804cc
++#define WOE_FREE_FIFO		0x2804d8
++#define WOE_FREE_FIFO_COUNT	GENMASK(8, 0)
+ 
+ static_assert(ZTE_NPPT_WOE_PAYLOAD_BYTES % 64 == 0);
+ 
+@@ -608,7 +614,7 @@
+  */
+ static const u32 woe_tx_registers[] = {
+ 	0x204040, 0x2044ac, 0x2044b0, 0x2044b4, 0x2044b8,
+-	0x280440, 0x28044c, 0x280464,
++	0x280440, 0x28044c, WOE_FREE_WRITE,
+ };
+ 
+ static void zx279133_woe_tx_format_restore(struct zte_nppt_woe *lease)
+@@ -700,7 +706,8 @@
+ 	}
+ 	/* Do not replace a running queue, including a bootloader-owned one. */
+ 	if ((readl(eth->base + 0x204000) & GENMASK(2, 0)) ||
+-	    readl(eth->base + 0x280470)) {
++	    readl(eth->base + WOE_FREE_READ) ||
++	    (readl(eth->base + WOE_FREE_FIFO) & WOE_FREE_FIFO_COUNT)) {
+ 		ret = -EBUSY;
+ 		goto unlock;
+ 	}
+@@ -737,7 +744,7 @@
+ 	       eth->base + 0x280440);
+ 	writel(lower_32_bits(lease->free.dma), eth->base + 0x28044c);
+ 	dma_wmb();
+-	writel(ZTE_NPPT_WOE_ENTRIES - 1, eth->base + 0x280464);
++	writel(ZTE_NPPT_WOE_ENTRIES - 1, eth->base + WOE_FREE_WRITE);
+ 	readl(eth->base + 0x2044b8);
+ 	lease->free_write = ZTE_NPPT_WOE_ENTRIES - 1;
+ 	lease->free_read = 0;
+@@ -844,6 +851,7 @@
+ static void zx279133_woe_tx_unprepare(struct zte_nppt_woe *lease)
+ {
+ 	struct zx279133_eth *eth = lease->provider->eth;
++	u32 free_read, fifo_count;
+ 	unsigned int i;
+ 
+ 	if (!READ_ONCE(lease->tx_prepared))
+@@ -862,6 +870,17 @@
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ 	if (readl(eth->base + WOE_CONTROL) & WOE_ENABLE_TX) {
+ 		zx279133_woe_tx_reclaim_fault(lease);
++		goto unlock;
++	}
++	/* WBM completions drain submitted TX but IDM can still hold prefetched
++	 * DMA addresses. Keep the ring and mappings until the hardware resets.
++	 */
++	free_read = readl(eth->base + WOE_FREE_READ);
++	fifo_count = readl(eth->base + WOE_FREE_FIFO) & WOE_FREE_FIFO_COUNT;
++	if (free_read || fifo_count) {
++		zx279133_woe_tx_reclaim_fault(lease);
++		dev_err(eth->dev, "WOE TX free pool still owned: read=%#x fifo=%u\n",
++			free_read, fifo_count);
+ 		goto unlock;
+ 	}
+ 	/* The caller first disables its TCL source ring and stops completion
+@@ -1204,6 +1223,10 @@
+ 	unsigned int i;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
++	seq_printf(s, "tx_free control=%#x write=%#x read=%#x fifo=%#x ser=%#x read_override=%#x\n",
++		   readl(eth->base + WOE_CONTROL), readl(eth->base + WOE_FREE_WRITE),
++		   readl(eth->base + WOE_FREE_READ), readl(eth->base + WOE_FREE_FIFO),
++		   readl(eth->base + WOE_FREE_SER), readl(eth->base + WOE_FREE_READ_OVERRIDE));
+ 	seq_printf(s, "rx_raw matched %lld dropped %lld\n",
+ 		   atomic64_read(&eth->woe_raw_matched), atomic64_read(&eth->woe_raw_dropped));
+ 	mutex_lock(&zx279133_woe_lock);
+@@ -1221,7 +1244,7 @@
+ 			   lease->aps[lease->probe_sta_group].tx_generation,
+ 			   lease->aps[lease->probe_ap_group].tx_generation,
+ 			   lease->aps[lease->probe_sta_group].tx_vdev,
+-			   lease->aps[lease->probe_ap_group].tx_vdev, readl(eth->base + 0x280470));
++			   lease->aps[lease->probe_ap_group].tx_vdev, readl(eth->base + WOE_FREE_READ));
+ 		seq_printf(s, "tx_pool_fault %u\n", READ_ONCE(lease->tx_pool_fault));
+ 		for (i = 0; i < ARRAY_SIZE(lease->aps); i++) {
+ 			const struct zx279133_woe_ap *ap = &lease->aps[i];

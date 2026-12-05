@@ -1,0 +1,51 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: apply the G7715V5 factory 2.4 GHz CCA setting
+
+The factory host configures a CCA threshold of -30 on the 2.4 GHz radio
+using WMI_PDEV_PARAM_CCA_THRESHOLD. Without the factory setting, the
+radio reports almost continuous CCA busy, fails to transmit beacons,
+and repeatedly enters RX-busy recovery. Applying -30 restores beacon
+transmission, WPA3 association, DHCP and bidirectional TCP on the board.
+
+Apply the setting only to this board's dedicated 2.4 GHz pdev, after
+the regulatory channel list is configured and before AP vdev start.
+Keep a load-time switch for diagnostics.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -29,6 +29,11 @@ static bool g7715v5_2ghz_he20;
+ module_param(g7715v5_2ghz_he20, bool, 0644);
+ MODULE_PARM_DESC(g7715v5_2ghz_he20, "Use HE20 for G7715V5 2.4 GHz AP vdev start or restart");
+ 
++static bool g7715v5_2ghz_cca = true;
++module_param(g7715v5_2ghz_cca, bool, 0444);
++MODULE_PARM_DESC(g7715v5_2ghz_cca,
++		 "Apply the factory CCA threshold on G7715V5 2.4 GHz (default: true)");
++
+ #define CHAN2G(_channel, _freq, _flags) { \
+ 	.band                   = NL80211_BAND_2GHZ, \
+ 	.hw_value               = (_channel), \
+@@ -9110,6 +9115,22 @@ static int ath12k_mac_start(struct ath12k *ar)
+ 		goto err;
+ 	}
+ 
++	if (g7715v5_2ghz_cca &&
++	    pdev->cap.supported_bands == WMI_HOST_WLAN_2GHZ_CAP &&
++	    ab->hif.bus == ATH12K_BUS_PCI &&
++	    ab->hw_params->hw_rev == ATH12K_HW_QCN9274_HW20 &&
++	    ab->fw_mode == ATH12K_FIRMWARE_MODE_NORMAL &&
++	    of_machine_is_compatible("zte,zx279133-g7715v5")) {
++		ret = ath12k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_CCA_THRESHOLD,
++						-30, pdev->pdev_id);
++		if (ret)
++			ath12k_warn(ab, "G7715V5 pdev %u: failed to queue CCA threshold: %d\n",
++				    pdev->pdev_id, ret);
++		else
++			ath12k_info(ab, "G7715V5 pdev %u: queued 2.4 GHz CCA threshold -30\n",
++				    pdev->pdev_id);
++	}
++
+ 	ar->num_started_vdevs = 0;
+ 	ar->num_created_vdevs = 0;
+ 	ar->num_peers = 0;

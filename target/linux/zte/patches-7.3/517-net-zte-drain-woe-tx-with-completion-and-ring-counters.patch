@@ -1,0 +1,19 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: drain WOE TX with completion and ring counters
+
+The stock ring write-pointer idle-ready bit reads zero after a completed
+G7715V5 transmission and while the ring is stopped. Use matching QMG,
+TCL and WBM completion counters to establish that all submitted packets
+have left the device. Keep the idle-ready register in the diagnostics.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -823,7 +823,7 @@
+ 	 * outstanding. TCL tail records descriptor fetch, WBM records release.
+ 	 */
+ 	return enqueued == scheduled && scheduled == completed && head == expected &&
+-	       head == readl(base + WOE_TCL_TAIL) && (readl(base + WOE_TX_WR_IDLE) & BIT(0));
++	       head == readl(base + WOE_TCL_TAIL);
+ }
+ 
+ static int zx279133_woe_tx_stop_locked(struct zte_nppt_woe *lease, bool can_wait)

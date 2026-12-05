@@ -1,0 +1,176 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: reopen a drained WOE RX batch at the next IDM cell
+
+Keep the release cursor, address ledger and cumulative ACKs across stopped
+WOE producer batches. Validate the next cells (including wrap), the final
+consumer offset and all restored registers before allowing reuse. Seal an
+ambiguous batch or a reconfigured IDM ring and preserve the held DMA.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -848,6 +848,8 @@
+ struct zx279133_woe_returns {
+ 	DECLARE_HASHTABLE(owned, 8);
+ 	u32 cursor, outstanding, acked;
++	u32 batches;
++	u64 idm_generation;
+ 	bool fault;
+ 	struct zx279133_woe_return slots[];
+ };
+@@ -967,6 +969,7 @@
+ 
+ 		seq_printf(s, "release0 cursor %u acked %u outstanding %u fault %u\n",
+ 			   r->cursor, r->acked, r->outstanding, r->fault);
++		seq_printf(s, "release0 completed_batches %u\n", r->batches);
+ 		hash_for_each(r->owned, bkt, slot, node)
+ 			seq_printf(s, "release0 held %#x cookie %#x sta_gen %llu ap_gen %llu observed %u\n",
+ 				   slot->dma, slot->cookie, slot->sta_generation,
+@@ -1162,7 +1165,7 @@
+ 	struct zx279133_woe_dma *chunk = NULL;
+ 	u32 writeback = eth->idm_base + wb_offset;
+ 	void __iomem *release = eth->idm_mem + ZX279133_IDM_FREE_RING2;
+-	u32 submitted = 0, ack = 0;
++	u32 submitted = 0, ack = 0, start_acked = 0, cursor = 0;
+ 	u32 config[] = { ring, SZ_64K / 32, 0, 0, writeback };
+ 	u32 saved[ARRAY_SIZE(woe_rx_registers)];
+ 	u32 rd = 0, pending = 0, returned = 0, pending_after = 0;
+@@ -1189,7 +1192,16 @@
+ 	    eth->idm_size < wb_offset + SZ_4K || eth->idm_base > U32_MAX - wb_offset - SZ_4K)
+ 		goto out;
+ 	ret = -EBUSY;
+-	if (eth->woe_rx_test_used || eth->woe_returns || readl(base + 0x204000) || readl(base + 0x205000) ||
++	returns = eth->woe_returns;
++	if (returns) {
++		if (returns->idm_generation != eth->idm_ring_generation)
++			returns->fault = true;
++		if (returns->fault || returns->outstanding || !hash_empty(returns->owned))
++			goto out;
++		cursor = returns->cursor;
++		start_acked = returns->acked;
++	}
++	if (readl(base + 0x204000) || readl(base + 0x205000) ||
+ 	    readl(base + 0x205004) || readl(base + 0x2051e8) || readl(base + 0x2051ec) ||
+ 	    (readl(base + 0x204d8c) & (GENMASK(13, 8) | BIT(1))) ||
+ 	    readl(base + 0x28008c) || readl(base + 0x28004c) ||
+@@ -1200,7 +1212,9 @@
+ 	 */
+ 	if (real_reo || second_tid != U16_MAX) {
+ 		for (i = 0; i < count; i++) {
+-			if (!zx279133_woe_test_address(payload, count, ioread32be(release + 4 * i)))
++			u32 idx = zx279133_woe_return_index(cursor, i);
++
++			if (!zx279133_woe_test_address(payload, count, ioread32be(release + 4 * idx)))
+ 				continue;
+ 			/* Use a disjoint range when scratch DDR survived a warm boot. */
+ 			payload_offset += ALIGN(count * SZ_2K, SZ_64K);
+@@ -1214,7 +1228,8 @@
+ 		}
+ 	}
+ 	for (i = 0; i < count; i++) {
+-		u32 old = ioread32be(release + 4 * i);
++		u32 idx = zx279133_woe_return_index(cursor, i);
++		u32 old = ioread32be(release + 4 * idx);
+ 
+ 		if ((real_reo && old == real_dma) || zx279133_woe_test_address(payload, count, old))
+ 			goto out;
+@@ -1265,12 +1280,17 @@
+ 		memcpy(trap.packet, chunk->cpu + (real_dma - chunk->dma) + 130,
+ 		       sizeof(trap.packet));
+ 	}
+-	returns = devm_kzalloc(eth->dev, struct_size(returns, slots, count), GFP_KERNEL);
+ 	if (!returns) {
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-	hash_init(returns->owned);
++		returns = devm_kzalloc(eth->dev, struct_size(returns, slots, WOE_TEST_BATCH), GFP_KERNEL);
++		if (!returns) {
++			ret = -ENOMEM;
++			goto out;
++		}
++		hash_init(returns->owned);
++		returns->idm_generation = eth->idm_ring_generation;
++		eth->woe_returns = returns;
++	}
++	memset(returns->slots, 0, count * sizeof(*returns->slots));
+ 	/* One Ethernet-II MSDU, 128-byte compact TLV and two bytes of padding.
+ 	 * Keep the virtual descriptor address zero in case firmware traps it.
+ 	 */
+@@ -1328,7 +1348,6 @@
+ 	sop = readl(base + 0x2059c0);
+ 	eop = readl(base + 0x2059d8);
+ 	eth->woe_rx_test_used = true;
+-	eth->woe_returns = returns;
+ 	writel(BIT(0), base + 0x205000);
+ 	writel(BIT(1), base + 0x204000);
+ 	writel(BIT(1) | BIT(2), base + 0x204000);
+@@ -1353,6 +1372,7 @@
+ 	writel(0, base + 0x204000);
+ 	if (readl(base + 0x204000) || readl(base + 0x205000)) {
+ 		dev_err(eth->dev, "WOE RX test stop failed, keeping scratch ring\n");
++		returns->fault = true;
+ 		ret = -EIO;
+ 		goto out;
+ 	}
+@@ -1368,9 +1388,10 @@
+ 		if (err)
+ 			ret = err;
+ 	}
+-	ack = returns->acked;
+-	if (real_reo && !ret && submitted == count && ack == count && !pending_after)
+-		lease->rx_held = NULL;
++	ack = returns->acked - start_acked;
++	if (!ret && (submitted != count || rd != count * sizeof(reo) / sizeof(u32) ||
++		     ack != count || pending_after || returns->outstanding || !hash_empty(returns->owned)))
++		ret = -EIO;
+ 	if (count > 1)
+ 		dev_info(eth->dev, "WOE RX batch submitted %u verified %u outstanding %u writeback %#x\n",
+ 			 submitted, ack, submitted - ack, readl(eth->idm_mem + wb_offset));
+@@ -1378,14 +1399,23 @@
+ 		 tid, rd, enters, exits, slices, sop, eop, throws, returned, real_dma ?: payload,
+ 		 pending, pending_after, ret);
+ restore:
+-	for (i = ARRAY_SIZE(config); i; i--)
++	for (i = ARRAY_SIZE(config); i; i--) {
+ 		writel(saved[i - 1], base + woe_rx_registers[i - 1]);
++		if (readl(base + woe_rx_registers[i - 1]) != saved[i - 1])
++			ret = -EIO;
++	}
+ restore_step:
+ 	writel(step, base + 0x204d8c);
+-	readl(base + 0x204d8c);
++	if (readl(base + 0x204d8c) != step)
++		ret = -EIO;
++	if (ret) {
++		returns->fault = true;
++	} else {
++		returns->batches++;
++		if (real_reo)
++			lease->rx_held = NULL;
++	}
+ out:
+-	if (returns && !eth->woe_returns)
+-		devm_kfree(eth->dev, returns);
+ 	if (rcu_access_pointer(eth->woe_trap)) {
+ 		wait_for_completion_timeout(&trap.seen, msecs_to_jiffies(250));
+ 		rcu_assign_pointer(eth->woe_trap, NULL);
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -2412,6 +2412,7 @@
+ 	u32 value;
+ 	int i;
+ 
++	eth->idm_ring_generation++;
+ 	for (i = 0; i < ARRAY_SIZE(zx279133_idm_cfg_offsets); i++) {
+ 		if (eth->is_zx279132 &&
+ 		    zx279132_idm_skip_reg(zx279133_idm_cfg_offsets[i])) {
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1018,6 +1018,7 @@
+ 	bool woe_rx_test_used;
+ 	atomic_t woe_test_owner;
+ 	struct zx279133_woe_returns *woe_returns;
++	u64 idm_ring_generation;
+ 	struct zx279133_woe_trap __rcu *woe_trap;
+ 	bool woe_rx_trace_valid;
+ 	u32 woe_rx_trace[2][24];

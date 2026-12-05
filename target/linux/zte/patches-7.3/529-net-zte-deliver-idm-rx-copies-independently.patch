@@ -1,0 +1,314 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: deliver IDM RX copies independently of DMA recycling
+
+Keep sustained RX registered across REO window retirement. Resolve each
+copied Ethernet skb against the current peer and logical AP port, snapshot
+association generations and key epoch, and pass ownership to the wireless
+client in IDM NAPI. Revoke the callback through RCU before client teardown.
+
+Return0 and raw exceptions alone complete original buffer ownership. A CPU
+miss no longer makes the original buffer eligible for a second delivery.
+Keep the exact-packet diagnostic trap and DMA-cookie checks for probe mode.
+Expose independent copy delivery and rejection counters.
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1578,6 +1578,8 @@
+ 				zx279133_wifi_note_punt(eth, source_port);
+ 			}
+ 			if (unlikely(woe_source)) {
++				if (zx279133_woe_rx_copy(eth, napi, desc, skb))
++					goto release_desc;
+ 				if (!zx279133_woe_rx_trap(eth, queue, desc, skb))
+ 					zx279133_stats_rx_dropped(eth, ndev);
+ 				consume_skb(skb);
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -189,6 +189,13 @@
+ 	struct zx279133_woe_rx_owner rx_owners[WOE_TEST_RELEASE_BATCH];
+ 	u8 rx_held;
+ 	u64 key_epoch;
++	zte_nppt_woe_rx_fn rx_receive;
++	void *rx_private;
++	/* One-based groups give constant-time lookup on the IDM hot path. */
++	u8 rx_peer_groups[BIT(14)];
++	u8 rx_port_groups[64];
++	atomic64_t rx_copy_packets;
++	atomic64_t rx_copy_dropped;
+ 	u32 rx_chunk_count;
+ 	dma_addr_t payload_dma[ZTE_NPPT_WOE_ENTRIES];
+ 	spinlock_t reclaim_lock;
+@@ -394,8 +401,17 @@
+ 		ap->generation = generation;
+ 		ap->dev = NULL;
+ 	}
+-	if (generation >= ap->tx_generation)
++	if (generation >= ap->tx_generation) {
++		const struct zx279133_woe_sta *sta = &lease->provider->stations[group];
++
+ 		ap->tx_generation = 0;
++		if (sta->peer.bssid) {
++			if (lease->rx_port_groups[sta->logical_ssid] == group + 1)
++				lease->rx_port_groups[sta->logical_ssid] = 0;
++		} else if (lease->rx_peer_groups[sta->peer.peer_id] == group + 1) {
++			lease->rx_peer_groups[sta->peer.peer_id] = 0;
++		}
++	}
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ }
+ 
+@@ -1387,6 +1403,9 @@
+ 			   lease->rx_stop_fault);
+ 		seq_printf(s, "rx_direct_miss enabled %u returned %llu\n",
+ 			   eth->ppu_woe_miss_identity, lease->rx_window_misses);
++		seq_printf(s, "rx_copy delivered %lld dropped %lld\n",
++			   atomic64_read(&lease->rx_copy_packets),
++			   atomic64_read(&lease->rx_copy_dropped));
+ 		for (i = 0; i < ARRAY_SIZE(lease->aps); i++) {
+ 			const struct zx279133_woe_ap *ap = &lease->aps[i];
+ 
+@@ -2012,6 +2031,64 @@
+ 	return count;
+ }
+ 
++/* IDM has already copied the payload out of the QCA DMA allocation. Its
++ * arrival can follow return0 recycling and publication of subsequent windows.
++ */
++bool zx279133_woe_rx_copy(struct zx279133_eth *eth, struct napi_struct *napi,
++			 const struct zx279133_idm_desc *desc, struct sk_buff *skb)
++{
++	struct zte_nppt_woe_rx_info info;
++	const struct zx279133_woe_sta *sta, *ap;
++	struct zte_nppt_woe *lease;
++	u32 flags = le32_to_cpu(READ_ONCE(desc->length_flags));
++	u16 peer = le32_to_cpu(READ_ONCE(desc->metadata[3])) & GENMASK(13, 0);
++	u8 port = FIELD_GET(GENMASK(21, 16), flags);
++	u8 sta_group, ap_group;
++	bool accepted = false;
++
++	rcu_read_lock();
++	lease = rcu_dereference(eth->woe_rx_client);
++	if (!lease)
++		goto out;
++	spin_lock_bh(&lease->provider->ap_lock);
++	sta_group = lease->rx_peer_groups[peer];
++	ap_group = lease->rx_port_groups[port];
++	if (!sta_group || !ap_group || skb_headlen(skb) < ETH_HLEN)
++		goto unlock;
++	sta = &lease->provider->stations[sta_group - 1];
++	ap = &lease->provider->stations[ap_group - 1];
++	if (sta->peer.bssid || !ap->ap_ready || sta->logical_ssid != port ||
++	    sta->peer.vdev_id != ap->peer.vdev_id || sta->peer.peer_id != peer ||
++	    sta->ap_generation != ap->peer.generation ||
++	    sta->peer.generation != lease->aps[sta_group - 1].tx_generation ||
++	    ap->peer.generation != lease->aps[ap_group - 1].tx_generation ||
++	    !ether_addr_equal(skb->data + ETH_ALEN, sta->peer.mac))
++		goto unlock;
++	info = (struct zte_nppt_woe_rx_info) {
++		.sta_generation = sta->peer.generation,
++		.ap_generation = ap->peer.generation,
++		.key_epoch = lease->key_epoch,
++		.sta_group = sta_group - 1,
++		.ap_group = ap_group - 1,
++		.peer_id = peer,
++		.vdev_id = sta->peer.vdev_id,
++	};
++	spin_unlock_bh(&lease->provider->ap_lock);
++	/* The callback rechecks the snapshot under the wireless peer lock. */
++	accepted = lease->rx_receive(lease->rx_private, skb, napi, &info);
++	goto count;
++unlock:
++	spin_unlock_bh(&lease->provider->ap_lock);
++count:
++	if (accepted)
++		atomic64_inc(&lease->rx_copy_packets);
++	else
++		atomic64_inc(&lease->rx_copy_dropped);
++out:
++	rcu_read_unlock();
++	return accepted;
++}
++
+ bool zx279133_woe_rx_trap(struct zx279133_eth *eth, unsigned int queue,
+ 			 const struct zx279133_idm_desc *desc, const struct sk_buff *skb)
+ {
+@@ -2027,7 +2104,7 @@
+ 	if (!trap)
+ 		goto out;
+ 	if (trap->window) {
+-		if (trap->async || trap->window->probe_miss)
++		if (!trap->async && trap->window->probe_miss)
+ 			redirected = zx279133_woe_miss_trap(trap,
+ 				le32_to_cpu(READ_ONCE(desc->metadata[3])) & GENMASK(13, 0), desc);
+ 		goto out;
+@@ -2941,6 +3018,10 @@
+ 			if (peer->generation > ap->generation) {
+ 				ap->tx_generation = peer->generation;
+ 				ap->tx_vdev = peer->vdev_id;
++				if (peer->bssid)
++					lease->rx_port_groups[provider->stations[group].logical_ssid] = group + 1;
++				else
++					lease->rx_peer_groups[peer->peer_id] = group + 1;
+ 				if (peer->bssid && ap_dev) {
+ 					ap->generation = peer->generation;
+ 					ap->dev = ap_dev;
+@@ -3325,7 +3406,7 @@
+ 	struct zx279133_woe_trap *trap;
+ 	struct zte_nppt_woe_rx_window *window;
+ 	struct zx279133_woe_returns *returns;
+-	unsigned long raw, miss;
++	unsigned long raw;
+ 	u32 pending, returned = 0, after;
+ 	int ret = -EINVAL;
+ 
+@@ -3338,15 +3419,14 @@
+ 	zx279133_woe_rx_pending(eth, trap, &pending);
+ 	spin_lock_bh(&lease->provider->ap_lock);
+ 	raw = trap->raw_seen;
+-	miss = trap->miss_seen;
+-	/* A bare return0 entry confirms DMA ownership only. Until the PPU
+-	 * reports a forwarding outcome, resolve each slot through a host trap.
++	/* Return0 retires DMA independently of the copied IDM CPU packet.
++	 * Raw exceptions precede the fetch and retain their original buffers.
+ 	 */
+ 	if (trap->miss_conflict || pending > window->count - hweight_long(raw)) {
+ 		ret = -EUCLEAN;
+ 	} else if (readl(eth->base + 0x2051ec) == window->head &&
+-		   pending == hweight_long(miss) && hweight_long(raw | miss) == window->count &&
+-		   !readl(eth->base + 0x2800e4)) {
++		   pending + hweight_long(raw) == window->count &&
++		   (!raw || !readl(eth->base + 0x2800e4))) {
+ 		ret = 0;
+ 	} else {
+ 		ret = time_before(jiffies, trap->deadline) ? -EAGAIN : -EUCLEAN;
+@@ -3359,19 +3439,40 @@
+ 	if (!ret && !zx279133_woe_return_drain(eth, pending, &returned, &after) && !after &&
+ 	    zx279133_woe_raw_finish(eth, returns, trap) >= 0 &&
+ 	    !returns->outstanding && hash_empty(returns->owned)) {
+-		window->native = raw | miss;
++		window->native = raw;
+ 		lease->rx_head = window->head;
+ 		lease->rx_windows++;
+ 		lease->rx_window_frames += window->count;
+ 		lease->rx_window_raw += hweight_long(raw);
+-		lease->rx_window_misses += hweight_long(miss);
+ 		goto unlock;
+ 	}
+ 	returns->fault = true;
+ 	lease->rx_stop_fault = true;
+ 	dev_err(eth->dev, "WOE RX window retained: head=%#x rd=%#x return=%u raw=%#lx miss=%#lx conflict=%u\n",
+-		window->head, readl(eth->base + 0x2051ec), pending, raw, miss, trap->miss_conflict);
++		window->head, readl(eth->base + 0x2051ec), pending, raw, trap->miss_seen, trap->miss_conflict);
+ 	ret = -EUCLEAN;
++unlock:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static int zx279133_woe_rx_set_receiver(struct zte_nppt_woe *lease,
++					zte_nppt_woe_rx_fn receive, void *private)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	int ret = 0;
++
++	mutex_lock(&eth->datapath_lock);
++	if (receive && (!lease->rx_prepared || !private || lease->rx_stop_fault)) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++	RCU_INIT_POINTER(eth->woe_rx_client, NULL);
++	synchronize_rcu();
++	lease->rx_receive = receive;
++	lease->rx_private = private;
++	if (receive)
++		rcu_assign_pointer(eth->woe_rx_client, lease);
+ unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+@@ -3434,6 +3535,7 @@
+ 	if (!lease)
+ 		return;
+ 	provider = lease->provider;
++	zx279133_woe_rx_set_receiver(lease, NULL, NULL);
+ 	cancel_work_sync(&lease->tx_fault_work);
+ 	zx279133_woe_rx_unprepare(lease);
+ 	zx279133_woe_tx_unprepare(lease);
+@@ -3505,6 +3607,7 @@
+ 	.rx_window_publish = zx279133_woe_rx_window_publish,
+ 	.rx_window_poll = zx279133_woe_rx_window_poll,
+ 	.rx_unprepare = zx279133_woe_rx_unprepare,
++	.rx_set_receiver = zx279133_woe_rx_set_receiver,
+ 	.tid_set = zx279133_woe_tid_set,
+ 	.ap_revoke = zx279133_woe_ap_revoke,
+ 	.tid_clear = zx279133_woe_tid_clear,
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -6,6 +6,10 @@
+ struct seq_file;
+ struct zx279133_idm_desc;
+ struct sk_buff;
++struct napi_struct;
++
++bool zx279133_woe_rx_copy(struct zx279133_eth *eth, struct napi_struct *napi,
++			 const struct zx279133_idm_desc *desc, struct sk_buff *skb);
+ 
+ bool zx279133_woe_rx_trap(struct zx279133_eth *eth, unsigned int queue,
+ 			 const struct zx279133_idm_desc *desc, const struct sk_buff *skb);
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1023,6 +1023,7 @@
+ 	struct zx279133_woe_returns *woe_returns;
+ 	u64 idm_ring_generation;
+ 	struct zx279133_woe_trap __rcu *woe_trap;
++	struct zte_nppt_woe __rcu *woe_rx_client;
+ 	atomic64_t woe_raw_matched;
+ 	atomic64_t woe_raw_dropped;
+ 	bool woe_rx_trace_valid;
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 22
++#define ZTE_NPPT_WOE_API_VERSION 23
+ #define ZTE_NPPT_WOE_RX_BATCH 32
+ #define ZTE_NPPT_WOE_BATCH_PORT 49200
+ #define ZTE_NPPT_WOE_BATCH_MAGIC "G7715RXB"
+@@ -19,6 +19,23 @@
+ 
+ struct zte_nppt_woe;
+ struct net_device;
++struct sk_buff;
++struct napi_struct;
++
++/* Admission snapshot taken when the independent IDM payload reaches NAPI. */
++struct zte_nppt_woe_rx_info {
++	u64 sta_generation, ap_generation, key_epoch;
++	u16 sta_group, ap_group, peer_id;
++	u8 vdev_id;
++};
++
++/* Called under RCU in IDM NAPI, without provider locks. A true result transfers
++ * the Ethernet skb to the client. False leaves ownership with the provider.
++ * No original QCA DMA buffer or receive descriptor accompanies this copy.
++ */
++typedef bool (*zte_nppt_woe_rx_fn)(void *private, struct sk_buff *skb,
++				 struct napi_struct *napi,
++				 const struct zte_nppt_woe_rx_info *info);
+ 
+ struct zte_nppt_woe_rx_trap {
+ 	u8 ethernet[57]; /* Complete unpadded diagnostic UDP frame from IDM. */
+@@ -144,6 +161,12 @@
+ 	int (*rx_prepare)(struct zte_nppt_woe *lease,
+ 			  const struct zte_nppt_woe_rx_ring *ring);
+ 	void (*rx_unprepare)(struct zte_nppt_woe *lease);
++	/* Sleeping. Register after rx_prepare, before sustained RX starts.
++	 * Passing NULL closes admission and waits for all callbacks to return,
++	 * including when DMA ownership must be retained after a stop fault.
++	 */
++	int (*rx_set_receiver)(struct zte_nppt_woe *lease, zte_nppt_woe_rx_fn receive,
++			       void *private);
+ 	/* Eight consecutive TIDs. Set and clear sleep. For an AP, the caller
+ 	 * holds ap_dev from set through ap_revoke. Clear before reusing the
+ 	 * group. A failed clear leaves it reserved.

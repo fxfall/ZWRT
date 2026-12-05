@@ -1,0 +1,229 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: reap REO8 while WOE batches complete
+
+Keep servicing REO8 while the provider waits for RX returns. Buffer up to
+256 complete MSDUs in the group 0 NAPI, return their RX buffers promptly
+and deliver them after the current batch. Stop at the next hardware entry
+when the FIFO is full or an MSDU spans more than one buffer.
+
+The fixed-port 5 GHz EF test received 19,299 of 20,000 datagrams with
+148 out of order on the batch path. The software path received all
+20,000 in order. The wait for a batch currently stalls REO8 reaping.
+
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -3039,6 +3039,7 @@ int ath12k_dp_rx_process(struct ath12k_base *ab, int ring_id,
+ 	struct hal_reo_dest_ring *desc;
+ 	struct ath12k_base *partner_ab;
+ 	struct sk_buff_head msdu_list;
++	struct sk_buff_head *deferred = NULL;
+ 	struct ath12k_skb_rxcb *rxcb;
+ 	int total_msdu_reaped = 0;
+ 	int trap_work = 0;
+@@ -3046,6 +3047,7 @@ int ath12k_dp_rx_process(struct ath12k_base *ab, int ring_id,
+ 	u8 hw_link_id, device_id;
+ 	struct hal_srng *srng;
+ 	struct sk_buff *msdu;
++	bool defer = false;
+ 	bool done = false;
+ 	u64 desc_va;
+ 
+@@ -3062,15 +3064,30 @@ int ath12k_dp_rx_process(struct ath12k_base *ab, int ring_id,
+ 			if (!--budget)
+ 				return trap_work;
+ 		}
+-		if (state < 0)
+-			return trap_work;
+-		msdu = ath12k_woe_dequeue_frame(ab);
+-		if (msdu) {
+-			__skb_queue_tail(&msdu_list, msdu);
+-			ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, true);
+-			trap_work++;
+-			if (!--budget)
++		deferred = ath12k_woe_rx_deferred(ab);
++		if (state < 0) {
++			defer = true;
++			budget = min_t(int, budget,
++				       ATH12K_WOE_RX_DEFERRED_MAX - skb_queue_len(deferred));
++			if (!budget)
++				return trap_work;
++		} else {
++			while (budget && deferred && (msdu = __skb_dequeue(deferred))) {
++				__skb_queue_tail(&msdu_list, msdu);
++				trap_work++;
++				budget--;
++			}
++			ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, false);
++			if (!budget)
+ 				return trap_work;
++			msdu = ath12k_woe_dequeue_frame(ab);
++			if (msdu) {
++				__skb_queue_tail(&msdu_list, msdu);
++				ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, true);
++				trap_work++;
++				if (!--budget)
++					return trap_work;
++			}
+ 		}
+ 	}
+ 
+@@ -3084,12 +3101,27 @@ int ath12k_dp_rx_process(struct ath12k_base *ab, int ring_id,
+ try_again:
+ 	ath12k_hal_srng_access_begin(ab, srng);
+ 
+-	while ((desc = ath12k_hal_srng_dst_get_next_entry(ab, srng))) {
++	while (true) {
+ 		struct rx_mpdu_desc *mpdu_info;
+ 		struct rx_msdu_desc *msdu_info;
+ 		enum hal_reo_dest_ring_push_reason push_reason;
+ 		u32 cookie;
+ 
++		/* Leave a chained MSDU in REO8 until the batch drains. This
++		 * keeps the deferred queue bounded and every entry complete.
++		 */
++		if (defer) {
++			desc = ath12k_hal_srng_dst_peek(ab, srng);
++			if (desc && le32_get_bits(desc->rx_msdu_info.info0,
++						 RX_MSDU_DESC_INFO0_MSDU_CONTINUATION)) {
++				done = true;
++				break;
++			}
++		}
++		desc = ath12k_hal_srng_dst_get_next_entry(ab, srng);
++		if (!desc)
++			break;
++
+ 		cookie = le32_get_bits(desc->buf_addr_info.info1,
+ 				       BUFFER_ADDR_INFO1_SW_COOKIE);
+ 
+@@ -3153,6 +3185,10 @@ try_again:
+ 			num_buffs_reaped[device_id]++;
+ 			dev_kfree_skb_any(msdu);
+ 			ab->device_stats.hal_reo_error[ring_id]++;
++			if (defer && ++total_msdu_reaped >= budget) {
++				done = true;
++				break;
++			}
+ 			continue;
+ 		}
+ 
+@@ -3172,7 +3208,7 @@ try_again:
+ 					  RX_MPDU_DESC_INFO0_TID);
+ 
+ 		if (ab == partner_ab) {
+-			bool frame = ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING &&
++			bool frame = !defer && ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING &&
+ 				     ath12k_woe_take_frame(ab, desc, desc_info, msdu);
+ 
+ 			ath12k_dp_rx_woe_sample(ab, srng->ring_id, desc, msdu, cookie, frame);
+@@ -3188,7 +3224,7 @@ try_again:
+ 		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
+ 		num_buffs_reaped[device_id]++;
+ 		__skb_queue_tail(&msdu_list, msdu);
+-		if (ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING && partner_ab == ab &&
++		if (!defer && ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING && partner_ab == ab &&
+ 		    ath12k_woe_batch_candidate(ab, desc, desc_info, msdu, candidates)) {
+ 			if (++candidates == ATH12K_WOE_RX_BATCH) {
+ 				ath12k_woe_batch_start(ab, &msdu_list);
+@@ -3242,7 +3278,10 @@ try_again:
+ 					    num_buffs_reaped[device_id]);
+ 	}
+ 
+-	ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, false);
++	if (defer)
++		skb_queue_splice_tail_init(&msdu_list, deferred);
++	else
++		ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, false);
+ 
+ exit:
+ 	return total_msdu_reaped + trap_work;
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -86,6 +86,7 @@ struct ath12k_woe {
+ 	struct work_struct frame_work;
+ 	struct work_struct batch_work;
+ 	struct zte_nppt_woe_rx_batch batch;
++	struct sk_buff_head deferred_rx;
+ 	atomic64_t batch_stats[ATH12K_WOE_BATCH_STAT_COUNT];
+ 	u64 payload_completed, payload_acked;
+ 	dma_addr_t payload_completion_dma;
+@@ -699,6 +700,8 @@ void ath12k_woe_batch_start(struct ath12k_base *ab, struct sk_buff_head *msdus)
+ 	woe->batch_pending = true;
+ 	spin_unlock(&ab->base_lock);
+ 	queue_work(system_unbound_wq, &woe->batch_work);
++	/* Repoll REO8 even if no new interrupt arrives while the batch runs. */
++	ab->hif.ops->schedule_rx(&ab->ext_irq_grp[0]);
+ }
+ 
+ static void ath12k_woe_batch_work(struct work_struct *work)
+@@ -728,8 +731,8 @@ static void ath12k_woe_batch_work(struct work_struct *work)
+ 	spin_unlock_bh(&ab->base_lock);
+ }
+ 
+-/* REO8 has a single NAPI consumer. Drain in capture order before reaping
+- * any later REO8 packet, including when a callback exhausts its budget.
++/* REO8 has a single NAPI consumer, which delivers the batch before any
++ * packets it has reaped into the deferred queue.
+  */
+ int ath12k_woe_batch_next(struct ath12k_base *ab, struct sk_buff **skb)
+ {
+@@ -766,6 +769,13 @@ out:
+ 	return ret;
+ }
+ 
++struct sk_buff_head *ath12k_woe_rx_deferred(struct ath12k_base *ab)
++{
++	struct ath12k_woe *woe = ab->woe;
++
++	return woe ? &woe->deferred_rx : NULL;
++}
++
+ static void ath12k_woe_frame_work(struct work_struct *work)
+ {
+ 	struct ath12k_woe *woe = container_of(work, struct ath12k_woe, frame_work);
+@@ -1062,6 +1072,7 @@ void ath12k_woe_rx_unprepare(struct ath12k_base *ab)
+ 	spin_unlock_bh(&ab->base_lock);
+ 	flush_work(&woe->frame_work);
+ 	flush_work(&woe->batch_work);
++	__skb_queue_purge(&woe->deferred_rx);
+ 	if (woe->batch_pending) {
+ 		while (woe->batch_next < ARRAY_SIZE(woe->batch_skbs))
+ 			dev_kfree_skb_any(woe->batch_skbs[woe->batch_next++]);
+@@ -1416,6 +1427,7 @@ void ath12k_woe_pool_init(struct ath12k_base *ab)
+ 	INIT_DELAYED_WORK(&woe->tid_work, ath12k_woe_tid_work);
+ 	INIT_WORK(&woe->frame_work, ath12k_woe_frame_work);
+ 	INIT_WORK(&woe->batch_work, ath12k_woe_batch_work);
++	__skb_queue_head_init(&woe->deferred_rx);
+ 	spin_lock_bh(&ab->base_lock);
+ 	ab->woe = woe;
+ 	spin_unlock_bh(&ab->base_lock);
+@@ -1482,6 +1494,11 @@ int ath12k_woe_batch_next(struct ath12k_base *ab, struct sk_buff **skb)
+ 	return 0;
+ }
+ 
++struct sk_buff_head *ath12k_woe_rx_deferred(struct ath12k_base *ab)
++{
++	return NULL;
++}
++
+ int ath12k_woe_tx_arm(struct ath12k_base *ab, const u8 *mac, const char *nonce)
+ {
+ 	return -EOPNOTSUPP;
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -23,6 +23,7 @@ struct hal_wbm_completion_ring_tx;
+ #define ATH12K_WOE_REO_RING (HAL_SRNG_RING_ID_REO2SW8 - HAL_SRNG_RING_ID_REO2SW1)
+ #define ATH12K_WOE_TX_NONCE_LEN 16
+ #define ATH12K_WOE_RX_BATCH 32
++#define ATH12K_WOE_RX_DEFERRED_MAX (8 * ATH12K_WOE_RX_BATCH)
+ 
+ bool ath12k_woe_reo_host_requested(struct ath12k_base *ab);
+ void ath12k_woe_peer_route(struct ath12k_link_vif *arvif, const u8 *addr, bool enable);
+@@ -46,6 +47,7 @@ bool ath12k_woe_batch_candidate(struct ath12k_base *ab, const struct hal_reo_des
+ 				struct ath12k_rx_desc_info *desc, struct sk_buff *skb, u8 index);
+ void ath12k_woe_batch_start(struct ath12k_base *ab, struct sk_buff_head *msdus);
+ int ath12k_woe_batch_next(struct ath12k_base *ab, struct sk_buff **skb);
++struct sk_buff_head *ath12k_woe_rx_deferred(struct ath12k_base *ab);
+ 
+ u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab);
+ u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask);

@@ -1,0 +1,19 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: resume shared WOE TX after peer removal
+
+A group removal stops the shared engine to drain references before
+restoring its rows. Resume the requested engine after that restoration,
+so other associated stations keep offload without waiting for a new peer
+install. Explicit tx-stop and lease teardown still cancel the request.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -3720,6 +3720,8 @@
+ 		return -EINVAL;
+ 	mutex_lock(&eth->datapath_lock);
+ 	ret = zx279133_woe_group_restore(provider, group);
++	if (!ret && lease->tx_enabled && !lease->tx_started)
++		ret = zx279133_woe_tx_start_locked(lease);
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+ }

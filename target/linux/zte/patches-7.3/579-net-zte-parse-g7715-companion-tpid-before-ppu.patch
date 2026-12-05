@@ -1,0 +1,24 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: parse G7715 companion TPID before PPU
+
+The mode-2 PPU parser removes the companion tag and selects UNI57, but
+SPA must first recognize TPID 0x0703 to provide the inner L3/L4 offsets
+and protocol flags. Without that selection, downlink IPv4 packets reach
+the WAN lookup with zero offsets and no IPv4 flag, construct an unscoped
+key and punt with exception 0x54 despite an installed scoped flow.
+
+Select TPID index 6 in the third outer-tag candidate (SPA attr 50),
+preserving the existing 0x8100/0x88a8 candidates. Apply it to XMAC0 and
+its CPU/control companion memory, only when zx201_tagging is enabled.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -9508,6 +9508,8 @@
+ 
+ 		if (!zx279133_spa_indirect_read(eth, mem_id, 13, &value)) {
+ 			value = (value & ~GENMASK(23, 0)) | 0x8008;
++			if (eth->zx201_tagging && (mem_id == 5 || mem_id == 10))
++				value |= 6U << 6;
+ 			zx279133_spa_indirect_write(eth, mem_id, 13, value);
+ 		}
+ 	}

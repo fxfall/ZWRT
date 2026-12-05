@@ -1,0 +1,159 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: trace callers that remove hardware flows
+
+On v71/v72 an SSCH Wi-Fi to GE rule is gone about 0.27 s after it is
+installed: flowtable STATS gets -ENOENT, the entry is re-added after
+the 1 s retry backoff and disappears again. Several paths can take the
+rule away: WOE lease retirement (TX stop, RX host handover, RX fault,
+group restore), a Host sync that resets the topology, the offload reset
+and the individual removal sites.
+
+npu.flow_trace=1 and fnoffload.flow_trace=1 log the caller of each WOE
+retirement, Host sync request, Host port move, topology reset, WOE RX
+host handover or fault, offload reset and installed-flow removal.
+Both default to off.
+
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1601,4 +1601,7 @@
+ extern const struct net_device_ops zx279133_netdev_ops;
+ extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
+ 
++/* Diagnostic caller logging, see npu.flow_trace. */
++extern bool zx279133_flow_trace;
++
+ #endif /* __ZX279133_H__ */
+--- a/drivers/net/ethernet/zte/zx279133-host.h
++++ b/drivers/net/ethernet/zte/zx279133-host.h
+@@ -59,4 +59,7 @@
+ 			bool upload, bool download);
+ void zx279133_host_watch(struct zx279133_host_manager *manager,
+ 			 u8 slot, const u8 *mac);
++/* Diagnostic caller logging, see npu.flow_trace. */
++extern bool zx279133_flow_trace;
++
+ #endif
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -218,8 +218,11 @@
+ 	return ret;
+ }
+ 
+-static void zx279133_hosts_queue_sync(struct zx279133_host_manager *manager)
+-{
++static noinline void zx279133_hosts_queue_sync(struct zx279133_host_manager *manager)
++{
++	if (READ_ONCE(zx279133_flow_trace))
++		pr_info("zx279133 trace: host sync queued by %pS\n",
++			__builtin_return_address(0));
+ 	if (READ_ONCE(manager->stopping))
+ 		return;
+ 	atomic_set(&manager->sync_pending, 1);
+@@ -371,6 +374,10 @@
+ 			bool prev_aged;
+ 
+ 			if (host->users) {
++				if (READ_ONCE(zx279133_flow_trace))
++					pr_info("zx279133 trace: host %pM port %u->%u users %u%s\n",
++						mac, host->port, port, host->users,
++						wireless ? " wireless" : "");
+ 				zx279133_hosts_queue_sync(manager);
+ 				return ERR_PTR(-EAGAIN);
+ 			}
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -23,6 +23,11 @@
+ #include "zx279133-native.h"
+ #include "zx279133-meter.h"
+ #include "zx279133-woe.h"
++
++/* Diagnostic: log who retires WOE flows, queues Host sync or resets topology. */
++bool zx279133_flow_trace;
++module_param_named(flow_trace, zx279133_flow_trace, bool, 0644);
++MODULE_PARM_DESC(flow_trace, "Log callers that retire, reset or resync hardware flows");
+ 
+ #define ZX279133_SE_ALG_WR_DONE 0x50000
+ #define ZX279133_SE_ALG_WR_CMD  0x50004
+@@ -333,6 +338,9 @@
+ 	if (np->ops && np->ops->retire_woe)
+ 		ret = np->ops->retire_woe(np->client, lease_id, group, generation);
+ 	up_read(&np->driver_lock);
++	if (READ_ONCE(zx279133_flow_trace))
++		pr_info("zx279133 trace: woe retire lease %llu group %u gen %llu by %pS: %d\n",
++			lease_id, group, generation, __builtin_return_address(0), ret);
+ 	return ret;
+ }
+ 
+@@ -414,6 +422,9 @@
+ 	}
+ 	mutex_lock(&eth->datapath_lock);
+ 	ret = zx279133_flow_offload_reset(eth);
++	if (READ_ONCE(zx279133_flow_trace))
++		pr_info("zx279133 trace: topology reset by %pS: %d\n",
++			__builtin_return_address(0), ret);
+ 	/* Topology events may recreate MAC policy Hosts only after invalidation,
+ 	 * reaping and resource drain completed. Never from hardware shutdown.
+ 	 */
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -4511,6 +4511,9 @@
+ 	bool first = !stream->fault_snap.valid;
+ 
+ 	woe_rx_report_fault(lease, reason);
++	if (READ_ONCE(zx279133_flow_trace))
++		pr_info("zx279133 trace: woe rx fault %u by %pS\n", reason,
++			__builtin_return_address(0));
+ 	WRITE_ONCE(stream->fault, true);
+ 	lease->rx_stop_fault = true;
+ 	zx279133_woe_rx_retire_locked(lease);
+@@ -4553,6 +4556,9 @@
+ 	} else {
+ 		WRITE_ONCE(lease->stream.host, host);
+ 		lease->rx_head = tail;
++		if (READ_ONCE(zx279133_flow_trace))
++			pr_info_ratelimited("zx279133 trace: woe rx %s tail %u\n",
++					    host ? "host" : "resume", tail);
+ 		if (host)
+ 			ret = zx279133_woe_rx_retire_locked(lease);
+ 	}
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -110,6 +110,10 @@
+ static bool qca_woe_ingress_ssch = true;
+ module_param(qca_woe_ingress_ssch, bool, 0644);
+ MODULE_PARM_DESC(qca_woe_ingress_ssch, "Send WOE ingress fast flows to the GE WAN through SSCH, keeping the port");
++
++static bool flow_trace;
++module_param(flow_trace, bool, 0644);
++MODULE_PARM_DESC(flow_trace, "Log callers that remove installed hardware flows");
+ 
+ static bool zx279133_tun_4in6_enabled(struct zte_nppt *np)
+ {
+@@ -2650,12 +2654,16 @@
+ }
+ 
+ /* Take one entry out of the hardware and the driver; offload->lock held. */
+-static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
++static noinline int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
+ 				      struct zx279133_flow_entry *entry,
+ 				      unsigned long cookie,
+ 				      struct flow_stats *stats, bool retire)
+ {
+ 	int ret;
++
++	if (READ_ONCE(flow_trace) && !entry->retired && !entry->refused)
++		pr_info("zx279133 trace: flow %lu remove retire %d by %pS\n",
++			cookie, retire, __builtin_return_address(0));
+ 
+ 	if (entry->retired) {
+ 		if (stats)
+@@ -3455,6 +3463,9 @@
+ 
+ static int zx279133_offload_reset(void *priv)
+ {
++	if (READ_ONCE(flow_trace))
++		pr_info("zx279133 trace: offload reset by %pS\n",
++			__builtin_return_address(0));
+ 	int ret = zx279133_flow_entries_clear(priv, true, true);
+ 
+ 	schedule_work(&zx279133_ft_resync_work);

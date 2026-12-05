@@ -1,0 +1,98 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: pin WOE bank profiles until TID retirement
+
+Hold a bank reference for each published BSSID TID until the provider
+has drained TX and cleared that TID. Preserve references for failed
+retirement and drain TX before disabling completion polling during
+RX teardown. Require the version 20 provider start operation.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -55,6 +55,7 @@
+ struct ath12k_woe_tid {
+ 	enum ath12k_woe_tid_state state;
+ 	int error;
++	bool bank_held;
+ 	struct zte_nppt_woe_peer peer;
+ 	struct net_device *ap_dev;
+ 	u64 rx_generation;
+@@ -1103,9 +1104,14 @@
+ 		tid->error = ret;
+ 		if (ret)
+ 			retry = true;
+-		else
++		else {
++			if (state == ATH12K_WOE_TID_RETIRING && tid->bank_held) {
++				ath12k_dp_tx_put_bank_profile(&ab->dp, tid->peer.bank_id);
++				tid->bank_held = false;
++			}
+ 			tid->state = state == ATH12K_WOE_TID_PENDING ?
+ 				ATH12K_WOE_TID_READY : ATH12K_WOE_TID_FREE;
++		}
+ 	}
+ 	if (retry && woe->tids_enabled)
+ 		queue_delayed_work(system_unbound_wq, &woe->tid_work, HZ);
+@@ -1150,6 +1156,17 @@
+ 			continue;
+ 		if (woe->generation == U64_MAX)
+ 			break;
++		if (!peer->sta) {
++			spin_lock(&ab->dp.tx_bank_lock);
++			if (arvif->bank_id >= ab->dp.num_bank_profiles ||
++			    !ab->dp.bank_profiles[arvif->bank_id].num_users) {
++				spin_unlock(&ab->dp.tx_bank_lock);
++				break;
++			}
++			ab->dp.bank_profiles[arvif->bank_id].num_users++;
++			spin_unlock(&ab->dp.tx_bank_lock);
++			tid->bank_held = true;
++		}
+ 		tid->peer.generation = ++woe->generation;
+ 		tid->rx_generation = tid->peer.generation;
+ 		peer->woe_tid_group = group + 1;
+@@ -1316,6 +1333,7 @@
+ 	/* REO allocation cleanup precedes dp_free on core-stop paths. Remove
+ 	 * the NPU import while its original allocation is still alive.
+ 	 */
++	ath12k_woe_tx_stop(ab, true);
+ 	ath12k_hif_irq_disable(ab);
+ 	WARN_ON(test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags));
+ 	spin_lock_bh(&ab->base_lock);
+@@ -1341,6 +1359,14 @@
+ 	}
+ 	dev_kfree_skb_any(xchg(&woe->frame_rx, NULL));
+ 	cancel_delayed_work_sync(&woe->tid_work);
++	for (group = 0; group < ARRAY_SIZE(woe->tids); group++) {
++		struct ath12k_woe_tid *tid = &woe->tids[group];
++
++		if (tid->bank_held && !woe->ops->tid_clear(woe->lease, group)) {
++			ath12k_dp_tx_put_bank_profile(&ab->dp, tid->peer.bank_id);
++			tid->bank_held = false;
++		}
++	}
+ 	if (woe->rx_direct || woe->direct_held) {
+ 		int ret = woe->ops->rx_stop(woe->lease);
+ 
+@@ -1355,8 +1381,11 @@
+ 	/* A quarantined lease refuses reprepare. Retain the two generations
+ 	 * and their software rows until the radio drops its lease reference.
+ 	 */
+-	if (!woe->frame_held && !ath12k_woe_tx_pending(&woe->tx))
+-		memset(woe->tids, 0, sizeof(woe->tids));
++	if (!woe->frame_held && !ath12k_woe_tx_pending(&woe->tx)) {
++		for (group = 0; group < ARRAY_SIZE(woe->tids); group++)
++			if (!woe->tids[group].bank_held)
++				memset(&woe->tids[group], 0, sizeof(woe->tids[group]));
++	}
+ 	woe->rx_prepared = false;
+ }
+ 
+@@ -1673,7 +1702,7 @@
+ 	woe->ops = get_ops();
+ 	if (!woe->ops || woe->ops->version != ZTE_NPPT_WOE_API_VERSION ||
+ 	    !woe->ops->claim || !woe->ops->release ||
+-	    !woe->ops->tx_prepare || !woe->ops->tx_stop || !woe->ops->tx_unprepare ||
++	    !woe->ops->tx_prepare || !woe->ops->tx_start || !woe->ops->tx_stop || !woe->ops->tx_unprepare ||
+ 	    !woe->ops->tx_reclaim || !woe->ops->tx_reclaim_fault || !woe->ops->rx_prepare ||
+ 	    !woe->ops->tx_probe_slot || !woe->ops->tx_probe_abort ||
+ 	    !woe->ops->tx_probe_publish || !woe->ops->tx_probe_complete || !woe->ops->ap_revoke ||

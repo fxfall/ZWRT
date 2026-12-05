@@ -1,0 +1,28 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: export the AP TCL bank and physical MAC to WOE
+
+Pass the live TCL bank, target pdev and data path MAC alongside the AP
+peer so the NPU can address the correct transmit context and BSSID row.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -229,6 +229,9 @@
+ 	    peer->vdev_id < 0 || peer->vdev_id > 15 ||
+ 	    peer->peer_id < 0 || peer->peer_id > GENMASK(13, 0))
+ 		goto out;
++	if (!peer->sta && (arvif->bank_id < 0 || arvif->bank_id > 63 ||
++			   arvif->ar->pdev->pdev_id > 3 || arvif->ar->dp.mac_id > 3))
++		goto out;
+ 	for (group = 0; group < ARRAY_SIZE(woe->tids); group++) {
+ 		struct ath12k_woe_tid *tid = &woe->tids[group];
+ 
+@@ -239,6 +242,9 @@
+ 		tid->peer.bssid = !peer->sta;
+ 		tid->peer.peer_id = peer->peer_id;
+ 		tid->peer.vdev_id = peer->vdev_id;
++		tid->peer.bank_id = arvif->bank_id;
++		tid->peer.pdev_id = arvif->ar->pdev->pdev_id;
++		tid->peer.pmac_id = arvif->ar->dp.mac_id;
+ 		ether_addr_copy(tid->peer.mac, peer->addr);
+ 		tid->error = 0;
+ 		mod_delayed_work(system_unbound_wq, &woe->tid_work, 0);

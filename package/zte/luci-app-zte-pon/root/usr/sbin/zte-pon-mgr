@@ -9,6 +9,7 @@ FACTORY_CACHE="/tmp/zte-pon-factory"
 CALIB_STATE="/var/run/zte-pon-calib.state"
 BIND_REQ_FILE="/tmp/.zte-pon-bind.req"
 MAX_L2_PON_BRIDGES=4
+MINIOLT_SERVICE="/etc/init.d/zte-miniolt"
 LOCK_HELD=0
 CLEAN_BIND_REQ=0
 UCI_TX_ACTIVE=0
@@ -2859,6 +2860,36 @@ case "$cmd" in
 	status-json)
 		exec /usr/sbin/zte-ponctl status-json
 		;;
+	miniolt-counters)
+		exec /usr/sbin/zte-ponctl miniolt-counters
+		;;
+	miniolt-service)
+		available=false
+		pid=null
+		if [ -x "$MINIOLT_SERVICE" ]; then
+			"$MINIOLT_SERVICE" ready >/dev/null 2>&1 && available=true
+			service="$(ubus call service list '{"name":"zte-miniolt"}' 2>/dev/null || true)"
+			if [ "$(jsonfilter -s "$service" -e '@["zte-miniolt"].instances.instance1.running')" = true ]; then
+				pid="$(jsonfilter -s "$service" -e '@["zte-miniolt"].instances.instance1.pid')"
+				case "$pid" in ''|*[!0-9]*) pid=null ;; esac
+			fi
+		fi
+		printf '{"available":%s,"pid":%s}\n' "$available" "$pid"
+		;;
+	miniolt-start)
+		acquire_mgr_lock
+		[ -x "$MINIOLT_SERVICE" ] || fail 'Mini-OLT service unavailable'
+		"$MINIOLT_SERVICE" ready
+		"$MINIOLT_SERVICE" start manual
+		"$MINIOLT_SERVICE" running || fail 'Mini-OLT service did not start'
+		printf '{"ok":true}\n'
+		;;
+	miniolt-stop)
+		acquire_mgr_lock
+		[ -x "$MINIOLT_SERVICE" ] || fail 'Mini-OLT service unavailable'
+		"$MINIOLT_SERVICE" stop
+		printf '{"ok":true}\n'
+		;;
 	factory)
 		exec /usr/sbin/zte-ponctl factory
 		;;
@@ -2893,7 +2924,7 @@ case "$cmd" in
 		cmd_unbind_bridge "$@"
 		;;
 	*)
-		echo "Usage: zte-pon-mgr {boot|apply|reinit|stop|register|calibrate|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|l2br|l2br-json|bind-context|bind-wan|bind-iptv|bind-bridge|unbind-bridge|factory|ddm|datapath|status}" >&2
+		echo "Usage: zte-pon-mgr {boot|apply|reinit|stop|register|calibrate|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|miniolt-counters|miniolt-service|miniolt-start|miniolt-stop|l2br|l2br-json|bind-context|bind-wan|bind-iptv|bind-bridge|unbind-bridge|factory|ddm|datapath|status}" >&2
 		exit 1
 		;;
 esac

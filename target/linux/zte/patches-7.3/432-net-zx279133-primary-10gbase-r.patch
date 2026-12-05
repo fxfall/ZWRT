@@ -1,0 +1,130 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: support a 10GBASE-R primary XMAC uplink
+
+Expose 10GBASE-R for boards selecting that interface and apply the vendor
+mode-1 PCS low-power sequence with XMAC speed code zero. Reuse the existing
+SerDes, reset and SOPC bring-up for the companion CPU uplink.
+
+---
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -46,6 +46,7 @@
+ 					       phylink_config);
+ 
+ 	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
++	    interface != PHY_INTERFACE_MODE_10GBASER &&
+ 	    interface != PHY_INTERFACE_MODE_SGMII)
+ 		return ERR_PTR(-EOPNOTSUPP);
+ 
+@@ -378,6 +379,7 @@
+ 	if (!eth->hardware_prepared || eth->serdes_interface == interface)
+ 		return 0;
+ 	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
++	    interface != PHY_INTERFACE_MODE_10GBASER &&
+ 	    interface != PHY_INTERFACE_MODE_SGMII)
+ 		return -EOPNOTSUPP;
+ 
+@@ -426,6 +428,7 @@
+ {
+ 	/* XMAC1 is programmed by mac_link_up() once link parameters resolve. */
+ 	if (state->interface != PHY_INTERFACE_MODE_2500BASEX &&
++	    state->interface != PHY_INTERFACE_MODE_10GBASER &&
+ 	    state->interface != PHY_INTERFACE_MODE_SGMII)
+ 		return;
+ }
+@@ -528,7 +531,25 @@
+ 		zx279133_xmac_stats_start(eth);
+ }
+ 
+-static int zx279133_xmac_2500basex_init(struct zx279133_eth *eth)
++/* The companion uplink uses the vendor mode-1 10GBASE-R PCS sequence. */
++static int zx279133_xpcs_10gbaser_quirk(struct zx279133_eth *eth)
++{
++	int ret;
++
++	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL2, 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS, MDIO_CTRL1,
++				    MDIO_CTRL1_LPOWER, MDIO_CTRL1_LPOWER);
++	if (ret)
++		return ret;
++	usleep_range(1000, 1100);
++	return zx279133_xpcs_modify(eth, MDIO_MMD_PCS, MDIO_CTRL1,
++				     MDIO_CTRL1_LPOWER, 0);
++}
++
++static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
++				       phy_interface_t interface)
+ {
+ 	u32 gate, value;
+ 	int ret;
+@@ -541,14 +562,18 @@
+ 	if (ret)
+ 		return ret;
+ 	zx279133_xmac_reset(eth);
+-	ret = zx279133_xpcs_2500basex_quirk(eth);
++	if (interface == PHY_INTERFACE_MODE_10GBASER)
++		ret = zx279133_xpcs_10gbaser_quirk(eth);
++	else
++		ret = zx279133_xpcs_2500basex_quirk(eth);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_xpcs_set_bypass(eth, true);
+ 	if (ret)
+ 		return ret;
+ 
+-	zx279133_xmac_program(eth, 6, DUPLEX_FULL);
++	zx279133_xmac_program(eth,
++		interface == PHY_INTERFACE_MODE_10GBASER ? 0 : 6, DUPLEX_FULL);
+ 	gate = readl(eth->base + 0x00b8);
+ 	if (gate & BIT(4))
+ 		writel(gate & ~BIT(4), eth->base + 0x00b8);
+@@ -628,6 +653,7 @@
+ 					       phylink_config);
+ 
+ 	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
++	    interface != PHY_INTERFACE_MODE_10GBASER &&
+ 	    interface != PHY_INTERFACE_MODE_SGMII)
+ 		return -EOPNOTSUPP;
+ 
+@@ -688,17 +714,20 @@
+ 			goto out_unlock;
+ 		}
+ 	} else {
+-		if (speed != SPEED_2500) {
++		if ((interface == PHY_INTERFACE_MODE_2500BASEX &&
++		     speed != SPEED_2500) ||
++		    (interface == PHY_INTERFACE_MODE_10GBASER &&
++		     speed != SPEED_10000)) {
+ 			dev_info(eth->dev,
+-				 "unsupported 2500BASE-X link speed %d, XMAC not enabled\n",
+-				 speed);
++				 "unsupported %s link speed %d, XMAC not enabled\n",
++				 phy_modes(interface), speed);
+ 			goto out_unlock;
+ 		}
+ 
+-		ret = zx279133_xmac_2500basex_init(eth);
++		ret = zx279133_xmac_baser_init(eth, interface);
+ 		if (ret) {
+ 			dev_err(eth->dev,
+-				"2.5GBASE-X XMAC initialization failed: %d\n", ret);
++				"BASE-R/X XMAC initialization failed: %d\n", ret);
+ 			goto out_unlock;
+ 		}
+ 	}
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1773,6 +1773,11 @@
+ 		  eth->phylink_config.supported_interfaces);
+ 	__set_bit(PHY_INTERFACE_MODE_SGMII,
+ 		  eth->phylink_config.supported_interfaces);
++	if (eth->host_interface == PHY_INTERFACE_MODE_10GBASER) {
++		eth->phylink_config.mac_capabilities |= MAC_10000FD;
++		__set_bit(PHY_INTERFACE_MODE_10GBASER,
++			  eth->phylink_config.supported_interfaces);
++	}
+ 	__set_bit(PHY_INTERFACE_MODE_2500BASEX,
+ 		  eth->phylink_config.lpi_interfaces);
+ 	__set_bit(PHY_INTERFACE_MODE_SGMII,

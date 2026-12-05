@@ -1,0 +1,46 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: resolve the forward path to an authorized AP station
+
+mac80211 already resolves the bridge destination to its station under RCU
+and supplies the originating netdevice, including AP VLAN interfaces.
+Complete the software path at that device after successful authorization.
+Use the generic IEEE 802.11 endpoint supported by nf_flow_table_path. A
+flowtable hit still transmits through mac80211 with its normal key and
+station checks. This also works when no WOE queue has been claimed.
+
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -7107,7 +7107,7 @@
+ exit:
+ 	/* update the state if everything went well */
+ 	if (!ret)
+-		ahsta->state = new_state;
++		WRITE_ONCE(ahsta->state, new_state);
+ 
+ 	return ret;
+ }
+@@ -13038,7 +13038,24 @@
+ 			&rekey_data->replay_ctr, sizeof(rekey_data->replay_ctr));
+ }
+ 
++static int ath12k_mac_op_net_fill_forward_path(struct ieee80211_hw *hw,
++					       struct ieee80211_vif *vif,
++					       struct ieee80211_sta *sta,
++					       struct net_device_path_ctx *ctx,
++					       struct net_device_path *path)
++{
++	if (vif->type != NL80211_IFTYPE_AP ||
++	    READ_ONCE(ath12k_sta_to_ahsta(sta)->state) != IEEE80211_STA_AUTHORIZED)
++		return -ENOENT;
++
++	path->type = DEV_PATH_IEEE80211;
++	path->dev = ctx->dev;
++	ctx->dev = NULL;
++	return 0;
++}
++
+ static const struct ieee80211_ops ath12k_ops = {
++	.net_fill_forward_path		= ath12k_mac_op_net_fill_forward_path,
+ 	.tx				= ath12k_mac_op_tx,
+ 	.wake_tx_queue			= ieee80211_handle_wake_tx_queue,
+ 	.start                          = ath12k_mac_op_start,

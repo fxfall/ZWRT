@@ -1,0 +1,36 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: reject SQM activation without QCA PPU hooks
+
+The QCA image does not load the Intel SQM extension. Return EOPNOTSUPP
+when userspace requests SQM activation so qos_set_enabled restores the
+previous state and the policy tool rolls back its initial application.
+Report this capability in the existing sysfs status. Keep disable and
+status operations available for the packaged management tools.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -5655,7 +5655,7 @@
+ 
+ 	if (!eth->ppu_mcode_prepared || !eth->ppu_sqm_ext_loaded) {
+ 		WRITE_ONCE(eth->ppu_sqm_ext_active, false);
+-		return 0;
++		return arm && eth->ppu_qca9224 ? -EOPNOTSUPP : 0;
+ 	}
+ 
+ 	mutex_lock(&eth->np_ind_lock);
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
++++ b/drivers/net/ethernet/zte/zx279133-qos.c
+@@ -1040,10 +1040,11 @@
+ 
+ 	mutex_lock(&eth->datapath_lock);
+ 	len = sysfs_emit(buf,
+-			 "version=2 enabled=%u seddr_mb=%u plcr_buckets=%u rate_unit=kbps cap_unit=raw full_sqm=1\n",
++			 "version=2 enabled=%u seddr_mb=%u plcr_buckets=%u rate_unit=kbps cap_unit=raw full_sqm=%u\n",
+ 			 READ_ONCE(experimental_sqm),
+ 			 (u32)(eth->se_ddr_size >> 20),
+-			 eth->ppu_sqm_ext_active ? 2028U : 32U);
++			 eth->ppu_sqm_ext_active ? 2028U : 32U,
++			 !eth->ppu_qca9224 || eth->ppu_sqm_ext_loaded);
+ 	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++) {
+ 		ndev = zx279133_qos_slot_ndev(eth, p);
+ 		for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {

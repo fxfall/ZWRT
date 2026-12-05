@@ -1,0 +1,186 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: receive independent WOE Ethernet copies
+
+Accept WOE IDM payloads through mac80211's Ethernet decap receive path in
+the existing IDM NAPI context. Recheck peer ID, source MAC, STA/AP association
+generations, authorization and key epoch under the wireless peer lock.
+Preserve inline VLAN headers and synchronize callback teardown before the
+wireless peer and receive resources are released.
+
+Apply the existing protected ToDS/decap/PN validation before a sustained
+REO window is published. Exceptional packets retain the native RX handover.
+Only raw exceptions return the original QCA buffer to host delivery.
+
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -3098,6 +3098,7 @@
+ 	u64 va = (u64)le32_to_cpu(reo->buf_va_hi) << 32 | le32_to_cpu(reo->buf_va_lo);
+ 	struct ath12k_rx_desc_info *desc;
+ 	struct sk_buff *skb;
++	u16 length;
+ 
+ 	if (le32_get_bits(reo->info0, HAL_REO_DEST_RING_INFO0_PUSH_REASON) !=
+ 	    HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION ||
+@@ -3111,6 +3112,9 @@
+ 		return NULL;
+ 	skb = READ_ONCE(desc->skb);
+ 	if (!skb || !ATH12K_SKB_RXCB(skb)->woe_data || ATH12K_SKB_RXCB(skb)->reinjected)
++		return NULL;
++	if (!ath12k_woe_rx_candidate(ab, reo, desc, skb, ATH12K_SKB_RXCB(skb)->woe_data,
++				     &length, false))
+ 		return NULL;
+ 	return desc;
+ }
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -533,7 +533,7 @@
+ 	       !ops->dp_rx_h_l4_cksum_fail(rx);
+ }
+ 
+-static bool ath12k_woe_rx_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
++bool ath12k_woe_rx_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
+ 				    struct ath12k_rx_desc_info *desc, struct sk_buff *skb,
+ 				    void *data, u16 *length, bool allow_amsdu)
+ {
+@@ -1315,6 +1315,82 @@
+ 	return tid->state == ATH12K_WOE_TID_READY ? 0 : (tid->error ?: -EINPROGRESS);
+ }
+ 
++/* Use mac80211's Ethernet decap path for the independent IDM copy. The
++ * provider and wireless admission snapshots straddle a lock boundary, so
++ * verify both association generations and the key epoch before delivery.
++ */
++static bool ath12k_woe_rx_copy(void *private, struct sk_buff *skb,
++			      struct napi_struct *napi,
++			      const struct zte_nppt_woe_rx_info *info)
++{
++	struct ath12k_woe *woe = private;
++	struct ath12k_base *ab = woe->ab;
++	struct ieee80211_rx_status status = {};
++	struct ieee80211_sta *sta;
++	struct ath12k_woe_tid *sta_tid, *ap_tid;
++	struct ieee80211_channel *channel;
++	struct ath12k_pdev *pdev;
++	struct ath12k_peer *peer;
++	struct ath12k *ar;
++	bool valid = false;
++
++	lockdep_assert_in_rcu_read_lock();
++	if (info->sta_group >= ARRAY_SIZE(woe->tids) ||
++	    info->ap_group >= ARRAY_SIZE(woe->tids) || skb_headlen(skb) < ETH_HLEN)
++		return false;
++	spin_lock_bh(&ab->base_lock);
++	sta_tid = &woe->tids[info->sta_group];
++	ap_tid = &woe->tids[info->ap_group];
++	peer = ath12k_peer_find_by_id(ab, info->peer_id);
++	if (!ath12k_woe_rx_generation(ab, peer) ||
++	    peer->vdev_id != info->vdev_id || peer->woe_tid_group != info->sta_group + 1 ||
++	    !ether_addr_equal(skb->data + ETH_ALEN, peer->addr) ||
++	    sta_tid->peer.generation != info->sta_generation ||
++	    ap_tid->state != ATH12K_WOE_TID_READY || !ap_tid->peer.bssid ||
++	    ap_tid->peer.vdev_id != info->vdev_id ||
++	    ap_tid->peer.generation != info->ap_generation || woe->key_epoch != info->key_epoch ||
++	    peer->pdev_idx >= ab->num_radios)
++		goto unlock;
++	pdev = rcu_dereference(ab->pdevs_active[peer->pdev_idx]);
++	if (!pdev)
++		goto unlock;
++	ar = pdev->ar;
++	if (test_bit(ATH12K_FLAG_CAC_RUNNING, &ar->dev_flags))
++		goto unlock;
++	sta = peer->sta;
++	if (sta->valid_links) {
++		status.link_valid = 1;
++		status.link_id = peer->link_id;
++	}
++	valid = true;
++unlock:
++	spin_unlock_bh(&ab->base_lock);
++	if (!valid)
++		return false;
++
++	spin_lock_bh(&ar->data_lock);
++	channel = ar->rx_channel;
++	if (channel) {
++		status.band = channel->band;
++		status.freq = channel->center_freq;
++	}
++	spin_unlock_bh(&ar->data_lock);
++	if (!channel)
++		return false;
++	/* REO has completed decryption, duplicate and PN checks. The copied
++	 * Ethernet frame retains any VLAN headers. PHY measurements and QCA
++	 * RX TLVs belong to the separately recycled original allocation.
++	 */
++	status.flag = RX_FLAG_8023 | RX_FLAG_SKIP_MONITOR | RX_FLAG_NO_SIGNAL_VAL |
++		      RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED | RX_FLAG_MMIC_STRIPPED |
++		      RX_FLAG_PN_VALIDATED | RX_FLAG_DUP_VALIDATED;
++	memset(skb->cb, 0, sizeof(skb->cb));
++	*IEEE80211_SKB_RXCB(skb) = status;
++	skb->ip_summed = CHECKSUM_NONE;
++	ieee80211_rx_napi(ath12k_ar_to_hw(ar), sta, skb, napi);
++	return true;
++}
++
+ void ath12k_woe_rx_prepare(struct ath12k_base *ab)
+ {
+ 	struct ath12k_woe *woe = ab->woe;
+@@ -1365,6 +1441,15 @@
+ 		return;
+ 	}
+ 	woe->rx_prepared = true;
++	if (woe_rx_direct && !woe_rx_direct_peer) {
++		ret = woe->ops->rx_set_receiver(woe->lease, ath12k_woe_rx_copy, woe);
++		if (ret) {
++			woe->ops->rx_unprepare(woe->lease);
++			woe->rx_prepared = false;
++			ath12k_warn(ab, "WOE RX copy registration failed: %d\n", ret);
++			return;
++		}
++	}
+ 	if (woe_rx_direct && !woe_rx_direct_peer && ab->woe_reo_host && woe->rx_chunks &&
+ 	    !test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags) &&
+ 	    READ_ONCE(*ring->u.dst_ring.hp_addr) == ring->u.dst_ring.tp) {
+@@ -1409,6 +1494,7 @@
+ #endif
+ 	if (!woe || !woe->rx_prepared)
+ 		return;
++	woe->ops->rx_set_receiver(woe->lease, NULL, NULL);
+ 	/* REO allocation cleanup precedes dp_free on core-stop paths. Remove
+ 	 * the NPU import while its original allocation is still alive.
+ 	 */
+@@ -1789,7 +1875,7 @@
+ 	    !woe->ops->tx_reclaim || !woe->ops->tx_reclaim_fault || !woe->ops->rx_prepare ||
+ 	    !woe->ops->tx_probe_slot || !woe->ops->tx_probe_abort ||
+ 	    !woe->ops->tx_probe_publish || !woe->ops->tx_probe_complete || !woe->ops->ap_revoke ||
+-	    !woe->ops->rx_unprepare || !woe->ops->tid_set || !woe->ops->tid_clear ||
++	    !woe->ops->rx_unprepare || !woe->ops->rx_set_receiver || !woe->ops->tid_set || !woe->ops->tid_clear ||
+ 	    !woe->ops->rx_pool_alloc || !woe->ops->rx_test_frame ||
+ 	    !woe->ops->rx_submit_batch || !woe->ops->rx_key_revoke ||
+ 	    !woe->ops->rx_start || !woe->ops->rx_submit_window || !woe->ops->rx_stop ||
+@@ -1879,6 +1965,13 @@
+ 	ath12k_info(ab, "WOE host DMA client detached\n");
+ }
+ #else
++
++bool ath12k_woe_rx_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
++			    struct ath12k_rx_desc_info *desc, struct sk_buff *skb,
++			    void *data, u16 *length, bool allow_amsdu)
++{
++	return false;
++}
+ bool ath12k_woe_batch_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
+ 				struct ath12k_rx_desc_info *desc, struct sk_buff *skb, u8 index)
+ {
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -49,6 +49,9 @@
+ void ath12k_woe_submit_frame(struct ath12k_base *ab, struct sk_buff *skb);
+ struct sk_buff *ath12k_woe_dequeue_frame(struct ath12k_base *ab);
+ bool ath12k_woe_frame_peer_valid(struct ath12k_base *ab, struct ath12k_peer *peer);
++bool ath12k_woe_rx_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
++			    struct ath12k_rx_desc_info *desc, struct sk_buff *skb,
++			    void *data, u16 *length, bool allow_amsdu);
+ bool ath12k_woe_take_frame(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
+ 			   struct ath12k_rx_desc_info *desc, struct sk_buff *skb);
+ bool ath12k_woe_batch_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,

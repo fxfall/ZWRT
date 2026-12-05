@@ -1,0 +1,293 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: retire direct WOE RX windows
+
+Sample the QCA REO8 producer, validate each shared DMA buffer and
+publish bounded windows through WOE. Refill completed buffers and
+deliver raw exceptions in NAPI with the captured peer/key generation.
+
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -930,8 +930,7 @@
+ 		if (budget <= 0)
+ 			goto done;
+ 	}
+-	if (ab->woe_reo_host && grp_id == 0 && budget > 0 &&
+-	    !ath12k_woe_rx_ring_owned(ab)) {
++	if (ab->woe_reo_host && grp_id == 0 && budget > 0) {
+ 		work_done = ath12k_dp_rx_process(ab, ATH12K_WOE_REO_RING, napi, budget);
+ 		budget -= work_done;
+ 		tot_work_done += work_done;
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -3087,7 +3087,60 @@
+ 	spin_unlock(&ab->base_lock);
+ 	return generation;
+ }
++
++struct ath12k_rx_desc_info *ath12k_dp_rx_woe_capture(struct ath12k_base *ab,
++						      const struct hal_reo_dest_ring *reo,
++						      u64 *generation)
++{
++	const u32 single = RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU |
++			   RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU;
++	u32 msdu = le32_to_cpu(reo->rx_msdu_info.info0);
++	u64 va = (u64)le32_to_cpu(reo->buf_va_hi) << 32 | le32_to_cpu(reo->buf_va_lo);
++	struct ath12k_rx_desc_info *desc;
++	struct sk_buff *skb;
+ 
++	if (le32_get_bits(reo->info0, HAL_REO_DEST_RING_INFO0_PUSH_REASON) !=
++	    HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION ||
++	    (msdu & (single | RX_MSDU_DESC_INFO0_MSDU_CONTINUATION)) != single)
++		return NULL;
++	*generation = ath12k_dp_rx_deferred_generation(ab, reo);
++	if (!*generation)
++		return NULL;
++	desc = ath12k_dp_rx_shared_desc(ab, reo, (void *)(unsigned long)va);
++	if (IS_ERR_OR_NULL(desc))
++		return NULL;
++	skb = READ_ONCE(desc->skb);
++	if (!skb || !ATH12K_SKB_RXCB(skb)->woe_data || ATH12K_SKB_RXCB(skb)->reinjected)
++		return NULL;
++	return desc;
++}
++
++struct sk_buff *ath12k_dp_rx_woe_complete(struct ath12k_base *ab,
++					   const struct hal_reo_dest_ring *reo,
++					   struct ath12k_rx_desc_info *desc,
++					   u64 generation, bool native)
++{
++	struct sk_buff *skb = ath12k_dp_rx_take_buffer(ab, desc, native);
++	struct ath12k_skb_rxcb *rxcb;
++
++	if (!skb)
++		return NULL;
++	if (!native) {
++		dev_kfree_skb_any(skb);
++		return NULL;
++	}
++	rxcb = ATH12K_SKB_RXCB(skb);
++	rxcb->woe_rx_generation = generation;
++	rxcb->is_first_msdu = true;
++	rxcb->is_last_msdu = true;
++	rxcb->is_continuation = false;
++	rxcb->hw_link_id = le32_get_bits(reo->info0, HAL_REO_DEST_RING_INFO0_SRC_LINK_ID);
++	rxcb->peer_id = ath12k_dp_rx_get_peer_id(ab, ab->dp.peer_metadata_ver,
++						reo->rx_mpdu_info.peer_meta_data);
++	rxcb->tid = le32_get_bits(reo->rx_mpdu_info.info0, RX_MPDU_DESC_INFO0_TID);
++	return skb;
++}
++
+ int ath12k_dp_rx_process(struct ath12k_base *ab, int ring_id,
+ 			 struct napi_struct *napi, int budget)
+ {
+@@ -3117,6 +3170,12 @@
+ 	if (ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING && budget > 0) {
+ 		int state;
+ 
++		if (ath12k_woe_rx_ring_owned(ab)) {
++			state = ath12k_woe_rx_direct_poll(ab, &msdu_list, budget);
++			ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list,
++							     ATH12K_DP_RX_WOE_DEFERRED);
++			return state;
++		}
+ 		while ((state = ath12k_woe_batch_next(ab, &msdu)) > 0) {
+ 			if (msdu) {
+ 				__skb_queue_tail(&msdu_list, msdu);
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -14,6 +14,13 @@
+ 
+ struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
+ 					struct ath12k_rx_desc_info *desc, bool copy);
++struct ath12k_rx_desc_info *ath12k_dp_rx_woe_capture(struct ath12k_base *ab,
++						      const struct hal_reo_dest_ring *reo,
++						      u64 *generation);
++struct sk_buff *ath12k_dp_rx_woe_complete(struct ath12k_base *ab,
++					   const struct hal_reo_dest_ring *reo,
++					   struct ath12k_rx_desc_info *desc,
++					   u64 generation, bool native);
+ 
+ struct ath12k_dp_rx_tid {
+ 	u8 tid;
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -101,6 +101,13 @@
+ 	u8 batch_next;
+ 	bool batch_pending, batch_ready, batch_delivering;
+ 	bool rx_direct;
++	struct work_struct direct_work;
++	struct zte_nppt_woe_rx_window direct_window;
++	struct sk_buff_head direct_rx;
++	struct ath12k_rx_desc_info *direct_descs[ZTE_NPPT_WOE_RX_BATCH];
++	u64 direct_generations[ZTE_NPPT_WOE_RX_BATCH];
++	u32 direct_head;
++	bool direct_pending, direct_fault;
+ 	struct sk_buff *frame_skb;
+ 	struct sk_buff *frame_rx;
+ 	struct hal_reo_dest_ring frame_reo;
+@@ -132,6 +139,7 @@
+ 
+ static_assert(ATH12K_WOE_TID_GROUPS == ZTE_NPPT_WOE_TID_GROUPS);
+ static_assert(ATH12K_WOE_RX_BATCH == ZTE_NPPT_WOE_RX_BATCH);
++static_assert(sizeof(struct hal_reo_dest_ring) == ZTE_NPPT_WOE_DESCRIPTOR_BYTES);
+ 
+ bool ath12k_woe_reo_host_requested(struct ath12k_base *ab)
+ {
+@@ -737,8 +745,94 @@
+ 	spin_lock_bh(&ab->base_lock);
+ 	woe->batch_ready = true;
+ 	if (woe->tids_enabled)
++		ab->hif.ops->schedule_rx(&ab->ext_irq_grp[0]);
++	spin_unlock_bh(&ab->base_lock);
++}
++
++static void ath12k_woe_direct_work(struct work_struct *work)
++{
++	struct ath12k_woe *woe = container_of(work, struct ath12k_woe, direct_work);
++	struct zte_nppt_woe_rx_window *window = &woe->direct_window;
++	struct ath12k_base *ab = woe->ab;
++	LIST_HEAD(refill);
++	unsigned int i;
++	int ret;
++
++	ret = woe->ops->rx_submit_window(woe->lease, window);
++	if (ret) {
++		woe->direct_fault = true;
++		ath12k_warn(ab, "WOE REO8 window %u to %u failed: %d\n",
++			    woe->direct_head, window->head, ret);
++		goto done;
++	}
++	for (i = 0; i < window->count; i++) {
++		const struct hal_reo_dest_ring *reo = (const void *)window->reo[i];
++		struct ath12k_rx_desc_info *desc = woe->direct_descs[i];
++		struct sk_buff *skb;
++
++		skb = ath12k_dp_rx_woe_complete(ab, reo, desc, woe->direct_generations[i],
++					       window->native & BIT(i));
++		if (skb)
++			__skb_queue_tail(&woe->direct_rx, skb);
++		list_add_tail(&desc->list, &refill);
++	}
++	ath12k_dp_rx_bufs_replenish(ab, &ab->dp.rx_refill_buf_ring, &refill, i);
++	woe->direct_head = window->head;
++done:
++	spin_lock_bh(&ab->base_lock);
++	smp_store_release(&woe->direct_pending, false);
++	if (woe->tids_enabled && !woe->direct_fault)
+ 		ab->hif.ops->schedule_rx(&ab->ext_irq_grp[0]);
+ 	spin_unlock_bh(&ab->base_lock);
++}
++
++int ath12k_woe_rx_direct_poll(struct ath12k_base *ab, struct sk_buff_head *msdus, int budget)
++{
++	struct ath12k_woe *woe = ab->woe;
++	struct hal_srng *ring = &ab->hal.srng_list[ab->dp.reo_dst_ring[ATH12K_WOE_REO_RING].ring_id];
++	struct zte_nppt_woe_rx_window *window = &woe->direct_window;
++	struct sk_buff *skb;
++	u32 head, end;
++	unsigned int i;
++	int delivered = 0;
++
++	/* The worker owns the snapshots and RX list until it publishes completion. */
++	if (smp_load_acquire(&woe->direct_pending) || woe->direct_fault)
++		return 0;
++	while (delivered < budget && (skb = __skb_dequeue(&woe->direct_rx))) {
++		__skb_queue_tail(msdus, skb);
++		delivered++;
++	}
++	if (delivered == budget)
++		return delivered;
++	head = woe->direct_head;
++	end = READ_ONCE(*ring->u.dst_ring.hp_addr);
++	if (head == end)
++		return delivered;
++	if (end >= ring->ring_size || !IS_ALIGNED(end, ring->entry_size))
++		goto fault;
++	dma_rmb();
++	for (i = 0; head != end && i < ARRAY_SIZE(window->reo); i++) {
++		struct hal_reo_dest_ring *reo = (void *)window->reo[i];
++
++		memcpy(reo, ring->ring_base_vaddr + head, sizeof(*reo));
++		woe->direct_descs[i] = ath12k_dp_rx_woe_capture(ab, reo, &woe->direct_generations[i]);
++		if (!woe->direct_descs[i])
++			break;
++		head = (head + ring->entry_size) & ring->ring_size_mask;
++	}
++	if (!i)
++		goto fault;
++	window->count = i;
++	window->head = head;
++	WRITE_ONCE(woe->direct_pending, true);
++	queue_work(system_unbound_wq, &woe->direct_work);
++	return delivered;
++
++fault:
++	woe->direct_fault = true;
++	ath12k_warn(ab, "WOE REO8 cannot publish window at DWORD index %u (HP %u)\n", head, end);
++	return delivered;
+ }
+ 
+ /* REO8 has a single NAPI consumer, which delivers the batch before any
+@@ -1062,8 +1156,11 @@
+ 	    !test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags) &&
+ 	    READ_ONCE(*ring->u.dst_ring.hp_addr) == ring->u.dst_ring.tp) {
+ 		ret = woe->ops->rx_start(woe->lease, ring->u.dst_ring.tp);
+-		if (!ret || ret == -EUCLEAN)
++		if (!ret || ret == -EUCLEAN) {
++			woe->direct_head = ring->u.dst_ring.tp;
++			woe->direct_fault = ret != 0;
+ 			WRITE_ONCE(woe->rx_direct, true);
++		}
+ 		if (ret)
+ 			ath12k_warn(ab, "WOE direct REO8 start failed: %d\n", ret);
+ 		else
+@@ -1114,6 +1211,8 @@
+ 	spin_unlock_bh(&ab->base_lock);
+ 	flush_work(&woe->frame_work);
+ 	flush_work(&woe->batch_work);
++	flush_work(&woe->direct_work);
++	__skb_queue_purge(&woe->direct_rx);
+ 	__skb_queue_purge(&woe->deferred_rx);
+ 	if (woe->batch_pending) {
+ 		while (woe->batch_next < ARRAY_SIZE(woe->batch_skbs))
+@@ -1457,7 +1556,7 @@
+ 	    !woe->ops->rx_unprepare || !woe->ops->tid_set || !woe->ops->tid_clear ||
+ 	    !woe->ops->rx_pool_alloc || !woe->ops->rx_test_frame ||
+ 	    !woe->ops->rx_submit_batch || !woe->ops->rx_key_revoke ||
+-	    !woe->ops->rx_start || !woe->ops->rx_stop) {
++	    !woe->ops->rx_start || !woe->ops->rx_submit_window || !woe->ops->rx_stop) {
+ 		ret = -EOPNOTSUPP;
+ 		goto free;
+ 	}
+@@ -1479,7 +1578,9 @@
+ 	INIT_DELAYED_WORK(&woe->tid_work, ath12k_woe_tid_work);
+ 	INIT_WORK(&woe->frame_work, ath12k_woe_frame_work);
+ 	INIT_WORK(&woe->batch_work, ath12k_woe_batch_work);
++	INIT_WORK(&woe->direct_work, ath12k_woe_direct_work);
+ 	__skb_queue_head_init(&woe->deferred_rx);
++	__skb_queue_head_init(&woe->direct_rx);
+ 	spin_lock_bh(&ab->base_lock);
+ 	ab->woe = woe;
+ 	spin_unlock_bh(&ab->base_lock);
+@@ -1657,6 +1758,11 @@
+ 	return false;
+ }
+ 
++int ath12k_woe_rx_direct_poll(struct ath12k_base *ab, struct sk_buff_head *msdus, int budget)
++{
++	return 0;
++}
++
+ u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab)
+ {
+ 	return ab->hw_params->max_tx_ring;
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -36,6 +36,7 @@
+ void ath12k_woe_rx_prepare(struct ath12k_base *ab);
+ void ath12k_woe_rx_unprepare(struct ath12k_base *ab);
+ bool ath12k_woe_rx_ring_owned(struct ath12k_base *ab);
++int ath12k_woe_rx_direct_poll(struct ath12k_base *ab, struct sk_buff_head *msdus, int budget);
+ void *ath12k_woe_rx_buffer(struct ath12k_base *ab, u32 cookie, dma_addr_t *dma);
+ struct ath12k_rx_desc_info *ath12k_woe_rx_desc(struct ath12k_base *ab, dma_addr_t dma);
+ int ath12k_woe_arm_frame(struct ath12k_base *ab, struct ath12k_peer *peer);

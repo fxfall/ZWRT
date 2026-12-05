@@ -1,0 +1,185 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: resolve WOE doorbells through the fixed PCI UMAC window
+
+QCN9274 puts the TCL head and REO tail in its permanent UMAC BAR0
+window. Translate the HAL register using the PCI driver mapping, including
+BAR bounds. Also keep direct shadow registers available on hardware that
+uses them. Report the failed probe phase and the mapped doorbell on success.
+
+--- a/drivers/net/wireless/ath/ath12k/hif.h
++++ b/drivers/net/wireless/ath/ath12k/hif.h
+@@ -12,6 +12,7 @@
+ struct ath12k_hif_ops {
+ 	u32 (*read32)(struct ath12k_base *ab, u32 address);
+ 	void (*write32)(struct ath12k_base *ab, u32 address, u32 data);
++	int (*doorbell_resource)(struct ath12k_base *ab, u32 reg, phys_addr_t *addr);
+ 	void (*irq_enable)(struct ath12k_base *ab);
+ 	void (*irq_disable)(struct ath12k_base *ab);
+ 	int (*start)(struct ath12k_base *ab);
+--- a/drivers/net/wireless/ath/ath12k/pci.c
++++ b/drivers/net/wireless/ath/ath12k/pci.c
+@@ -213,6 +213,30 @@
+ 	return window_start;
+ }
+ 
++static int ath12k_pci_doorbell_resource(struct ath12k_base *ab, u32 reg,
++					phys_addr_t *addr)
++{
++	struct pci_dev *pdev = to_pci_dev(ab->dev);
++	u32 offset;
++
++	if (!IS_ALIGNED(reg, sizeof(u32)))
++		return -EINVAL;
++	if (ab->hw_params->supports_shadow_regs) {
++		if (reg < HAL_SHADOW_BASE_ADDR || reg >= HAL_SHADOW_REG(HAL_SHADOW_NUM_REGS))
++			return -ERANGE;
++		offset = reg;
++	} else {
++		if (!ab->static_window_map ||
++		    ath12k_pci_get_window_start(ab, reg) != 3 * WINDOW_START)
++			return -EOPNOTSUPP;
++		offset = 3 * WINDOW_START + (reg & WINDOW_RANGE_MASK);
++	}
++	if (offset + sizeof(u32) > ab->mem_len)
++		return -ERANGE;
++	*addr = pci_resource_start(pdev, ATH12K_PCI_BAR_NUM) + offset;
++	return 0;
++}
++
+ static inline bool ath12k_pci_is_offset_within_mhi_region(u32 offset)
+ {
+ 	return (offset >= PCI_MHIREGLEN_REG && offset <= PCI_MHI_REGION_END);
+@@ -1534,6 +1558,7 @@
+ 	.stop = ath12k_pci_stop,
+ 	.read32 = ath12k_pci_read32,
+ 	.write32 = ath12k_pci_write32,
++	.doorbell_resource = ath12k_pci_doorbell_resource,
+ 	.power_down = ath12k_pci_power_down,
+ 	.power_up = ath12k_pci_power_up,
+ 	.suspend = ath12k_pci_hif_suspend,
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -65,9 +65,9 @@
+ 	struct dp_srng *reo = &ab->dp.reo_dst_ring[HAL_SRNG_RING_ID_REO2SW8 -
+ 						  HAL_SRNG_RING_ID_REO2SW1];
+ 	struct hal_srng *ring = &ab->hal.srng_list[reo->ring_id];
+-	struct pci_dev *pdev = to_pci_dev(ab->dev);
+ 	struct zte_nppt_woe_rx_ring config;
+-	unsigned long shadow;
++	phys_addr_t doorbell;
++	u32 reg;
+ 	int ret;
+ 
+ #ifdef CPTCFG_ATH12K_DEBUGFS
+@@ -82,18 +82,19 @@
+ 	if (ring->entry_size * sizeof(u32) != ZTE_NPPT_WOE_DESCRIPTOR_BYTES ||
+ 	    !ring->initialized || ring->ring_dir != HAL_SRNG_DIR_DST)
+ 		return;
+-	shadow = (unsigned long)ring->u.dst_ring.tp_addr -
+-		 (unsigned long)ab->mem;
+-	if (shadow < HAL_SHADOW_BASE_ADDR ||
+-	    shadow >= HAL_SHADOW_REG(HAL_SHADOW_NUM_REGS))
+-		return;
++	reg = (unsigned long)ring->u.dst_ring.tp_addr - (unsigned long)ab->mem;
++	ret = ab->hif.ops->doorbell_resource(ab, reg, &doorbell);
++	if (ret) {
++		ath12k_warn(ab, "WOE REO8 doorbell register %#x unavailable: %d\n", reg, ret);
++		return;
++	}
+ 	config = (struct zte_nppt_woe_rx_ring) {
+ 		.allocation = reo->vaddr_unaligned,
+ 		.allocation_dma = reo->paddr_unaligned,
+ 		.allocation_bytes = reo->size,
+ 		.offset = reo->paddr - reo->paddr_unaligned,
+ 		.entries = ring->num_entries,
+-		.doorbell = pci_resource_start(pdev, 0) + shadow,
++		.doorbell = doorbell,
+ 	};
+ 	ret = woe->ops->rx_prepare(woe->lease, &config);
+ 	if (ret) {
+@@ -102,9 +103,9 @@
+ 	}
+ 	woe->rx_prepared = true;
+ 	ath12k_info(ab,
+-		    "WOE stopped RX queue prepared: REO8 DMA %pad entries %u descriptor %u RX TLV %u shadow 0x%lx\n",
++		    "WOE stopped RX queue prepared: REO8 DMA %pad entries %u descriptor %u RX TLV %u doorbell %pa\n",
+ 		    &reo->paddr, ring->num_entries,
+-		    ZTE_NPPT_WOE_DESCRIPTOR_BYTES, ab->hal.hal_desc_sz, shadow);
++		    ZTE_NPPT_WOE_DESCRIPTOR_BYTES, ab->hal.hal_desc_sz, &doorbell);
+ }
+ 
+ void ath12k_woe_rx_unprepare(struct ath12k_base *ab)
+@@ -135,25 +136,22 @@
+ {
+ 	struct hal_srng *ring;
+ 	struct hal_srng_params params;
+-	struct pci_dev *pdev = to_pci_dev(ab->dev);
+ 	dma_addr_t tail;
+-	unsigned long shadow;
++	phys_addr_t doorbell;
+ 	u32 reg_base, value;
+ 	int ret;
+ 
+ 	if (ab->hw_params->max_tx_ring != 4 ||
+ 	    ab->hw_params->hal_ops->tcl_to_wbm_rbm_map[3].wbm_ring_num != 4 ||
+-	    !ab->hw_params->supports_shadow_regs)
++	    !ab->hif.ops->doorbell_resource)
+ 		return -EOPNOTSUPP;
+ 	ring = &ab->hal.srng_list[ab->dp.tx_ring[3].tcl_data_ring.ring_id];
+-	shadow = (unsigned long)ring->u.src_ring.hp_addr -
+-		 (unsigned long)ab->mem;
+-	if (shadow < HAL_SHADOW_BASE_ADDR ||
+-	    shadow >= HAL_SHADOW_REG(HAL_SHADOW_NUM_REGS))
+-		return -ERANGE;
++	reg_base = (unsigned long)ring->u.src_ring.hp_addr - (unsigned long)ab->mem;
++	ret = ab->hif.ops->doorbell_resource(ab, reg_base, &doorbell);
++	if (ret)
++		return ret;
+ 	ath12k_hal_srng_get_params(ab, ring, &woe->original_tcl);
+-	ret = woe->ops->tx_prepare(woe->lease,
+-		pci_resource_start(pdev, 0) + shadow, &tail);
++	ret = woe->ops->tx_prepare(woe->lease, doorbell, &tail);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -181,8 +179,8 @@
+ 			   upper_32_bits(tail));
+ 	woe->queue_prepared = true;
+ 	ath12k_info(ab,
+-		    "WOE stopped TX queue prepared: TCL3 WBM4 TX %pad entries %u tail %pad shadow 0x%lx\n",
+-		    &woe->resources.tx_dma, woe->resources.entries, &tail, shadow);
++		    "WOE stopped TX queue prepared: TCL3 WBM4 TX %pad entries %u tail %pad doorbell %pa\n",
++		    &woe->resources.tx_dma, woe->resources.entries, &tail, &doorbell);
+ 	return 0;
+ }
+ 
+@@ -225,6 +223,7 @@
+ {
+ 	const struct zte_nppt_woe_ops *(*get_ops)(void);
+ 	struct ath12k_woe *woe;
++	const char *stage = "ops";
+ 	int ret;
+ 
+ 	if (!woe_pool_probe && !woe_queue_probe)
+@@ -250,10 +249,12 @@
+ 		ret = -EOPNOTSUPP;
+ 		goto free;
+ 	}
++	stage = "pool claim";
+ 	ret = woe->ops->claim(ab->dev, &woe->lease, &woe->resources);
+ 	if (ret)
+ 		goto free;
+ 	if (woe_queue_probe) {
++		stage = "TX queue preparation";
+ 		ret = ath12k_woe_queue_prepare(ab, woe);
+ 		if (ret) {
+ 			woe->ops->release(woe->lease);
+@@ -271,7 +272,7 @@
+ 	kfree(woe);
+ put_symbol:
+ 	symbol_put(zte_nppt_woe_get_ops);
+-	ath12k_warn(ab, "WOE pool probe failed: %d\n", ret);
++	ath12k_warn(ab, "WOE %s failed: %d\n", stage, ret);
+ }
+ 
+ void ath12k_woe_pool_free(struct ath12k_base *ab)

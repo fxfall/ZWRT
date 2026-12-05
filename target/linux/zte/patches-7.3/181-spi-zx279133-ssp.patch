@@ -1,0 +1,46 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] spi: add ZX279133 SSP and ZX279201 management bus
+
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -1464,4 +1464,11 @@
+ 
+ endif # SPI_OFFLOAD
+ 
++
++config SPI_ZX279133_SSP
++	tristate "ZTE ZX279133 SSP controller"
++	depends on (ARM64 && OF) || COMPILE_TEST
++	help
++	  PIO management transactions on the ZX279133 SSP controller.
++
+ endif # SPI
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -182,3 +182,4 @@
+ # SPI offload triggers
+ obj-$(CONFIG_SPI_OFFLOAD_TRIGGER_PWM)	+= spi-offload-trigger-pwm.o
+ obj-$(CONFIG_SPI_OFFLOAD_TRIGGER_ADI_UTIL_SD) += spi-offload-trigger-adi-util-sigma-delta.o
++obj-$(CONFIG_SPI_ZX279133_SSP) += spi-zx279133-ssp.o
+--- a/drivers/mfd/Kconfig
++++ b/drivers/mfd/Kconfig
+@@ -2581,4 +2581,12 @@
+ 	  of the device.
+ 
+ endmenu
++
++config MFD_ZX279201
++	tristate "ZTE ZX279201 companion management"
++	depends on SPI
++	select REGMAP
++	help
++	  SPI register access to the ZX279201 Ethernet companion.
++
+ endif
+--- a/drivers/mfd/Makefile
++++ b/drivers/mfd/Makefile
+@@ -304,3 +304,4 @@
+ obj-$(CONFIG_MFD_UPBOARD_FPGA)	+= upboard-fpga.o
+ 
+ obj-$(CONFIG_MFD_LOONGSON_SE)	+= loongson-se.o
++obj-$(CONFIG_MFD_ZX279201) += zx279201.o

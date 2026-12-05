@@ -1,0 +1,112 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: expose SRNG layout for WOE integration
+
+Expose the active descriptor sizes, ring DMA addresses, register groups,
+writeback locations and software pointers under the SoC's srng_layout
+read-only debugfs file. G7715V5 WOE requires the actual TCL/REO ring ABI,
+including the negotiated compact RX descriptor size, before taking DMA
+ownership. This snapshot reads driver state only.
+
+All HAL storage inspected here belongs to ath12k_base for its lifetime.
+Do not dereference descriptor, DMA pointer or MMIO addresses. Scalar
+samples can span a reset and the output is not an atomic snapshot.
+
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -3,6 +3,8 @@
+  * Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+  * Copyright (c) 2021-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
++
++#include <linux/seq_file.h>
+ 
+ #include "core.h"
+ #include "dp_tx.h"
+@@ -1205,6 +1207,77 @@
+ 	.llseek = default_llseek,
+ };
+ 
++/* SRNG pointer values and sizes use 32-bit words in the HAL. This file
++ * observes the software configuration and never accesses the ring's MMIO,
++ * descriptor memory or DMA writeback words. Reset can change rows during a
++ * read, so every scalar is sampled independently.
++ */
++static dma_addr_t ath12k_debugfs_srng_writeback(struct ath12k_base *ab,
++					      unsigned long pointer)
++{
++	unsigned long base = (unsigned long)READ_ONCE(ab->hal.rdp.vaddr);
++	unsigned long size = sizeof(u32) * HAL_SRNG_RING_ID_MAX;
++
++	if (!base || pointer < base || pointer - base >= size)
++		return 0;
++
++	return READ_ONCE(ab->hal.rdp.paddr) + pointer - base;
++}
++
++static int ath12k_srng_layout_show(struct seq_file *s, void *unused)
++{
++	struct ath12k_base *ab = s->private;
++	unsigned long mem = (unsigned long)ab->mem;
++	struct hal_srng *srng;
++	dma_addr_t base, writeback;
++	unsigned long pointer, update;
++	u32 entries, words, flags, head, tail;
++	unsigned int i;
++	bool source;
++
++	seq_printf(s, "rx_descriptor_bytes %u\n",
++		   READ_ONCE(ab->hal.hal_desc_sz));
++	seq_printf(s, "tcl_descriptor_bytes %zu reo_descriptor_bytes %zu\n",
++		   sizeof(struct hal_tcl_data_cmd),
++		   sizeof(struct hal_reo_dest_ring));
++	seq_puts(s, "pointer_unit 4_bytes\n");
++	for (i = 0; i < HAL_SRNG_RING_ID_MAX; i++) {
++		srng = &ab->hal.srng_list[i];
++		if (!READ_ONCE(srng->initialized))
++			continue;
++
++		source = READ_ONCE(srng->ring_dir) == HAL_SRNG_DIR_SRC;
++		base = READ_ONCE(srng->ring_base_paddr);
++		entries = READ_ONCE(srng->num_entries);
++		words = READ_ONCE(srng->entry_size);
++		flags = READ_ONCE(srng->flags);
++		if (source) {
++			head = READ_ONCE(srng->u.src_ring.hp);
++			tail = READ_ONCE(srng->u.src_ring.cached_tp);
++			pointer = (unsigned long)READ_ONCE(srng->u.src_ring.tp_addr);
++			update = (unsigned long)READ_ONCE(srng->u.src_ring.hp_addr);
++		} else {
++			head = READ_ONCE(srng->u.dst_ring.cached_hp);
++			tail = READ_ONCE(srng->u.dst_ring.tp);
++			pointer = (unsigned long)READ_ONCE(srng->u.dst_ring.hp_addr);
++			update = (unsigned long)READ_ONCE(srng->u.dst_ring.tp_addr);
++		}
++		writeback = ath12k_debugfs_srng_writeback(ab, pointer);
++		seq_printf(s, "ring %u %s base %pad entries %u entry_bytes %u flags %#x\n",
++			   i, source ? "source" : "destination", &base,
++			   entries, words * 4, flags);
++		seq_printf(s, "  group0_offset %#x group1_offset %#x hp %u tp %u writeback %pad\n",
++			   READ_ONCE(srng->hwreg_base[0]),
++			   READ_ONCE(srng->hwreg_base[1]), head, tail,
++			   &writeback);
++		if (mem && update >= mem && update - mem < ab->mem_len)
++			seq_printf(s, "  host_update_offset %#lx\n", update - mem);
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ath12k_srng_layout);
++
+ void ath12k_debugfs_pdev_create(struct ath12k_base *ab)
+ {
+ 	debugfs_create_file("simulate_fw_crash", 0600, ab->debugfs_soc, ab,
+@@ -1212,6 +1285,9 @@
+ 
+ 	debugfs_create_file("device_dp_stats", 0400, ab->debugfs_soc, ab,
+ 			    &fops_device_dp_stats);
++
++	debugfs_create_file("srng_layout", 0400, ab->debugfs_soc, ab,
++			    &ath12k_srng_layout_fops);
+ }
+ 
+ void ath12k_debugfs_soc_create(struct ath12k_base *ab)

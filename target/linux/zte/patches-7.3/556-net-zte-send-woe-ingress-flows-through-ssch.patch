@@ -1,0 +1,40 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: send WOE ingress fast flows to the GE WAN through SSCH
+
+With the station source Host published, Wi-Fi to Ethernet rules hit but
+the frames never reach the GE WAN. The rule leaves fast[29] bit 1 clear,
+so the QCA LAN-side hit handler zeroes the destination port and queues
+the frame on the global USCH path, whose enqueue counter stays at zero.
+Once the rule takes over, the station keeps transmitting, but the router
+stops seeing its frames, and only about 20% of a 300 pps train arrives.
+
+Set wan_egress_ssch for QCA wireless ingress rules, as the generic
+path does for a GE WAN routed through a LAN port. The rule then keeps
+the GE port and is scheduled through SSCH, and the destination Host is
+acquired as for other SSCH egress. qca_woe_ingress_ssch=0 restores the
+previous encoding for comparison.
+
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -103,6 +103,13 @@
+ static bool qca_woe_ingress_host;
+ module_param(qca_woe_ingress_host, bool, 0644);
+ MODULE_PARM_DESC(qca_woe_ingress_host, "Publish WOE station source Hosts so wireless ingress rules hit (experimental)");
++
++/* On G7715V5 the global USCH path forces the egress port to zero and the
++ * frames do not reach the active GE WAN. SSCH keeps the GE port.
++ */
++static bool qca_woe_ingress_ssch = true;
++module_param(qca_woe_ingress_ssch, bool, 0644);
++MODULE_PARM_DESC(qca_woe_ingress_ssch, "Send WOE ingress fast flows to the GE WAN through SSCH, keeping the port");
+ 
+ static bool zx279133_tun_4in6_enabled(struct zte_nppt *np)
+ {
+@@ -1520,6 +1527,7 @@
+ 			*ingress = ZX279133_FLOW_PORT_LAN;
+ 			*egress = ZX279133_FLOW_PORT_WAN;
+ 			*gemport = wan_port;
++			spec->wan_egress_ssch = READ_ONCE(qca_woe_ingress_ssch);
+ 		} else {
+ 			*egress = ZX279133_FLOW_PORT_LAN;
+ 		}

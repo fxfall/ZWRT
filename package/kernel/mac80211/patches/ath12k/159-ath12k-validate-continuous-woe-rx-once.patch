@@ -1,0 +1,38 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: validate continuous WOE RX once during capture
+
+Capture already checks the REO descriptor, shared DMA ownership, RX TLVs,
+protected ToDS Ethernet decapsulation, lengths and checksums. Reuse its
+result in the same REO NAPI poll before the buffer can be recycled.
+Remove the second identical validation and shared descriptor lookup.
+
+Keep capture's peer generation snapshot, completion generation checks,
+provider admission and IDM copy peer/key revalidation in their existing
+lifecycle positions.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -971,18 +971,13 @@
+ 	dma_rmb();
+ 	for (i = 0; head != end && i < ARRAY_SIZE(window->reo); i++) {
+ 		struct hal_reo_dest_ring *reo = (void *)window->reo[i];
+-		struct ath12k_rx_desc_info *desc;
+-		struct sk_buff *skb;
+-		u16 len;
+ 
+ 		memcpy(reo, ring->ring_base_vaddr + head, sizeof(*reo));
+ 		woe->direct_descs[i] = ath12k_dp_rx_woe_capture(ab, reo, &woe->direct_generations[i]);
+-		desc = woe->direct_descs[i];
+-		if (!desc)
+-			break;
+-		skb = READ_ONCE(desc->skb);
+-		if (!skb || !ath12k_woe_rx_candidate(ab, reo, desc, skb,
+-						     ATH12K_SKB_RXCB(skb)->woe_data, &len, false))
++		/* Capture validates this descriptor and its protected Ethernet
++		 * payload before this NAPI consumer can advance or recycle it.
++		 */
++		if (!woe->direct_descs[i])
+ 			break;
+ 		head = (head + ring->entry_size) % ring->ring_size;
+ 	}

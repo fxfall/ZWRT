@@ -1,0 +1,194 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: trace the QCN9224 WOE TX path before TCL
+
+The IDM Q2 done count can advance while the WOE payload pool and TCL
+ring remain idle. Snapshot the native PPU SDT 27 dispatch and drop
+counters and the QMG WOE enqueue and schedule counters around the
+existing single-packet probe.
+
+Use the non-clearing SDT read command. Keep counter-read failures
+independent of the TX completion checks.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -2031,8 +2031,9 @@
+ #endif
+ 
+ #define ZX279133_FAST_IKEY_BASE_BLOCK	23186
++#define ZX279133_SE_STAT_BASE_BLOCK	0x9000
+ #define ZX279133_FAST_STAT_BASE_BLOCK	0x9081
+-#define ZX279133_FAST_STAT_ENTRY_STRIDE	64
++#define ZX279133_SE_STAT_ENTRY_STRIDE	64
+ #define ZX279133_SMMU0_CMD_READ64	0x08000000
+ #define ZX279133_SMMU0_CMD_READ_CLEAR	0x40000000
+ 
+@@ -2058,16 +2059,14 @@
+ 				   ZX279133_SMMU0_CMD_READ);
+ }
+ 
+-static int zx279133_fast_stat_counter_read(struct zx279133_eth *eth,
+-					   u32 index, u64 *counter)
++static int zx279133_stat_counter_read(struct zx279133_eth *eth,
++				      u32 base, u32 index, u64 *counter)
+ {
+ 	u32 data[ZX279133_SMMU0_WORDS];
+ 	int ret;
+ 
+ 	/* A 64-bit SDT read returns the selected entry in words 2 and 3. */
+-	ret = zx279133_smmu0_read(eth,
+-				  (ZX279133_FAST_STAT_BASE_BLOCK << 7) +
+-				  index * ZX279133_FAST_STAT_ENTRY_STRIDE,
++	ret = zx279133_smmu0_read(eth, (base << 7) + index * ZX279133_SE_STAT_ENTRY_STRIDE,
+ 				  data, ARRAY_SIZE(data),
+ 				  ZX279133_SMMU0_CMD_READ64);
+ 	if (ret)
+@@ -2077,6 +2076,13 @@
+ 	return 0;
+ }
+ 
++int zx279133_woe_ppu_stat_read(struct zx279133_eth *eth, u8 index, u64 *counter)
++{
++	lockdep_assert_held(&eth->datapath_lock);
++	/* SDT 27 follows the single 128-bit global counter in SDT 26. */
++	return zx279133_stat_counter_read(eth, ZX279133_SE_STAT_BASE_BLOCK + 1, index, counter);
++}
++
+ int zx279133_fast_stats_read(struct zx279133_eth *eth, u16 flow_id,
+ 			     u64 *packets, u64 *bytes)
+ {
+@@ -2084,11 +2090,11 @@
+ 
+ 	if (flow_id >= ZX279133_FAST_STAT_DEPTH)
+ 		return -EINVAL;
+-	ret = zx279133_fast_stat_counter_read(eth, 2 * flow_id, packets);
+-	if (ret)
+-		return ret;
+-
+-	return zx279133_fast_stat_counter_read(eth, 2 * flow_id + 1, bytes);
++	ret = zx279133_stat_counter_read(eth, ZX279133_FAST_STAT_BASE_BLOCK, 2 * flow_id, packets);
++	if (ret)
++		return ret;
++
++	return zx279133_stat_counter_read(eth, ZX279133_FAST_STAT_BASE_BLOCK, 2 * flow_id + 1, bytes);
+ }
+ 
+ int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
+@@ -3751,7 +3757,7 @@
+ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
+ {
+ 	u32 eram_base = zx279133_smmu0_eram_start(eth);
+-	u32 stat_base = 9 << 12;
++	u32 stat_base = ZX279133_SE_STAT_BASE_BLOCK;
+ 	u32 depth, base, bit_len;
+ 	u32 node[2];
+ 	unsigned int i;
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1230,6 +1230,63 @@
+ 	       lease->aps[endpoint->sta_group].tx_generation == endpoint->sta_generation;
+ }
+ 
++static const struct {
++	u8 index;
++	const char *name;
++} woe_tx_ppu_stats[] = {
++	{ 0x2c, "cpu_tx_type_drop" },
++	{ 0x2d, "wifi_punt" },
++	{ 0x2f, "port_uninit" },
++	{ 0x31, "wifi_egress" },
++	{ 0x32, "wifi_drop" },
++};
++
++struct zx279133_woe_tx_counters {
++	u64 ppu[ARRAY_SIZE(woe_tx_ppu_stats)];
++	u32 qmg_enq;
++	u32 qmg_schedule_enq;
++	u32 qmg_schedule_done;
++};
++
++static int zx279133_woe_tx_counters_read(struct zx279133_eth *eth,
++						struct zx279133_woe_tx_counters *counters)
++{
++	unsigned int i;
++	int ret;
++
++	/* np.ko:qmg_woe_stats() reads packed 16-bit counters. */
++	counters->qmg_enq = readl(eth->base + 0x24088);
++	counters->qmg_schedule_enq = readl(eth->base + 0x24090);
++	counters->qmg_schedule_done = readl(eth->base + 0x24094);
++	for (i = 0; i < ARRAY_SIZE(woe_tx_ppu_stats); i++) {
++		ret = zx279133_woe_ppu_stat_read(eth, woe_tx_ppu_stats[i].index, &counters->ppu[i]);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static void zx279133_woe_tx_counters_log(struct zx279133_eth *eth,
++						const struct zx279133_woe_tx_counters *start,
++						int status)
++{
++	struct zx279133_woe_tx_counters end;
++	unsigned int i;
++
++	if (!status)
++		status = zx279133_woe_tx_counters_read(eth, &end);
++	if (status) {
++		dev_info(eth->dev, "WOE NPU TX counter read status %d\n", status);
++		return;
++	}
++	for (i = 0; i < ARRAY_SIZE(woe_tx_ppu_stats); i++)
++		dev_info(eth->dev, "WOE NPU TX PPU %s %#llx->%#llx\n",
++			 woe_tx_ppu_stats[i].name, start->ppu[i], end.ppu[i]);
++	dev_info(eth->dev, "WOE NPU TX QMG enq %#08x->%#08x sch_enq %#08x->%#08x sch_done %#08x->%#08x\n",
++		 start->qmg_enq, end.qmg_enq, start->qmg_schedule_enq, end.qmg_schedule_enq,
++		 start->qmg_schedule_done, end.qmg_schedule_done);
++}
++
+ int zx279133_woe_test_npu_tx(struct zx279133_eth *eth, u16 tid)
+ {
+ 	static const char marker[] = "G7715V5 NPU WOE TX";
+@@ -1238,6 +1295,7 @@
+ 	struct zte_nppt_woe_endpoint endpoint;
+ 	struct zte_nppt_woe *lease = NULL;
+ 	struct zx279133_woe_sta *sta;
++	struct zx279133_woe_tx_counters counters_before;
+ 	void __iomem *base = eth->base;
+ 	void __iomem *q2_done = base + ZX279133_IDM_BASE + zx279133_idm_tx_done_reg(2);
+ 	struct sk_buff *skb = NULL;
+@@ -1251,7 +1309,7 @@
+ 	u16 done_before;
+ 	bool submitted = false;
+ 	unsigned int i;
+-	int ret;
++	int ret, counters_status;
+ 
+ 	if (!IS_ALIGNED(tid, 8) || tid / 8 >= ZTE_NPPT_WOE_TID_GROUPS)
+ 		return -EINVAL;
+@@ -1319,6 +1377,7 @@
+ 	expected = (old_head + ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32)) %
+ 		   (ZTE_NPPT_WOE_ENTRIES * ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32));
+ 	before = READ_ONCE(lease->tx_reclaimed);
++	counters_status = zx279133_woe_tx_counters_read(eth, &counters_before);
+ 	done_before = readl(q2_done);
+ 	free_before = readl(base + 0x280470);
+ 	writel(WOE_ENABLE_TX, base + WOE_CONTROL);
+@@ -1357,6 +1416,8 @@
+ 	dev_info(eth->dev, "WOE TX ring0 txqm %#x trigger %#x threshold %u Q2 done %#x->%#x pool read %#x->%#x\n",
+ 		 readl(base + 0x204754), readl(base + 0x204740), readl(base + 0x204644),
+ 		 done_before, readl(q2_done) & 0xffff, free_before, readl(base + 0x280470));
++	if (submitted)
++		zx279133_woe_tx_counters_log(eth, &counters_before, counters_status);
+ 	if (readl(base + WOE_CONTROL)) {
+ 		lease->npu_tx_fault = true;
+ 		ret = -EIO;
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -37,6 +37,7 @@
+ int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid, bool batch);
+ int zx279133_woe_test_mixed(struct zx279133_eth *eth, u16 first, u16 second);
+ int zx279133_woe_test_npu_tx(struct zx279133_eth *eth, u16 tid);
++int zx279133_woe_ppu_stat_read(struct zx279133_eth *eth, u8 index, u64 *counter);
+ int zx279133_idm_woe_xmit(struct zx279133_eth *eth, struct sk_buff *skb, u8 port);
+ void zx279133_woe_show_rx_trace(struct zx279133_eth *eth, struct seq_file *s);
+ 

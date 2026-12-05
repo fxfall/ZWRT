@@ -1,0 +1,37 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: preserve installed instructions when adding WOE miss hooks
+
+Read the programmed instruction blocks before replacing their hook slots.
+Keep the REO payload-offset correction at PC4580 and check that the
+expected instructions are present before installing the miss branches.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -6985,7 +6985,7 @@
+ 		{ 2097, 0x0018000000000000ULL, 0x0108041909540520ULL },
+ 	};
+ 	u64 entry[4];
+-	unsigned int i, j, pc;
++	unsigned int i, pc, slot;
+ 	int ret;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(hooks); i++)
+@@ -7002,9 +7002,15 @@
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(hooks); i++) {
+ 		pc = round_down(hooks[i].pc, ARRAY_SIZE(entry));
+-		for (j = 0; j < ARRAY_SIZE(entry); j++)
+-			entry[j] = get_unaligned_be64(fw->data + 16 + (pc + j) * 8);
+-		entry[hooks[i].pc - pc] = hooks[i].branch;
++		slot = hooks[i].pc - pc;
++		/* Keep the REO L3-pad trampoline already installed at PC4580. */
++		ret = zx279133_ppu_instruction_read(eth, pc, entry);
++		if (ret)
++			return ret;
++		if (entry[slot] != hooks[i].expected ||
++		    (pc == 4580 && entry[0] != 0x010808f2892e0520ULL))
++			return -ESTALE;
++		entry[slot] = hooks[i].branch;
+ 		ret = zx279133_ppu_hash_write(eth, pc, entry);
+ 		if (ret)
+ 			return ret;

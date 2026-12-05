@@ -1,0 +1,297 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: program and restore QCA WOE traffic identifier groups
+
+Match the G7715V5 stock port-0 TID queue assignment shared by both radios.
+Snapshot all eight 64-bit entries and preserve any preexisting valid or BA
+owner. Install four full ERAM rows under the indirect lock and read them
+back. Restore only rows still matching the saved or installed contents.
+Keep uncertain rows with the NPU provider across a WLAN restart. Limit
+publication to a prepared QCA profile with a live TX and RX queue lease.
+
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,8 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 3
++#define ZTE_NPPT_WOE_API_VERSION 4
++#define ZTE_NPPT_WOE_TID_GROUPS 150
+ #define ZTE_NPPT_WOE_ENTRIES 8192
+ #define ZTE_NPPT_WOE_DESCRIPTOR_BYTES 32
+ #define ZTE_NPPT_WOE_PAYLOAD_BYTES 1600
+@@ -60,6 +61,11 @@
+ 	int (*rx_prepare)(struct zte_nppt_woe *lease,
+ 			  const struct zte_nppt_woe_rx_ring *ring);
+ 	void (*rx_unprepare)(struct zte_nppt_woe *lease);
++	/* Eight consecutive TIDs. Both calls sleep. Clear after peer removal
++	 * before reusing its group. A failed clear leaves the group reserved.
++	 */
++	int (*tid_set)(struct zte_nppt_woe *lease, u16 group, bool bssid);
++	int (*tid_clear)(struct zte_nppt_woe *lease, u16 group);
+ };
+ 
+ const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void);
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -4,6 +4,15 @@
+ 
+ struct zx279133_eth;
+ 
++struct zx279133_woe_tid {
++	u32 saved[4][4];
++	u32 installed[4];
++	u8 dirty;
++};
++
++int zx279133_woe_tid_update(struct zx279133_eth *eth, u16 group,
++			    struct zx279133_woe_tid *tid, bool add, bool bssid);
++
+ int zx279133_woe_init(struct zx279133_eth *eth);
+ 
+ bool zx279133_woe_active(struct zx279133_eth *eth);
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -24,6 +24,7 @@
+ 
+ #include "zx279133.h"
+ #include "zx279133-native.h"
++#include "zx279133-woe.h"
+ #include "zx279133-rx-hash.h"
+ #include "zx279133-rx-hash-ipv6.h"
+ 
+@@ -9032,8 +9033,8 @@
+ 				  ZX279133_SMMU0_CMD_READ);
+ }
+ 
+-int zx279133_native_sdt128_io(struct zx279133_eth *eth, u32 sdt, u32 index,
+-			      u32 *data, bool write)
++static int zx279133_sdt_block(struct zx279133_eth *eth, u32 sdt, u32 bits_per_entry,
++			     u32 index, u32 entries, u32 *block)
+ {
+ 	u32 base = zx279133_smmu0_eram_start(eth);
+ 	unsigned int i;
+@@ -9049,13 +9050,122 @@
+ 		depth = DIV_ROUND_UP(bits * entry[3], 128);
+ 		sdt_base = zx279133_smmu0_eram_alloc(eth, &base, depth);
+ 		if (entry[0] == sdt) {
+-			if (bits != 128 || index >= entry[3])
++			if (bits != bits_per_entry || index >= entry[3] ||
++			    entries > entry[3] - index)
+ 				return -EINVAL;
+-			return zx279133_native_eram_io(eth, sdt_base + index,
+-						       data, write);
++			*block = sdt_base + index * bits / 128;
++			return 0;
+ 		}
+ 	}
+ 	return -ENOENT;
++}
++
++int zx279133_native_sdt128_io(struct zx279133_eth *eth, u32 sdt, u32 index,
++			      u32 *data, bool write)
++{
++	u32 block;
++	int ret;
++
++	ret = zx279133_sdt_block(eth, sdt, 128, index, 1, &block);
++	return ret ?: zx279133_native_eram_io(eth, block, data, write);
++}
++
++#define WOE_TID_VALID	BIT(7)
++#define WOE_TID_BSSID	BIT(9)
++#define WOE_TID_REORDER	BIT(18)
++
++static int zx279133_woe_tid_row_write(struct zx279133_eth *eth, u32 block,
++				      const u32 *data)
++{
++	u32 check[4];
++	int ret;
++
++	ret = __zx279133_smmu0_write(eth, block << 7, data, 4, ZX279133_SMMU0_CMD_WRITE);
++	if (ret)
++		return ret;
++	ret = __zx279133_smmu0_read(eth, block << 7, check, 4, ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		return ret;
++	return memcmp(check, data, sizeof(check)) ? -EIO : 0;
++}
++
++static int zx279133_woe_tid_restore(struct zx279133_eth *eth, u32 block,
++				    struct zx279133_woe_tid *tid)
++{
++	u32 row[4];
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(tid->saved); i++) {
++		if (!(tid->dirty & BIT(i)))
++			continue;
++		ret = __zx279133_smmu0_read(eth, (block + i) << 7, row, 4,
++					  ZX279133_SMMU0_CMD_READ);
++		if (ret)
++			return ret;
++		if (memcmp(row, tid->saved[i], sizeof(row))) {
++			if (memcmp(row, tid->installed, sizeof(row)))
++				return -ESTALE;
++			ret = zx279133_woe_tid_row_write(eth, block + i, tid->saved[i]);
++			if (ret)
++				return ret;
++		}
++		tid->dirty &= ~BIT(i);
++	}
++	return 0;
++}
++
++int zx279133_woe_tid_update(struct zx279133_eth *eth, u16 group,
++			    struct zx279133_woe_tid *tid, bool add, bool bssid)
++{
++	u32 block, *row;
++	int i, ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	ret = zx279133_sdt_block(eth, 0x67, 64, group * 8, 8, &block);
++	if (ret)
++		return ret;
++	mutex_lock(&eth->np_ind_lock);
++	if (!add) {
++		ret = zx279133_woe_tid_restore(eth, block, tid);
++		goto out;
++	}
++	if (tid->dirty) {
++		ret = -EBUSY;
++		goto out;
++	}
++	for (i = 0; i < ARRAY_SIZE(tid->saved); i++) {
++		row = tid->saved[i];
++		ret = __zx279133_smmu0_read(eth, (block + i) << 7, row, 4,
++					  ZX279133_SMMU0_CMD_READ);
++		if (ret)
++			goto out;
++		if ((row[1] | row[3]) & (WOE_TID_VALID | WOE_TID_REORDER)) {
++			ret = -EEXIST;
++			goto out;
++		}
++	}
++	/* Both radios use port 0, queue 433, scheduler priority 7 and IDM
++	 * queue 16. Stock reserves stat base 0x300 for unaccounted traffic.
++	 */
++	tid->installed[0] = FIELD_PREP(GENMASK(31, 22), 0x300) |
++		FIELD_PREP(GENMASK(21, 13), 433) | FIELD_PREP(GENMASK(12, 9), 7);
++	tid->installed[1] = FIELD_PREP(GENMASK(23, 19), 16) | WOE_TID_VALID |
++		(bssid ? WOE_TID_BSSID : 0);
++	tid->installed[2] = tid->installed[0];
++	tid->installed[3] = tid->installed[1];
++	for (i = 0; i < ARRAY_SIZE(tid->saved); i++) {
++		/* A command may time out after reaching ERAM. */
++		tid->dirty |= BIT(i);
++		ret = zx279133_woe_tid_row_write(eth, block + i, tid->installed);
++		if (ret) {
++			if (zx279133_woe_tid_restore(eth, block, tid))
++				ret = -EUCLEAN;
++			break;
++		}
++	}
++out:
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
+ }
+ 
+ int zx279133_native_spa_io(struct zx279133_eth *eth, u8 mem, u32 word,
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -30,6 +30,8 @@
+ 	struct device *dev;
+ 	struct zx279133_eth *eth;
+ 	struct zte_nppt_woe *owner;
++	/* Retain restoration records across wireless recovery. */
++	struct zx279133_woe_tid tids[ZTE_NPPT_WOE_TID_GROUPS];
+ };
+ 
+ struct zx279133_woe_dma {
+@@ -75,7 +77,7 @@
+ 
+ 	provider = container_of(ref, struct zx279133_woe_provider, ref);
+ 	put_device(provider->dev);
+-	kfree(provider);
++	kvfree(provider);
+ }
+ 
+ static void zx279133_woe_dma_free(struct zte_nppt_woe *lease,
+@@ -542,6 +544,42 @@
+ 	return ret;
+ }
+ 
++static int zx279133_woe_tid_set(struct zte_nppt_woe *lease, u16 group, bool bssid)
++{
++	struct zx279133_woe_provider *provider = lease->provider;
++	struct zx279133_eth *eth = provider->eth;
++	int ret = -EAGAIN;
++
++	if (group >= ARRAY_SIZE(provider->tids))
++		return -EINVAL;
++	mutex_lock(&eth->datapath_lock);
++	if (lease->rx_prepared && lease->tx_prepared && eth->hardware_prepared &&
++	    eth->ppu_qca9224)
++		ret = zx279133_woe_tid_update(eth, group, &provider->tids[group],
++					     true, bssid);
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
++static int zx279133_woe_tid_clear(struct zte_nppt_woe *lease, u16 group)
++{
++	struct zx279133_woe_provider *provider = lease->provider;
++	struct zx279133_eth *eth = provider->eth;
++	int ret = 0;
++
++	if (group >= ARRAY_SIZE(provider->tids))
++		return -EINVAL;
++	mutex_lock(&eth->datapath_lock);
++	if (provider->tids[group].dirty) {
++		ret = -EAGAIN;
++		if (eth->hardware_prepared && eth->ppu_qca9224)
++			ret = zx279133_woe_tid_update(eth, group, &provider->tids[group],
++						     false, false);
++	}
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
+ static void zx279133_woe_rx_unprepare(struct zte_nppt_woe *lease)
+ {
+ 	struct zx279133_eth *eth = lease->provider->eth;
+@@ -550,6 +588,16 @@
+ 	mutex_lock(&eth->datapath_lock);
+ 	if (!lease->rx_prepared)
+ 		goto unlock;
++	for (i = 0; i < ARRAY_SIZE(lease->provider->tids); i++) {
++		struct zx279133_woe_tid *tid = &lease->provider->tids[i];
++		int ret;
++
++		if (!tid->dirty)
++			continue;
++		ret = zx279133_woe_tid_update(eth, i, tid, false, false);
++		if (ret)
++			dev_err(eth->dev, "WOE TID group %u restoration failed: %d\n", i, ret);
++	}
+ 	for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
+ 		writel(lease->rx_saved[i], eth->base + woe_rx_registers[i]);
+ 	readl(eth->base + 0x205194);
+@@ -589,6 +637,8 @@
+ 	.tx_reclaim = zx279133_woe_tx_reclaim,
+ 	.rx_prepare = zx279133_woe_rx_prepare,
+ 	.rx_unprepare = zx279133_woe_rx_unprepare,
++	.tid_set = zx279133_woe_tid_set,
++	.tid_clear = zx279133_woe_tid_clear,
+ 	.release = zx279133_woe_release,
+ };
+ 
+@@ -615,7 +665,7 @@
+ 	if (eth->is_zx279132 ||
+ 	    !of_machine_is_compatible("zte,zx279133-g7715v5"))
+ 		return 0;
+-	provider = kzalloc(sizeof(*provider), GFP_KERNEL);
++	provider = kvzalloc(sizeof(*provider), GFP_KERNEL);
+ 	if (!provider)
+ 		return -ENOMEM;
+ 	provider->dev = get_device(eth->dev);

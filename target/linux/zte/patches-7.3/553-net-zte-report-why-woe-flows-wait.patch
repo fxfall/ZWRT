@@ -1,0 +1,106 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: report why WOE flows wait for the datapath
+
+Wireless ingress rules stay in retry with "QCA fast flow awaits its WOE
+ingress or egress", and the reason is not visible. Record which
+zte_nppt_woe_flow_ready() condition refused the last rule as a bit mask
+and show it in debugfs with the receive state it depends on.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -399,6 +399,8 @@
+ 	bool tx_prepared;
+ 	bool rx_prepared;
+ 	bool rx_started;
++	/* WOE_FLOW_BLOCK_* bits of the last refused flow, for debugfs. */
++	u32 flow_block;
+ 	bool rx_probe;
+ 	bool rx_stop_fault;
+ 	bool rx_start_reported;
+@@ -533,6 +535,17 @@
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_woe_resolve);
+ 
++#define WOE_FLOW_BLOCK_UNPREPARED	BIT(0)
++#define WOE_FLOW_BLOCK_GLOBAL		BIT(1)
++#define WOE_FLOW_BLOCK_RX_STOPPED	BIT(2)
++#define WOE_FLOW_BLOCK_RX_PROBE		BIT(3)
++#define WOE_FLOW_BLOCK_STREAM		BIT(4)
++#define WOE_FLOW_BLOCK_RX_FAULT		BIT(5)
++#define WOE_FLOW_BLOCK_RECEIVER		BIT(6)
++#define WOE_FLOW_BLOCK_OWNER		BIT(7)
++#define WOE_FLOW_BLOCK_RX_ENGINE	BIT(8)
++#define WOE_FLOW_BLOCK_TX		BIT(9)
++
+ int zte_nppt_woe_flow_ready(struct zte_nppt *np, bool ingress, bool egress)
+ {
+ 	struct zx279133_woe_provider *provider;
+@@ -550,22 +563,45 @@
+ 			continue;
+ 		lockdep_assert_held(&eth->datapath_lock);
+ 		lease = provider->owner;
+-		if (!lease || !lease->rx_prepared || !lease->tx_prepared)
++		if (!lease)
+ 			break;
++		if (!lease->rx_prepared || !lease->tx_prepared) {
++			WRITE_ONCE(lease->flow_block, WOE_FLOW_BLOCK_UNPREPARED);
++			break;
++		}
+ 		control = readl(eth->base + WOE_CONTROL);
+-		if (!(control & WOE_ENABLE_GLOBAL))
++		if (!(control & WOE_ENABLE_GLOBAL)) {
++			WRITE_ONCE(lease->flow_block, WOE_FLOW_BLOCK_GLOBAL);
+ 			break;
+-		if (ingress && (!lease->rx_started || lease->rx_probe || READ_ONCE(lease->stream.host) ||
+-				READ_ONCE(lease->stream.fault) ||
+-				lease->rx_stop_fault || !lease->rx_receive || !lease->rx_private ||
+-				rcu_access_pointer(eth->woe_rx_client) != lease ||
+-				atomic_read(&eth->woe_test_owner) != WOE_DIRECT_RX ||
+-				!(control & WOE_ENABLE_RX)))
+-			break;
+-		if (egress && (lease->tx_stopping || lease->npu_tx_fault ||
+-			       READ_ONCE(lease->tx_pool_fault) || !lease->tx_started ||
+-			       !(control & WOE_ENABLE_TX)))
+-			break;
++		}
++		{
++			u32 block = 0;
++
++			if (ingress) {
++				if (!lease->rx_started)
++					block |= WOE_FLOW_BLOCK_RX_STOPPED;
++				if (lease->rx_probe)
++					block |= WOE_FLOW_BLOCK_RX_PROBE;
++				if (READ_ONCE(lease->stream.host) || READ_ONCE(lease->stream.fault))
++					block |= WOE_FLOW_BLOCK_STREAM;
++				if (lease->rx_stop_fault)
++					block |= WOE_FLOW_BLOCK_RX_FAULT;
++				if (!lease->rx_receive || !lease->rx_private ||
++				    rcu_access_pointer(eth->woe_rx_client) != lease)
++					block |= WOE_FLOW_BLOCK_RECEIVER;
++				if (atomic_read(&eth->woe_test_owner) != WOE_DIRECT_RX)
++					block |= WOE_FLOW_BLOCK_OWNER;
++				if (!(control & WOE_ENABLE_RX))
++					block |= WOE_FLOW_BLOCK_RX_ENGINE;
++			}
++			if (egress && (lease->tx_stopping || lease->npu_tx_fault ||
++				       READ_ONCE(lease->tx_pool_fault) || !lease->tx_started ||
++				       !(control & WOE_ENABLE_TX)))
++				block |= WOE_FLOW_BLOCK_TX;
++			WRITE_ONCE(lease->flow_block, block);
++			if (block)
++				break;
++		}
+ 		ret = 0;
+ 		break;
+ 	}
+@@ -1884,6 +1920,9 @@
+ 			   bitmap_weight(lease->stream.used, WOE_RX_INFLIGHT),
+ 			   bitmap_weight(lease->stream.raw, WOE_RX_INFLIGHT),
+ 			   lease->stream.host, lease->stream.fault);
++		seq_printf(s, "flow_ready block %#x rx_started %u rx_probe %u receiver %u owner %d\n",
++			   READ_ONCE(lease->flow_block), lease->rx_started, lease->rx_probe,
++			   !!lease->rx_receive, atomic_read(&eth->woe_test_owner));
+ 		seq_printf(s, "rx_copy delivered %lld dropped %lld\n",
+ 			   atomic64_read(&lease->rx_copy_packets),
+ 			   atomic64_read(&lease->rx_copy_dropped));

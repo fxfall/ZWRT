@@ -1,0 +1,30 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] backports: adapt kernel_connect to sockaddr_unsized
+
+Linux 6.19 changed kernel_connect() to take struct sockaddr_unsized in
+85cb0757d7e1f9370a8b52a8b8144c37941cba0a. Keep the address interface used
+by the backported ath10k, ath11k and ath12k QMI callers on newer kernels.
+The sockaddr storage and explicit address length are preserved.
+
+The v6.19 include/linux/net.h already declares the new argument type.
+Source: https://git.kernel.org/linus/85cb0757d7e1f9370a8b52a8b8144c37941cba0a
+
+--- a/backport-include/linux/net.h
++++ b/backport-include/linux/net.h
+@@ -14,5 +14,16 @@
+ #define SOCKWQ_ASYNC_WAITDATA   SOCK_ASYNC_WAITDATA
+ #endif
+ #endif
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
++static inline int backport_kernel_connect(struct socket *sock,
++					 struct sockaddr *addr, int addrlen,
++					 int flags)
++{
++	return kernel_connect(sock, (struct sockaddr_unsized *)addr, addrlen,
++			      flags);
++}
++#define kernel_connect backport_kernel_connect
++#endif
++
+ #endif /* __BACKPORT_LINUX_NET_H */

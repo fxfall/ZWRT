@@ -1,0 +1,34 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: batch G7715 WOE ring interrupts
+
+REO8 only publishes its producer to WOE; the 8192-entry ring is consumed
+by the NPU. WBM4 returns offloaded TX payloads in batches to the free pool.
+Use a 128-entry/256-us REO8 threshold and a 256-entry/256-us WBM4 threshold
+when G7715 WOE host-ring ownership is requested. Preserve interrupt
+settings on normal RX, TX, error, status and monitor rings.
+
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -275,6 +275,10 @@
+ 		params.intr_batch_cntr_thres_entries =
+ 					HAL_SRNG_INT_BATCH_THRESHOLD_RX;
+ 		params.intr_timer_thres_us = HAL_SRNG_INT_TIMER_THRESHOLD_RX;
++		if (ab->woe_reo_host && ring_num == ATH12K_WOE_REO_RING) {
++			params.intr_batch_cntr_thres_entries = 128;
++			params.intr_timer_thres_us = 256;
++		}
+ 		break;
+ 	case HAL_RXDMA_BUF:
+ 	case HAL_RXDMA_MONITOR_BUF:
+@@ -301,6 +305,11 @@
+ 					HAL_SRNG_INT_BATCH_THRESHOLD_TX;
+ 			params.intr_timer_thres_us =
+ 					HAL_SRNG_INT_TIMER_THRESHOLD_TX;
++			if (ab->woe_reo_host && ring_num ==
++			    ab->hw_params->hal_ops->tcl_to_wbm_rbm_map[3].wbm_ring_num) {
++				params.intr_batch_cntr_thres_entries = 256;
++				params.intr_timer_thres_us = 256;
++			}
+ 			break;
+ 		}
+ 		/* follow through when ring_num != HAL_WBM2SW_REL_ERR_RING_NUM */

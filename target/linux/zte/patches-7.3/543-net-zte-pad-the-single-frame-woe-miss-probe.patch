@@ -1,0 +1,172 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: pad the single-frame WOE CPU miss probe
+
+IDM publishes fetched buffer addresses in groups of 32. Submit one real
+REO descriptor and 31 independent diagnostic buffers to the private WOE
+ring. Use the established link-local protocol-trap frame for padding and
+record each DMA in the ownership hash. Only the real unicast miss can
+match the diagnostic, and only one QCA descriptor advances on success.
+Require all 32 exact DMA returns and the matching tagged miss identity.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1467,6 +1467,7 @@
+ 			   lease->rx_stop_fault);
+ 		seq_printf(s, "rx_direct_miss enabled %u returned %llu\n",
+ 			   eth->ppu_woe_miss_identity, lease->rx_window_misses);
++		seq_printf(s, "rx_miss_probe_returns %u\n", WOE_TEST_RELEASE_BATCH);
+ 		seq_printf(s, "rx_copy delivered %lld dropped %lld\n",
+ 			   atomic64_read(&lease->rx_copy_packets),
+ 			   atomic64_read(&lease->rx_copy_dropped));
+@@ -2171,7 +2172,11 @@
+ 	if (!trap)
+ 		goto out;
+ 	if (trap->window) {
+-		if (!trap->async && trap->window->probe_miss)
++		/* Diagnostic padding uses a link-local group destination. The
++		 * selected real probe is a validated unicast MSDU.
++		 */
++		if (!trap->async && trap->window->probe_miss && skb_headlen(skb) >= ETH_HLEN &&
++		    !is_multicast_ether_addr(skb->data))
+ 			redirected = zx279133_woe_miss_trap(trap,
+ 				le32_to_cpu(READ_ONCE(desc->metadata[3])) & GENMASK(13, 0), desc);
+ 		goto out;
+@@ -3544,6 +3549,46 @@
+ 	return ret;
+ }
+ 
++/* IDM exposes fetched payloads to software in groups of 32. The one-frame
++ * CPU-miss probe uses the same reserved DDR and local protocol-trap frames
++ * as the single-frame RX test. Each padding address has a separate owner.
++ * Only the real descriptor advances QCA's tail or reaches the client.
++ */
++static void zx279133_woe_pad_miss(struct zte_nppt_woe *lease,
++				  struct zx279133_woe_returns *returns,
++				  const __le32 *reo, const u8 *source, u32 *head)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	const u32 offset = WOE_TEST_PAYLOAD + SZ_512K;
++	const u32 dwords = ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(__le32);
++	struct ethhdr hdr = { .h_dest = { 0x01, 0x80, 0xc2, 0, 0, 0x0e },
++			      .h_proto = htons(ETH_P_802_EX1) };
++	__le32 pad[ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(__le32)] = {
++		[1] = cpu_to_le32(8 << 8),
++		[2] = cpu_to_le32(1 | BIT(27)),
++		[3] = reo[3],
++		[4] = cpu_to_le32(3 | ETH_ZLEN << 3 | BIT(18) | BIT(20) |
++				  BIT(21) | BIT(25) | BIT(30)),
++		[7] = cpu_to_le32(BIT(1) | 8 << 20 | BIT(28)),
++	};
++	unsigned int i;
++
++	ether_addr_copy(hdr.h_source, source);
++	for (i = 1; i < WOE_TEST_RELEASE_BATCH; i++) {
++		struct zx279133_woe_return *slot = &returns->slots[i];
++		u32 addr = offset + i * SZ_2K;
++
++		slot->dma = eth->idm_base + addr;
++		hash_add(returns->owned, &slot->node, slot->dma >> 11);
++		memset_io(eth->idm_mem + addr, 0, 130 + ETH_ZLEN);
++		memcpy_toio(eth->idm_mem + addr + 130, &hdr, sizeof(hdr));
++		pad[0] = cpu_to_le32(slot->dma);
++		memcpy(lease->rx_shadow + *head, pad, sizeof(pad));
++		*head = (*head + dwords) & (lease->rx_entries * dwords - 1);
++	}
++	wmb();
++}
++
+ static int zx279133_woe_rx_publish_locked(struct zte_nppt_woe *lease,
+ 					  struct zx279133_woe_trap *trap)
+ {
+@@ -3553,6 +3598,9 @@
+ 	struct zx279133_woe_returns *returns;
+ 	void __iomem *base = eth->base;
+ 	const __le32 *probe_reo;
++	const u8 *source = NULL;
++	const u32 pad_offset = WOE_TEST_PAYLOAD + SZ_512K;
++	const u32 pad_end = pad_offset + WOE_TEST_RELEASE_BATCH * SZ_2K;
+ 	u32 pending, head;
+ 	bool probe;
+ 	unsigned int i, j;
+@@ -3578,6 +3626,11 @@
+ 	}
+ 	if ((window->probe_miss || trap->async) && !eth->ppu_woe_miss_identity)
+ 		return -EOPNOTSUPP;
++	if (window->probe_miss && (lease->rx_receive || eth->xsk_pool ||
++				   rcu_access_pointer(eth->xdp_prog) || eth->idm_size < pad_end ||
++				   !IS_ALIGNED(eth->idm_base + pad_offset, SZ_2K) ||
++				   eth->idm_base > U32_MAX - (pad_end - 1)))
++		return -EOPNOTSUPP;
+ 	returns = eth->woe_returns;
+ 	if (!returns) {
+ 		returns = devm_kzalloc(eth->dev, struct_size(returns, slots, WOE_TEST_BATCH), GFP_KERNEL);
+@@ -3609,7 +3662,8 @@
+ 			return -ESTALE;
+ 		}
+ 	}
+-	memset(returns->slots, 0, window->count * sizeof(*returns->slots));
++	memset(returns->slots, 0, (window->probe_miss ? WOE_TEST_RELEASE_BATCH : window->count) *
++	       sizeof(*returns->slots));
+ 	for (i = 0; i < window->count; i++) {
+ 		struct zx279133_woe_return *slot = &returns->slots[i];
+ 
+@@ -3635,10 +3689,18 @@
+ 				lease->rx_head, i, slot->dma, lease->rx_chunk_count);
+ 			goto rollback;
+ 		}
++		if (window->probe_miss) {
++			const struct zx279133_woe_dma *chunk = &lease->rx_chunks[j];
++			u32 scratch = eth->idm_base + pad_offset;
++
++			if (slot->dma >= scratch && slot->dma - scratch < WOE_TEST_RELEASE_BATCH * SZ_2K)
++				goto rollback;
++			source = chunk->cpu + (slot->dma - chunk->dma) + 130 + ETH_ALEN;
++		}
+ 		slot->cookie = le32_to_cpu(window->reo[i][1]) >> 12;
+ 		hash_add(returns->owned, &slot->node, slot->dma >> 11);
+ 	}
+-	returns->outstanding = window->count;
++	returns->outstanding = window->probe_miss ? WOE_TEST_RELEASE_BATCH : window->count;
+ 	WRITE_ONCE(eth->woe_rx_test_used, true);
+ 	head = lease->rx_shadow_head;
+ 	for (i = 0; i < window->count; i++) {
+@@ -3648,6 +3710,8 @@
+ 	/* Set the raw injection bit only in the private descriptor. */
+ 	if (window->probe_raw)
+ 		lease->rx_shadow[lease->rx_shadow_head + 2] |= cpu_to_le32(BIT(31));
++	if (window->probe_miss)
++		zx279133_woe_pad_miss(lease, returns, window->reo[0], source, &head);
+ 	trap->shadow_end = head;
+ 	dma_wmb();
+ 	spin_lock_bh(&lease->provider->ap_lock);
+@@ -3688,7 +3752,7 @@
+ 	ret = readl_poll_timeout(base + 0x2051ec, rd, rd == trap.shadow_end, 50, 50000);
+ 	if (!ret)
+ 		ret = read_poll_timeout(zx279133_woe_rx_pending, completed,
+-					completed >= window->count &&
++					completed >= returns->outstanding &&
+ 					(!window->probe_miss || READ_ONCE(trap.miss_seen)),
+ 					50, 200000, false, eth, &trap, &pending);
+ 	spin_lock_bh(&lease->provider->ap_lock);
+@@ -3696,7 +3760,7 @@
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ 	rcu_assign_pointer(eth->woe_trap, NULL);
+ 	synchronize_rcu();
+-	if (!ret && completed == window->count)
++	if (!ret && completed == returns->outstanding)
+ 		ret = zx279133_woe_return_drain(eth, pending, &returned, &after);
+ 	else if (!ret)
+ 		ret = -EIO;
+@@ -3717,10 +3781,10 @@
+ 		}
+ 	}
+ 	if (window->probe_miss)
+-		dev_err(eth->dev, "WOE CPU miss DMA/cookie %#x/%#x expected %#x/%#x, matched %u duplicate %u\n",
++		dev_err(eth->dev, "WOE CPU miss DMA/cookie %#x/%#x expected %#x/%#x, matched %u duplicate %u release0=%u shadow=%#x/%#x\n",
+ 			trap.metadata[4], trap.metadata[5], le32_to_cpu(window->reo[0][0]),
+ 			(u32)((le32_to_cpu(window->reo[0][1]) & GENMASK(31, 12)) | WOE_MISS_COOKIE_TAG),
+-			!!trap.miss_seen, trap.miss_conflict);
++			!!trap.miss_seen, trap.miss_conflict, readl(base + 0x28008c), rd, trap.shadow_end);
+ 	returns->fault = true;
+ 	lease->rx_stop_fault = true;
+ 	zx279133_woe_rx_retire_locked(lease);

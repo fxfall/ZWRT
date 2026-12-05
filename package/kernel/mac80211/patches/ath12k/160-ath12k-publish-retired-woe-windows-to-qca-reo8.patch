@@ -1,0 +1,153 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: publish retired WOE windows to QCA REO8
+
+WOE API 24 consumes a separate ring and leaves the native QCA tail to
+ath12k. Return payloads and replenish their buffers before publishing the
+new QCA tail with the normal UMAC HAL accessor. Check the device tail
+before starting or handing REO8 over, and after each completed batch.
+Keep a window with uncertain DMA or doorbell ownership pinned. Join the
+worker before removing its receiver on radio teardown.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -166,6 +166,7 @@
+ };
+ 
+ static_assert(ATH12K_WOE_TID_GROUPS == ZTE_NPPT_WOE_TID_GROUPS);
++static_assert(ZTE_NPPT_WOE_API_VERSION >= 24);
+ static_assert(ATH12K_WOE_RX_BATCH == ZTE_NPPT_WOE_RX_BATCH);
+ static_assert(sizeof(struct hal_reo_dest_ring) == ZTE_NPPT_WOE_DESCRIPTOR_BYTES);
+ 
+@@ -822,6 +823,21 @@
+ 	ath12k_woe_direct_wake(woe);
+ 	spin_unlock_bh(&woe->ab->base_lock);
+ 	return HRTIMER_NORESTART;
++}
++
++/* The QCA UMAC R2 register reports the device tail even when the HAL
++ * writes through a shadow register. A read also flushes the PCI write.
++ */
++static bool ath12k_woe_reo_tail_matches(struct ath12k_base *ab,
++					struct hal_srng *ring, u32 tail)
++{
++	u32 reg = ring->hwreg_base[HAL_SRNG_REG_GRP_R2] + HAL_REO1_RING_TP_OFFSET;
++	u32 actual = ath12k_hif_read32(ab, reg);
++
++	if (actual == tail)
++		return true;
++	ath12k_warn(ab, "WOE REO8 device tail %#x expected %#x\n", actual, tail);
++	return false;
+ }
+ 
+ static void ath12k_woe_direct_work(struct work_struct *work)
+@@ -848,9 +864,17 @@
+ 			goto fault;
+ 		}
+ 		WRITE_ONCE(woe->rx_direct, false);
++		if (!ath12k_woe_reo_tail_matches(ab, ring, woe->direct_head)) {
++			ret = -EUCLEAN;
++			goto fault;
++		}
+ 		goto done;
+ 	}
+ 	if (woe->direct_action == ATH12K_WOE_DIRECT_RESUME) {
++		if (!ath12k_woe_reo_tail_matches(ab, ring, woe->direct_head)) {
++			ret = -EUCLEAN;
++			goto fault;
++		}
+ 		ret = woe->ops->rx_start(woe->lease, woe->direct_head, false);
+ 		woe->direct_action = ATH12K_WOE_DIRECT_WINDOW;
+ 		if (ret)
+@@ -907,22 +931,41 @@
+ 		list_add_tail(&desc->list, &refill);
+ 	}
+ 	ath12k_dp_rx_bufs_replenish(ab, &ab->dp.rx_refill_buf_ring, &refill, i);
++	/* The provider retired these payloads on its private ring. Publish
++	 * the matching QCA entries through the same UMAC TP as native NAPI.
++	 * direct_pending excludes the native consumer until this completes.
++	 */
++	spin_lock_bh(&ring->lock);
++	if (ring->u.dst_ring.tp != woe->direct_head) {
++		spin_unlock_bh(&ring->lock);
++		ret = -EUCLEAN;
++		goto fault;
++	}
++	ath12k_hal_srng_access_begin(ab, ring);
++	ring->u.dst_ring.tp = window->head;
++	ath12k_hal_srng_access_end(ab, ring);
++	spin_unlock_bh(&ring->lock);
++	if (!ath12k_woe_reo_tail_matches(ab, ring, window->head)) {
++		ret = -EUCLEAN;
++		goto fault;
++	}
+ 	woe->direct_head = window->head;
+ 	goto done;
+ fault:
++	/* Withdraw ingress before handing an unpublished window to native
++	 * NAPI. Uncertain DMA ownership or a lost TP pins the entire ring.
++	 */
++	if (woe->rx_direct) {
++		if (woe->ops->rx_stop(woe->lease))
++			ret = -EUCLEAN;
++		else
++			WRITE_ONCE(woe->rx_direct, false);
++	}
+ 	WRITE_ONCE(woe->direct_fault, true);
+-	WRITE_ONCE(woe->direct_held, ret == -EUCLEAN);
++	WRITE_ONCE(woe->direct_held, ret == -EUCLEAN || woe->direct_published);
+ 	ath12k_warn(ab, "WOE REO8 window %u to %u failed: %d\n",
+ 		    woe->direct_head, window->head, ret);
+ done:
+-	if ((probe || host_handover) && !READ_ONCE(woe->direct_held)) {
+-		/* Publish the confirmed tail before allowing NAPI to reap REO8 again. */
+-		spin_lock_bh(&ring->lock);
+-		ath12k_hal_srng_access_begin(ab, ring);
+-		ring->u.dst_ring.tp = woe->direct_head;
+-		ath12k_hal_srng_access_end(ab, ring);
+-		spin_unlock_bh(&ring->lock);
+-	}
+ 	spin_lock_bh(&ab->base_lock);
+ 	smp_store_release(&woe->direct_pending, false);
+ 	if (woe->tids_enabled && !woe->direct_held && (!woe->rx_direct || !woe->direct_fault))
+@@ -1459,7 +1502,8 @@
+ 		return;
+ 	}
+ 	if (ring->entry_size * sizeof(u32) != ZTE_NPPT_WOE_DESCRIPTOR_BYTES ||
+-	    !ring->initialized || ring->ring_dir != HAL_SRNG_DIR_DST)
++	    !ring->initialized || ring->ring_dir != HAL_SRNG_DIR_DST ||
++	    (ring->flags & HAL_SRNG_FLAGS_LMAC_RING))
+ 		return;
+ 	reg = (unsigned long)ring->u.dst_ring.tp_addr - (unsigned long)ab->mem;
+ 	ret = ab->hif.ops->doorbell_resource(ab, reg, &doorbell);
+@@ -1492,7 +1536,8 @@
+ 	}
+ 	if (woe_rx_direct && !woe_rx_direct_peer && ab->woe_reo_host && woe->rx_chunks &&
+ 	    !test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags) &&
+-	    READ_ONCE(*ring->u.dst_ring.hp_addr) == ring->u.dst_ring.tp) {
++	    READ_ONCE(*ring->u.dst_ring.hp_addr) == ring->u.dst_ring.tp &&
++	    ath12k_woe_reo_tail_matches(ab, ring, ring->u.dst_ring.tp)) {
+ 		ret = woe->ops->rx_start(woe->lease, ring->u.dst_ring.tp, false);
+ 		if (!ret || ret == -EUCLEAN) {
+ 			woe->direct_head = ring->u.dst_ring.tp;
+@@ -1534,7 +1579,6 @@
+ #endif
+ 	if (!woe || !woe->rx_prepared)
+ 		return;
+-	woe->ops->rx_set_receiver(woe->lease, NULL, NULL);
+ 	/* REO allocation cleanup precedes dp_free on core-stop paths. Remove
+ 	 * the NPU import while its original allocation is still alive.
+ 	 */
+@@ -1555,6 +1599,13 @@
+ 	flush_work(&woe->batch_work);
+ 	hrtimer_cancel(&woe->direct_timer);
+ 	cancel_delayed_work_sync(&woe->direct_work);
++	/* A HOST/RESUME worker can restart RX or touch the QCA doorbell.
++	 * Stop NAPI and join that worker before detaching the receiver.
++	 */
++	if (woe->ops->rx_set_receiver(woe->lease, NULL, NULL)) {
++		WRITE_ONCE(woe->direct_held, true);
++		WRITE_ONCE(woe->direct_fault, true);
++	}
+ 	__skb_queue_purge(&woe->direct_rx);
+ 	__skb_queue_purge(&woe->deferred_rx);
+ 	if (woe->batch_pending) {

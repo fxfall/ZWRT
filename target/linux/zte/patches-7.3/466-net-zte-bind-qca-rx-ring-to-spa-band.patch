@@ -1,0 +1,20 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: bind the QCA RX ring to its SPA lookup band
+
+The QCA NP1 program includes SPA's WOE band in bits 19:18 of the
+station lookup key. Both radios share WOE ring zero and register their
+stations in band zero. Match the factory RX ring setup by selecting that
+band when acquiring the RX lease. Preserve the other ring selectors and
+restore the previous selector on failure or release.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -35,6 +35,8 @@
+ static const struct {
+ 	u32 reg, mask, value;
+ } woe_rx_format[] = {
++	/* spa_woe_ring2band_sel_set(0, 0), used by the V2 station key. */
++	{ 0x008dec, GENMASK(1, 0), 0 },
+ 	{ 0x205048, BIT(31) | GENMASK(12, 0), BIT(31) },
+ 	{ 0x205008, GENMASK(18, 0), ZTE_NPPT_WOE_DESCRIPTOR_BYTES << 1 },
+ 	{ 0x20500c, GENMASK(15, 8), ZTE_NPPT_WOE_DESCRIPTOR_BYTES << 8 },

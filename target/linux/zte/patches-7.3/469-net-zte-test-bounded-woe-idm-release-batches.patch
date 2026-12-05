@@ -1,0 +1,231 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: test IDM releases across a 128-buffer boundary
+
+Accept "batch <tid>" in the WOE debugfs file to submit a total of 129
+reserved Ethernet frames in four stages. Record the release counters at
+each stage. Keep the numeric single-frame command and its scratch layout.
+Share the existing once-per-boot guard. Verify that each acknowledged
+slot changed to a unique, exact DMA address from the submitted set and
+leave unmatched and late completions in reserved memory.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1949,14 +1949,25 @@
+ 					 size_t len, loff_t *pos)
+ {
+ 	struct seq_file *s = file->private_data;
++	char cmd[32], *arg;
++	bool batch;
+ 	u16 tid;
+ 	int ret;
+ 
+ 	if (!capable(CAP_NET_ADMIN))
+ 		return -EPERM;
+-	ret = kstrtou16_from_user(buf, len, 0, &tid);
++	if (!len || len >= sizeof(cmd))
++		return -EINVAL;
++	if (copy_from_user(cmd, buf, len))
++		return -EFAULT;
++	if (memchr(cmd, '\0', len))
++		return -EINVAL;
++	cmd[len] = '\0';
++	arg = strim(cmd);
++	batch = str_has_prefix(arg, "batch ");
++	ret = kstrtou16(batch ? skip_spaces(arg + 6) : arg, 0, &tid);
+ 	if (!ret)
+-		ret = zx279133_woe_test_rx(s->private, tid);
++		ret = zx279133_woe_test_rx(s->private, tid, batch);
+ 	return ret ? ret : len;
+ }
+ DEFINE_SHOW_STORE_ATTRIBUTE(zx279133_woe_debug);
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -547,7 +547,7 @@
+  */
+ #define WOE_TEST_RING ALIGN(ZX279133_IDM_REQUIRED_SIZE, SZ_64K)
+ #define WOE_TEST_PAYLOAD (WOE_TEST_RING + SZ_64K)
+-#define WOE_TEST_WRITEBACK (WOE_TEST_PAYLOAD + SZ_4K)
++#define WOE_TEST_BATCH 129
+ #define WOE_RX_RING_STEP GENMASK(31, 23)
+ 
+ static int zx279133_woe_test_station(struct zx279133_eth *eth, unsigned int group,
+@@ -628,13 +628,68 @@
+ 			   eth->woe_rx_trace[1][i]);
+ }
+ 
+-int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid)
++static bool zx279133_woe_test_address(u32 base, unsigned int count, u32 address)
++{
++	return address >= base && address - base < count * SZ_2K &&
++	       IS_ALIGNED(address - base, SZ_2K);
++}
++
++static u32 zx279133_woe_test_prefix(void __iomem *ring, u32 pending, u32 payload,
++				    u32 submitted, u32 *returned)
++{
++	DECLARE_BITMAP(seen, WOE_TEST_BATCH) = {};
++	u32 i;
++
++	if (pending > submitted)
++		return 0;
++	for (i = 0; i < pending; i++) {
++		*returned = ioread32be(ring + sizeof(u32) * i);
++		if (!zx279133_woe_test_address(payload, submitted, *returned) ||
++		    test_and_set_bit((*returned - payload) / SZ_2K, seen))
++			break;
++	}
++	return i;
++}
++
++static int zx279133_woe_test_submit(struct zx279133_eth *eth, unsigned int count,
++				   u32 *submitted, u32 *rd, u32 *pending)
++{
++	static const u16 targets[] = { 1, 127, 128, WOE_TEST_BATCH };
++	void __iomem *base = eth->base;
++	unsigned int i;
++	int ret = -EINVAL;
++
++	for (i = 0; i < ARRAY_SIZE(targets) && targets[i] <= count; i++) {
++		u32 target = targets[i], hp = target * (ZTE_NPPT_WOE_DESCRIPTOR_BYTES / 4);
++
++		*submitted = target;
++		writel(hp, base + 0x2051e8);
++		ret = readl_poll_timeout(base + 0x2051ec, *rd, *rd == hp, 50, 50000);
++		if (ret)
++			return ret;
++		ret = readl_poll_timeout(base + 0x28008c, *pending, *pending >= target,
++					 50, target == count ? 200000 : 10000);
++		if (count > 1)
++			dev_info(eth->dev, "WOE RX batch submit %u rd %u releases %u/%u/%u direct %u protocol %u wifi %u\n",
++				 target, *rd, *pending, readl(base + 0x2800f8), readl(base + 0x28041c),
++				 readl(base + 0x280218), readl(base + 0x280180), readl(base + 0x280184));
++		if (*pending > target)
++			return -ESTALE;
++	}
++	return ret;
++}
++
++int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid, bool batch)
+ {
+ 	struct zte_nppt_woe_peer peer;
+ 	void __iomem *base = eth->base;
+ 	u32 ring = eth->idm_base + WOE_TEST_RING;
+ 	u32 payload = eth->idm_base + WOE_TEST_PAYLOAD;
+-	u32 writeback = eth->idm_base + WOE_TEST_WRITEBACK;
++	u32 count = batch ? WOE_TEST_BATCH : 1;
++	u32 wb_offset = WOE_TEST_PAYLOAD + ALIGN(count * SZ_2K, SZ_4K);
++	u32 writeback = eth->idm_base + wb_offset;
++	void __iomem *release = eth->idm_mem + ZX279133_IDM_FREE_RING2;
++	u32 submitted = 0, ack = 0;
+ 	u32 config[] = { ring, SZ_64K / 32, 0, 0, writeback };
+ 	u32 saved[ARRAY_SIZE(woe_rx_registers)];
+ 	u32 rd = 0, pending = 0, returned = 0, pending_after = 0;
+@@ -651,23 +706,27 @@
+ 		return -EAGAIN;
+ 	ret = -EOPNOTSUPP;
+ 	if (!eth->hardware_prepared || !eth->ppu_qca9224 || !eth->tx_prepared ||
+-	    eth->idm_size < WOE_TEST_WRITEBACK + SZ_4K)
++	    eth->idm_size < wb_offset + SZ_4K || eth->idm_base > U32_MAX - wb_offset - SZ_4K)
+ 		goto out;
+ 	ret = -EBUSY;
+ 	if (eth->woe_rx_test_used || readl(base + 0x204000) || readl(base + 0x205000) ||
+ 	    readl(base + 0x205004) || readl(base + 0x2051e8) || readl(base + 0x2051ec) ||
+ 	    (readl(base + 0x204d8c) & (GENMASK(13, 8) | BIT(1))) ||
+ 	    readl(base + 0x28008c) || readl(base + 0x28004c) ||
+-	    readl(base + 0x280118) != eth->idm_base + ZX279133_IDM_FREE_RING2 ||
+-	    ioread32be(eth->idm_mem + ZX279133_IDM_FREE_RING2) == payload)
++	    readl(base + 0x280118) != eth->idm_base + ZX279133_IDM_FREE_RING2)
+ 		goto out;
++	/* Reserved DDR survives a warm boot. Require a new value in each slot
++	 * before accepting a matching address from this run.
++	 */
++	for (i = 0; i < count; i++)
++		if (zx279133_woe_test_address(payload, count, ioread32be(release + 4 * i)))
++			goto out;
+ 	ret = zx279133_woe_test_station(eth, tid / 8, &peer);
+ 	if (ret)
+ 		goto out;
+ 	/* One Ethernet-II MSDU, 128-byte compact TLV and two bytes of padding.
+ 	 * Keep the virtual descriptor address zero in case firmware traps it.
+ 	 */
+-	reo[0] = cpu_to_le32(payload);
+ 	reo[1] = cpu_to_le32(8 << 8);
+ 	reo[2] = cpu_to_le32(1 | BIT(27));
+ 	reo[3] = cpu_to_le32(peer.vdev_id << 14 | peer.peer_id);
+@@ -675,9 +734,13 @@
+ 			     BIT(21) | BIT(25) | BIT(30));
+ 	reo[7] = cpu_to_le32(BIT(1) | 8 << 20 | BIT(28));
+ 	ether_addr_copy(hdr.h_source, peer.mac);
+-	memset_io(eth->idm_mem + WOE_TEST_RING, 0, SZ_64K + 2 * SZ_4K);
+-	memcpy_toio(eth->idm_mem + WOE_TEST_RING, reo, sizeof(reo));
+-	memcpy_toio(eth->idm_mem + WOE_TEST_PAYLOAD + 130, &hdr, sizeof(hdr));
++	static_assert(WOE_TEST_BATCH * sizeof(reo) < SZ_64K);
++	memset_io(eth->idm_mem + WOE_TEST_RING, 0, wb_offset + SZ_4K - WOE_TEST_RING);
++	for (i = 0; i < count; i++) {
++		reo[0] = cpu_to_le32(payload + i * SZ_2K);
++		memcpy_toio(eth->idm_mem + WOE_TEST_RING + i * sizeof(reo), reo, sizeof(reo));
++		memcpy_toio(eth->idm_mem + WOE_TEST_PAYLOAD + i * SZ_2K + 130, &hdr, sizeof(hdr));
++	}
+ 	wmb();
+ 	static_assert(ARRAY_SIZE(config) == ARRAY_SIZE(woe_rx_registers));
+ 	for (i = 0; i < ARRAY_SIZE(config); i++)
+@@ -711,11 +774,7 @@
+ 	ret = -EIO;
+ 	if (readl(base + 0x205000) == BIT(0) && readl(base + 0x204000) == 6) {
+ 		zx279133_woe_capture_rx_trace(eth, eth->woe_rx_trace[0]);
+-		writel(ARRAY_SIZE(reo), base + 0x2051e8);
+-		ret = readl_poll_timeout(base + 0x2051ec, rd, rd == ARRAY_SIZE(reo),
+-					 50, 50000);
+-		if (!ret)
+-			ret = readl_poll_timeout(base + 0x28008c, pending, pending, 50, 200000);
++		ret = zx279133_woe_test_submit(eth, count, &submitted, &rd, &pending);
+ 		zx279133_woe_capture_rx_trace(eth, eth->woe_rx_trace[1]);
+ 		eth->woe_rx_trace_valid = true;
+ 	}
+@@ -732,16 +791,25 @@
+ 		ret = -EIO;
+ 		goto out;
+ 	}
+-	if (pending) {
+-		returned = ioread32be(eth->idm_mem + ZX279133_IDM_FREE_RING2);
+-		if (pending == 1 && returned == payload) {
+-			writel(1, base + 0x28007c);
+-			ret = readl_poll_timeout(base + 0x28008c, pending_after,
+-						 !pending_after, 10, 10000);
+-		} else {
+-			ret = -ESTALE;
+-		}
+-	}
++	/* A consumed REO entry can still be in NP2 when WOE stops. Keep
++	 * all scratch buffers reserved for the boot, including late returns.
++	 */
++	pending = readl(base + 0x28008c);
++	if (batch && submitted > pending)
++		readl_poll_timeout(base + 0x28008c, pending, pending >= submitted, 50, 20000);
++	ack = zx279133_woe_test_prefix(release, pending, payload, submitted, &returned);
++	pending_after = pending;
++	if (ack) {
++		writel(ack, base + 0x28007c);
++		if (readl_poll_timeout(base + 0x28008c, pending_after,
++				       pending_after == pending - ack, 10, 10000))
++			ret = -ETIMEDOUT;
++	}
++	if (ack != pending)
++		ret = -ESTALE;
++	if (batch)
++		dev_info(eth->dev, "WOE RX batch submitted %u verified %u outstanding %u writeback %#x\n",
++			 submitted, ack, submitted - ack, readl(eth->idm_mem + wb_offset));
+ 	dev_info(eth->dev, "WOE RX test tid %u rd %u enter %u exit %u slices %u sipc %u/%u throw %u return %#x expected %#x pending %u after %u status %d\n",
+ 		 tid, rd, enters, exits, slices, sop, eop, throws, returned, payload,
+ 		 pending, pending_after, ret);
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -29,7 +29,7 @@
+ int zx279133_woe_init(struct zx279133_eth *eth);
+ 
+ bool zx279133_woe_active(struct zx279133_eth *eth);
+-int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid);
++int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid, bool batch);
+ void zx279133_woe_show_rx_trace(struct zx279133_eth *eth, struct seq_file *s);
+ 
+ #endif

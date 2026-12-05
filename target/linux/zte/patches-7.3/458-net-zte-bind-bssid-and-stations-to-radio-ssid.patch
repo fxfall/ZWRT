@@ -1,0 +1,276 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: bind BSSID and station rows to radio logical ports
+
+The QCA firmware vdev and the NPU logical SSID occupy separate fields.
+Allocate the stock logical ports 16..20 and 27..31 by physical MAC.
+Install and verify the 128-bit BSSID before publishing the vdev lane.
+Keep the logical port reserved through station and AP row withdrawal.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -9110,18 +9110,18 @@
+ 	return memcmp(check, data, sizeof(check)) ? -EIO : 0;
+ }
+ 
+-int zx279133_woe_ssid_update(struct zx279133_eth *eth,
+-			     struct zx279133_woe_ssid *ssid, bool add)
+-{
+-	/* WOE port zero, three-address AP, isolated, with NP1 host trap. */
+-	u32 installed = BIT(31) | BIT(30) | BIT(27) | ssid->vdev;
+-	u32 row[4], block, lane = ssid->vdev % ARRAY_SIZE(row);
++int zx279133_woe_ap_row_update(struct zx279133_eth *eth, u8 index,
++			       struct zx279133_woe_ap_row *entry, bool bssid, bool add)
++{
++	u32 row[4], block, lane = bssid ? 0 : index % ARRAY_SIZE(row);
++	u32 words = bssid ? ARRAY_SIZE(row) : 1;
++	size_t bytes = words * sizeof(*row);
+ 	int ret;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
+-	if (ssid->vdev > 15 || add == ssid->dirty)
++	if (index > 15 || add == entry->dirty)
+ 		return -EINVAL;
+-	ret = zx279133_sdt_block(eth, 0x66, 32, ssid->vdev, 1, &block);
++	ret = zx279133_sdt_block(eth, bssid ? 0x65 : 0x66, words * 32, index, 1, &block);
+ 	if (ret)
+ 		return ret;
+ 	/* Four independent vdevs share each ERAM block. Snapshot only our
+@@ -9132,25 +9132,25 @@
+ 	if (ret)
+ 		goto out;
+ 	if (add) {
+-		if (row[lane] & BIT(31)) {
++		if (row[lane + words - 1] & BIT(31)) {
+ 			ret = -EEXIST;
+ 			goto out;
+ 		}
+-		ssid->saved = row[lane];
+-		ssid->dirty = true;
+-		row[lane] = installed;
+-	} else if (row[lane] == ssid->saved) {
+-		ssid->dirty = false;
++		memcpy(entry->saved, row + lane, bytes);
++		entry->dirty = true;
++		memcpy(row + lane, entry->installed, bytes);
++	} else if (!memcmp(row + lane, entry->saved, bytes)) {
++		entry->dirty = false;
+ 		goto out;
+-	} else if (row[lane] == installed) {
+-		row[lane] = ssid->saved;
++	} else if (!memcmp(row + lane, entry->installed, bytes)) {
++		memcpy(row + lane, entry->saved, bytes);
+ 	} else {
+ 		ret = -ESTALE;
+ 		goto out;
+ 	}
+ 	ret = zx279133_woe_row_write_verify(eth, block, row);
+ 	if (!ret && !add)
+-		ssid->dirty = false;
++		entry->dirty = false;
+ out:
+ 	mutex_unlock(&eth->np_ind_lock);
+ 	return ret;
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -47,7 +47,9 @@
+ 
+ struct zx279133_woe_sta {
+ 	struct zte_nppt_woe_peer peer;
+-	struct zx279133_woe_ssid ssid;
++	u8 logical_ssid;
++	bool ap_ready;
++	struct zx279133_woe_ap_row ssid, bssid;
+ 	struct zx279133_woe_row mac;
+ 	struct zx279133_woe_row v2;
+ };
+@@ -870,18 +872,24 @@
+ 	struct zx279133_eth *eth = provider->eth;
+ 	struct zx279133_woe_sta *sta = &provider->stations[group];
+ 	u8 mac_key[ETH_ALEN], mac_rsp[16] = {}, v2_key[4], v2_rsp[8] = {};
++	u8 logical_ssid = 0;
+ 	unsigned int i;
+ 	int ret;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(provider->stations); i++) {
+ 		struct zx279133_woe_sta *owner = &provider->stations[i];
+ 
++		if (owner->ap_ready && owner->peer.vdev_id == peer->vdev_id)
++			logical_ssid = owner->logical_ssid;
+ 		if (!owner->mac.words && !owner->v2.words)
+ 			continue;
+ 		if (ether_addr_equal(owner->peer.mac, peer->mac) ||
+ 		    (owner->peer.vdev_id == peer->vdev_id && owner->peer.peer_id == peer->peer_id))
+ 			return -EBUSY;
+ 	}
++	if (!logical_ssid)
++		return -EAGAIN;
++	sta->logical_ssid = logical_ssid;
+ 	sta->peer = *peer;
+ 	/* Both QCA radios enter the G7715 WOE at port zero. Prepare the
+ 	 * three-address AP layout, with isolation until the mac80211 bridge
+@@ -889,7 +897,7 @@
+ 	 */
+ 	put_unaligned_le32(peer->vdev_id << 14 | peer->peer_id, v2_key);
+ 	put_unaligned_le16(group * 8, v2_rsp + 4);
+-	v2_rsp[6] = peer->vdev_id;
++	v2_rsp[6] = logical_ssid;
+ 	v2_rsp[7] = BIT(6);
+ 	ret = zx279133_woe_row_add(eth->flow_offload, &sta->v2, v2_key, sizeof(v2_key),
+ 				     eth->woe_staid_v2_table_id, v2_rsp, sizeof(v2_rsp), 4);
+@@ -899,9 +907,58 @@
+ 		mac_key[i] = peer->mac[ETH_ALEN - 1 - i];
+ 	mac_rsp[9] = peer->vdev_id;
+ 	put_unaligned_le16(group * 8, mac_rsp + 10);
+-	put_unaligned_le32(BIT(30) | peer->peer_id << 6 | peer->vdev_id, mac_rsp + 12);
++	put_unaligned_le32(BIT(30) | peer->peer_id << 6 | logical_ssid, mac_rsp + 12);
+ 	return zx279133_woe_row_add(eth->flow_offload, &sta->mac, mac_key, sizeof(mac_key),
+ 				     eth->woe_staid_mac_table_id, mac_rsp, sizeof(mac_rsp), 8);
++}
++
++static int zx279133_woe_ap_add(struct zx279133_woe_provider *provider, u16 group,
++			      const struct zte_nppt_woe_peer *peer)
++{
++	struct zx279133_woe_sta *sta = &provider->stations[group];
++	u32 *row = sta->bssid.installed;
++	u32 slots;
++	unsigned int i;
++	int ret;
++
++	if (sta->ssid.dirty || sta->bssid.dirty || peer->bank_id > 63 ||
++	    peer->pdev_id > 3 || peer->pmac_id > 1)
++		return -EINVAL;
++	/* The two physical MACs have separate logical ports in the G7715
++	 * forwarding tables. BSSID row zero represents logical port 16.
++	 * A retiring STA may still refer to the previous AP's port.
++	 */
++	slots = peer->pmac_id ? GENMASK(15, 11) : GENMASK(4, 0);
++	for (i = 0; i < ARRAY_SIZE(provider->stations); i++) {
++		struct zx279133_woe_sta *owner = &provider->stations[i];
++
++		if (!owner->logical_ssid)
++			continue;
++		if (owner->peer.vdev_id == peer->vdev_id)
++			return -EBUSY;
++		slots &= ~BIT(owner->logical_ssid - 16);
++	}
++	if (!slots)
++		return -ENOSPC;
++	sta->logical_ssid = 16 + __ffs(slots);
++	sta->peer = *peer;
++	/* Stock register_subif starts the AP with hardware TX disabled. The
++	 * QoS mapping, IDM queue and WOE port remain available to NP1/NP2.
++	 */
++	row[0] = get_unaligned_be32(peer->mac + 2);
++	row[1] = get_unaligned_be16(peer->mac) | (u32)(group * 8) << 16;
++	row[2] = FIELD_PREP(GENMASK(20, 15), peer->bank_id) |
++		 FIELD_PREP(GENMASK(11, 6), 49) | FIELD_PREP(GENMASK(5, 1), 16);
++	row[3] = BIT(31) | BIT(25) | FIELD_PREP(GENMASK(21, 20), peer->pdev_id) |
++		 FIELD_PREP(GENMASK(19, 18), peer->pmac_id) | peer->vdev_id;
++	sta->ssid.installed[0] = BIT(31) | BIT(30) | BIT(27) | sta->logical_ssid;
++	ret = zx279133_woe_ap_row_update(provider->eth, sta->logical_ssid - 16,
++					&sta->bssid, true, true);
++	if (ret)
++		return ret;
++	ret = zx279133_woe_ap_row_update(provider->eth, peer->vdev_id, &sta->ssid, false, true);
++	sta->ap_ready = !ret;
++	return ret;
+ }
+ 
+ static int zx279133_woe_group_restore(struct zx279133_woe_provider *provider, u16 group)
+@@ -910,22 +967,32 @@
+ 	struct zx279133_woe_sta *sta = &provider->stations[group];
+ 	int ret;
+ 
+-	if (!provider->tids[group].dirty && !sta->ssid.dirty && !sta->mac.words && !sta->v2.words)
++	if (!provider->tids[group].dirty && !sta->ssid.dirty && !sta->bssid.dirty &&
++	    !sta->mac.words && !sta->v2.words)
+ 		return 0;
++	sta->ap_ready = false;
+ 	if (!eth->hardware_prepared || !eth->ppu_qca9224 || !eth->flow_offload)
+ 		return -EAGAIN;
+ 	if (sta->ssid.dirty) {
+-		ret = zx279133_woe_ssid_update(eth, &sta->ssid, false);
++		ret = zx279133_woe_ap_row_update(eth, sta->peer.vdev_id, &sta->ssid, false, false);
+ 		if (ret)
+ 			return ret;
+ 	}
++	if (sta->bssid.dirty) {
++		ret = zx279133_woe_ap_row_update(eth, sta->logical_ssid - 16, &sta->bssid, true, false);
++		if (ret)
++			return ret;
++	}
+ 	ret = zx279133_woe_row_clear(eth->flow_offload, &sta->mac);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_woe_row_clear(eth->flow_offload, &sta->v2);
+ 	if (ret)
+ 		return ret;
+-	return zx279133_woe_tid_update(eth, group, &provider->tids[group], false, false);
++	ret = zx279133_woe_tid_update(eth, group, &provider->tids[group], false, false);
++	if (!ret)
++		sta->logical_ssid = 0;
++	return ret;
+ }
+ 
+ static int zx279133_woe_tid_set(struct zte_nppt_woe *lease, u16 group,
+@@ -944,14 +1011,10 @@
+ 		ret = zx279133_woe_tid_update(eth, group, &provider->tids[group],
+ 					     true, peer->bssid);
+ 		if (!ret) {
+-			if (peer->bssid) {
+-				struct zx279133_woe_ssid *ssid = &provider->stations[group].ssid;
+-
+-				ssid->vdev = peer->vdev_id;
+-				ret = zx279133_woe_ssid_update(eth, ssid, true);
+-			} else {
++			if (peer->bssid)
++				ret = zx279133_woe_ap_add(provider, group, peer);
++			else
+ 				ret = zx279133_woe_sta_add(provider, group, peer);
+-			}
+ 			if (ret && zx279133_woe_group_restore(provider, group))
+ 				ret = -EUCLEAN;
+ 		}
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -10,14 +10,14 @@
+ 	u8 dirty;
+ };
+ 
+-struct zx279133_woe_ssid {
+-	u32 saved;
+-	u8 vdev;
++struct zx279133_woe_ap_row {
++	u32 saved[4];
++	u32 installed[4];
+ 	bool dirty;
+ };
+ 
+-int zx279133_woe_ssid_update(struct zx279133_eth *eth,
+-			     struct zx279133_woe_ssid *ssid, bool add);
++int zx279133_woe_ap_row_update(struct zx279133_eth *eth, u8 index,
++			       struct zx279133_woe_ap_row *entry, bool bssid, bool add);
+ 
+ int zx279133_woe_tid_update(struct zx279133_eth *eth, u16 group,
+ 			    struct zx279133_woe_tid *tid, bool add, bool bssid);
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 6
++#define ZTE_NPPT_WOE_API_VERSION 7
+ #define ZTE_NPPT_WOE_RX_BYTES 2048
+ #define ZTE_NPPT_WOE_RX_PER_CHUNK 32
+ #define ZTE_NPPT_WOE_TID_GROUPS 150
+@@ -26,6 +26,9 @@
+ 	u8 vdev_id;
+ 	u8 mac[6];
+ 	bool bssid;
++	u8 bank_id;
++	u8 pdev_id;
++	u8 pmac_id;
+ };
+ 
+ /* Claim reserves the QCN9224 ring-0 resources. These buffers remain owned by

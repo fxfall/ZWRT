@@ -1,0 +1,121 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: expose WOE RX batch eligibility counters
+
+Record enabled batch-probe candidates, rejected frame and packet checks,
+peer validation, accepted run length and queued batches. Expose the
+counters through the existing WOE debugfs status so actual traffic can
+identify the stage preventing a complete batch.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -68,12 +68,25 @@
+ 	bool armed, submitted, released, stale;
+ };
+ 
++enum ath12k_woe_batch_stat {
++	ATH12K_WOE_BATCH_SEEN,
++	ATH12K_WOE_BATCH_FRAME_REJECTED,
++	ATH12K_WOE_BATCH_MSDU_COUNT_REJECTED,
++	ATH12K_WOE_BATCH_PAYLOAD_REJECTED,
++	ATH12K_WOE_BATCH_PEER_REJECTED,
++	ATH12K_WOE_BATCH_ACCEPTED,
++	ATH12K_WOE_BATCH_MAX_RUN,
++	ATH12K_WOE_BATCH_QUEUED,
++	ATH12K_WOE_BATCH_STAT_COUNT,
++};
++
+ struct ath12k_woe {
+ 	struct ath12k_base *ab;
+ 	struct delayed_work tid_work;
+ 	struct work_struct frame_work;
+ 	struct work_struct batch_work;
+ 	struct zte_nppt_woe_rx_batch batch;
++	atomic64_t batch_stats[ATH12K_WOE_BATCH_STAT_COUNT];
+ 	struct sk_buff *batch_skbs[ZTE_NPPT_WOE_RX_BATCH];
+ 	struct ath12k_rx_desc_info *batch_descs[ZTE_NPPT_WOE_RX_BATCH];
+ 	u64 key_epoch;
+@@ -305,13 +318,18 @@
+ {
+ 	struct ath12k_base *ab = s->private;
+ 	struct ath12k_woe_tx_test tx;
++	u64 batch_stats[ATH12K_WOE_BATCH_STAT_COUNT];
++	unsigned int i;
+ 	int ret = 0;
+ 
+ 	spin_lock_bh(&ab->base_lock);
+-	if (ab->woe)
++	if (ab->woe) {
+ 		tx = ab->woe->tx;
+-	else
++		for (i = 0; i < ARRAY_SIZE(batch_stats); i++)
++			batch_stats[i] = atomic64_read(&ab->woe->batch_stats[i]);
++	} else {
+ 		ret = -ENODEV;
++	}
+ 	spin_unlock_bh(&ab->base_lock);
+ 	if (ret)
+ 		return ret;
+@@ -330,6 +348,11 @@
+ 		   u32_get_bits(tx.completion_info[1], HAL_WBM_COMPL_TX_INFO1_TRANSMIT_COUNT),
+ 		   u32_get_bits(tx.completion_info[3], HAL_WBM_COMPL_TX_INFO3_PEER_ID),
+ 		   u32_get_bits(tx.completion_info[3], HAL_WBM_COMPL_TX_INFO3_TID));
++	seq_printf(s, "rx_batch seen=%llu frame_rejected=%llu msdu_count_rejected=%llu payload_rejected=%llu peer_rejected=%llu accepted=%llu max_run=%llu queued=%llu\n",
++		   batch_stats[ATH12K_WOE_BATCH_SEEN], batch_stats[ATH12K_WOE_BATCH_FRAME_REJECTED],
++		   batch_stats[ATH12K_WOE_BATCH_MSDU_COUNT_REJECTED], batch_stats[ATH12K_WOE_BATCH_PAYLOAD_REJECTED],
++		   batch_stats[ATH12K_WOE_BATCH_PEER_REJECTED], batch_stats[ATH12K_WOE_BATCH_ACCEPTED],
++		   batch_stats[ATH12K_WOE_BATCH_MAX_RUN], batch_stats[ATH12K_WOE_BATCH_QUEUED]);
+ 	return 0;
+ }
+ 
+@@ -565,15 +588,24 @@
+ 	bool take = false;
+ 	u16 len;
+ 
+-	if (!READ_ONCE(woe_rx_batch_probe) || !woe || READ_ONCE(woe->batch.held) ||
+-	    !ath12k_woe_rx_candidate(ab, reo, desc, skb, &len) ||
+-	    len < ETH_HLEN + 20 + 8 + 16 || get_unaligned_be16(eth + 12) != ETH_P_IP ||
++	if (!READ_ONCE(woe_rx_batch_probe) || !woe || READ_ONCE(woe->batch.held))
++		return false;
++	atomic64_inc(&woe->batch_stats[ATH12K_WOE_BATCH_SEEN]);
++	if (!ath12k_woe_rx_candidate(ab, reo, desc, skb, &len)) {
++		atomic64_inc(&woe->batch_stats[ATH12K_WOE_BATCH_FRAME_REJECTED]);
++		if (le32_get_bits(reo->rx_mpdu_info.info0, RX_MPDU_DESC_INFO0_MSDU_COUNT) != 1)
++			atomic64_inc(&woe->batch_stats[ATH12K_WOE_BATCH_MSDU_COUNT_REJECTED]);
++		return false;
++	}
++	if (len < ETH_HLEN + 20 + 8 + 16 || get_unaligned_be16(eth + 12) != ETH_P_IP ||
+ 	    ip[0] != 0x45 || ip[9] != IPPROTO_UDP || (get_unaligned_be16(ip + 6) & 0x3fff) ||
+ 	    get_unaligned_be16(ip + 2) != len - ETH_HLEN ||
+ 	    get_unaligned_be16(udp + 4) != len - ETH_HLEN - 20 ||
+ 	    get_unaligned_be16(udp + 2) != ZTE_NPPT_WOE_BATCH_PORT ||
+-	    memcmp(udp + 8, ZTE_NPPT_WOE_BATCH_MAGIC, sizeof(ZTE_NPPT_WOE_BATCH_MAGIC) - 1))
++	    memcmp(udp + 8, ZTE_NPPT_WOE_BATCH_MAGIC, sizeof(ZTE_NPPT_WOE_BATCH_MAGIC) - 1)) {
++		atomic64_inc(&woe->batch_stats[ATH12K_WOE_BATCH_PAYLOAD_REJECTED]);
+ 		return false;
++	}
+ 	spin_lock(&ab->base_lock);
+ 	peer = ath12k_peer_find(ab, vdev, eth + ETH_ALEN);
+ 	if (!woe->tids_enabled || woe->batch_pending || woe->frame_armed || woe->frame_desc ||
+@@ -604,8 +636,14 @@
+ 	f->reo[6] = 0;
+ 	woe->batch_descs[index] = desc;
+ 	woe->batch_skbs[index] = skb;
++	atomic64_inc(&woe->batch_stats[ATH12K_WOE_BATCH_ACCEPTED]);
++	/* Only the REO8 NAPI consumer updates this maximum. */
++	if (index + 1 > atomic64_read(&woe->batch_stats[ATH12K_WOE_BATCH_MAX_RUN]))
++		atomic64_set(&woe->batch_stats[ATH12K_WOE_BATCH_MAX_RUN], index + 1);
+ 	take = true;
+ out:
++	if (!take)
++		atomic64_inc(&woe->batch_stats[ATH12K_WOE_BATCH_PEER_REJECTED]);
+ 	spin_unlock(&ab->base_lock);
+ 	return take;
+ }
+@@ -621,6 +659,7 @@
+ 	}
+ 	spin_lock(&ab->base_lock);
+ 	woe->batch_next = 0;
++	atomic64_inc(&woe->batch_stats[ATH12K_WOE_BATCH_QUEUED]);
+ 	woe->batch_pending = true;
+ 	spin_unlock(&ab->base_lock);
+ 	queue_work(system_unbound_wq, &woe->batch_work);

@@ -1,0 +1,108 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: use the stock QMG descriptor partition on G7715V5
+
+On G7715V5, QCN9224 WOE TX needs NPPT 0x190 descriptor mode 1. In that
+mode, pure TCP ACKs received on a GE port freeze the NPU receive
+pipeline within a few megabytes. Stock firmware runs mode 1 without
+this, and five QMG partition registers differ from ZWRT (stock
+readback / ZWRT):
+
+  0x20088[31:16] WOE RED watermark  0x3e00 / 0x5e00
+  0x24014        watermarks         0x4bb84fa0 / 0x2bb82fa0
+  0x24018[15:0]  descriptor output  0x3e00 / 0x4e00
+  0x24020[15:0]  WOE output share   0 / 0xfa0
+  0x24060        descriptor input   0x50005000 / 0x40003000
+
+Program the stock values on G7715V5 before QMG RAM initialization.
+qmg_stock_partition=0 or 1 overrides the board choice for comparison.
+
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -5,7 +5,9 @@
+ #include <linux/device.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ 
+ #include "zx279133.h"
+ 
+@@ -257,6 +259,21 @@
+ 	ZX279133_QMG_RAM_REQ,
+ };
+ 
++/* -1 selects by board, 0 the ZWRT partition, 1 the stock QCN9224 one. */
++static int zx279133_qmg_stock_partition = -1;
++module_param_named(qmg_stock_partition, zx279133_qmg_stock_partition, int, 0444);
++MODULE_PARM_DESC(qmg_stock_partition,
++		 "QMG descriptor RAM partition: -1 by board, 0 ZWRT, 1 stock QCN9224 WOE");
++
++static bool zx279133_qmg_use_stock(const struct zx279133_eth *eth)
++{
++	if (eth->is_zx279132)
++		return false;
++	if (zx279133_qmg_stock_partition >= 0)
++		return zx279133_qmg_stock_partition;
++	return of_machine_is_compatible("zte,zx279133-g7715v5");
++}
++
+ static int zx279133_qmg_prepare(struct zx279133_eth *eth)
+ {
+ 	u32 ram_mask = eth->is_zx279132 ?
+@@ -266,6 +283,9 @@
+ 	u32 wm_lo = eth->is_zx279132 ? 0x4e00 : 0x2fa0;
+ 	u32 desc_out = eth->is_zx279132 ? 0x3000 : 0x4e00;
+ 	u32 desc_in_lo = eth->is_zx279132 ? 0x5000 : 0x3000;
++	u32 desc_in_hi = 0x4000;
++	u32 woe_out = 0x0fa0;
++	bool stock = zx279133_qmg_use_stock(eth);
+ 	u32 value;
+ 	unsigned int i;
+ 	int ret;
+@@ -279,6 +299,24 @@
+ 		eth->qmg_saved[i] = readl(eth->base + zx279133_qmg_offsets[i]);
+ 	}
+ 	eth->qmg_prepared = true;
++
++	/*
++	 * Stock np.ko tm_qmg_init on the G7715V5 (QCN9224 WOE, 32-byte TX
++	 * descriptors in extended mode) reserves no WOE input share and
++	 * gives the WOE output 0x3e00 entries. The ZWRT partition admits
++	 * against a different split once NPPT 0x190 selects 32-byte
++	 * descriptors, and pure TCP ACKs received on a GE port then freeze
++	 * the receive pipeline. Values read back from stock firmware.
++	 */
++	if (stock) {
++		woe_red_wm = 0x3e00;
++		wm_hi = 0x4bb8;
++		wm_lo = 0x4fa0;
++		desc_out = 0x3e00;
++		woe_out = 0;
++		desc_in_hi = 0x5000;
++		desc_in_lo = 0x5000;
++	}
+ 
+ 	writel((eth->qmg_saved[0] & ~ZX279133_QMG_HIGH16_MASK) |
+ 	       FIELD_PREP(ZX279133_QMG_HIGH16_MASK, woe_red_wm),
+@@ -295,9 +333,9 @@
+ 		writel((eth->qmg_saved[3] &
+ 			~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
+ 		       ZX279133_QMG_ENABLE_BIT |
+-		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x0fa0),
++		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, woe_out),
+ 		       eth->base + ZX279133_QMG_WOE_OUT);
+-	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x4000) |
++	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, desc_in_hi) |
+ 	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, desc_in_lo),
+ 	       eth->base + ZX279133_QMG_DESC_IN);
+ 	writel(FIELD_PREP(ZX279133_QMG_VR_TOTAL_MASK, 70) |
+@@ -314,6 +352,8 @@
+ 	if (ret)
+ 		dev_err(eth->dev, "QMG RAM initialization timed out: %#x\n",
+ 			value);
++	else if (stock)
++		dev_info(eth->dev, "QMG uses the stock QCN9224 descriptor partition\n");
+ 
+ 	return ret;
+ }

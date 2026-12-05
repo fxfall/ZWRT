@@ -1,0 +1,63 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: check shared REO8 descriptor identity
+
+Look up the posted descriptor by shared DMA and verify its cookie and
+any converted descriptor pointer before taking the RX buffer.
+
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -327,6 +327,29 @@ struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
+ 	return skb;
+ }
+ 
++static struct ath12k_rx_desc_info *ath12k_dp_rx_shared_desc(struct ath12k_base *ab,
++							   const struct hal_reo_dest_ring *reo,
++							   struct ath12k_rx_desc_info *converted)
++{
++	struct ath12k_rx_desc_info *desc;
++	u32 dma, cookie;
++
++	if (le32_get_bits(reo->buf_addr_info.info1, BUFFER_ADDR_INFO1_ADDR))
++		return NULL;
++	dma = le32_to_cpu(reo->buf_addr_info.info0);
++	desc = ath12k_woe_rx_desc(ab, dma);
++	if (!desc)
++		return NULL;
++	cookie = le32_get_bits(reo->buf_addr_info.info1, BUFFER_ADDR_INFO1_SW_COOKIE);
++	if (desc->cookie != cookie || (converted && desc != converted) ||
++	    desc->magic != ATH12K_DP_RX_DESC_MAGIC) {
++		dev_warn_ratelimited(ab->dev, "REO8 DMA %#x cookie %#x mismatch\n", dma, cookie);
++		return ERR_PTR(-EINVAL);
++	}
++
++	return desc;
++}
++
+ /* Returns number of Rx buffers replenished */
+ int ath12k_dp_rx_bufs_replenish(struct ath12k_base *ab,
+ 				struct dp_rxdma_ring *rx_ring,
+@@ -3181,19 +3204,14 @@ try_again:
+ 		 * lookup for shared REO8 buffers before the host takes the skb.
+ 		 * Reinjected and ordinary streaming buffers use the CC path.
+ 		 */
+-		if (ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING && ab == partner_ab &&
+-		    !le32_get_bits(desc->buf_addr_info.info1, BUFFER_ADDR_INFO1_ADDR)) {
++		if (ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING && ab == partner_ab) {
+ 			struct ath12k_rx_desc_info *shared;
+ 
+-			shared = ath12k_woe_rx_desc(ab, le32_to_cpu(desc->buf_addr_info.info0));
+-			if (shared) {
+-				if (unlikely(shared->cookie != cookie ||
+-					     (desc_info && shared != desc_info))) {
+-					dev_warn_ratelimited(ab->dev, "REO8 DMA/cookie mismatch %#x\n", cookie);
+-					continue;
+-				}
++			shared = ath12k_dp_rx_shared_desc(ab, desc, desc_info);
++			if (unlikely(IS_ERR(shared)))
++				continue;
++			if (shared)
+ 				desc_info = shared;
+-			}
+ 		}
+ 
+ 		/* retry manual desc retrieval */

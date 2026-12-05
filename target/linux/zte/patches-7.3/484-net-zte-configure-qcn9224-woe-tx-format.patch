@@ -1,0 +1,147 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: configure the QCN9224 WOE TX descriptor format
+
+Prepare the 32-byte descriptor template, NPU merge selectors, payload
+address insertion and transmit ring index stride used by the G7715V5
+QCN9224. Match the vendor driver register setup and preserve the separate
+DMAD merge fields.
+
+Keep the format opt-in while the NPU producer is under validation.
+Verify the programmed fields and restore their saved values on mismatch
+or queue release.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -43,6 +43,34 @@
+ 	{ 0x205048, BIT(31) | GENMASK(12, 0), BIT(31) },
+ 	{ 0x205008, GENMASK(18, 0), ZTE_NPPT_WOE_DESCRIPTOR_BYTES << 1 },
+ 	{ 0x20500c, GENMASK(15, 8), ZTE_NPPT_WOE_DESCRIPTOR_BYTES << 8 },
++};
++
++static bool g7715v5_woe_tx_format;
++module_param(g7715v5_woe_tx_format, bool, 0444);
++MODULE_PARM_DESC(g7715v5_woe_tx_format, "Prepare the G7715V5 QCN9224 WOE TX descriptor format");
++
++/* QCN9224 chip 6 setup in stock np.ko, cross-checked against live MMIO.
++ * NP merge selectors occupy bits 31:25. Preserve the separate DMAD map.
++ */
++static const u8 woe_tx_np_sections[] = {
++	0x48, 0x42, 0, 0, 0x44, 0x47, 0, 0x4d, 0x4c, 0x4b, 0x4a,
++};
++
++static const struct {
++	u32 reg, mask, value;
++} woe_tx_format[] = {
++	{ 0x204070, BIT(6), 0 },
++	{ 0x204074, GENMASK(2, 0), 0 },
++	{ 0x2040c0, GENMASK(6, 0), ZTE_NPPT_WOE_DESCRIPTOR_BYTES },
++	{ 0x2040c4, GENMASK(7, 0), ZTE_NPPT_WOE_DESCRIPTOR_BYTES },
++	{ 0x2041a0, U32_MAX, 0 },
++	/* Payload address at bit 0, width 32. All other insertions disabled. */
++	{ 0x2042c0, U32_MAX, 0x801 },
++	{ 0x2042c4, U32_MAX, 0 },
++	{ 0x2042c8, U32_MAX, 0 },
++	{ 0x2042cc, U32_MAX, 0 },
++	/* QCA ring indices are DWORD offsets, eight DWORDs per entry. */
++	{ 0x204d8c, GENMASK(22, 14), FIELD_PREP_CONST(GENMASK(22, 14), 3) },
+ };
+ 
+ struct zx279133_woe_row {
+@@ -129,6 +157,9 @@
+ 	u64 tx_invalid;
+ 	u64 tx_full;
+ 	u32 tx_saved[8];
++	u32 tx_format_saved[ARRAY_SIZE(woe_tx_format)];
++	u32 tx_default_saved[ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32)];
++	u32 tx_np_saved[ARRAY_SIZE(woe_tx_np_sections)];
+ 	dma_addr_t doorbell_dma;
+ 	dma_addr_t tail_dma;
+ 	bool tx_prepared;
+@@ -508,6 +539,66 @@
+ 	0x280440, 0x28044c, 0x280464,
+ };
+ 
++static void zx279133_woe_tx_format_restore(struct zte_nppt_woe *lease)
++{
++	void __iomem *base = lease->provider->eth->base;
++	unsigned int i;
++	u32 val;
++
++	for (i = 0; i < ARRAY_SIZE(woe_tx_format); i++) {
++		val = readl(base + woe_tx_format[i].reg);
++		val &= ~woe_tx_format[i].mask;
++		writel(val | lease->tx_format_saved[i], base + woe_tx_format[i].reg);
++	}
++	for (i = 0; i < ARRAY_SIZE(lease->tx_default_saved); i++)
++		writel(lease->tx_default_saved[i], base + 0x204100 + 4 * i);
++	for (i = 0; i < ARRAY_SIZE(woe_tx_np_sections); i++) {
++		val = readl(base + 0x2041c0 + 4 * i);
++		writel((val & GENMASK(24, 0)) | lease->tx_np_saved[i],
++		       base + 0x2041c0 + 4 * i);
++	}
++	readl(base + 0x2041c0);
++}
++
++static int zx279133_woe_tx_format_prepare(struct zte_nppt_woe *lease)
++{
++	void __iomem *base = lease->provider->eth->base;
++	unsigned int i;
++	u32 val, mask;
++
++	for (i = 0; i < ARRAY_SIZE(woe_tx_format); i++) {
++		mask = woe_tx_format[i].mask;
++		val = readl(base + woe_tx_format[i].reg);
++		lease->tx_format_saved[i] = val & mask;
++		writel((val & ~mask) | woe_tx_format[i].value, base + woe_tx_format[i].reg);
++	}
++	for (i = 0; i < ARRAY_SIZE(lease->tx_default_saved); i++) {
++		lease->tx_default_saved[i] = readl(base + 0x204100 + 4 * i);
++		writel(0, base + 0x204100 + 4 * i);
++	}
++	for (i = 0; i < ARRAY_SIZE(woe_tx_np_sections); i++) {
++		val = readl(base + 0x2041c0 + 4 * i);
++		lease->tx_np_saved[i] = val & GENMASK(31, 25);
++		writel((val & GENMASK(24, 0)) | (u32)woe_tx_np_sections[i] << 25,
++		       base + 0x2041c0 + 4 * i);
++	}
++	for (i = 0; i < ARRAY_SIZE(woe_tx_format); i++)
++		if ((readl(base + woe_tx_format[i].reg) & woe_tx_format[i].mask) !=
++		    woe_tx_format[i].value)
++			goto restore;
++	for (i = 0; i < ARRAY_SIZE(lease->tx_default_saved); i++)
++		if (readl(base + 0x204100 + 4 * i))
++			goto restore;
++	for (i = 0; i < ARRAY_SIZE(woe_tx_np_sections); i++)
++		if (readl(base + 0x2041c0 + 4 * i) >> 25 != woe_tx_np_sections[i])
++			goto restore;
++	return 0;
++
++restore:
++	zx279133_woe_tx_format_restore(lease);
++	return -EIO;
++}
++
+ static int zx279133_woe_tx_prepare(struct zte_nppt_woe *lease,
+ 				       phys_addr_t doorbell,
+ 				       dma_addr_t *tail_writeback)
+@@ -556,6 +647,11 @@
+ 	if (upper_32_bits(lease->doorbell_dma) || upper_32_bits(lease->tail_dma)) {
+ 		ret = -ERANGE;
+ 		goto unmap_tail;
++	}
++	if (g7715v5_woe_tx_format) {
++		ret = zx279133_woe_tx_format_prepare(lease);
++		if (ret)
++			goto unmap_tail;
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(woe_tx_registers); i++)
+ 		lease->tx_saved[i] = readl(eth->base + woe_tx_registers[i]);
+@@ -627,6 +723,8 @@
+ 		 lease->tx_invalid, lease->tx_full);
+ 	for (i = 0; i < ARRAY_SIZE(woe_tx_registers); i++)
+ 		writel(lease->tx_saved[i], eth->base + woe_tx_registers[i]);
++	if (g7715v5_woe_tx_format)
++		zx279133_woe_tx_format_restore(lease);
+ 	readl(eth->base + 0x2044b8);
+ 	dma_unmap_resource(lease->wifi, lease->tail_dma, sizeof(u32),
+ 			   DMA_FROM_DEVICE, 0);

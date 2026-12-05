@@ -1,0 +1,316 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: scope QCA IPv6 fast flows to family and ingress
+
+Use the native QCA IPv6 SPA address CRC and SDT43 response path for plain
+Wi-Fi/Ethernet TCP and UDP flows. Extend ingress-key construction to IPv6
+and dedicate a family bit so its compressed addresses remain separate from
+IPv4 keys. Enforce checksum-neutral QCA NAT66 address edits. Build matching
+original and reverse keys and require the new
+supplier capability before accepting IPv6. Preserve the existing endpoint,
+encapsulation, action, and WOE readiness checks.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8296,67 +8296,92 @@
+ 	return zx279133_ppu_hash_write(eth, 4544, entry);
+ }
+ 
+-/* PC131/620 clear the last three bytes of the native fast-flow key.
+- * Add the descriptor's ingress port and the REO peer ID on native IPv4
+- * only. Preserve r1 and restore the L4 pointer in r6 before the lookup.
+- * The scope bit keeps the outer-tunnel key at PC3009 in its own domain.
++/* Native IPv4 and IPv6 use the same SDT43 key and response. The parser
++ * supplies IPv6 address CRCs in h3+56/60. Scope both families to the ingress
++ * port/peer, with bit 22 separating IPv6 CRCs from literal IPv4 addresses.
++ * Keep the stock zero tail for encapsulated packets and restore L4 r6.
+  */
+ static int zx279133_ppu_qca_flow_key_prepare(struct zx279133_eth *eth,
+-						   const struct firmware *fw)
++					   const struct firmware *fw)
+ {
+ 	static const struct {
+ 		u16 hook_pc;
+ 		u16 code_pc;
+ 		u64 branch;
+-		u64 code[20];
++		u64 code[32];
+ 	} patches[] = {
+ 		{
+-			131, 4720, 0x0108004209380520ULL,
++			131, 4784, 0x0108004209580520ULL,
+ 			{
+-				0x0010c0000000001fULL, /* clr r3 */
+-				0x010809390042ac80ULL, /* [!r10.4] br #133 (non-IPv4) */
+-				0x050180a400000527ULL, /* mov r6[7:0], r20[23:16] */
+-				0x0000000000000000ULL, /* nop */
+-				0x0700c00008180521ULL, /* ld r3[15:0], h1+12 (EtherType) */
+-				0x06018090148000e7ULL, /* add r6[7:0], r18[7:0], r20[23:16] */
+-				0x0000000000000000ULL, /* nop */
+-				0x029094180200440fULL, /* b.ne r3[15:0], 0x800, #4738 */
+-				0x029892700007ba05ULL, /* b.lt r14[5:0], 16, #4733 (wired) */
+-				0x0700c00018d80523ULL, /* ld r3, h3+108 (QCA metadata) */
+-				0x0000000000000000ULL, /* nop */
+-				0x0010dc0000000011ULL, /* clr r3[31:14] (keep peer ID) */
+-				0x0108093e893f0520ULL, /* br #4734 */
+-				0x0010c0000000001fULL, /* clr r3 (wired peer ID) */
+-				0x0500e07000000525ULL, /* mov r3[21:16], r14[5:0] */
+-				0x0100ee0002000520ULL, /* movi r3[23], 1 (scope) */
+-				0x0000000000000000ULL, /* nop */
+-				0x0108094100428520ULL, /* br #133 (pack r3[23:0]) */
+-				0x0010c0000000001fULL, /* clr r3 (other EtherType) */
+-				0x0108094200428520ULL, /* br #133 */
++				0x0010c0000000001fULL, /* 4784: clr r3 */
++				0x02909650c000e001ULL, /* 4785: b.eq r10[4:3], 0x0, other */
++				0x050180a400000527ULL, /* 4786: mov r6[7:0], r20[23:16] */
++				0x0000000000000000ULL, /* 4787: nop */
++				0x0700c00008180521ULL, /* 4788: ld r3[15:0], h1+12 */
++				0x06018090148000e7ULL, /* 4789: add r6[7:0], r18[7:0], r20[23:16] */
++				0x0000000000000000ULL, /* 4790: nop */
++				0x029094180207600fULL, /* 4791: b.eq r3[15:0], 0x800, v4 */
++				0x0290961821b0e7afULL, /* 4792: b.ne r3[15:0], 0x86dd, other */
++				0x0108095d0963ac60ULL, /* 4793: [!r10.3] br other */
++				0x0108095d895e0520ULL, /* 4794: br peer */
++				0x0108095e0963ac80ULL, /* 4795: [!r10.4] br other */
++				0x0298967000003a05ULL, /* 4796: b.lt r14[5:0], 16, wired */
++				0x0700c00018d80523ULL, /* 4797: ld r3, h3+108 */
++				0x0000000000000000ULL, /* 4798: nop */
++				0x0010dc0000000011ULL, /* 4799: clr r3[31:14] */
++				0x0108096089610520ULL, /* 4800: br pack */
++				0x0010c0000000001fULL, /* 4801: clr r3 */
++				0x0500e07000000525ULL, /* 4802: mov r3[21:16], r14[5:0] */
++				0x0100ee0002000520ULL, /* 4803: movi r3[23], 1 */
++				0x0500ec50c0000520ULL, /* 4804: mov r3[22], r10[3] */
++				0x0000000000000000ULL, /* 4805: nop */
++				0x0108096380428520ULL, /* 4806: br #133 */
++				0x0010c0000000001fULL, /* 4807: clr r3 */
++				0x0108096480428520ULL, /* 4808: br #133 */
++				0x0000000000000000ULL, /* 4809: nop */
++				0x0000000000000000ULL, /* 4810: nop */
++				0x0000000000000000ULL, /* 4811: nop */
++				0x0000000000000000ULL, /* 4812: nop */
++				0x0000000000000000ULL, /* 4813: nop */
++				0x0000000000000000ULL, /* 4814: nop */
++				0x0000000000000000ULL, /* 4815: nop */
+ 			},
+-		}, {
+-			620, 4740, 0x0108013689420520ULL,
++		},
++		{
++			620, 4816, 0x0108013689680520ULL,
+ 			{
+-				0x0010c0000000001fULL,
+-				0x0108094301372c80ULL, /* [!r10.4] br #622 */
+-				0x050180a400000527ULL,
+-				0x0000000000000000ULL,
+-				0x0700c00008180521ULL,
+-				0x06018090148000e7ULL,
+-				0x0000000000000000ULL,
+-				0x029094180202c40fULL, /* b.ne r3[15:0], 0x800, #4758 */
+-				0x0298947000023a05ULL, /* b.lt r14[5:0], 16, #4753 */
+-				0x0700c00018d80523ULL,
+-				0x0000000000000000ULL,
+-				0x0010dc0000000011ULL,
+-				0x0108094889490520ULL, /* br #4754 */
+-				0x0010c0000000001fULL,
+-				0x0500e07000000525ULL,
+-				0x0100ee0002000520ULL,
+-				0x0000000000000000ULL,
+-				0x0108094b01370520ULL, /* br #622 */
+-				0x0010c0000000001fULL,
+-				0x0108094c01370520ULL, /* br #622 */
++				0x0010c0000000001fULL, /* 4816: clr r3 */
++				0x02909650c004e001ULL, /* 4817: b.eq r10[4:3], 0x0, other */
++				0x050180a400000527ULL, /* 4818: mov r6[7:0], r20[23:16] */
++				0x0000000000000000ULL, /* 4819: nop */
++				0x0700c00008180521ULL, /* 4820: ld r3[15:0], h1+12 */
++				0x06018090148000e7ULL, /* 4821: add r6[7:0], r18[7:0], r20[23:16] */
++				0x0000000000000000ULL, /* 4822: nop */
++				0x029096180203600fULL, /* 4823: b.eq r3[15:0], 0x800, v4 */
++				0x0290961821b4e7afULL, /* 4824: b.ne r3[15:0], 0x86dd, other */
++				0x0108096d0973ac60ULL, /* 4825: [!r10.3] br other */
++				0x0108096d896e0520ULL, /* 4826: br peer */
++				0x0108096e0973ac80ULL, /* 4827: [!r10.4] br other */
++				0x0298967000043a05ULL, /* 4828: b.lt r14[5:0], 16, wired */
++				0x0700c00018d80523ULL, /* 4829: ld r3, h3+108 */
++				0x0000000000000000ULL, /* 4830: nop */
++				0x0010dc0000000011ULL, /* 4831: clr r3[31:14] */
++				0x0108097089710520ULL, /* 4832: br pack */
++				0x0010c0000000001fULL, /* 4833: clr r3 */
++				0x0500e07000000525ULL, /* 4834: mov r3[21:16], r14[5:0] */
++				0x0100ee0002000520ULL, /* 4835: movi r3[23], 1 */
++				0x0500ec50c0000520ULL, /* 4836: mov r3[22], r10[3] */
++				0x0000000000000000ULL, /* 4837: nop */
++				0x0108097381370520ULL, /* 4838: br #622 */
++				0x0010c0000000001fULL, /* 4839: clr r3 */
++				0x0108097481370520ULL, /* 4840: br #622 */
++				0x0000000000000000ULL, /* 4841: nop */
++				0x0000000000000000ULL, /* 4842: nop */
++				0x0000000000000000ULL, /* 4843: nop */
++				0x0000000000000000ULL, /* 4844: nop */
++				0x0000000000000000ULL, /* 4845: nop */
++				0x0000000000000000ULL, /* 4846: nop */
++				0x0000000000000000ULL, /* 4847: nop */
+ 			},
+ 		},
+ 	};
+@@ -8364,18 +8389,28 @@
+ 	unsigned int i, j;
+ 	int ret;
+ 
+-	/* The QCA REO and checksum programs end at PC 4719. */
++	/* The miss-identity program ends at PC4783. Fingerprint every new
++	 * instruction slot before changing the original lookup hooks.
++	 */
+ 	for (i = 0; i < ARRAY_SIZE(patches); i++) {
+ 		unsigned int pc = patches[i].hook_pc;
+-		unsigned int base = round_down(pc, ARRAY_SIZE(block));
+ 
+ 		if (get_unaligned_be64(fw->data + 16 + pc * 8) != 0x0010c0000000001fULL ||
+ 		    get_unaligned_be64(fw->data + 16 + (pc + 1) * 8) ||
+ 		    get_unaligned_be64(fw->data + 16 + (pc + 2) * 8) != 0x0550d01800000522ULL)
+ 			return -ESTALE;
++		for (j = 0; j < ARRAY_SIZE(patches[i].code); j++)
++			if (get_unaligned_be64(fw->data + 16 + (patches[i].code_pc + j) * 8) !=
++			    0x0018000000000040ULL)
++				return -ESTALE;
++	}
++	for (i = 0; i < ARRAY_SIZE(patches); i++) {
++		unsigned int pc = patches[i].hook_pc;
++		unsigned int base = round_down(pc, ARRAY_SIZE(block));
++
+ 		for (j = 0; j < ARRAY_SIZE(patches[i].code); j += 4) {
+ 			ret = zx279133_ppu_hash_write(eth, patches[i].code_pc + j,
+-							 patches[i].code + j);
++						 patches[i].code + j);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -8436,7 +8471,7 @@
+ 	for (i = 0; i < ARRAY_SIZE(hooks); i++)
+ 		if (get_unaligned_be64(fw->data + 16 + hooks[i].pc * 8) != hooks[i].expected)
+ 			return -ESTALE;
+-	/* The scoped flow key ends at PC4759. Check the factory padding. */
++	/* The miss-identity program occupies PC4760..4783. Check factory padding. */
+ 	for (i = 0; i < ARRAY_SIZE(program); i++)
+ 		if (get_unaligned_be64(fw->data + 16 + (4760 + i) * 8) != 0x0018000000000040ULL)
+ 			return -ESTALE;
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -94,7 +94,7 @@
+ MODULE_PARM_DESC(multi_port_queues, "Enable multi-queue SQM hashing on multi-port PON boards (disabled pre-32M; flat Q0)");
+ static bool qca_woe_flow;
+ module_param(qca_woe_flow, bool, 0444);
+-MODULE_PARM_DESC(qca_woe_flow, "Test QCN9224 IPv4 Wi-Fi to Ethernet WAN fast flows with an active WOE datapath");
++MODULE_PARM_DESC(qca_woe_flow, "Test QCN9224 IPv4/IPv6 Wi-Fi to Ethernet WAN fast flows with an active WOE datapath");
+ 
+ static bool zx279133_tun_4in6_enabled(struct zte_nppt *np)
+ {
+@@ -588,11 +588,11 @@
+ 	put_unaligned_le16(vid, key);
+ }
+ 
+-static void zx279133_fast_key_qca(u8 *key, u8 port, u16 peer_id)
++static void zx279133_fast_key_qca(u8 *key, u8 port, u16 peer_id, bool ipv6)
+ {
+ 	/* PPU key bytes 13..15 carry r3[23:0], most-significant byte first. */
+ 	put_unaligned_le16(peer_id, key);
+-	key[2] = BIT(7) | port;
++	key[2] = BIT(7) | (ipv6 ? BIT(6) : 0) | port;
+ }
+ 
+ #define ZX279133_IPV6_CRC_POLY		0x04c11db7
+@@ -1494,14 +1494,15 @@
+ 			return -EOPNOTSUPP;
+ 		}
+ 		wan_port = wireless_in ? zte_nppt_active_eth_wan_port(offload->np, odev) : wan_in;
+-		if (!block->flowtable || *ipv6 ||
++		if (!block->flowtable ||
+ 		    wireless_in == wireless_out || data->vlan.tagged ||
+ 		    data->vlan.edit != ZX_VLAN_KEEP ||
+ 		    data->police_set || data->egress_queue || spec->tun_4in6 || *pppoe_sid ||
+ 		    wan_port < 0 || wan_port >= 16 ||
+ 		    ep->logical_port < 16 || ep->logical_port > 63 || ep->peer_id > GENMASK(13, 0) ||
+ 		    (wireless_out && *ingress != ZX279133_FLOW_PORT_WAN)) {
+-			NL_SET_ERR_MSG_MOD(f->common.extack, "QCA flow test requires plain IPv4 between a WOE STA and the active Ethernet WAN");
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "QCA flow requires plain IPv4/IPv6 between WOE and Ethernet WAN");
+ 			return -EOPNOTSUPP;
+ 		}
+ 		spec->qca_wan_port = wan_port;
+@@ -1669,6 +1670,18 @@
+ 
+ 		if (!snat6 && !dnat6)
+ 			return 0;
++		/* QCA PC237..271 applies the prefix and adjustment halfword
++		 * without updating the transport pseudo-header checksum.
++		 */
++		if (qca &&
++		    (zx279133_ipv6_sum16(&data->src_v6) !=
++		     zx279133_ipv6_sum16(&spec->xlate_src_v6) ||
++		     zx279133_ipv6_sum16(&data->dst_v6) !=
++		     zx279133_ipv6_sum16(&spec->xlate_dst_v6))) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "QCA NAT66 requires checksum-neutral addresses");
++			return -EOPNOTSUPP;
++		}
+ 		if (!READ_ONCE(experimental_nat66)) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 				"NPPT NAT66 offload is disabled; set experimental_nat66=1 to enable");
+@@ -2056,6 +2069,12 @@
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "QCA fast flow requires its PPU ingress key");
+ 		ret = -EOPNOTSUPP;
+ 	}
++	if (!ret && qca && spec.ipv6 &&
++	    !(info.capabilities & ZTE_NPPT_CAP_QCA9224_IPV6_KEY)) {
++		NL_SET_ERR_MSG_MOD(f->common.extack,
++				   "QCA IPv6 flow requires its PPU address-family key");
++		ret = -EOPNOTSUPP;
++	}
+ 	if (!ret && qca) {
+ 		ret = zte_nppt_woe_flow_ready(offload->np, !!spec.woe_ingress.lease_id,
+ 					    !!spec.woe_egress.lease_id);
+@@ -2095,9 +2114,9 @@
+ 	if (qca) {
+ 		if (spec.woe_ingress.lease_id)
+ 			zx279133_fast_key_qca(entry->key, spec.woe_ingress.logical_port,
+-					      spec.woe_ingress.peer_id);
++					      spec.woe_ingress.peer_id, spec.ipv6);
+ 		else
+-			zx279133_fast_key_qca(entry->key, spec.qca_wan_port, 0);
++			zx279133_fast_key_qca(entry->key, spec.qca_wan_port, 0, spec.ipv6);
+ 	}
+ 	entry->spec = spec;
+ #ifdef CONFIG_DEBUG_FS
+@@ -2127,7 +2146,7 @@
+ 				     zx279133_wan_vlan_enabled(offload->np)) ?
+ 			zx279133_vlan_egress_vid(&spec.data) : 0);
+ 		if (qca)
+-			zx279133_fast_key_qca(entry->reply_key, spec.qca_wan_port, 0);
++			zx279133_fast_key_qca(entry->reply_key, spec.qca_wan_port, 0, spec.ipv6);
+ 	}
+ 
+ 	mutex_lock(&offload->lock);
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -168,7 +168,8 @@
+ 				(np->eth && np->eth->ppu_qca9224 ?
+ 				 ZTE_NPPT_CAP_QCA9224_PPU : 0) |
+ 				(np->eth && np->eth->ppu_qca9224 && np->eth->ppu_mcode_prepared ?
+-				 ZTE_NPPT_CAP_QCA9224_FLOW_KEY : 0) |
++				 ZTE_NPPT_CAP_QCA9224_FLOW_KEY |
++				 ZTE_NPPT_CAP_QCA9224_IPV6_KEY : 0) |
+ 				(np->eth && np->eth->multi_port_mode ?
+ 				 ZTE_NPPT_CAP_MULTI_PORT : 0) |
+ 				(np->eth && np->eth->ppu_wifi_d15_loaded ?
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -49,6 +49,7 @@
+ #define ZTE_NPPT_CAP_WIFI_OFFLOAD	BIT_ULL(13)
+ #define ZTE_NPPT_CAP_QCA9224_PPU		BIT_ULL(14)
+ #define ZTE_NPPT_CAP_QCA9224_FLOW_KEY	BIT_ULL(15)
++#define ZTE_NPPT_CAP_QCA9224_IPV6_KEY	BIT_ULL(16)
+ 
+ enum zx279133_flow_port {
+ 	ZX279133_FLOW_PORT_NONE,

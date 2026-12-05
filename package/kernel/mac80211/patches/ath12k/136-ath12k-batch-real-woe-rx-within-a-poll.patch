@@ -1,0 +1,437 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: collect ordered WOE RX batches within one poll
+
+Hold descriptors only for a complete sequence of 32 eligible frames.
+Drain earlier software frames in place, and retire the batch in capture
+order before reading any later REO8 descriptors. Recheck both endpoint
+generations and the key epoch at wireless delivery.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -12,6 +12,7 @@
+ struct ath12k_tx_desc_info;
+ struct hal_reo_dest_ring;
+ struct sk_buff;
++struct sk_buff_head;
+ struct seq_file;
+ struct hal_tx_info;
+ struct hal_wbm_completion_ring_tx;
+@@ -21,6 +22,7 @@
+ #define ATH12K_WOE_TIDS_PER_GROUP 8
+ #define ATH12K_WOE_REO_RING (HAL_SRNG_RING_ID_REO2SW8 - HAL_SRNG_RING_ID_REO2SW1)
+ #define ATH12K_WOE_TX_NONCE_LEN 16
++#define ATH12K_WOE_RX_BATCH 32
+ 
+ bool ath12k_woe_reo_host_requested(struct ath12k_base *ab);
+ void ath12k_woe_peer_route(struct ath12k_link_vif *arvif, const u8 *addr, bool enable);
+@@ -40,6 +42,10 @@
+ bool ath12k_woe_frame_peer_valid(struct ath12k_base *ab, struct ath12k_peer *peer);
+ bool ath12k_woe_take_frame(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
+ 			   struct ath12k_rx_desc_info *desc, struct sk_buff *skb);
++bool ath12k_woe_batch_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
++				struct ath12k_rx_desc_info *desc, struct sk_buff *skb, u8 index);
++void ath12k_woe_batch_start(struct ath12k_base *ab, struct sk_buff_head *msdus);
++int ath12k_woe_batch_next(struct ath12k_base *ab, struct sk_buff **skb);
+ 
+ u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab);
+ u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask);
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -28,6 +28,9 @@
+ static bool woe_pool_probe;
+ static bool woe_rx_pool;
+ static bool woe_reo_probe;
++static bool woe_rx_batch_probe;
++module_param(woe_rx_batch_probe, bool, 0644);
++MODULE_PARM_DESC(woe_rx_batch_probe, "Batch sequenced G7715RXB datagrams to UDP 49200 on REO8");
+ module_param(woe_reo_probe, bool, 0444);
+ MODULE_PARM_DESC(woe_reo_probe, "Route authorized G7715V5 AP stations through host-polled REO8");
+ module_param(woe_rx_pool, bool, 0444);
+@@ -69,6 +72,13 @@
+ 	struct ath12k_base *ab;
+ 	struct delayed_work tid_work;
+ 	struct work_struct frame_work;
++	struct work_struct batch_work;
++	struct zte_nppt_woe_rx_batch batch;
++	struct sk_buff *batch_skbs[ZTE_NPPT_WOE_RX_BATCH];
++	struct ath12k_rx_desc_info *batch_descs[ZTE_NPPT_WOE_RX_BATCH];
++	u64 key_epoch;
++	u8 batch_next;
++	bool batch_pending, batch_ready, batch_delivering;
+ 	struct sk_buff *frame_skb;
+ 	struct sk_buff *frame_rx;
+ 	struct hal_reo_dest_ring frame_reo;
+@@ -99,6 +109,7 @@
+ };
+ 
+ static_assert(ATH12K_WOE_TID_GROUPS == ZTE_NPPT_WOE_TID_GROUPS);
++static_assert(ATH12K_WOE_RX_BATCH == ZTE_NPPT_WOE_RX_BATCH);
+ 
+ bool ath12k_woe_reo_host_requested(struct ath12k_base *ab)
+ {
+@@ -336,6 +347,8 @@
+ 	struct ath12k_woe *woe = ab->woe;
+ 
+ 	lockdep_assert_held(&ab->base_lock);
++	if (woe && peer->woe_tid_group)
++		woe->ops->rx_key_revoke(woe->lease, ++woe->key_epoch);
+ 	if (woe && peer->woe_tid_group && peer->woe_tid_group - 1 == woe->tx.sta_group)
+ 		ath12k_woe_tx_revoke(&woe->tx);
+ 	if (woe && peer->woe_tid_group && peer->woe_tid_group - 1 == woe->frame_group &&
+@@ -365,7 +378,7 @@
+ 	    !peer->sta || peer->mlo || !peer->is_authorized || !peer->woe_pairwise_key ||
+ 	    ath12k_woe_peer_tid_status(ab, peer))
+ 		return -ENODEV;
+-	if (woe->frame_used)
++	if (woe->frame_used || woe->batch_pending)
+ 		return -EBUSY;
+ 	for (group = 0; group < ARRAY_SIZE(woe->tids); group++) {
+ 		struct ath12k_woe_tid *ap = &woe->tids[group];
+@@ -426,22 +439,15 @@
+ 	       !ops->dp_rx_h_l4_cksum_fail(rx);
+ }
+ 
+-bool ath12k_woe_take_frame(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
+-			   struct ath12k_rx_desc_info *desc, struct sk_buff *skb)
+-{
+-	struct ath12k_woe *woe = ab->woe;
++static bool ath12k_woe_rx_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
++				    struct ath12k_rx_desc_info *desc, struct sk_buff *skb,
++				    u16 *length)
++{
+ 	struct ath12k_skb_rxcb *rxcb = ATH12K_SKB_RXCB(skb);
+ 	struct hal_rx_desc *rx = (void *)skb->data;
+-	const u8 *eth;
+ 	u32 flags = le32_to_cpu(reo->rx_msdu_info.info0);
+ 	u32 required = RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU | RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU;
+-	u32 meta = le32_to_cpu(reo->rx_mpdu_info.peer_meta_data);
+-	u16 len;
+-	bool take = false;
+-	struct ath12k_peer *peer;
+-
+-	if (likely(!woe || !READ_ONCE(woe->frame_armed)))
+-		return false;
++
+ 	if (ab->hal_rx_ops != &hal_rx_qcn9274_compact_ops || ab->hal.hal_desc_sz != 128 ||
+ 	    ab->dp.peer_metadata_ver != ATH12K_PEER_METADATA_V1B || rxcb->reinjected ||
+ 	    desc->magic != ATH12K_DP_RX_DESC_MAGIC ||
+@@ -457,11 +463,26 @@
+ 	    ab->hal_rx_ops->rx_desc_get_decap_type(rx) != DP_RX_DECAP_TYPE_ETHERNET2_DIX ||
+ 	    ab->hal_rx_ops->rx_desc_get_l3_pad_bytes(rx) != 2)
+ 		return false;
+-	len = FIELD_GET(RX_MSDU_DESC_INFO0_MSDU_LENGTH, flags);
+-	eth = skb->data + 130;
+-	if (len != sizeof_field(struct zte_nppt_woe_rx_trap, ethernet) ||
+-	    ab->hal_rx_ops->rx_desc_get_msdu_len(rx) != len ||
+-	    !ath12k_woe_rx_unicast(ab, rx, (const struct ethhdr *)eth) ||
++	*length = FIELD_GET(RX_MSDU_DESC_INFO0_MSDU_LENGTH, flags);
++	return *length >= ETH_HLEN && *length <= ZTE_NPPT_WOE_PAYLOAD_BYTES &&
++	       ab->hal_rx_ops->rx_desc_get_msdu_len(rx) == *length &&
++	       ath12k_woe_rx_unicast(ab, rx, (const struct ethhdr *)(skb->data + 130));
++}
++
++bool ath12k_woe_take_frame(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
++			   struct ath12k_rx_desc_info *desc, struct sk_buff *skb)
++{
++	struct ath12k_woe *woe = ab->woe;
++	struct hal_rx_desc *rx = (void *)skb->data;
++	const u8 *eth = skb->data + 130;
++	u32 meta = le32_to_cpu(reo->rx_mpdu_info.peer_meta_data);
++	struct ath12k_peer *peer;
++	bool take = false;
++	u16 len;
++
++	if (likely(!woe || !READ_ONCE(woe->frame_armed)) ||
++	    !ath12k_woe_rx_candidate(ab, reo, desc, skb, &len) ||
++	    len != sizeof_field(struct zte_nppt_woe_rx_trap, ethernet) ||
+ 	    !ath12k_woe_frame_marker(eth, len))
+ 		return false;
+ 	spin_lock(&ab->base_lock);
+@@ -506,11 +527,166 @@
+ 	struct ath12k_woe *woe = ab->woe;
+ 
+ 	lockdep_assert_held(&ab->base_lock);
++	if (woe->batch_delivering) {
++		struct zte_nppt_woe_rx_frame *f = &woe->batch.frames[woe->batch_next - 1];
++		struct ath12k_woe_tid *sta = &woe->tids[f->sta_group];
++		struct ath12k_woe_tid *ap = &woe->tids[f->ap_group];
++
++		return woe->tids_enabled && peer && peer->sta && !peer->mlo &&
++		       peer->is_authorized && peer->woe_pairwise_key &&
++		       peer->woe_tid_group == f->sta_group + 1 && peer->peer_id == sta->peer.peer_id &&
++		       peer->vdev_id == ap->peer.vdev_id && ether_addr_equal(peer->addr, sta->peer.mac) &&
++		       ap->state == ATH12K_WOE_TID_READY && sta->state == ATH12K_WOE_TID_READY &&
++		       ap->peer.generation == f->ap_generation && sta->peer.generation == f->sta_generation &&
++		       woe->key_epoch == f->key_epoch;
++	}
+ 	return peer && peer->sta && peer->is_authorized && !peer->mlo &&
+ 	       peer->woe_tid_group == woe->frame_group + 1 &&
+ 	       peer->peer_id == woe->frame_peer.peer_id && peer->hw_peer_id == woe->frame_hw_peer_id &&
+ 	       peer->vdev_id == woe->frame_peer.vdev_id && ether_addr_equal(peer->addr, woe->frame_peer.mac) &&
+ 	       ath12k_woe_frame_current(woe);
++}
++
++/* Candidates remain on the ordinary NAPI list until the final entry is
++ * validated. A short run therefore needs neither a timer nor a rollback.
++ */
++bool ath12k_woe_batch_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
++				struct ath12k_rx_desc_info *desc, struct sk_buff *skb, u8 index)
++{
++	struct ath12k_woe *woe = ab->woe;
++	struct hal_rx_desc *rx = (void *)skb->data;
++	u8 *eth = skb->data + 130, *ip = eth + ETH_HLEN, *udp = ip + 20;
++	u32 meta = le32_to_cpu(reo->rx_mpdu_info.peer_meta_data);
++	u8 vdev = FIELD_GET(RX_MPDU_DESC_META_DATA_V1B_VDEV_ID, meta);
++	struct zte_nppt_woe_rx_frame *f;
++	struct ath12k_woe_tid *sta, *ap;
++	struct ath12k_peer *peer;
++	unsigned int group;
++	bool take = false;
++	u16 len;
++
++	if (!READ_ONCE(woe_rx_batch_probe) || !woe || READ_ONCE(woe->batch.held) ||
++	    !ath12k_woe_rx_candidate(ab, reo, desc, skb, &len) ||
++	    len < ETH_HLEN + 20 + 8 + 16 || get_unaligned_be16(eth + 12) != ETH_P_IP ||
++	    ip[0] != 0x45 || ip[9] != IPPROTO_UDP || (get_unaligned_be16(ip + 6) & 0x3fff) ||
++	    get_unaligned_be16(ip + 2) != len - ETH_HLEN ||
++	    get_unaligned_be16(udp + 4) != len - ETH_HLEN - 20 ||
++	    get_unaligned_be16(udp + 2) != ZTE_NPPT_WOE_BATCH_PORT ||
++	    memcmp(udp + 8, ZTE_NPPT_WOE_BATCH_MAGIC, sizeof(ZTE_NPPT_WOE_BATCH_MAGIC) - 1))
++		return false;
++	spin_lock(&ab->base_lock);
++	peer = ath12k_peer_find(ab, vdev, eth + ETH_ALEN);
++	if (!woe->tids_enabled || woe->batch_pending || woe->frame_armed || woe->frame_desc ||
++	    woe->frame_held || !peer || !peer->sta || peer->mlo || !peer->is_authorized ||
++	    !peer->woe_pairwise_key || ath12k_woe_peer_tid_status(ab, peer) ||
++	    peer->peer_id != FIELD_GET(RX_MPDU_DESC_META_DATA_V1B_PEER_ID, meta) ||
++	    ab->hal_rx_ops->rx_desc_get_encrypt_type(rx) != peer->sec_type)
++		goto out;
++	sta = &woe->tids[peer->woe_tid_group - 1];
++	for (group = 0; group < ARRAY_SIZE(woe->tids); group++) {
++		ap = &woe->tids[group];
++		if (ap->state == ATH12K_WOE_TID_READY && ap->ap_dev && ap->peer.bssid &&
++		    ap->peer.vdev_id == vdev &&
++		    ether_addr_equal(ap->peer.mac, rx->u.qcn9274_compact.mpdu_start.addr1))
++			break;
++	}
++	if (group == ARRAY_SIZE(woe->tids))
++		goto out;
++	f = &woe->batch.frames[index];
++	*f = (struct zte_nppt_woe_rx_frame) {
++		.sta_group = peer->woe_tid_group - 1, .ap_group = group,
++		.sta_generation = sta->peer.generation, .ap_generation = ap->peer.generation,
++		.ethernet = eth, .len = len, .key_epoch = woe->key_epoch,
++	};
++	static_assert(sizeof(*reo) == sizeof(f->reo));
++	memcpy(f->reo, reo, sizeof(*reo));
++	f->reo[5] = 0;
++	f->reo[6] = 0;
++	woe->batch_descs[index] = desc;
++	woe->batch_skbs[index] = skb;
++	take = true;
++out:
++	spin_unlock(&ab->base_lock);
++	return take;
++}
++
++void ath12k_woe_batch_start(struct ath12k_base *ab, struct sk_buff_head *msdus)
++{
++	struct ath12k_woe *woe = ab->woe;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(woe->batch.frames); i++) {
++		__skb_unlink(woe->batch_skbs[i], msdus);
++		list_del_init(&woe->batch_descs[i]->list);
++	}
++	spin_lock(&ab->base_lock);
++	woe->batch_next = 0;
++	woe->batch_pending = true;
++	spin_unlock(&ab->base_lock);
++	queue_work(system_unbound_wq, &woe->batch_work);
++}
++
++static void ath12k_woe_batch_work(struct work_struct *work)
++{
++	struct ath12k_woe *woe = container_of(work, struct ath12k_woe, batch_work);
++	struct ath12k_base *ab = woe->ab;
++	struct zte_nppt_woe_rx_batch *batch = &woe->batch;
++	unsigned int i, redirected = 0;
++	LIST_HEAD(refill);
++	int ret;
++
++	ret = woe->ops->rx_submit_batch(woe->lease, batch);
++	for (i = 0; i < ARRAY_SIZE(batch->frames); i++) {
++		redirected += batch->frames[i].redirected;
++		if (!batch->held)
++			list_add_tail(&woe->batch_descs[i]->list, &refill);
++	}
++	if (!batch->held)
++		ath12k_dp_rx_bufs_replenish(ab, &ab->dp.rx_refill_buf_ring, &refill, i);
++	dev_info_ratelimited(ab->dev, "WOE RX batch published %u redirected %u/%u held %u status %d\n",
++			     batch->published, redirected, i, batch->held, ret);
++	spin_lock_bh(&ab->base_lock);
++	woe->batch_ready = true;
++	if (woe->tids_enabled)
++		ab->hif.ops->schedule_rx(&ab->ext_irq_grp[0]);
++	spin_unlock_bh(&ab->base_lock);
++}
++
++/* REO8 has a single NAPI consumer. Drain in capture order before reaping
++ * any later REO8 packet, including when a callback exhausts its budget.
++ */
++int ath12k_woe_batch_next(struct ath12k_base *ab, struct sk_buff **skb)
++{
++	struct ath12k_woe *woe = ab->woe;
++	unsigned int i;
++	int ret = 0;
++
++	if (likely(!woe || !READ_ONCE(woe->batch_pending)))
++		return 0;
++	spin_lock_bh(&ab->base_lock);
++	woe->batch_delivering = false;
++	if (!woe->batch_ready) {
++		ret = -EAGAIN;
++		goto out;
++	}
++	i = woe->batch_next;
++	if (i == ARRAY_SIZE(woe->batch.frames)) {
++		woe->batch_ready = false;
++		WRITE_ONCE(woe->batch_pending, false);
++		goto out;
++	}
++	*skb = woe->batch_skbs[i];
++	woe->batch_skbs[i] = NULL;
++	woe->batch_next++;
++	if (woe->batch.published && !woe->batch.frames[i].redirected) {
++		dev_kfree_skb_any(*skb);
++		*skb = NULL;
++	}
++	woe->batch_delivering = !!*skb;
++	ret = 1;
++out:
++	spin_unlock_bh(&ab->base_lock);
++	return ret;
+ }
+ 
+ static void ath12k_woe_frame_work(struct work_struct *work)
+@@ -808,6 +984,14 @@
+ 		peer->woe_tid_group = 0;
+ 	spin_unlock_bh(&ab->base_lock);
+ 	flush_work(&woe->frame_work);
++	flush_work(&woe->batch_work);
++	if (woe->batch_pending) {
++		while (woe->batch_next < ARRAY_SIZE(woe->batch_skbs))
++			dev_kfree_skb_any(woe->batch_skbs[woe->batch_next++]);
++		woe->batch_pending = false;
++		woe->batch_ready = false;
++		woe->batch_delivering = false;
++	}
+ 	dev_kfree_skb_any(xchg(&woe->frame_rx, NULL));
+ 	cancel_delayed_work_sync(&woe->tid_work);
+ 	/* The provider restores all remaining rows before dropping REO8. */
+@@ -1115,7 +1299,8 @@
+ 	    !woe->ops->tx_probe_slot || !woe->ops->tx_probe_abort ||
+ 	    !woe->ops->tx_probe_publish || !woe->ops->tx_probe_complete || !woe->ops->ap_revoke ||
+ 	    !woe->ops->rx_unprepare || !woe->ops->tid_set || !woe->ops->tid_clear ||
+-	    !woe->ops->rx_pool_alloc || !woe->ops->rx_test_frame) {
++	    !woe->ops->rx_pool_alloc || !woe->ops->rx_test_frame ||
++	    !woe->ops->rx_submit_batch || !woe->ops->rx_key_revoke) {
+ 		ret = -EOPNOTSUPP;
+ 		goto free;
+ 	}
+@@ -1136,6 +1321,7 @@
+ 	woe->ab = ab;
+ 	INIT_DELAYED_WORK(&woe->tid_work, ath12k_woe_tid_work);
+ 	INIT_WORK(&woe->frame_work, ath12k_woe_frame_work);
++	INIT_WORK(&woe->batch_work, ath12k_woe_batch_work);
+ 	spin_lock_bh(&ab->base_lock);
+ 	ab->woe = woe;
+ 	spin_unlock_bh(&ab->base_lock);
+@@ -1187,6 +1373,21 @@
+ 	ath12k_info(ab, "WOE host DMA pool released\n");
+ }
+ #else
++bool ath12k_woe_batch_candidate(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
++				struct ath12k_rx_desc_info *desc, struct sk_buff *skb, u8 index)
++{
++	return false;
++}
++
++void ath12k_woe_batch_start(struct ath12k_base *ab, struct sk_buff_head *msdus)
++{
++}
++
++int ath12k_woe_batch_next(struct ath12k_base *ab, struct sk_buff **skb)
++{
++	return 0;
++}
++
+ int ath12k_woe_tx_arm(struct ath12k_base *ab, const u8 *mac, const char *nonce)
+ {
+ 	return -EOPNOTSUPP;
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -3042,6 +3042,7 @@
+ 	struct ath12k_skb_rxcb *rxcb;
+ 	int total_msdu_reaped = 0;
+ 	int trap_work = 0;
++	u8 candidates = 0;
+ 	u8 hw_link_id, device_id;
+ 	struct hal_srng *srng;
+ 	struct sk_buff *msdu;
+@@ -3050,13 +3051,26 @@
+ 
+ 	__skb_queue_head_init(&msdu_list);
+ 	if (ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING && budget > 0) {
++		int state;
++
++		while ((state = ath12k_woe_batch_next(ab, &msdu)) > 0) {
++			if (msdu) {
++				__skb_queue_tail(&msdu_list, msdu);
++				ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, true);
++			}
++			trap_work++;
++			if (!--budget)
++				return trap_work;
++		}
++		if (state < 0)
++			return trap_work;
+ 		msdu = ath12k_woe_dequeue_frame(ab);
+ 		if (msdu) {
+ 			__skb_queue_tail(&msdu_list, msdu);
+ 			ath12k_dp_rx_process_received_packets(ab, napi, &msdu_list, true);
+-			trap_work = 1;
++			trap_work++;
+ 			if (!--budget)
+-				return 1;
++				return trap_work;
+ 		}
+ 	}
+ 
+@@ -3163,6 +3177,7 @@
+ 
+ 			ath12k_dp_rx_woe_sample(ab, srng->ring_id, desc, msdu, cookie, frame);
+ 			if (frame) {
++				candidates = 0;
+ 				ath12k_woe_submit_frame(ab, msdu);
+ 				done = true;
+ 				if (++total_msdu_reaped >= budget)
+@@ -3173,6 +3188,18 @@
+ 		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
+ 		num_buffs_reaped[device_id]++;
+ 		__skb_queue_tail(&msdu_list, msdu);
++		if (ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING && partner_ab == ab &&
++		    ath12k_woe_batch_candidate(ab, desc, desc_info, msdu, candidates)) {
++			if (++candidates == ATH12K_WOE_RX_BATCH) {
++				ath12k_woe_batch_start(ab, &msdu_list);
++				num_buffs_reaped[device_id] -= ATH12K_WOE_RX_BATCH;
++				total_msdu_reaped++;
++				done = true;
++				break;
++			}
++		} else {
++			candidates = 0;
++		}
+ 
+ 		if (!rxcb->is_continuation) {
+ 			total_msdu_reaped++;

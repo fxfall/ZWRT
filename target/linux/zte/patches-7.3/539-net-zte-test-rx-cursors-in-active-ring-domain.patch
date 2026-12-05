@@ -1,0 +1,45 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: test RX cursor loading in the active ring domain
+
+Compare disabled and active ring load sequences while read-empty is held.
+Keep ptr_set_en clear across ring activation. Holding it across enable
+raised the raw pending count on hardware despite the read-empty gate.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -3246,7 +3246,7 @@
+ 	unsigned int mode = test & 3, i;
+ 	int ret = -EBUSY;
+ 
+-	if (test > 7 || !IS_ALIGNED(index, dwords))
++	if (test > 11 || !IS_ALIGNED(index, dwords))
+ 		return -EINVAL;
+ 	if (!mutex_trylock(&eth->datapath_lock))
+ 		return -EAGAIN;
+@@ -3310,8 +3310,16 @@
+ 	    !zx279133_woe_cursor_gated(base, entered))
+ 		goto fault;
+ 	zx279133_woe_rx_stage(lease, "cursor-test-gated");
++	if (test >= 8) {
++		zx279133_woe_rx_mask(base, 0x205000, BIT(0), BIT(0));
++		if (!(readl(base + 0x205000) & BIT(0)) ||
++		    !zx279133_woe_cursor_gated(base, entered))
++			goto fault;
++		zx279133_woe_rx_stage(lease, "cursor-test-active-before-load");
++	}
+ 	/* Cases 0..3 sample the disabled ring. Cases 4..7 repeat those
+ 	 * sequences and then sample the active ring behind read-empty.
++	 * Cases 8..11 perform the load with the gated ring already active.
+ 	 * 0: clear, set=0, load, set=0
+ 	 * 1: clear, set=0, set=1, load, set=0
+ 	 * 2: clear, set=0, load, set=1, set=0
+@@ -3337,7 +3345,8 @@
+ 	if (!zx279133_woe_cursor_gated(base, entered))
+ 		goto fault;
+ 	if (test >= 4) {
+-		zx279133_woe_rx_mask(base, 0x205000, BIT(0), BIT(0));
++		if (test < 8)
++			zx279133_woe_rx_mask(base, 0x205000, BIT(0), BIT(0));
+ 		if (!(readl(base + 0x205000) & BIT(0)) ||
+ 		    !zx279133_woe_cursor_gated(base, entered))
+ 			goto fault;

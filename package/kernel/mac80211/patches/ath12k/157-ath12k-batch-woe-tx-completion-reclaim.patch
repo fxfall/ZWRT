@@ -1,0 +1,181 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] ath12k: batch WOE WBM4 payload recycling
+
+Collect up to 64 validated WBM4 completions before returning their payloads
+to the NPU. Flush the final partial batch before completion polling exits,
+and update payload statistics once per batch. Keep the separate diagnostic
+TX completion path and fault handling. Require the ABI 23 batch callback.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -19,6 +19,8 @@
+ 
+ #if IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)
+ #include <linux/zte_nppt_woe.h>
++
++static_assert(ATH12K_WOE_TX_BATCH == ZTE_NPPT_WOE_TX_BATCH);
+ 
+ static bool woe_queue_probe;
+ module_param(woe_queue_probe, bool, 0444);
+@@ -1763,8 +1765,34 @@
+ 	return posted;
+ }
+ 
++void ath12k_woe_tx_flush(struct ath12k_base *ab, struct ath12k_woe_tx_batch *batch)
++{
++	struct ath12k_woe *woe = ab->woe;
++	const struct hal_wbm_completion_ring_tx *last = batch->last;
++	int ret;
++
++	if (!batch->count)
++		return;
++	spin_lock_bh(&ab->base_lock);
++	woe->payload_completed += batch->count;
++	woe->payload_acked += batch->acked;
++	woe->payload_completion_dma = batch->address[batch->count - 1];
++	woe->payload_completion_info[0] = le32_to_cpu(last->info0);
++	woe->payload_completion_info[1] = le32_to_cpu(last->info1);
++	woe->payload_completion_info[2] = le32_to_cpu(last->info2);
++	woe->payload_completion_info[3] = le32_to_cpu(last->info3);
++	spin_unlock_bh(&ab->base_lock);
++	ret = woe->ops->tx_reclaim_batch(woe->lease, batch->address, batch->count);
++	if (ret)
++		dev_warn_ratelimited(ab->dev, "WOE payload batch reclaim (%u) failed: %d\n",
++				     batch->count, ret);
++	batch->count = 0;
++	batch->acked = 0;
++}
++
+ bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
+-			    struct hal_wbm_completion_ring_tx *status, u32 *host_desc)
++			    struct hal_wbm_completion_ring_tx *status, u32 *host_desc,
++			    struct ath12k_woe_tx_batch *batch)
+ {
+ 	struct ath12k_woe *woe = ab->woe;
+ 	u32 info0 = le32_to_cpu(status->info0);
+@@ -1781,9 +1809,15 @@
+ 		  FIELD_GET(HAL_WBM_COMPL_TX_INFO0_DESC_TYPE, info0) == HAL_WBM_REL_DESC_TYPE_REL_MSDU;
+ 	address = le32_to_cpu(status->buf_va_lo) |
+ 		((u64)le32_get_bits(status->buf_va_hi, BUFFER_ADDR_INFO1_ADDR) << 32);
+-	spin_lock_bh(&ab->base_lock);
+-	if (woe->tx.submitted && address == woe->tx.dma) {
++	/* The separate probe allocation never aliases the payload pool. A
++	 * normal payload completion needs the statistics lock only at flush.
++	 */
++	if (address == READ_ONCE(woe->tx.dma)) {
+ 		struct ath12k_woe_tx_test *tx = &woe->tx;
++
++		spin_lock_bh(&ab->base_lock);
++		if (!tx->submitted)
++			goto unlock_fault;
+ 
+ 		if (tx->released && trusted)
+ 			goto consumed;
+@@ -1813,19 +1847,13 @@
+ 		return false;
+ 	}
+ 	if (!trusted)
+-		goto unlock_fault;
+-	woe->payload_completed++;
+-	woe->payload_completion_dma = address;
+-	woe->payload_completion_info[0] = info0;
+-	woe->payload_completion_info[1] = le32_to_cpu(status->info1);
+-	woe->payload_completion_info[2] = le32_to_cpu(status->info2);
+-	woe->payload_completion_info[3] = le32_to_cpu(status->info3);
++		goto fault;
++	batch->address[batch->count++] = address;
++	batch->last = status;
+ 	if (FIELD_GET(HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON, info0) == HAL_WBM_TQM_REL_REASON_FRAME_ACKED)
+-		woe->payload_acked++;
+-	spin_unlock_bh(&ab->base_lock);
+-	ret = woe->ops->tx_reclaim(woe->lease, address);
+-	if (ret)
+-		dev_warn_ratelimited(ab->dev, "WOE payload reclaim %pad failed: %d\n", &address, ret);
++		batch->acked++;
++	if (batch->count == ARRAY_SIZE(batch->address))
++		ath12k_woe_tx_flush(ab, batch);
+ 	return true;
+ consumed:
+ 	spin_unlock_bh(&ab->base_lock);
+@@ -1872,7 +1900,8 @@
+ 	if (!woe->ops || woe->ops->version != ZTE_NPPT_WOE_API_VERSION ||
+ 	    !woe->ops->claim || !woe->ops->release ||
+ 	    !woe->ops->tx_prepare || !woe->ops->tx_start || !woe->ops->tx_stop || !woe->ops->tx_unprepare ||
+-	    !woe->ops->tx_reclaim || !woe->ops->tx_reclaim_fault || !woe->ops->rx_prepare ||
++	    !woe->ops->tx_reclaim || !woe->ops->tx_reclaim_batch ||
++	    !woe->ops->tx_reclaim_fault || !woe->ops->rx_prepare ||
+ 	    !woe->ops->tx_probe_slot || !woe->ops->tx_probe_abort ||
+ 	    !woe->ops->tx_probe_publish || !woe->ops->tx_probe_complete || !woe->ops->ap_revoke ||
+ 	    !woe->ops->rx_unprepare || !woe->ops->rx_set_receiver || !woe->ops->tid_set || !woe->ops->tid_clear ||
+@@ -2119,8 +2148,13 @@
+ 	return mask;
+ }
+ 
++void ath12k_woe_tx_flush(struct ath12k_base *ab, struct ath12k_woe_tx_batch *batch)
++{
++}
++
+ bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
+-			    struct hal_wbm_completion_ring_tx *status, u32 *host_desc)
++			    struct hal_wbm_completion_ring_tx *status, u32 *host_desc,
++			    struct ath12k_woe_tx_batch *batch)
+ {
+ 	return false;
+ }
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -24,6 +24,7 @@
+ #define ATH12K_WOE_REO_RING (HAL_SRNG_RING_ID_REO2SW8 - HAL_SRNG_RING_ID_REO2SW1)
+ #define ATH12K_WOE_TX_NONCE_LEN 16
+ #define ATH12K_WOE_RX_BATCH 32
++#define ATH12K_WOE_TX_BATCH 64
+ #define ATH12K_WOE_RX_DEFERRED_MAX (8 * ATH12K_WOE_RX_BATCH)
+ 
+ bool ath12k_woe_reo_host_requested(struct ath12k_base *ab);
+@@ -68,8 +69,17 @@
+ void ath12k_woe_tx_key_revoke(struct ath12k_base *ab, struct ath12k_peer *peer);
+ bool ath12k_woe_try_tx(struct ath12k_link_vif *arvif, struct sk_buff *skb,
+ 		       const struct hal_tx_info *info, struct ath12k_tx_desc_info *tx_desc);
++struct ath12k_woe_tx_batch {
++	dma_addr_t address[ATH12K_WOE_TX_BATCH];
++	const struct hal_wbm_completion_ring_tx *last;
++	unsigned int count;
++	unsigned int acked;
++};
++
++void ath12k_woe_tx_flush(struct ath12k_base *ab, struct ath12k_woe_tx_batch *batch);
+ bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
+-			    struct hal_wbm_completion_ring_tx *status, u32 *host_desc);
++			    struct hal_wbm_completion_ring_tx *status, u32 *host_desc,
++			    struct ath12k_woe_tx_batch *batch);
+ 
+ void ath12k_woe_pool_init(struct ath12k_base *ab);
+ void ath12k_woe_tx_stop(struct ath12k_base *ab, bool can_wait);
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.c
+@@ -1007,6 +1007,7 @@
+ 
+ void ath12k_dp_tx_completion_handler(struct ath12k_base *ab, int ring_id)
+ {
++	struct ath12k_woe_tx_batch batch = { .count = 0, .acked = 0 };
+ 	struct ath12k *ar;
+ 	struct ath12k_dp *dp = &ab->dp;
+ 	int hal_ring_id = dp->tx_ring[ring_id].tcl_comp_ring.ring_id;
+@@ -1057,7 +1058,7 @@
+ 		tx_ring->tx_status_tail =
+ 			ATH12K_TX_COMPL_NEXT(ab, tx_ring->tx_status_tail);
+ 		tx_status = &tx_ring->tx_status[tx_ring->tx_status_tail];
+-		if (ath12k_woe_tx_complete(ab, ring_id, tx_status, &probe_desc))
++		if (ath12k_woe_tx_complete(ab, ring_id, tx_status, &probe_desc, &batch))
+ 			continue;
+ 		ath12k_dp_tx_status_parse(ab, tx_status, &ts);
+ 
+@@ -1112,6 +1113,7 @@
+ 		ath12k_dp_tx_complete_msdu(ar, &desc_params, &ts,
+ 					   tx_ring->tcl_data_ring_id);
+ 	}
++	ath12k_woe_tx_flush(ab, &batch);
+ }
+ 
+ static int

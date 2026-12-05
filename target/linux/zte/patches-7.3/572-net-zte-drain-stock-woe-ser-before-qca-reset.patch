@@ -1,0 +1,498 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: drain stock WOE SER before QCA reset
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -25,6 +25,7 @@
+ #include <linux/workqueue.h>
+ #include "zx279133.h"
+ #include "zx279133-woe.h"
++#include "zx279133-woe-ser.h"
+ 
+ /* Forty aligned 1600-byte frames fit in each 64 KiB allocation. Avoid a
+  * multi-megabyte contiguous payload allocation during wireless restart.
+@@ -340,6 +341,10 @@
+ };
+ 
+ struct zte_nppt_woe {
++	struct woe_ser_state ser;
++	u32 ser_rx_irq;
++	int (*ser_collect)(void *private, u32 dma);
++	void *ser_private;
+ 	struct zx279133_woe_provider *provider;
+ 	struct device *wifi;
+ 	u64 id;
+@@ -1114,6 +1119,8 @@
+ 	lockdep_assert_held(&eth->datapath_lock);
+ 	if (!lease->tx_prepared)
+ 		return 0;
++	if (lease->ser.stage == WOE_SER_QUIESCED)
++		return 0;
+ 	lease->tx_stopping = true;
+ 	WRITE_ONCE(lease->tx_started, false);
+ 	spin_lock_bh(&provider->ap_lock);
+@@ -4054,8 +4061,50 @@
+ 	return lease->rx_stop_fault ? -EUCLEAN : 0;
+ }
+ 
++static bool woe_rx_pool_contains(struct zte_nppt_woe *lease, u32 dma);
++
++static u32 zx279133_woe_ser_read(void *private, u32 reg)
++{
++	struct zte_nppt_woe *lease = private;
++
++	return readl(lease->provider->eth->base + reg);
++}
++
++static void zx279133_woe_ser_write(void *private, u32 reg, u32 value)
++{
++	struct zte_nppt_woe *lease = private;
++
++	writel(value, lease->provider->eth->base + reg);
++}
++
++static void zx279133_woe_ser_pause(void *private)
++{
++	usleep_range(100, 200);
++}
++
++static int zx279133_woe_ser_collect(void *private, u32 dma)
++{
++	struct zte_nppt_woe *lease = private;
++
++	if (!woe_rx_pool_contains(lease, dma))
++		return -ERANGE;
++	return lease->ser_collect(lease->ser_private, dma);
++}
++
++static struct woe_ser_io zx279133_woe_ser_io(struct zte_nppt_woe *lease)
++{
++	return (struct woe_ser_io) {
++		.private = lease,
++		.read = zx279133_woe_ser_read,
++		.write = zx279133_woe_ser_write,
++		.pause = zx279133_woe_ser_pause,
++		.recycle = zx279133_woe_ser_collect,
++	};
++}
++
+ static int zx279133_woe_rx_start(struct zte_nppt_woe *lease, u32 index, bool probe)
+ {
++	struct woe_ser_io ser_io = zx279133_woe_ser_io(lease);
+ 	const u32 dwords = ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32);
+ 	u32 enable, control;
+ 	struct zx279133_eth *eth = lease->provider->eth;
+@@ -4109,31 +4158,11 @@
+ 	 * any pointer. v49 loaded with SER asserted and read back its saved
+ 	 * cursor, then observed zero after ring enable. Clear SER first.
+ 	 */
+-	zx279133_woe_rx_mask(base, 0x205004, BIT(0), 0);
+-	zx279133_woe_rx_mask(base, 0x204d98, BIT(0), 0);
+-	if ((readl(base + 0x205004) & BIT(0)) || (readl(base + 0x204d98) & BIT(0)))
++	ret = woe_ser_restart(&ser_io);
++	if (ret)
+ 		goto start_fault;
+ 	if (!lease->rx_start_reported)
+-		zx279133_woe_rx_stage(lease, "ser-released");
+-	/* Stock SER initializes an empty ring at zero. QCA may hand over at
+-	 * any index, including after a native exception; only the host tracks it.
+-	 */
+-	writel(0, base + 0x2051ec);
+-	if (readl(base + 0x204d8c) != step || readl(base + 0x2051ec) ||
+-	    readl(base + 0x2051e8) || readl(base + 0x205354) ||
+-	    readl(base + 0x205380) || readl(base + 0x2051c0))
+-		goto start_fault;
+-	if (!lease->rx_start_reported)
+-		zx279133_woe_rx_stage(lease, "cursors-loaded");
+-	/* ser_part2 releases read-empty, enables the ring, then writes
+-	 * ptr_set_en=0 again (0x12f38..0x12f60). The producer still equals
+-	 * the consumer. Only rx_window_publish may expose new descriptors.
+-	 */
+-	zx279133_woe_rx_mask(base, 0x204ffc, BIT(12), 0);
+-	zx279133_woe_rx_mask(base, 0x205000, BIT(0), BIT(0));
+-	zx279133_woe_rx_mask(base, 0x204d98, BIT(0), 0);
+-	if (!lease->rx_start_reported)
+-		zx279133_woe_rx_stage(lease, "ring-enabled");
++		zx279133_woe_rx_stage(lease, "ser-part2-ring-enabled");
+ 	/* No descriptor has been published during cursor restore. v51's
+ 	 * consumer caught up to the requested index by reading stale entries,
+ 	 * with matching enter/SOP/EOP counters. Require the enter counter to
+@@ -5068,6 +5097,12 @@
+ 		goto unlock;
+ 	if (zx279133_woe_rx_stop_locked(lease))
+ 		goto unlock;
++	if (lease->ser.stage == WOE_SER_QUIESCED) {
++		zx279133_woe_rx_mask(eth->base, 0x205004, BIT(0), 0);
++		zx279133_woe_rx_mask(eth->base, 0x204ffc, BIT(12), 0);
++		writel(lease->ser_rx_irq, eth->base + 0x20504c);
++		writel(lease->rx_step_saved, eth->base + 0x204d8c);
++	}
+ 	spin_lock_bh(&lease->provider->ap_lock);
+ 	lease->probe_open = false;
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+@@ -5171,7 +5206,111 @@
+ 	kvfree(lease);
+ }
+ 
++static int zx279133_woe_ser_prepare(struct zte_nppt_woe *lease,
++				   int (*collect)(void *private, u32 dma), void *private)
++{
++	struct zx279133_eth *eth = lease->provider->eth;
++	struct zx279133_woe_returns *returns;
++	struct woe_ser_io io = zx279133_woe_ser_io(lease);
++	void __iomem *ring = eth->idm_mem + ZX279133_IDM_FREE_RING2;
++	u32 pending, tail;
++	unsigned int budget = WOE_RETURN_ENTRIES;
++	int ret;
++
++	mutex_lock(&eth->datapath_lock);
++	if (lease->ser.stage == WOE_SER_QUIESCED) {
++		ret = 0;
++		goto unlock;
++	}
++	if (!collect || !lease->rx_prepared || !lease->rx_stock ||
++	    lease->rx_stop_fault || READ_ONCE(lease->tx_pool_fault)) {
++		ret = -EUCLEAN;
++		goto fault;
++	}
++	lease->tx_stopping = true;
++	lease->tx_enabled = false;
++	WRITE_ONCE(lease->tx_started, false);
++	spin_lock_bh(&lease->provider->ap_lock);
++	lease->probe_open = false;
++	spin_unlock_bh(&lease->provider->ap_lock);
++	ret = zte_nppt_woe_retire(lease->provider->np, lease->id,
++				  ZTE_NPPT_WOE_RETIRE_LEASE, 0);
++	if (ret)
++		goto fault;
++	RCU_INIT_POINTER(eth->woe_rx_client, NULL);
++	synchronize_rcu();
++	lease->ser_collect = collect;
++	lease->ser_private = private;
++	lease->ser_rx_irq = readl(eth->base + 0x20504c);
++	ret = woe_ser_prepare(&io, &lease->ser);
++	if (ret)
++		goto fault;
++	napi_synchronize(&eth->napi);
++	returns = eth->woe_returns;
++	while ((pending = readl(eth->base + 0x28008c))) {
++		u32 index;
++
++		if (!returns || pending > budget || pending >= WOE_RETURN_ENTRIES) {
++			ret = -EOVERFLOW;
++			goto fault;
++		}
++		budget -= pending;
++		for (index = 0; index < pending; index++) {
++			u32 cursor = zx279133_woe_return_index(returns->cursor, index);
++
++			ret = zx279133_woe_ser_collect(lease,
++					ioread32be(ring + cursor * sizeof(u32)));
++			if (ret)
++				goto fault;
++			lease->ser.reclaimed++;
++		}
++		writel(pending, eth->base + 0x28007c);
++		ret = readl_poll_timeout(eth->base + 0x28008c, tail, !tail, 100, 1000000);
++		if (ret)
++			goto fault;
++		returns->cursor = zx279133_woe_return_index(returns->cursor, pending);
++		returns->acked += pending;
++	}
++	spin_lock_bh(&lease->provider->ap_lock);
++	while (lease->rx_stock_raw_tail != lease->rx_stock_raw_head) {
++		__le32 *reo = lease->rx_stock_raws[lease->rx_stock_raw_tail];
++
++		ret = zx279133_woe_ser_collect(lease, le32_to_cpu(reo[0]));
++		if (ret)
++			break;
++		lease->ser.reclaimed++;
++		lease->rx_stock_raw_tail = (lease->rx_stock_raw_tail + 1) %
++					   ARRAY_SIZE(lease->rx_stock_raws);
++	}
++	spin_unlock_bh(&lease->provider->ap_lock);
++	if (ret)
++		goto fault;
++	lease->rx_stock_returned += lease->ser.reclaimed;
++	lease->rx_started = false;
++	lease->tx_status = 0;
++	atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
++	dev_info(eth->dev, "WOE SER part1 quiesced: reclaimed=%u free_read=%#x fifo=%#x\n",
++		 lease->ser.reclaimed, readl(eth->base + WOE_FREE_READ),
++		 readl(eth->base + WOE_FREE_FIFO));
++	goto unlock;
++
++fault:
++	if (lease->ser.stage != WOE_SER_QUARANTINED)
++		lease->ser.failed = lease->ser.stage;
++	lease->ser.stage = WOE_SER_QUARANTINED;
++	lease->rx_stop_fault = true;
++	WRITE_ONCE(lease->tx_pool_fault, true);
++	dev_err(eth->dev, "WOE SER quarantined: stage=%u error=%d reclaimed=%u\n",
++		lease->ser.failed, ret, lease->ser.reclaimed);
++unlock:
++	lease->ser_collect = NULL;
++	lease->ser_private = NULL;
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
+ static const struct zte_nppt_woe_ops zx279133_woe_ops = {
++	.ser_prepare = zx279133_woe_ser_prepare,
+ 	.version = ZTE_NPPT_WOE_API_VERSION,
+ 	.claim = zx279133_woe_claim,
+ 	.tx_prepare = zx279133_woe_tx_prepare,
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-woe-ser.h
+@@ -0,0 +1,231 @@
++#ifndef ZX279133_WOE_SER_H
++#define ZX279133_WOE_SER_H
++
++enum woe_ser_stage {
++	WOE_SER_NEW,
++	WOE_SER_TX_DRAIN,
++	WOE_SER_RX_DRAIN,
++	WOE_SER_RX_RECLAIM,
++	WOE_SER_FREE_RESET,
++	WOE_SER_QUIESCED,
++	WOE_SER_QUARANTINED,
++};
++
++struct woe_ser_io {
++	void *private;
++	u32 (*read)(void *private, u32 reg);
++	void (*write)(void *private, u32 reg, u32 value);
++	void (*pause)(void *private);
++	int (*recycle)(void *private, u32 dma);
++};
++
++struct woe_ser_state {
++	enum woe_ser_stage stage, failed;
++	u32 reclaimed;
++};
++
++static u32 woe_ser_read(const struct woe_ser_io *io, u32 reg)
++{
++	return io->read(io->private, reg);
++}
++
++static void woe_ser_write(const struct woe_ser_io *io, u32 reg, u32 value)
++{
++	io->write(io->private, reg, value);
++	io->read(io->private, reg);
++}
++
++static int woe_ser_mask(const struct woe_ser_io *io, u32 reg, u32 mask, u32 value)
++{
++	woe_ser_write(io, reg, (woe_ser_read(io, reg) & ~mask) | value);
++	return (woe_ser_read(io, reg) & mask) == value ? 0 : -EIO;
++}
++
++static int woe_ser_equal(const struct woe_ser_io *io, u32 left, u32 right, u32 mask)
++{
++	unsigned int attempt;
++
++	for (attempt = 0; attempt < 10000; attempt++) {
++		if ((woe_ser_read(io, left) & mask) == (woe_ser_read(io, right) & mask))
++			return 0;
++		io->pause(io->private);
++	}
++	return -ETIMEDOUT;
++}
++
++static int woe_ser_poll(const struct woe_ser_io *io, u32 reg, u32 mask, u32 value)
++{
++	unsigned int attempt;
++
++	for (attempt = 0; attempt < 10000; attempt++) {
++		if ((woe_ser_read(io, reg) & mask) == value)
++			return 0;
++		io->pause(io->private);
++	}
++	return -ETIMEDOUT;
++}
++
++static int woe_ser_rx_idle(const struct woe_ser_io *io)
++{
++	unsigned int attempt;
++	u32 entered;
++
++	for (attempt = 0; attempt < 10000; attempt++) {
++		entered = woe_ser_read(io, 0x205914) & 0xffff;
++		if (entered == (woe_ser_read(io, 0x2059c0) & 0xffff) &&
++		    entered == (woe_ser_read(io, 0x2059d8) & 0xffff) &&
++		    (woe_ser_read(io, 0x205adc) & 0xffff) ==
++		    (woe_ser_read(io, 0x205af4) & 0xffff) &&
++		    (woe_ser_read(io, 0x205b14) & 0xffff) ==
++		    (woe_ser_read(io, 0x205b2c) & 0xffff))
++			return 0;
++		io->pause(io->private);
++	}
++	return -ETIMEDOUT;
++}
++
++static int woe_ser_prepare(const struct woe_ser_io *io, struct woe_ser_state *state)
++{
++	u32 remaining, ack, dma;
++	unsigned int budget = 511;
++	int ret;
++
++	if (state->stage == WOE_SER_QUIESCED)
++		return 0;
++	if (state->stage != WOE_SER_NEW)
++		return -EUCLEAN;
++	state->stage = WOE_SER_TX_DRAIN;
++	for (remaining = 0; remaining < 10000; remaining++) {
++		if ((woe_ser_read(io, 0x24088) >> 16) ==
++		    (woe_ser_read(io, 0x24094) & 0xffff))
++			break;
++		io->pause(io->private);
++	}
++	if (remaining == 10000) {
++		ret = -ETIMEDOUT;
++		goto fault;
++	}
++	ret = woe_ser_mask(io, 0x20474c, BIT(0), BIT(0));
++	if (ret)
++		goto fault;
++	ret = woe_ser_equal(io, 0x205c80, 0x205d10, U32_MAX);
++	if (ret)
++		goto fault;
++	ret = woe_ser_mask(io, 0x20474c, BIT(9), BIT(9));
++	if (ret)
++		goto fault;
++	ret = woe_ser_equal(io, 0x205fb8, 0x205fdc, 0xffff);
++	if (ret)
++		goto fault;
++	ret = woe_ser_mask(io, 0x204754, BIT(0) | BIT(6) | BIT(12), 0);
++	if (ret)
++		goto fault;
++	state->stage = WOE_SER_RX_DRAIN;
++	ret = woe_ser_mask(io, 0x20504c, BIT(7) | BIT(1), BIT(1));
++	if (ret)
++		goto fault;
++	ret = woe_ser_mask(io, 0x204ffc, BIT(12), BIT(12));
++	if (ret)
++		goto fault;
++	ret = woe_ser_mask(io, 0x205004, BIT(0), BIT(0));
++	if (ret)
++		goto fault;
++	ret = woe_ser_rx_idle(io);
++	if (ret)
++		goto fault;
++	ret = woe_ser_mask(io, 0x205000, BIT(0), 0);
++	if (ret)
++		goto fault;
++	woe_ser_write(io, 0x204ffc, woe_ser_read(io, 0x204ffc) | BIT(6));
++	woe_ser_write(io, 0x205354, 0);
++	woe_ser_write(io, 0x205380, 0);
++	woe_ser_write(io, 0x2051e8, 0);
++	woe_ser_write(io, 0x2051c0, 0);
++	state->stage = WOE_SER_RX_RECLAIM;
++	ack = woe_ser_read(io, 0x2802a8) & 0xffffff;
++	while ((remaining = woe_ser_read(io, 0x280510) & 0x1ff)) {
++		if (remaining > budget) {
++			ret = -EOVERFLOW;
++			goto fault;
++		}
++		budget -= remaining;
++		while (remaining--) {
++			woe_ser_write(io, 0x280500, woe_ser_read(io, 0x280500) | BIT(0));
++			ret = woe_ser_poll(io, 0x280504, BIT(0), BIT(0));
++			if (ret)
++				goto fault;
++			dma = woe_ser_read(io, 0x280508);
++			ret = io->recycle(io->private, dma);
++			if (ret)
++				goto fault;
++			state->reclaimed++;
++			woe_ser_write(io, 0x28050c, ack);
++		}
++	}
++	state->stage = WOE_SER_FREE_RESET;
++	ret = woe_ser_mask(io, 0x28047c, BIT(0), BIT(0));
++	if (ret)
++		goto fault;
++	ret = woe_ser_mask(io, 0x2c0010, BIT(25) | BIT(28), 0);
++	if (ret)
++		goto fault;
++	ret = woe_ser_poll(io, 0x2804d8, 0x1ff, 0);
++	if (ret)
++		goto fault;
++	ret = woe_ser_mask(io, 0x2c0010, BIT(25) | BIT(28), BIT(25) | BIT(28));
++	if (ret)
++		goto fault;
++	woe_ser_write(io, 0x280464, 0);
++	woe_ser_write(io, 0x2804cc, BIT(16));
++	woe_ser_write(io, 0x2804cc, 0);
++	ret = woe_ser_poll(io, 0x280470, U32_MAX, 0);
++	if (ret)
++		goto fault;
++	ret = woe_ser_mask(io, 0x28047c, BIT(0), 0);
++	if (ret)
++		goto fault;
++	ret = woe_ser_mask(io, 0x20474c, BIT(0) | BIT(9), 0);
++	if (ret)
++		goto fault;
++	woe_ser_write(io, 0x204750, woe_ser_read(io, 0x204750) | BIT(6));
++	woe_ser_write(io, 0x204750, woe_ser_read(io, 0x204750) & ~BIT(6));
++	woe_ser_write(io, 0x204000, 0);
++	ret = woe_ser_poll(io, 0x204000, 7, 0);
++	if (ret)
++		goto fault;
++	state->stage = WOE_SER_QUIESCED;
++	return 0;
++
++fault:
++	state->failed = state->stage;
++	state->stage = WOE_SER_QUARANTINED;
++	woe_ser_write(io, 0x204ffc, woe_ser_read(io, 0x204ffc) | BIT(12));
++	woe_ser_write(io, 0x205004, woe_ser_read(io, 0x205004) | BIT(0));
++	return ret;
++}
++
++static int woe_ser_restart(const struct woe_ser_io *io)
++{
++	int ret;
++
++	ret = woe_ser_mask(io, 0x205004, BIT(0), 0);
++	if (ret)
++		return ret;
++	ret = woe_ser_mask(io, 0x204d98, BIT(0), 0);
++	if (ret)
++		return ret;
++	woe_ser_write(io, 0x2051e8, 0);
++	woe_ser_write(io, 0x2051ec, 0);
++	woe_ser_write(io, 0x205354, 0);
++	woe_ser_write(io, 0x205380, 0);
++	woe_ser_write(io, 0x2051c0, 0);
++	ret = woe_ser_mask(io, 0x204ffc, BIT(12), 0);
++	if (ret)
++		return ret;
++	ret = woe_ser_mask(io, 0x205000, BIT(0), BIT(0));
++	if (ret)
++		return ret;
++	return woe_ser_mask(io, 0x204d98, BIT(0), 0);
++}
++
++#endif
+--- a/include/linux/zte_nppt_woe.h
++++ b/include/linux/zte_nppt_woe.h
+@@ -6,7 +6,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+ 
+-#define ZTE_NPPT_WOE_API_VERSION 26
++#define ZTE_NPPT_WOE_API_VERSION 27
+ #define ZTE_NPPT_WOE_RX_BATCH 32
+ #define ZTE_NPPT_WOE_BATCH_PORT 49200
+ #define ZTE_NPPT_WOE_BATCH_MAGIC "G7715RXB"
+@@ -249,6 +249,8 @@
+ 	 * held is the number of published descriptors not yet returned.
+ 	 */
+ 	int (*rx_stock_reap)(struct zte_nppt_woe *lease, struct zte_nppt_woe_rx_completions *result);
++	int (*ser_prepare)(struct zte_nppt_woe *lease,
++			   int (*collect)(void *private, u32 dma), void *private);
+ };
+ 
+ const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void);

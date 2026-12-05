@@ -1,0 +1,71 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] pinctrl: zte: add SSP0 peripheral pins
+
+--- a/drivers/pinctrl/pinctrl-zx279133.c
++++ b/drivers/pinctrl/pinctrl-zx279133.c
+@@ -76,6 +76,10 @@
+ static const char * const zx279133_pcie0_groups[] = { "p4-2", "p4-3" };
+ static const char * const zx279133_pcie1_groups[] = { "p4-4", "p4-5" };
+ 
++static const char * const zx279133_ssp0_groups[] = {
++	"p1-0", "p1-1", "p1-2", "p1-3", "p1-4",
++};
++
+ enum zx279133_mux_function {
+ 	ZX279133_MUX_GPIO,
+ 	ZX279133_MUX_SPIFC,
+@@ -85,6 +89,7 @@
+ 	ZX279133_MUX_MDIO0,
+ 	ZX279133_MUX_PCIE0,
+ 	ZX279133_MUX_PCIE1,
++	ZX279133_MUX_SSP0,
+ };
+ 
+ static const struct pinfunction zx279133_functions[] = {
+@@ -104,6 +109,8 @@
+ 			    ARRAY_SIZE(zx279133_pcie0_groups)),
+ 	PINCTRL_PINFUNCTION("pcie1", zx279133_pcie1_groups,
+ 			    ARRAY_SIZE(zx279133_pcie1_groups)),
++	PINCTRL_PINFUNCTION("ssp0", zx279133_ssp0_groups,
++			    ARRAY_SIZE(zx279133_ssp0_groups)),
+ };
+ 
+ static const struct zx279133_mux_range zx279133_mux_ranges[][6] = {
+@@ -239,6 +246,10 @@
+ 		return -EINVAL;
+ 
+ 	switch (function) {
++	case ZX279133_MUX_SSP0:
++		if (group < 15 || group > 19)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
+ 	case ZX279133_MUX_GPIO:
+ 		return zx279133_set_pin_mux(pctldev, group,
+ 					     pinctrl->gpio_mux[group]);
+--- a/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
++++ b/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
+@@ -29,7 +29,7 @@
+ 
+     properties:
+       function:
+-        enum: [gpio, i2c0, mdio0, pcie0, pcie1, pon_ben, pwm, spifc]
++        enum: [gpio, i2c0, mdio0, pcie0, pcie1, pon_ben, pwm, spifc, ssp0]
+ 
+       pins:
+         minItems: 1
+@@ -111,6 +111,15 @@
+       - if:
+           properties:
+             function:
++              const: ssp0
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p1-0, p1-1, p1-2, p1-3, p1-4]
++      - if:
++          properties:
++            function:
+               const: pcie0
+         then:
+           properties:

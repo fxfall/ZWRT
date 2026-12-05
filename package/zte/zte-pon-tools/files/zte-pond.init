@@ -8,6 +8,26 @@ USE_PROCD=1
 PROG=/usr/sbin/zte-pond
 CALIB_STATE=/var/run/zte-pon-calib.state
 
+is_g7715v5() {
+	tr '\000' '\n' < /proc/device-tree/compatible | grep -qx 'zte,zx279133-g7715v5'
+}
+
+calibrate_optics() {
+	local cal_err
+	if ! cal_err="$(/usr/sbin/zte-pon-calibrate 2>&1 >/dev/null)"; then
+		logger -t zte-pon-calibrate -p daemon.err "${cal_err:-BOSA calibration failed}"
+		return 1
+	fi
+}
+
+apply_g7715_config() {
+	local apply_err
+	if ! apply_err="$(/usr/sbin/zte-ponctl apply --require-sn 2>&1 >/dev/null)"; then
+		logger -t zte-ponctl -p daemon.err "${apply_err:-PON configuration failed}"
+		return 1
+	fi
+}
+
 find_pon_netdev() {
 	local p
 	for p in /sys/bus/platform/drivers/zx279133-pon/*/net/*; do
@@ -181,7 +201,7 @@ ensure_bosa_calibration() {
 }
 
 start_service() {
-	local enabled pon_dev
+	local enabled auto_cal pon_dev
 
 	# Pure-Ethernet routers without PON DT node skip silently
 	has_pon_hardware || return 0
@@ -200,14 +220,23 @@ start_service() {
 		return 0
 	fi
 
-	if [ -d "/sys/class/net/$pon_dev" ]; then
-		ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
-	fi
-
-	ensure_bosa_calibration
-
-	if [ -x /usr/sbin/zte-ponctl ]; then
-		/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+	auto_cal="$(uci -q get pon.main.auto_calibrate || echo 1)"
+	if is_g7715v5; then
+		[ -c /dev/zte-pon ] && [ -d "/sys/class/net/$pon_dev" ] || return 1
+		if [ "$auto_cal" = "1" ] &&
+		   ! grep -qsxE 'calib_status=(applied|already_calibrated)' "$CALIB_STATE"; then
+			calibrate_optics || return 1
+		fi
+		apply_g7715_config || return 1
+		ip link set dev "$pon_dev" up || return 1
+	else
+		if [ -d "/sys/class/net/$pon_dev" ]; then
+			ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
+		fi
+		ensure_bosa_calibration
+		if [ -x /usr/sbin/zte-ponctl ]; then
+			/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+		fi
 	fi
 
 	mkdir -p /var/run
@@ -231,11 +260,15 @@ reload_service() {
 		[ -x /usr/sbin/zte-ponctl ] && /usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
 		return 0
 	fi
-	ensure_bosa_calibration
-	if [ -x /usr/sbin/zte-ponctl ]; then
-		/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+	if ! is_g7715v5; then
+		ensure_bosa_calibration
 	fi
 	if pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then
+		if is_g7715v5; then
+			apply_g7715_config || return 1
+		elif [ -x /usr/sbin/zte-ponctl ]; then
+			/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+		fi
 		procd_send_signal zte-pond '*' HUP 2>/dev/null || restart
 	else
 		start

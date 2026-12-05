@@ -318,6 +318,12 @@ return view.extend({
 	fetchAll: function() {
 		return Promise.all([
 			api.execMgrJson('status-json').then(function(st) {
+				if (st && st.role === 'mini-olt') {
+					return api.execMgrJson('miniolt-service', {}).then(function(service) {
+						st.miniolt_service = service;
+						return { data: st, error: null };
+					});
+				}
 				return { data: st || {}, error: null };
 			}).catch(function(err) {
 				return {
@@ -2843,6 +2849,8 @@ return view.extend({
 
 	buildDashboard: function() {
 		var st = this.statusData || {};
+		if (st.role === 'mini-olt')
+			return [this.buildMinioltStatus(st.miniolt || {}, st.miniolt_service || {})];
 		return [
 			this.buildHeroCard(st),
 			this.buildOpticalCard(st),
@@ -2851,6 +2859,50 @@ return view.extend({
 			this.buildL2BridgeCard(st),
 			this.buildNetdevsCard(st)
 		];
+	},
+
+	buildMinioltStatus: function(olt, service) {
+		var self = this;
+		var phy = olt.serdes || {};
+		var rx = olt.gpon_rx || {};
+		var spi = olt.spi_abi || {};
+		var nd = olt.netdev || {};
+		var running = Number.isInteger(service.pid) && service.pid > 0;
+		var serviceState = running ? _('Running') : (service.available ? _('Stopped') : _('Unavailable'));
+		var actionLabel = running ? _('Stop Mini-OLT') : _('Start Mini-OLT');
+		var state = function(value, on, off) {
+			return value == null ? _('Unavailable') : (api.flagOn(value) ? on : off);
+		};
+		return E('section', { 'class': 'zpon-card' }, [
+			E('div', { 'class': 'zpon-card-header' }, [
+				E('h3', { 'class': 'zpon-card-title' }, _('GPON Mini-OLT')),
+				L.hasViewPermission() && (service.available || running) ? E('button', {
+					'class': 'zpon-btn',
+					'click': function() {
+						if (!self.busy)
+							self.runAction(running ? 'miniolt-stop' : 'miniolt-start', actionLabel);
+					}
+				}, actionLabel) : ''
+			]),
+			E('div', { 'class': 'zpon-kv' }, [
+				renderKvRow(_('Mini-OLT Control Service'), serviceState),
+				renderKvRow(_('Process ID'), running ? service.pid : null),
+				renderKvRow(_('SerDes'), state(phy.enabled, _('Enabled'), _('Disabled'))),
+				renderKvRow(_('PLL Lock'), state(phy.pll_locked, _('Locked'), _('Unlocked'))),
+				renderKvRow(_('CDR Lock'), state(phy.cdr_locked, _('Locked'), _('Unlocked'))),
+				renderKvRow(_('Loss of Signal'), state(phy.rx_los, _('Active'), _('Clear'))),
+				renderKvRow(_('GPON Upstream Receiver'), state(rx.urxr_init_done, _('Ready'), _('Pending'))),
+				renderKvRow(_('GPON Upstream DBRu'), state(rx.udbr_init_done, _('Ready'), _('Pending'))),
+				renderKvRow(_('Management Interface'), nd.name || _('Unavailable')),
+				renderKvRow(_('Management Link'), nd.operstate),
+				renderKvRow(_('Management RX / TX Packets'), nd.present ?
+					api.fmtNum(nd.rx_packets) + ' / ' + api.fmtNum(nd.tx_packets) : null),
+				renderKvRow(_('SPI Reads / Writes / Errors'), olt.spi_abi ?
+					[spi.reads, spi.writes, spi.errors].map(api.fmtNum).join(' / ') : null),
+				renderKvRow(_('Last SPI Register'), spi.last_reg),
+				renderKvRow(_('Last SPI Return Code'), spi.last_errno)
+			])
+		]);
 	},
 
 	render: function(res) {

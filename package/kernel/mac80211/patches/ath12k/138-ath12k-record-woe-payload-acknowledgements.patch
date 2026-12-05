@@ -1,0 +1,71 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: record WOE payload acknowledgement status
+
+Keep the last WBM4 completion and count TQM-acknowledged payloads under
+base_lock. Report them through the existing WOE debugfs status for
+hardware-generated descriptors as well as the host descriptor probe.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -87,6 +87,9 @@
+ 	struct work_struct batch_work;
+ 	struct zte_nppt_woe_rx_batch batch;
+ 	atomic64_t batch_stats[ATH12K_WOE_BATCH_STAT_COUNT];
++	u64 payload_completed, payload_acked;
++	dma_addr_t payload_completion_dma;
++	u32 payload_completion_info[4];
+ 	struct sk_buff *batch_skbs[ZTE_NPPT_WOE_RX_BATCH];
+ 	struct ath12k_rx_desc_info *batch_descs[ZTE_NPPT_WOE_RX_BATCH];
+ 	u64 key_epoch;
+@@ -319,12 +322,19 @@
+ 	struct ath12k_base *ab = s->private;
+ 	struct ath12k_woe_tx_test tx;
+ 	u64 batch_stats[ATH12K_WOE_BATCH_STAT_COUNT];
++	u64 payload_completed, payload_acked;
++	dma_addr_t payload_dma;
++	u32 payload_info[4];
+ 	unsigned int i;
+ 	int ret = 0;
+ 
+ 	spin_lock_bh(&ab->base_lock);
+ 	if (ab->woe) {
+ 		tx = ab->woe->tx;
++		payload_completed = ab->woe->payload_completed;
++		payload_acked = ab->woe->payload_acked;
++		payload_dma = ab->woe->payload_completion_dma;
++		memcpy(payload_info, ab->woe->payload_completion_info, sizeof(payload_info));
+ 		for (i = 0; i < ARRAY_SIZE(batch_stats); i++)
+ 			batch_stats[i] = atomic64_read(&ab->woe->batch_stats[i]);
+ 	} else {
+@@ -353,6 +363,14 @@
+ 		   batch_stats[ATH12K_WOE_BATCH_MSDU_COUNT_REJECTED], batch_stats[ATH12K_WOE_BATCH_PAYLOAD_REJECTED],
+ 		   batch_stats[ATH12K_WOE_BATCH_PEER_REJECTED], batch_stats[ATH12K_WOE_BATCH_ACCEPTED],
+ 		   batch_stats[ATH12K_WOE_BATCH_MAX_RUN], batch_stats[ATH12K_WOE_BATCH_QUEUED]);
++	seq_printf(s, "payload_completed=%llu payload_acked=%llu dma=%pad source=%u reason=%u peer=%u tid=%u\n",
++		   payload_completed, payload_acked, &payload_dma,
++		   u32_get_bits(payload_info[0], HAL_WBM_COMPL_TX_INFO0_REL_SRC_MODULE),
++		   u32_get_bits(payload_info[0], HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON),
++		   u32_get_bits(payload_info[3], HAL_WBM_COMPL_TX_INFO3_PEER_ID),
++		   u32_get_bits(payload_info[3], HAL_WBM_COMPL_TX_INFO3_TID));
++	seq_printf(s, "payload_wbm_info=%08x %08x %08x %08x\n", payload_info[0],
++		   payload_info[1], payload_info[2], payload_info[3]);
+ 	return 0;
+ }
+ 
+@@ -1297,6 +1315,16 @@
+ 		spin_unlock_bh(&ab->base_lock);
+ 		return false;
+ 	}
++	woe->payload_completed++;
++	woe->payload_completion_dma = address;
++	woe->payload_completion_info[0] = le32_to_cpu(status->info0);
++	woe->payload_completion_info[1] = le32_to_cpu(status->info1);
++	woe->payload_completion_info[2] = le32_to_cpu(status->info2);
++	woe->payload_completion_info[3] = le32_to_cpu(status->info3);
++	if (!le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_WBM_INTERNAL_ERROR) &&
++	    le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_REL_SRC_MODULE) == HAL_WBM_REL_SRC_MODULE_TQM &&
++	    le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON) == HAL_WBM_TQM_REL_REASON_FRAME_ACKED)
++		woe->payload_acked++;
+ 	spin_unlock_bh(&ab->base_lock);
+ 	ret = woe->ops->tx_reclaim(woe->lease, address);
+ 	if (ret)

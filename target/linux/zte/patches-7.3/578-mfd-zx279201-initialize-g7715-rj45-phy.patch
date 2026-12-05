@@ -1,0 +1,64 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] mfd: zx279201: initialize G7715 copper PHY host interface
+
+The companion has a fixed 2500BASE-X connection to the RTL8221B. Its
+PHY is registered on MDIO but has no netdev attachment to run config_init.
+A RAM boot can inherit the factory SerDes option mode 3, with copper link
+up but no frames crossing XMAC3. Select the fixed host interface through
+the PHY driver and cycle copper power after initialization. Defer until
+the PHY driver is bound and leave an attached PHY to its existing owner.
+
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -408,6 +408,41 @@
+ 	return zx201_mac_configure(map, ZX201_CPU_MAC, 0);
+ }
+ 
++static int zx201_configure_rj45_phy(struct device *dev)
++{
++	struct device_node *node;
++	struct phy_device *phydev;
++	int ret;
++
++	node = of_parse_phandle(dev->of_node, "phy-handle", 0);
++	if (!node)
++		return -ENODEV;
++	phydev = of_phy_find_device(node);
++	of_node_put(node);
++	if (!phydev)
++		return -EPROBE_DEFER;
++	if (!phydev->drv) {
++		ret = -EPROBE_DEFER;
++		goto out;
++	}
++	if (phydev->attached_dev) {
++		ret = -EBUSY;
++		goto out;
++	}
++	phydev->interface = PHY_INTERFACE_MODE_2500BASEX;
++	ret = phy_init_hw(phydev);
++	if (ret)
++		goto out;
++	ret = phy_suspend(phydev);
++	if (ret)
++		goto out;
++	usleep_range(20000, 25000);
++	ret = phy_resume(phydev);
++out:
++	put_device(&phydev->mdio.dev);
++	return ret;
++}
++
+ static int zx201_configure_rj45_port(struct regmap *map)
+ {
+ 	unsigned int i, val;
+@@ -729,6 +764,9 @@
+ 	if (!of_machine_is_compatible("zte,zx279133-g7715v5"))
+ 		return 0;
+ 
++	ret = zx201_configure_rj45_phy(&spi->dev);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret, "RJ45 PHY 2500BASE-X setup failed\n");
+ 	ret = devm_add_action_or_reset(&spi->dev, zx201_disable_ports, regmap);
+ 	if (ret)
+ 		return ret;

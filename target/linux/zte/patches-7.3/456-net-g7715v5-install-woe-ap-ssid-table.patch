@@ -1,0 +1,153 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: install the WOE SSID row for each AP vdev
+
+Map the port-zero firmware vdev to the matching isolated logical SSID
+with the native NP1 host trap. Tie the row to its BSSID TID lifetime and
+verify publication and withdrawal. Preserve the other three vdevs in the
+physical ERAM block and keep ownership information after a timeout.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -9095,7 +9095,7 @@
+ #define WOE_TID_BSSID	BIT(9)
+ #define WOE_TID_REORDER	BIT(18)
+ 
+-static int zx279133_woe_tid_row_write(struct zx279133_eth *eth, u32 block,
++static int zx279133_woe_row_write_verify(struct zx279133_eth *eth, u32 block,
+ 				      const u32 *data)
+ {
+ 	u32 check[4];
+@@ -9108,6 +9108,52 @@
+ 	if (ret)
+ 		return ret;
+ 	return memcmp(check, data, sizeof(check)) ? -EIO : 0;
++}
++
++int zx279133_woe_ssid_update(struct zx279133_eth *eth,
++			     struct zx279133_woe_ssid *ssid, bool add)
++{
++	/* WOE port zero, three-address AP, isolated, with NP1 host trap. */
++	u32 installed = BIT(31) | BIT(30) | BIT(27) | ssid->vdev;
++	u32 row[4], block, lane = ssid->vdev % ARRAY_SIZE(row);
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (ssid->vdev > 15 || add == ssid->dirty)
++		return -EINVAL;
++	ret = zx279133_sdt_block(eth, 0x66, 32, ssid->vdev, 1, &block);
++	if (ret)
++		return ret;
++	/* Four independent vdevs share each ERAM block. Snapshot only our
++	 * lane and reread the block on removal to preserve its neighbours.
++	 */
++	mutex_lock(&eth->np_ind_lock);
++	ret = __zx279133_smmu0_read(eth, block << 7, row, 4, ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		goto out;
++	if (add) {
++		if (row[lane] & BIT(31)) {
++			ret = -EEXIST;
++			goto out;
++		}
++		ssid->saved = row[lane];
++		ssid->dirty = true;
++		row[lane] = installed;
++	} else if (row[lane] == ssid->saved) {
++		ssid->dirty = false;
++		goto out;
++	} else if (row[lane] == installed) {
++		row[lane] = ssid->saved;
++	} else {
++		ret = -ESTALE;
++		goto out;
++	}
++	ret = zx279133_woe_row_write_verify(eth, block, row);
++	if (!ret && !add)
++		ssid->dirty = false;
++out:
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
+ }
+ 
+ static int zx279133_woe_tid_restore(struct zx279133_eth *eth, u32 block,
+@@ -9126,7 +9172,7 @@
+ 		if (memcmp(row, tid->saved[i], sizeof(row))) {
+ 			if (memcmp(row, tid->installed, sizeof(row)))
+ 				return -ESTALE;
+-			ret = zx279133_woe_tid_row_write(eth, block + i, tid->saved[i]);
++			ret = zx279133_woe_row_write_verify(eth, block + i, tid->saved[i]);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -9177,7 +9223,7 @@
+ 	for (i = 0; i < ARRAY_SIZE(tid->saved); i++) {
+ 		/* A command may time out after reaching ERAM. */
+ 		tid->dirty |= BIT(i);
+-		ret = zx279133_woe_tid_row_write(eth, block + i, tid->installed);
++		ret = zx279133_woe_row_write_verify(eth, block + i, tid->installed);
+ 		if (ret) {
+ 			if (zx279133_woe_tid_restore(eth, block, tid))
+ 				ret = -EUCLEAN;
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -47,6 +47,7 @@
+ 
+ struct zx279133_woe_sta {
+ 	struct zte_nppt_woe_peer peer;
++	struct zx279133_woe_ssid ssid;
+ 	struct zx279133_woe_row mac;
+ 	struct zx279133_woe_row v2;
+ };
+@@ -909,10 +910,15 @@
+ 	struct zx279133_woe_sta *sta = &provider->stations[group];
+ 	int ret;
+ 
+-	if (!provider->tids[group].dirty && !sta->mac.words && !sta->v2.words)
++	if (!provider->tids[group].dirty && !sta->ssid.dirty && !sta->mac.words && !sta->v2.words)
+ 		return 0;
+ 	if (!eth->hardware_prepared || !eth->ppu_qca9224 || !eth->flow_offload)
+ 		return -EAGAIN;
++	if (sta->ssid.dirty) {
++		ret = zx279133_woe_ssid_update(eth, &sta->ssid, false);
++		if (ret)
++			return ret;
++	}
+ 	ret = zx279133_woe_row_clear(eth->flow_offload, &sta->mac);
+ 	if (ret)
+ 		return ret;
+@@ -937,8 +943,15 @@
+ 	    eth->ppu_qca9224 && eth->flow_offload) {
+ 		ret = zx279133_woe_tid_update(eth, group, &provider->tids[group],
+ 					     true, peer->bssid);
+-		if (!ret && !peer->bssid) {
+-			ret = zx279133_woe_sta_add(provider, group, peer);
++		if (!ret) {
++			if (peer->bssid) {
++				struct zx279133_woe_ssid *ssid = &provider->stations[group].ssid;
++
++				ssid->vdev = peer->vdev_id;
++				ret = zx279133_woe_ssid_update(eth, ssid, true);
++			} else {
++				ret = zx279133_woe_sta_add(provider, group, peer);
++			}
+ 			if (ret && zx279133_woe_group_restore(provider, group))
+ 				ret = -EUCLEAN;
+ 		}
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -10,6 +10,15 @@
+ 	u8 dirty;
+ };
+ 
++struct zx279133_woe_ssid {
++	u32 saved;
++	u8 vdev;
++	bool dirty;
++};
++
++int zx279133_woe_ssid_update(struct zx279133_eth *eth,
++			     struct zx279133_woe_ssid *ssid, bool add);
++
+ int zx279133_woe_tid_update(struct zx279133_eth *eth, u16 group,
+ 			    struct zx279133_woe_tid *tid, bool add, bool bssid);
+ 

@@ -1,0 +1,269 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: load G7715V5 factory INI for diagnosis
+
+The factory QCN9224 host advertises firmware INI support in host
+capability TLV 0x2e, then sends the INI file via QMI 0x56 before
+the board data and calibration transfers. Reproduce that exchange
+on G7715V5 when the diagnostic parameter and board file are present.
+
+Keep the file optional and the diagnostic off by default. Use the
+same retained firmware buffer for capability declaration and all
+download segments, including after a firmware restart.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/qmi.c
++++ b/drivers/net/wireless/ath/ath12k/qmi.c
+@@ -13,12 +13,29 @@
+ #include <linux/firmware.h>
+ #include <linux/of_address.h>
+ #include <linux/ioport.h>
++#include <linux/moduleparam.h>
+ #include <linux/of_reserved_mem.h>
+ 
+ #define SLEEP_CLOCK_SELECT_INTERNAL_BIT	0x02
+ #define HOST_CSTATE_BIT			0x04
+ #define PLATFORM_CAP_PCIE_GLOBAL_RESET	0x08
+ #define ATH12K_QMI_MAX_CHUNK_SIZE	2097152
++#define ATH12K_G7715V5_FW_INI_FILE	"g7715v5-fw_ini_cfg.bin"
++#define QMI_WLANFW_INI_FILE_REQ_V01	0x0056
++#define QMI_WLANFW_INI_FILE_REQ_MSG_V01_MAX_LEN	6174
++
++static bool g7715v5_fw_ini;
++module_param(g7715v5_fw_ini, bool, 0444);
++MODULE_PARM_DESC(g7715v5_fw_ini, "Load optional G7715V5 firmware INI via QMI");
++
++struct ath12k_qmi_ini_file_req {
++	s32 file_type;
++	u32 total_size;
++	u32 seg_id;
++	u32 data_len;
++	u8 data[QMI_WLANFW_MAX_DATA_SIZE_V01];
++	u8 end;
++};
+ 
+ static const struct qmi_elem_info wlfw_host_mlo_chip_info_s_v01_ei[] = {
+ 	{
+@@ -508,6 +525,24 @@ static const struct qmi_elem_info qmi_wl
+ 					   feature_list),
+ 	},
+ 	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x2e,
++		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
++					   fw_ini_support_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x2e,
++		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
++					   fw_ini_support),
++	},
++	{
+ 		.data_type	= QMI_EOTI,
+ 		.array_type	= NO_ARRAY,
+ 		.tlv_type	= QMI_COMMON_TLV_TYPE,
+@@ -531,6 +566,63 @@ static const struct qmi_elem_info qmi_wl
+ 	},
+ };
+ 
++/* The factory sender includes all five optional TLVs in each segment. */
++static const struct qmi_elem_info ath12k_qmi_ini_file_req_ei[] = {
++	{
++		.data_type	= QMI_SIGNED_4_BYTE_ENUM,
++		.elem_len	= 1,
++		.elem_size	= sizeof(s32),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x10,
++		.offset		= offsetof(struct ath12k_qmi_ini_file_req, file_type),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u32),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x11,
++		.offset		= offsetof(struct ath12k_qmi_ini_file_req, total_size),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u32),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x12,
++		.offset		= offsetof(struct ath12k_qmi_ini_file_req, seg_id),
++	},
++	{
++		.data_type	= QMI_DATA_LEN,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u16),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x13,
++		.offset		= offsetof(struct ath12k_qmi_ini_file_req, data_len),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= QMI_WLANFW_MAX_DATA_SIZE_V01,
++		.elem_size	= sizeof(u8),
++		.array_type	= VAR_LEN_ARRAY,
++		.tlv_type	= 0x13,
++		.offset		= offsetof(struct ath12k_qmi_ini_file_req, data),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x14,
++		.offset		= offsetof(struct ath12k_qmi_ini_file_req, end),
++	},
++	{
++		.data_type	= QMI_EOTI,
++		.array_type	= NO_ARRAY,
++		.tlv_type	= QMI_COMMON_TLV_TYPE,
++	},
++};
++
+ static const struct qmi_elem_info qmi_wlanfw_phy_cap_req_msg_v01_ei[] = {
+ 	{
+ 		.data_type	= QMI_EOTI,
+@@ -2155,12 +2247,67 @@ device_cleanup:
+ 	return ret;
+ }
+ 
++static int ath12k_qmi_send_ini_file(struct ath12k_base *ab,
++				    const struct firmware *fw)
++{
++	struct qmi_wlanfw_host_cap_resp_msg_v01 resp = {};
++	struct qmi_handle *handle = &ab->qmi.handle;
++	struct ath12k_qmi_ini_file_req *req;
++	struct qmi_txn txn;
++	u32 remaining = fw->size;
++	int ret = 0;
++
++	req = kzalloc(sizeof(*req), GFP_KERNEL);
++	if (!req)
++		return -ENOMEM;
++
++	while (remaining) {
++		req->total_size = remaining;
++		req->data_len = min_t(u32, remaining, sizeof(req->data));
++		req->end = req->data_len == remaining;
++		memcpy(req->data, fw->data + (fw->size - remaining), req->data_len);
++
++		/* Both commands return only the standard result TLV. */
++		ret = qmi_txn_init(handle, &txn, qmi_wlanfw_host_cap_resp_msg_v01_ei,
++				   &resp);
++		if (ret < 0)
++			break;
++
++		ret = qmi_send_request(handle, NULL, &txn,
++				       QMI_WLANFW_INI_FILE_REQ_V01,
++				       QMI_WLANFW_INI_FILE_REQ_MSG_V01_MAX_LEN,
++				       ath12k_qmi_ini_file_req_ei, req);
++		if (ret < 0) {
++			qmi_txn_cancel(&txn);
++			break;
++		}
++
++		ret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));
++		if (ret < 0)
++			break;
++
++		if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
++			ath12k_warn(ab, "G7715V5 firmware INI segment %u rejected, result %u error %u\n",
++				    req->seg_id, resp.resp.result, resp.resp.error);
++			ret = -EREMOTEIO;
++			break;
++		}
++
++		remaining -= req->data_len;
++		req->seg_id++;
++	}
++
++	kfree(req);
++	return ret < 0 ? ret : 0;
++}
++
+ /* clang stack usage explodes if this is inlined */
+ static noinline_for_stack
+ int ath12k_qmi_host_cap_send(struct ath12k_base *ab)
+ {
+ 	struct qmi_wlanfw_host_cap_req_msg_v01 req = {};
+ 	struct qmi_wlanfw_host_cap_resp_msg_v01 resp = {};
++	const struct firmware *fw_ini = NULL;
+ 	struct qmi_txn txn;
+ 	int ret = 0;
+ 
+@@ -2206,7 +2353,26 @@ int ath12k_qmi_host_cap_send(struct ath1
+ 
+ 	ret = ath12k_host_cap_parse_mlo(ab, &req);
+ 	if (ret < 0)
+-		goto out;
++		return ret;
++
++	if (g7715v5_fw_ini && ab->hif.bus == ATH12K_BUS_PCI &&
++	    ab->hw_params->hw_rev == ATH12K_HW_QCN9274_HW20 &&
++	    ab->fw_mode == ATH12K_FIRMWARE_MODE_NORMAL &&
++	    of_machine_is_compatible("zte,zx279133-g7715v5")) {
++		fw_ini = ath12k_core_firmware_request(ab, ATH12K_G7715V5_FW_INI_FILE);
++		if (IS_ERR(fw_ini)) {
++			ath12k_warn(ab, "G7715V5 firmware INI %s unavailable: %ld\n",
++				    ATH12K_G7715V5_FW_INI_FILE, PTR_ERR(fw_ini));
++			fw_ini = NULL;
++		} else if (!fw_ini->size || fw_ini->size > U32_MAX) {
++			ath12k_warn(ab, "G7715V5 firmware INI invalid size %zu\n", fw_ini->size);
++			release_firmware(fw_ini);
++			fw_ini = NULL;
++		} else {
++			req.fw_ini_support_valid = 1;
++			req.fw_ini_support = 1;
++		}
++	}
+ 
+ 	ret = qmi_txn_init(&ab->qmi.handle, &txn,
+ 			   qmi_wlanfw_host_cap_resp_msg_v01_ei, &resp);
+@@ -2234,7 +2400,17 @@ int ath12k_qmi_host_cap_send(struct ath1
+ 		goto out;
+ 	}
+ 
++	if (fw_ini) {
++		ret = ath12k_qmi_send_ini_file(ab, fw_ini);
++		if (ret)
++			ath12k_warn(ab, "G7715V5 firmware INI QMI download failed: %d\n", ret);
++		else
++			ath12k_info(ab, "G7715V5 firmware INI downloaded via QMI (%zu bytes)\n",
++				    fw_ini->size);
++	}
++
+ out:
++	release_firmware(fw_ini);
+ 	return ret;
+ }
+ 
+--- a/drivers/net/wireless/ath/ath12k/qmi.h
++++ b/drivers/net/wireless/ath/ath12k/qmi.h
+@@ -158,7 +158,7 @@ struct ath12k_qmi {
+ 	struct dev_mem_info dev_mem[ATH12K_QMI_WLFW_MAX_DEV_MEM_NUM_V01];
+ };
+ 
+-#define QMI_WLANFW_HOST_CAP_REQ_MSG_V01_MAX_LEN		261
++#define QMI_WLANFW_HOST_CAP_REQ_MSG_V01_MAX_LEN		265
+ #define QMI_WLANFW_HOST_CAP_REQ_V01			0x0034
+ #define QMI_WLANFW_HOST_CAP_RESP_MSG_V01_MAX_LEN	7
+ #define QMI_WLFW_HOST_CAP_RESP_V01			0x0034
+@@ -256,7 +256,8 @@ struct qmi_wlanfw_host_cap_req_msg_v01 {
+ 	struct wlfw_host_mlo_chip_info_s_v01 mlo_chip_info[QMI_WLFW_MAX_NUM_MLO_CHIPS_V01];
+ 	u8 feature_list_valid;
+ 	u64 feature_list;
+-
++	u8 fw_ini_support_valid;
++	u8 fw_ini_support;
+ };
+ 
+ struct qmi_wlanfw_host_cap_resp_msg_v01 {

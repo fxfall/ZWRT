@@ -1,0 +1,187 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: publish WOE station source Hosts for wireless ingress rules
+
+Installed Wi-Fi ingress rules never hit. Every WOE frame reached the CPU
+as an IDM copy whose first metadata word is 0x61, the QCA PPU trap taken
+when the SDT9 source-MAC Host is missing or on another port. That check
+runs before the fast-flow lookup, and Hosts were only acquired for wired
+LAN egress.
+
+Add zte_nppt_woe_host_get() for a station on its AP's logical SSID
+port (16..63). With qca_woe_ingress_host=1, take a reference on that row
+before publishing a wireless ingress rule and release it with the rule.
+On v69 the rule then counts hits, but the forwarded frames do not reach
+the wired peer, so the parameter defaults to off and WOE ingress stays
+on the CPU copy path.
+
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -328,15 +328,32 @@
+ 	return false;
+ }
+ 
++static struct zte_nppt_host *__zx279133_host_get(struct zx279133_host_manager *manager,
++						 const u8 *mac, u16 port, bool wireless);
++
+ struct zte_nppt_host *zx279133_host_get(struct zx279133_host_manager *manager,
+ 					const u8 *mac, u16 port)
++{
++	return __zx279133_host_get(manager, mac, port, false);
++}
++
++/* A WOE station is a source on its AP's logical SSID port (16..63). */
++struct zte_nppt_host *zx279133_host_get_wireless(struct zx279133_host_manager *manager,
++						 const u8 *mac, u8 logical_port)
++{
++	return __zx279133_host_get(manager, mac, logical_port, true);
++}
++
++static struct zte_nppt_host *__zx279133_host_get(struct zx279133_host_manager *manager,
++						 const u8 *mac, u16 port, bool wireless)
+ {
+ 	struct zte_nppt_host *host;
+ 	u8 key[ZX279133_FAST_KEY_SIZE] = {};
+ 	int i, ret;
+ 
+ 	if (!is_valid_ether_addr(mac) ||
+-	    !zx279133_nppt_host_port_valid(manager->np, port))
++	    (wireless ? port < 16 || port > 63 :
++	     !zx279133_nppt_host_port_valid(manager->np, port)))
+ 		return ERR_PTR(-EOPNOTSUPP);
+ 	if (atomic_read(&manager->sync_pending))
+ 		return ERR_PTR(-EAGAIN);
+--- a/drivers/net/ethernet/zte/zx279133-host.h
++++ b/drivers/net/ethernet/zte/zx279133-host.h
+@@ -24,6 +24,8 @@
+ 			      u8 *block, u8 *cell, u8 *addr);
+ void zx279133_hosts_zcam_release(struct zx279133_host_manager *manager,
+ 				 u8 block, u8 cell, u8 addr);
++struct zte_nppt_host *zx279133_host_get_wireless(struct zx279133_host_manager *manager,
++						 const u8 *mac, u8 logical_port);
+ struct zte_nppt_host *zx279133_host_get(struct zx279133_host_manager *manager,
+ 					const u8 *mac, u16 port);
+ int zx279133_host_put(struct zx279133_host_manager *manager,
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -456,6 +456,14 @@
+ 	return zx279133_host_get(np->hosts, mac, port);
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_host_get);
++
++struct zte_nppt_host *zte_nppt_woe_host_get(struct zte_nppt *np, const u8 *mac, u8 logical_port)
++{
++	if (!np->eth || !np->eth->ppu_qca9224)
++		return ERR_PTR(-EOPNOTSUPP);
++	return zx279133_host_get_wireless(np->hosts, mac, logical_port);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_woe_host_get);
+ 
+ int zte_nppt_host_put(struct zte_nppt *np, struct zte_nppt_host *host)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -96,6 +96,14 @@
+ module_param(qca_woe_flow, bool, 0444);
+ MODULE_PARM_DESC(qca_woe_flow, "Test QCN9224 IPv4/IPv6 Wi-Fi to Ethernet WAN fast flows with an active WOE datapath");
+ 
++/* Hardware-forwarded WOE ingress frames do not yet reach the wired port.
++ * Until that is fixed, publish the station source Host only on request;
++ * without it the PPU traps WOE frames to the CPU, which forwards them.
++ */
++static bool qca_woe_ingress_host;
++module_param(qca_woe_ingress_host, bool, 0644);
++MODULE_PARM_DESC(qca_woe_ingress_host, "Publish WOE station source Hosts so wireless ingress rules hit (experimental)");
++
+ static bool zx279133_tun_4in6_enabled(struct zte_nppt *np)
+ {
+ 	struct zte_nppt_info info;
+@@ -215,6 +223,8 @@
+ 	struct zx279133_flow_data data;
+ 	struct zte_nppt_woe_endpoint woe_ingress;
+ 	struct zte_nppt_woe_endpoint woe_egress;
++	/* Source station of a wireless ingress rule. */
++	u8 woe_ingress_mac[ETH_ALEN];
+ 	struct zx279133_flow_tuple xlate;
+ 	struct in6_addr xlate_src_v6;
+ 	struct in6_addr xlate_dst_v6;
+@@ -268,6 +278,8 @@
+ 	u16 stat;
+ 	u8 wanid;
+ 	struct zte_nppt_host *host;
++	/* SDT9 row that admits a WOE station as the frame source. */
++	struct zte_nppt_host *src_host;
+ 	possible_net_t net;
+ 	/* The flowtable the entry came from. */
+ 	const struct flow_block *fblock;
+@@ -1207,10 +1219,12 @@
+ 					    meta.key->ingress_ifindex);
+ 	}
+ 	wireless_in = idev && zte_nppt_woe_wifi_dev(offload->np, idev);
+-	if (wireless_in)
++	if (wireless_in) {
+ 		ret = sta_mac ? zte_nppt_woe_resolve(offload->np, idev, sta_mac,
+ 						    &spec->woe_ingress) : -EOPNOTSUPP;
+-	else {
++		if (!ret)
++			ether_addr_copy(spec->woe_ingress_mac, sta_mac);
++	} else {
+ 		*ingress = zte_nppt_dev_vlan_port(offload->np, idev,
+ 						 data->vlan.tagged ? data->vlan.vid : 0,
+ 						 &igemport);
+@@ -2487,6 +2501,23 @@
+ 			goto out_clear_ikey;
+ 		}
+ 	}
++	/* The QCA PPU checks the source MAC and its ingress port in SDT9
++	 * before the fast-flow lookup, and traps a WOE frame without that
++	 * row to the CPU. Publish it before the rule.
++	 */
++	if (qca && spec.woe_ingress.lease_id && READ_ONCE(qca_woe_ingress_host)) {
++		entry->src_host = zte_nppt_woe_host_get(offload->np, spec.woe_ingress_mac,
++							spec.woe_ingress.logical_port);
++		if (IS_ERR(entry->src_host)) {
++			ret = PTR_ERR(entry->src_host);
++			entry->src_host = NULL;
++			NL_SET_ERR_MSG_MOD(f->common.extack, "WOE station Host unavailable");
++			rhashtable_remove_fast(&offload->key_flows, &entry->key_node,
++					       zx279133_flow_key_ht_params);
++			xa_erase(&offload->flows, f->cookie);
++			goto out_clear_ikey;
++		}
++	}
+ 	table_words = full ? ARRAY_SIZE(table) : ARRAY_SIZE(ikey) * 2;
+ 	ret = zx279133_flow_table_write(offload, entry, table, table_words);
+ 	if (ret) {
+@@ -2539,6 +2570,8 @@
+ out_clear_ikey:
+ 	if (entry->host && zte_nppt_host_put(offload->np, entry->host))
+ 		dev_warn(offload->dev, "Host cleanup retained a hardware resource\n");
++	if (entry->src_host && zte_nppt_host_put(offload->np, entry->src_host))
++		dev_warn(offload->dev, "WOE station Host cleanup retained a hardware resource\n");
+ 	if (!full) {
+ 		memset(ikey, 0, sizeof(ikey));
+ 		zte_nppt_ikey_write(offload->np, entry->ikey, ikey);
+@@ -2688,9 +2721,12 @@
+ 	zte_nppt_wanid_put(offload->np, entry->wanid, entry->nat_users);
+ 	if (zte_nppt_host_put(offload->np, entry->host))
+ 		dev_warn(offload->dev, "Host deletion failed; npu retained the slot\n");
++	if (zte_nppt_host_put(offload->np, entry->src_host))
++		dev_warn(offload->dev, "WOE station Host deletion failed; npu retained the slot\n");
+ 	if (retire) {
+ 		/* Only cookie, identity and the final delta survive; no HW resources. */
+ 		entry->host = NULL;
++		entry->src_host = NULL;
+ 		entry->reply_indexed = false;
+ 		entry->has_stat = false;
+ 		entry->has_age = false;
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -169,6 +169,8 @@
+ /* VID0 LAN Host format only; no VLAN-aware FDB or automatic learning ABI. */
+ struct zte_nppt_host *zte_nppt_host_get(struct zte_nppt *np, const u8 *mac, u16 port);
+ int zte_nppt_host_put(struct zte_nppt *np, struct zte_nppt_host *host);
++/* SDT9 source row for a WOE station on its AP's logical SSID port. */
++struct zte_nppt_host *zte_nppt_woe_host_get(struct zte_nppt *np, const u8 *mac, u8 logical_port);
+ void zte_nppt_hosts_show(struct zte_nppt *np, struct seq_file *s);
+ int zte_nppt_zcam_alloc(struct zte_nppt *np, const u8 *key, u8 selector,
+ 			u8 *block, u8 *cell, u8 *addr);

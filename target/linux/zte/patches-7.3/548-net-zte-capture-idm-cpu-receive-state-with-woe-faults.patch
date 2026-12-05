@@ -1,0 +1,201 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: capture IDM CPU receive state with WOE RX faults
+
+The v60 uplink fault held 46 payloads that never reached the CPU, and
+afterwards both IDM interrupt counts stopped. Add the IDM interrupt
+mask, the eight CPU receive count registers, both NAPI states, poll and
+interrupt counters to each snapshot. Track when the IDM interrupt count
+last advanced, and sample the same state again after the fault handler
+retires the ring, so a stop before the fault is told apart from one it
+causes. debugfs also shows the live state.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -257,6 +257,23 @@
+ 	{ 0x205b2c, "consumer_data" },
+ 	{ 0x2044b0, "tx0_dma_write" },
+ 	{ 0x2044b4, "tx0_dma_read" },
++	{ 0x280040, "idm_int_mask" },
++	{ 0x2800c4, "cpu_rx_count0" },
++	{ 0x2800c8, "cpu_rx_count1" },
++	{ 0x2800cc, "cpu_rx_count2" },
++	{ 0x2800d0, "cpu_rx_count3" },
++	{ 0x2800d4, "cpu_rx_count4" },
++	{ 0x2800d8, "cpu_rx_count5" },
++	{ 0x2800dc, "cpu_rx_count6" },
++	{ 0x2800e0, "cpu_rx_count7" },
++};
++
++/* CPU receive state of the IDM NAPI groups, read without changing it. */
++struct woe_idm_state {
++	u64 irq_rx, irq_local, polls[2], work[2];
++	unsigned long napi_state[2];
++	u32 poll_active, mask;
++	bool rx_running, napi_enabled;
+ };
+ 
+ /* Release0 cells from the software cursor. Two publications span 64. */
+@@ -276,10 +293,11 @@
+ 	u8 reason, count, raw_head, raw_tail;
+ 	u16 refill_deficit;
+ 	u64 time_ns;
+-	u32 full_ms, last_return_ms, last_pending;
++	u32 full_ms, last_return_ms, last_pending, irq_idle_ms;
+ 	u64 frames, windows, raw, acked, copies, copy_drops;
+ 	u64 reaps, takes, kicks, full_onsets;
+ 	u32 cursor, outstanding, max_held, raw_fault_dma;
++	struct woe_idm_state idm;
+ 	u32 regs[ARRAY_SIZE(woe_rx_stall_regs)];
+ 	u32 trace[sizeof_field(struct zx279133_eth, woe_rx_trace[0]) / sizeof(u32)];
+ 	u32 ring[WOE_RX_STALL_RING];
+@@ -303,6 +321,11 @@
+ 	u64 reaps, takes, kicks, full_onsets;
+ 	u32 max_held, last_pending;
+ 	unsigned long last_return;
++	/* Sampled by each reap: last time either IDM IRQ count advanced. */
++	u64 irq_seen;
++	unsigned long irq_moved;
++	struct woe_idm_state fault_after;
++	bool fault_after_valid;
+ 	struct woe_rx_snapshot full, fault_snap;
+ };
+ 
+@@ -1552,6 +1575,32 @@
+ 		sample[i] = readl(eth->base + woe_rx_trace_regs[i].offset);
+ }
+ 
++static void woe_idm_state(struct zx279133_eth *eth, struct woe_idm_state *st)
++{
++	unsigned int g;
++
++	st->irq_rx = atomic64_read(&eth->rx_irq_count);
++	st->irq_local = atomic64_read(&eth->idm_local_irq_count);
++	for (g = 0; g < ARRAY_SIZE(st->polls); g++) {
++		st->polls[g] = u64_stats_read(&eth->rx_stats[g].rx_napi_polls);
++		st->work[g] = u64_stats_read(&eth->rx_stats[g].rx_napi_work);
++	}
++	st->napi_state[0] = READ_ONCE(eth->napi.state);
++	st->napi_state[1] = READ_ONCE(eth->lan_napi.state);
++	st->poll_active = atomic_read(&eth->rx_poll_active);
++	st->mask = readl(eth->base + ZX279133_IDM_BASE + ZX279133_IDM_INT_MASK);
++	st->rx_running = READ_ONCE(eth->rx_running);
++	st->napi_enabled = READ_ONCE(eth->napi_enabled);
++}
++
++static void woe_idm_show(struct seq_file *s, const char *prefix, const struct woe_idm_state *st)
++{
++	seq_printf(s, "%s irq_rx %llu irq_local %llu polls %llu %llu work %llu %llu napi_state %#lx %#lx poll_active %#x mask %#x running %u napi %u\n",
++		   prefix, st->irq_rx, st->irq_local, st->polls[0], st->polls[1], st->work[0],
++		   st->work[1], st->napi_state[0], st->napi_state[1], st->poll_active, st->mask,
++		   st->rx_running, st->napi_enabled);
++}
++
+ static u32 woe_rx_snap_reg(const struct woe_rx_snapshot *snap, u32 offset)
+ {
+ 	unsigned int i;
+@@ -1583,6 +1632,7 @@
+ 	for (i = 0; i < ARRAY_SIZE(woe_rx_stall_regs); i++)
+ 		snap->regs[i] = readl(eth->base + woe_rx_stall_regs[i].offset);
+ 	zx279133_woe_capture_rx_trace(eth, snap->trace);
++	woe_idm_state(eth, &snap->idm);
+ 	if (r) {
+ 		snap->returns = true;
+ 		snap->returns_fault = r->fault;
+@@ -1607,6 +1657,7 @@
+ 	snap->last_pending = stream->last_pending;
+ 	snap->last_return_ms = stream->last_return ?
+ 			       jiffies_to_msecs(now - stream->last_return) : U32_MAX;
++	snap->irq_idle_ms = stream->irq_moved ? jiffies_to_msecs(now - stream->irq_moved) : U32_MAX;
+ 	spin_lock_bh(&lease->provider->ap_lock);
+ 	snap->full_ms = stream->full_since ? jiffies_to_msecs(now - stream->full_since) : 0;
+ 	snap->raw_head = stream->raw_head;
+@@ -1633,9 +1684,9 @@
+ 
+ 	if (!snap->valid)
+ 		return;
+-	seq_printf(s, "rx_snap %s reason %s time_ns %llu held %u full_ms %u last_return_ms %u last_pending %u\n",
++	seq_printf(s, "rx_snap %s reason %s time_ns %llu held %u full_ms %u last_return_ms %u last_pending %u irq_idle_ms %u\n",
+ 		   name, woe_rx_fault_names[snap->reason], snap->time_ns, snap->count,
+-		   snap->full_ms, snap->last_return_ms, snap->last_pending);
++		   snap->full_ms, snap->last_return_ms, snap->last_pending, snap->irq_idle_ms);
+ 	seq_printf(s, "rx_snap %s frames %llu windows %llu raw %llu copies %llu copy_drops %llu refill_deficit %u raw_fifo %u/%u raw_fault_dma %#x\n",
+ 		   name, snap->frames, snap->windows, snap->raw, snap->copies, snap->copy_drops,
+ 		   snap->refill_deficit, snap->raw_tail, snap->raw_head, snap->raw_fault_dma);
+@@ -1644,6 +1695,8 @@
+ 	seq_printf(s, "rx_snap %s release0 present %u cursor %u acked %llu outstanding %u fault %u\n",
+ 		   name, snap->returns, snap->cursor, snap->acked, snap->outstanding,
+ 		   snap->returns_fault);
++	seq_printf(s, "rx_snap %s", name);
++	woe_idm_show(s, " idm", &snap->idm);
+ 	for (i = 0; i < ARRAY_SIZE(woe_rx_stall_regs); i++)
+ 		seq_printf(s, "rx_snap %s reg %06x %-16s %08x\n", name, woe_rx_stall_regs[i].offset,
+ 			   woe_rx_stall_regs[i].name, snap->regs[i]);
+@@ -1675,6 +1728,12 @@
+ 	unsigned int i;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
++	{
++		struct woe_idm_state now;
++
++		woe_idm_state(eth, &now);
++		woe_idm_show(s, "idm_live", &now);
++	}
+ 	seq_printf(s, "rx_cursor wr=%#x rd=%#x counter=%#x software=%#x update=%#x qca_wr=%#x qca_rd=%#x\n",
+ 		   readl(eth->base + 0x2051e8), readl(eth->base + 0x2051ec),
+ 		   readl(eth->base + 0x2051c0), readl(eth->base + 0x205354),
+@@ -1736,6 +1795,8 @@
+ 			   lease->stream.reaps, lease->stream.takes, lease->stream.kicks,
+ 			   lease->stream.full_onsets, lease->stream.max_held,
+ 			   lease->stream.last_pending);
++		if (lease->stream.fault_after_valid)
++			woe_idm_show(s, "rx_snap after idm", &lease->stream.fault_after);
+ 		woe_rx_show_snapshot(s, "full", &lease->stream.full);
+ 		woe_rx_show_snapshot(s, "fault", &lease->stream.fault_snap);
+ 		for (i = 0; i < lease->rx_held; i++) {
+@@ -4277,15 +4338,29 @@
+ 		 snap->acked, woe_rx_snap_reg(snap, 0x2800e4), woe_rx_snap_reg(snap, 0x2051e8),
+ 		 woe_rx_snap_reg(snap, 0x2051ec), woe_rx_snap_reg(snap, 0x205914),
+ 		 woe_rx_snap_reg(snap, 0x2059d8), snap->copies, snap->refill_deficit);
++	dev_warn(eth->dev,
++		 "WOE RX stream fault %s: idm irq %llu/%llu idle %u ms polls %llu/%llu napi %#lx/%#lx active %#x mask %#x cpu_rx %08x %08x %08x %08x\n",
++		 woe_rx_fault_names[reason], snap->idm.irq_rx, snap->idm.irq_local,
++		 snap->irq_idle_ms, snap->idm.polls[0], snap->idm.polls[1],
++		 snap->idm.napi_state[0], snap->idm.napi_state[1], snap->idm.poll_active,
++		 snap->idm.mask, woe_rx_snap_reg(snap, 0x2800c4), woe_rx_snap_reg(snap, 0x2800c8),
++		 woe_rx_snap_reg(snap, 0x2800cc), woe_rx_snap_reg(snap, 0x2800d0));
+ }
+ 
+ static int woe_rx_stream_fault(struct zte_nppt_woe *lease, u8 reason)
+ {
++	struct woe_rx_stream *stream = &lease->stream;
++	bool first = !stream->fault_snap.valid;
++
+ 	woe_rx_report_fault(lease, reason);
+-	WRITE_ONCE(lease->stream.fault, true);
++	WRITE_ONCE(stream->fault, true);
+ 	lease->rx_stop_fault = true;
+ 	zx279133_woe_rx_retire_locked(lease);
+ 	zx279133_woe_rx_quiesce(lease);
++	if (first) {
++		woe_idm_state(lease->provider->eth, &stream->fault_after);
++		stream->fault_after_valid = true;
++	}
+ 	return -EUCLEAN;
+ }
+ 
+@@ -4484,6 +4559,15 @@
+ 		goto unlock;
+ 	}
+ 	stream->reaps++;
++	{
++		u64 irqs = atomic64_read(&eth->rx_irq_count) +
++			   atomic64_read(&eth->idm_local_irq_count);
++
++		if (irqs != stream->irq_seen || !stream->irq_moved) {
++			stream->irq_seen = irqs;
++			stream->irq_moved = jiffies ?: 1;
++		}
++	}
+ 	if (readl(eth->base + 0x2800e4) && READ_ONCE(eth->rx_running) &&
+ 	    READ_ONCE(eth->napi_enabled)) {
+ 		stream->kicks++;

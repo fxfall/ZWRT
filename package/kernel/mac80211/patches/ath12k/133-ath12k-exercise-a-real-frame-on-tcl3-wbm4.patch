@@ -1,0 +1,699 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: validate one encrypted Ethernet TX on TCL3/WBM4
+
+Route one selected UDP frame through the native TCL builder with the live
+AP bank and station key. Copy it into the lease's reserved DMA buffer,
+retain a separate host skb mapping for ordinary TX status, and publish
+only after validating both generations. Pin the bank and both TID rows
+until an exact WBM4 TQM release. Report the descriptor, release reason
+and transmit count so the endpoint can verify one matching delivery.
+
+Revoke STA as well as AP generations before asynchronous table cleanup.
+
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1431,6 +1431,32 @@ out:
+ }
+ DEFINE_SHOW_STORE_ATTRIBUTE(ath12k_woe_rx_sample);
+ 
++static ssize_t ath12k_woe_tx_write(struct file *file, const char __user *user,
++				   size_t count, loff_t *ppos)
++{
++	struct seq_file *seq = file->private_data;
++	char input[3 * ETH_ALEN + ATH12K_WOE_TX_NONCE_LEN + 1];
++	u8 mac[ETH_ALEN];
++	size_t i;
++	int ret;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (count < sizeof(input) - 1 || count > sizeof(input))
++		return -EINVAL;
++	if (copy_from_user(input, user, count))
++		return -EFAULT;
++	if ((count == sizeof(input) && input[count - 1] != '\n') ||
++	    input[3 * ETH_ALEN - 1] != ' ' || !mac_pton(input, mac) || !is_valid_ether_addr(mac))
++		return -EINVAL;
++	for (i = 3 * ETH_ALEN; i < sizeof(input) - 1; i++)
++		if (hex_to_bin(input[i]) < 0)
++			return -EINVAL;
++	ret = ath12k_woe_tx_arm(seq->private, mac, input + 3 * ETH_ALEN);
++	return ret ? ret : count;
++}
++DEFINE_SHOW_STORE_ATTRIBUTE(ath12k_woe_tx);
++
+ static int ath12k_woe_peers_show(struct seq_file *s, void *unused)
+ {
+ 	struct ath12k_base *ab = s->private;
+@@ -1472,6 +1498,8 @@ void ath12k_debugfs_pdev_create(struct ath12k_base *ab)
+ 	if (IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)) {
+ 		debugfs_create_file("woe_rx_sample", 0600, ab->debugfs_soc, ab,
+ 				    &ath12k_woe_rx_sample_fops);
++		debugfs_create_file("woe_tx_probe", 0600, ab->debugfs_soc, ab,
++				    &ath12k_woe_tx_fops);
+ 		debugfs_create_file("woe_peers", 0400, ab->debugfs_soc, ab,
+ 				    &ath12k_woe_peers_fops);
+ 	}
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.c
+@@ -220,6 +220,23 @@ out:
+ 	return ret;
+ }
+ 
++void ath12k_dp_tx_account(struct ath12k_link_vif *arvif,
++			   const struct hal_tx_info *ti, bool is_mcast)
++{
++	struct ath12k *ar = arvif->ar;
++
++	spin_lock_bh(&arvif->link_stats_lock);
++	arvif->link_stats.tx_encap_type[ti->encap_type]++;
++	arvif->link_stats.tx_encrypt_type[ti->encrypt_type]++;
++	arvif->link_stats.tx_desc_type[ti->type]++;
++	if (is_mcast)
++		arvif->link_stats.tx_bcast_mcast++;
++	else
++		arvif->link_stats.tx_enqueued++;
++	spin_unlock_bh(&arvif->link_stats_lock);
++	ar->ab->device_stats.tx_enqueued[ti->ring_id]++;
++}
++
+ int ath12k_dp_tx(struct ath12k *ar, struct ath12k_link_vif *arvif,
+ 		 struct sk_buff *skb, bool gsn_valid, int mcbc_gsn,
+ 		 bool is_mcast)
+@@ -385,6 +402,10 @@ tcl_ring_sel:
+ 		hdr = (void *)skb->data;
+ 	}
+ map:
++	if (!msdu_ext_desc && !is_mcast && !gsn_valid &&
++	    ath12k_woe_try_tx(arvif, skb, &ti, tx_desc))
++		return 0;
++
+ 	ti.paddr = dma_map_single(ab->dev, skb->data, skb->len, DMA_TO_DEVICE);
+ 	if (dma_mapping_error(ab->dev, ti.paddr)) {
+ 		atomic_inc(&ab->device_stats.tx_err.misc_fail);
+@@ -490,18 +511,7 @@ skip_htt_meta:
+ 		goto fail_unmap_dma_ext;
+ 	}
+ 
+-	spin_lock_bh(&arvif->link_stats_lock);
+-	arvif->link_stats.tx_encap_type[ti.encap_type]++;
+-	arvif->link_stats.tx_encrypt_type[ti.encrypt_type]++;
+-	arvif->link_stats.tx_desc_type[ti.type]++;
+-
+-	if (is_mcast)
+-		arvif->link_stats.tx_bcast_mcast++;
+-	else
+-		arvif->link_stats.tx_enqueued++;
+-	spin_unlock_bh(&arvif->link_stats_lock);
+-
+-	ab->device_stats.tx_enqueued[ti.ring_id]++;
++	ath12k_dp_tx_account(arvif, &ti, is_mcast);
+ 
+ 	ath12k_hal_tx_cmd_desc_setup(ab, hal_tcl_desc, &ti);
+ 
+@@ -1042,15 +1052,18 @@ void ath12k_dp_tx_completion_handler(struct ath12k_base *ab, int ring_id)
+ 	       tx_ring->tx_status_head) {
+ 		struct hal_wbm_completion_ring_tx *tx_status;
+ 		u32 desc_id;
++		u32 probe_desc = U32_MAX;
+ 
+ 		tx_ring->tx_status_tail =
+ 			ATH12K_TX_COMPL_NEXT(ab, tx_ring->tx_status_tail);
+ 		tx_status = &tx_ring->tx_status[tx_ring->tx_status_tail];
+-		if (ath12k_woe_tx_complete(ab, ring_id, tx_status))
++		if (ath12k_woe_tx_complete(ab, ring_id, tx_status, &probe_desc))
+ 			continue;
+ 		ath12k_dp_tx_status_parse(ab, tx_status, &ts);
+ 
+-		if (le32_get_bits(tx_status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE)) {
++		if (probe_desc != U32_MAX) {
++			tx_desc = ath12k_dp_get_tx_desc(ab, probe_desc);
++		} else if (le32_get_bits(tx_status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE)) {
+ 			/* HW done cookie conversion */
+ 			desc_va = ((u64)le32_to_cpu(tx_status->buf_va_hi) << 32 |
+ 				   le32_to_cpu(tx_status->buf_va_lo));
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.h
+@@ -19,6 +19,8 @@ int ath12k_dp_tx_htt_h2t_ver_req_msg(struct ath12k_base *ab);
+ int ath12k_dp_tx(struct ath12k *ar, struct ath12k_link_vif *arvif,
+ 		 struct sk_buff *skb, bool gsn_valid, int mcbc_gsn,
+ 		 bool is_mcast);
++void ath12k_dp_tx_account(struct ath12k_link_vif *arvif,
++			   const struct hal_tx_info *ti, bool is_mcast);
+ void ath12k_dp_tx_completion_handler(struct ath12k_base *ab, int ring_id);
+ 
+ int ath12k_dp_tx_htt_h2t_ppdu_stats_req(struct ath12k *ar, u32 mask);
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -5500,6 +5500,10 @@ static int ath12k_mac_set_key(struct ath12k *ar, enum set_key_cmd cmd,
+ 	 */
+ 	spin_lock_bh(&ab->base_lock);
+ 	peer = ath12k_peer_find(ab, arvif->vdev_id, peer_addr);
++	if (peer && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
++		peer->woe_pairwise_key = false;
++		ath12k_woe_tx_key_revoke(ab, peer);
++	}
+ 	spin_unlock_bh(&ab->base_lock);
+ 
+ 	if (!peer) {
+@@ -5539,6 +5543,10 @@ static int ath12k_mac_set_key(struct ath12k *ar, enum set_key_cmd cmd,
+ 		if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) {
+ 			peer->ucast_keyidx = key->keyidx;
+ 			peer->sec_type = ath12k_dp_tx_get_encrypt_type(key->cipher);
++			peer->woe_pairwise_key = key->cipher == WLAN_CIPHER_SUITE_CCMP ||
++				key->cipher == WLAN_CIPHER_SUITE_CCMP_256 ||
++				key->cipher == WLAN_CIPHER_SUITE_GCMP ||
++				key->cipher == WLAN_CIPHER_SUITE_GCMP_256;
+ 		} else {
+ 			peer->mcast_keyidx = key->keyidx;
+ 			peer->sec_type_grp = ath12k_dp_tx_get_encrypt_type(key->cipher);
+--- a/drivers/net/wireless/ath/ath12k/peer.h
++++ b/drivers/net/wireless/ath/ath12k/peer.h
+@@ -32,6 +32,7 @@ struct ath12k_peer {
+ 	u16 hw_peer_id;
+ 	/* One-based WOE TID group. The peer list and ab->base_lock own it. */
+ 	u8 woe_tid_group;
++	bool woe_pairwise_key;
+ 
+ 	/* protected by ab->data_lock */
+ 	struct ieee80211_key_conf *keys[WMI_MAX_KEY_INDEX + 1];
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -1,12 +1,18 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ /* Copyright (C) 2026 Enceka <enceka@yeah.net> */
+ #include <linux/module.h>
++#include <linux/if_vlan.h>
+ #include <linux/pci.h>
++#include <linux/seq_file.h>
++#include <linux/udp.h>
+ #include <linux/xarray.h>
+ #include <linux/unaligned.h>
++#include <net/ip.h>
+ #include "hif.h"
+ #include "core.h"
+ #include "dp_rx.h"
++#include "dp_tx.h"
++#include "hal_tx.h"
+ #include "debug.h"
+ #include "peer.h"
+ #include "woe.h"
+@@ -44,6 +50,21 @@ struct ath12k_woe_tid {
+ 	struct net_device *ap_dev;
+ };
+ 
++struct ath12k_woe_tx_test {
++	char nonce[ATH12K_WOE_TX_NONCE_LEN];
++	u64 sta_generation, ap_generation;
++	unsigned long expires;
++	dma_addr_t dma;
++	u32 host_desc;
++	__le32 tcl_words[8];
++	u32 completion_info[4];
++	int result;
++	u16 sta_group, ap_group;
++	u16 peer_id, hw_peer_id;
++	u8 bank_id, vdev_id;
++	bool armed, submitted, released, stale;
++};
++
+ struct ath12k_woe {
+ 	struct ath12k_base *ab;
+ 	struct delayed_work tid_work;
+@@ -63,6 +84,7 @@ struct ath12k_woe {
+ 	bool frame_used;
+ 	/* base_lock protects all TID state and queueing of tid_work. */
+ 	struct ath12k_woe_tid tids[ATH12K_WOE_TID_GROUPS];
++	struct ath12k_woe_tx_test tx;
+ 	bool tids_enabled;
+ 	const struct zte_nppt_woe_ops *ops;
+ 	struct zte_nppt_woe *lease;
+@@ -185,6 +207,138 @@ static bool ath12k_woe_frame_group(const struct ath12k_woe *woe, u16 group)
+ 	return group == woe->frame_group || group == woe->frame_ap_group;
+ }
+ 
++static bool ath12k_woe_tx_pending(const struct ath12k_woe_tx_test *tx)
++{
++	return tx->submitted && !tx->released;
++}
++
++static bool ath12k_woe_tx_group(const struct ath12k_woe_tx_test *tx, u16 group)
++{
++	return group == tx->sta_group || group == tx->ap_group;
++}
++
++static struct ath12k_peer *ath12k_woe_tx_peer(struct ath12k_woe *woe)
++{
++	struct ath12k_woe_tx_test *tx = &woe->tx;
++	struct ath12k_woe_tid *ap = &woe->tids[tx->ap_group];
++	struct ath12k_woe_tid *sta = &woe->tids[tx->sta_group];
++	struct ath12k_peer *peer;
++
++	lockdep_assert_held(&woe->ab->base_lock);
++	if (tx->stale || !woe->tids_enabled ||
++	    ap->state != ATH12K_WOE_TID_READY || sta->state != ATH12K_WOE_TID_READY ||
++	    ap->peer.generation != tx->ap_generation || sta->peer.generation != tx->sta_generation)
++		return NULL;
++	peer = ath12k_peer_find(woe->ab, tx->vdev_id, sta->peer.mac);
++	if (!peer || !peer->sta || peer->mlo || !peer->is_authorized || !peer->woe_pairwise_key ||
++	    peer->peer_id != tx->peer_id || peer->hw_peer_id != tx->hw_peer_id ||
++	    peer->woe_tid_group != tx->sta_group + 1)
++		return NULL;
++	return peer;
++}
++
++int ath12k_woe_tx_arm(struct ath12k_base *ab, const u8 *mac, const char *nonce)
++{
++	struct ath12k_woe *woe;
++	struct ath12k_peer *peer;
++	struct ath12k_woe_tx_test *tx;
++	unsigned int group;
++	int ret = -ENODEV;
++
++	spin_lock_bh(&ab->base_lock);
++	woe = ab->woe;
++	if (!woe || !woe->queue_prepared || !woe->tids_enabled || !woe->ops->tx_probe_slot)
++		goto unlock;
++	tx = &woe->tx;
++	if (tx->submitted) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	peer = ath12k_peer_find_by_addr(ab, mac);
++	if (!peer || !peer->sta || peer->mlo || !peer->is_authorized || !peer->woe_pairwise_key ||
++	    ath12k_woe_peer_tid_status(ab, peer)) {
++		ret = -ENOENT;
++		goto unlock;
++	}
++	for (group = 0; group < ARRAY_SIZE(woe->tids); group++) {
++		struct ath12k_woe_tid *ap = &woe->tids[group];
++
++		if (ap->state == ATH12K_WOE_TID_READY && ap->ap_dev &&
++		    ap->peer.vdev_id == peer->vdev_id)
++			break;
++	}
++	if (group == ARRAY_SIZE(woe->tids))
++		goto unlock;
++	*tx = (struct ath12k_woe_tx_test) {
++		.sta_group = peer->woe_tid_group - 1,
++		.ap_group = group,
++		.sta_generation = woe->tids[peer->woe_tid_group - 1].peer.generation,
++		.ap_generation = woe->tids[group].peer.generation,
++		.peer_id = peer->peer_id,
++		.hw_peer_id = peer->hw_peer_id,
++		.bank_id = woe->tids[group].peer.bank_id,
++		.vdev_id = peer->vdev_id,
++		.expires = jiffies + 15 * HZ,
++		.result = -EINPROGRESS,
++	};
++	memcpy(tx->nonce, nonce, sizeof(tx->nonce));
++	WRITE_ONCE(tx->armed, true);
++	ret = 0;
++unlock:
++	spin_unlock_bh(&ab->base_lock);
++	return ret;
++}
++
++int ath12k_woe_tx_show(struct seq_file *s, void *unused)
++{
++	struct ath12k_base *ab = s->private;
++	struct ath12k_woe_tx_test tx;
++	int ret = 0;
++
++	spin_lock_bh(&ab->base_lock);
++	if (ab->woe)
++		tx = ab->woe->tx;
++	else
++		ret = -ENODEV;
++	spin_unlock_bh(&ab->base_lock);
++	if (ret)
++		return ret;
++	seq_printf(s, "armed=%u submitted=%u released=%u stale=%u result=%d\n",
++		   tx.armed, tx.submitted, tx.released, tx.stale,
++		   tx.result == -EINPROGRESS && time_after(jiffies, tx.expires) ? -ETIMEDOUT : tx.result);
++	seq_printf(s, "vdev=%u bank=%u peer=%u hw_peer=%u ap_generation=%llu sta_generation=%llu dma=%pad\n",
++		   tx.vdev_id, tx.bank_id, tx.peer_id, tx.hw_peer_id,
++		   tx.ap_generation, tx.sta_generation, &tx.dma);
++	seq_printf(s, "wbm_info=%08x %08x %08x %08x\n", tx.completion_info[0],
++		   tx.completion_info[1], tx.completion_info[2], tx.completion_info[3]);
++	seq_printf(s, "tcl_descriptor=%*phN\n", (int)sizeof(tx.tcl_words), tx.tcl_words);
++	seq_printf(s, "source=%u reason=%u transmissions=%u completion_peer=%u tid=%u\n",
++		   u32_get_bits(tx.completion_info[0], HAL_WBM_COMPL_TX_INFO0_REL_SRC_MODULE),
++		   u32_get_bits(tx.completion_info[0], HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON),
++		   u32_get_bits(tx.completion_info[1], HAL_WBM_COMPL_TX_INFO1_TRANSMIT_COUNT),
++		   u32_get_bits(tx.completion_info[3], HAL_WBM_COMPL_TX_INFO3_PEER_ID),
++		   u32_get_bits(tx.completion_info[3], HAL_WBM_COMPL_TX_INFO3_TID));
++	return 0;
++}
++
++static void ath12k_woe_tx_revoke(struct ath12k_woe_tx_test *tx)
++{
++	if (!tx->armed && !ath12k_woe_tx_pending(tx))
++		return;
++	WRITE_ONCE(tx->armed, false);
++	tx->stale = true;
++	tx->result = -ESTALE;
++}
++
++void ath12k_woe_tx_key_revoke(struct ath12k_base *ab, struct ath12k_peer *peer)
++{
++	struct ath12k_woe *woe = ab->woe;
++
++	lockdep_assert_held(&ab->base_lock);
++	if (woe && peer->woe_tid_group && peer->woe_tid_group - 1 == woe->tx.sta_group)
++		ath12k_woe_tx_revoke(&woe->tx);
++}
++
+ static bool ath12k_woe_frame_current(const struct ath12k_woe *woe)
+ {
+ 	const struct ath12k_woe_tid *ap = &woe->tids[woe->frame_ap_group];
+@@ -391,6 +545,8 @@ static void ath12k_woe_tid_work(struct work_struct *work)
+ 			continue;
+ 		if ((woe->frame_desc || woe->frame_held) && ath12k_woe_frame_group(woe, group))
+ 			continue;
++		if (ath12k_woe_tx_pending(&woe->tx) && ath12k_woe_tx_group(&woe->tx, group))
++			continue;
+ 		dev_hold(ap_dev);
+ 		spin_unlock_bh(&ab->base_lock);
+ 		/* An interrupted add can own a subset of the four physical rows.
+@@ -442,6 +598,10 @@ void ath12k_woe_peer_reserve_tids(struct ath12k_link_vif *arvif, const u8 *addr)
+ 	    peer->peer_id == woe->frame_peer.peer_id || peer->hw_peer_id == woe->frame_hw_peer_id ||
+ 	    ether_addr_equal(peer->addr, woe->frame_peer.mac)))
+ 		goto out;
++	if (ath12k_woe_tx_pending(&woe->tx) &&
++	    ((!peer->sta && peer->vdev_id == woe->tx.vdev_id) || peer->peer_id == woe->tx.peer_id ||
++	     peer->hw_peer_id == woe->tx.hw_peer_id))
++		goto out;
+ 	if (ab->dp.peer_metadata_ver != ATH12K_PEER_METADATA_V1B ||
+ 	    peer->vdev_id < 0 || peer->vdev_id > 15 ||
+ 	    peer->peer_id < 0 || peer->peer_id > GENMASK(13, 0))
+@@ -484,7 +644,7 @@ static void ath12k_woe_ap_revoke(struct ath12k_woe *woe, unsigned int group)
+ {
+ 	struct ath12k_woe_tid *tid = &woe->tids[group];
+ 
+-	if (!tid->ap_dev)
++	if (tid->state == ATH12K_WOE_TID_FREE)
+ 		return;
+ 	woe->ops->ap_revoke(woe->lease, group, tid->peer.generation);
+ 	dev_put(tid->ap_dev);
+@@ -503,6 +663,8 @@ void ath12k_woe_peer_release_tids(struct ath12k_base *ab, struct ath12k_peer *pe
+ 	if (!woe || !woe->tids_enabled)
+ 		return;
+ 	ath12k_woe_ap_revoke(woe, id - 1);
++	if (ath12k_woe_tx_group(&woe->tx, id - 1))
++		ath12k_woe_tx_revoke(&woe->tx);
+ 	if (ath12k_woe_frame_group(woe, id - 1))
+ 		WRITE_ONCE(woe->frame_armed, false);
+ 	woe->tids[id - 1].state = ATH12K_WOE_TID_RETIRING;
+@@ -602,6 +764,7 @@ void ath12k_woe_rx_unprepare(struct ath12k_base *ab)
+ 	WARN_ON(test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags));
+ 	spin_lock_bh(&ab->base_lock);
+ 	woe->tids_enabled = false;
++	ath12k_woe_tx_revoke(&woe->tx);
+ 	WRITE_ONCE(woe->frame_armed, false);
+ 	for (group = 0; group < ARRAY_SIZE(woe->tids); group++)
+ 		ath12k_woe_ap_revoke(woe, group);
+@@ -616,7 +779,7 @@ void ath12k_woe_rx_unprepare(struct ath12k_base *ab)
+ 	/* A quarantined lease refuses reprepare. Retain the two generations
+ 	 * and their software rows until the radio drops its lease reference.
+ 	 */
+-	if (!woe->frame_held)
++	if (!woe->frame_held && !ath12k_woe_tx_pending(&woe->tx))
+ 		memset(woe->tids, 0, sizeof(woe->tids));
+ 	woe->rx_prepared = false;
+ }
+@@ -691,8 +854,144 @@ u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask)
+ 	return mask;
+ }
+ 
++static bool ath12k_woe_tx_marker(const struct sk_buff *skb, const u8 *addr,
++				 const char *nonce)
++{
++	const struct ethhdr *eth = (const void *)skb->data;
++	const struct iphdr *ip = (const void *)(eth + 1);
++	const struct udphdr *udp = (const void *)(ip + 1);
++	size_t ulen = sizeof(*udp) + ATH12K_WOE_TX_NONCE_LEN;
++	size_t ilen = sizeof(*ip) + ulen;
++
++	if (skb_is_nonlinear(skb) || skb_is_gso(skb) || skb_vlan_tag_present(skb) ||
++	    skb->len < ETH_HLEN + ilen || skb->len > ETH_ZLEN)
++		return false;
++	return ether_addr_equal(eth->h_dest, addr) && eth->h_proto == htons(ETH_P_IP) &&
++	       ip->version == 4 && ip->ihl == 5 && !ip_is_fragment(ip) &&
++	       ip->protocol == IPPROTO_UDP && ip->tot_len == htons(ilen) &&
++	       udp->dest == htons(49200) && udp->len == htons(ulen) &&
++	       !memcmp(udp + 1, nonce, ATH12K_WOE_TX_NONCE_LEN);
++}
++
++bool ath12k_woe_try_tx(struct ath12k_link_vif *arvif, struct sk_buff *skb,
++		       const struct hal_tx_info *info, struct ath12k_tx_desc_info *tx_desc)
++{
++	struct ath12k *ar = arvif->ar;
++	struct ath12k_base *ab = ar->ab;
++	struct ath12k_woe *woe = ab->woe;
++	struct ath12k_skb_cb *cb = ATH12K_SKB_CB(skb);
++	struct zte_nppt_woe_tx_probe slot;
++	struct ath12k_woe_tx_test *tx;
++	struct hal_tx_info ti;
++	struct hal_srng *ring;
++	struct ath12k_peer *peer;
++	struct hal_tcl_data_cmd *entry;
++	dma_addr_t host_dma;
++	u32 reap_hp;
++	bool posted = false;
++	int ret;
++
++	if (!woe || !READ_ONCE(woe->tx.armed) || info->encap_type != HAL_TCL_ENCAP_TYPE_ETHERNET ||
++	    !(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP))
++		return false;
++	spin_lock_bh(&ab->base_lock);
++	tx = &woe->tx;
++	if (!tx->armed)
++		goto out;
++	if (time_after_eq(jiffies, tx->expires)) {
++		tx->result = -ETIMEDOUT;
++		WRITE_ONCE(tx->armed, false);
++		goto out;
++	}
++	peer = ath12k_woe_tx_peer(woe);
++	if (!peer || info->vdev_id != tx->vdev_id || info->bank_id != tx->bank_id ||
++	    arvif->ahvif->vdev_type != WMI_VDEV_TYPE_AP ||
++	    !ath12k_woe_tx_marker(skb, peer->addr, tx->nonce))
++		goto out;
++	ti = *info;
++	ti.ring_id = 3;
++	ti.rbm_id = ab->hw_params->hal_ops->tcl_to_wbm_rbm_map[3].rbm_id;
++	ret = -EINVAL;
++	if (ti.rbm_id != HAL_RX_BUF_RBM_SW4_BM || ti.bank_id >= ab->dp.num_bank_profiles)
++		goto fail;
++	ret = woe->ops->tx_probe_slot(woe->lease, tx->sta_group, tx->sta_generation,
++				      tx->ap_group, tx->ap_generation, &slot);
++	if (ret)
++		goto fail;
++	memcpy(slot.cpu, skb->data, skb->len);
++	/* Normal TX status and DP teardown own this skb's streaming mapping.
++	 * Only the independent coherent copy is ever visible in TCL3.
++	 */
++	host_dma = dma_map_single(ab->dev, skb->data, skb->len, DMA_TO_DEVICE);
++	if (dma_mapping_error(ab->dev, host_dma)) {
++		ret = -ENOMEM;
++		goto abort;
++	}
++	ring = &ab->hal.srng_list[ab->dp.tx_ring[3].tcl_data_ring.ring_id];
++	spin_lock(&ring->lock);
++	ret = -EBUSY;
++	if (ring->ring_base_vaddr != woe->resources.tx_descriptors || ring->u.src_ring.hp ||
++	    ring->entry_size != sizeof(*entry) / sizeof(u32))
++		goto unmap;
++	ath12k_hal_srng_access_begin(ab, ring);
++	reap_hp = ring->u.src_ring.reap_hp;
++	entry = ath12k_hal_srng_src_get_next_entry(ab, ring);
++	if (!entry)
++		goto unmap;
++	spin_lock(&ab->dp.tx_bank_lock);
++	if (arvif->bank_id == ti.bank_id && ab->dp.bank_profiles[ti.bank_id].num_users) {
++		ab->dp.bank_profiles[ti.bank_id].num_users++;
++		ret = 0;
++	}
++	spin_unlock(&ab->dp.tx_bank_lock);
++	if (!ret) {
++		ret = woe->ops->tx_probe_publish(woe->lease);
++		if (ret)
++			ath12k_dp_tx_put_bank_profile(&ab->dp, ti.bank_id);
++	}
++	if (ret) {
++		ring->u.src_ring.hp = 0;
++		ring->u.src_ring.reap_hp = reap_hp;
++		goto unmap;
++	}
++	ti.paddr = slot.dma;
++	ti.data_len = skb->len;
++	ti.desc_id = tx_desc->desc_id;
++	tx_desc->skb = skb;
++	tx_desc->mac_id = ar->pdev_idx;
++	cb->ar = ar;
++	cb->vif = arvif->ahvif->vif;
++	cb->paddr = host_dma;
++	cb->paddr_ext_desc = 0;
++	tx->dma = slot.dma;
++	tx->host_desc = ti.desc_id;
++	tx->submitted = true;
++	WRITE_ONCE(tx->armed, false);
++	ath12k_dp_tx_account(arvif, &ti, false);
++	atomic_inc(&ar->dp.num_tx_pending);
++	ath12k_hal_tx_cmd_desc_setup(ab, entry, &ti);
++	static_assert(sizeof(tx->tcl_words) == sizeof(*entry));
++	memcpy(tx->tcl_words, entry, sizeof(*entry));
++	dma_wmb();
++	ath12k_hal_srng_access_end(ab, ring);
++	spin_unlock(&ring->lock);
++	posted = true;
++	goto out;
++unmap:
++	spin_unlock(&ring->lock);
++	dma_unmap_single(ab->dev, host_dma, skb->len, DMA_TO_DEVICE);
++abort:
++	woe->ops->tx_probe_abort(woe->lease);
++fail:
++	WRITE_ONCE(tx->armed, false);
++	tx->result = ret;
++out:
++	spin_unlock_bh(&ab->base_lock);
++	return posted;
++}
++
+ bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
+-			    struct hal_wbm_completion_ring_tx *status)
++			    struct hal_wbm_completion_ring_tx *status, u32 *host_desc)
+ {
+ 	struct ath12k_woe *woe = ab->woe;
+ 	dma_addr_t address;
+@@ -706,10 +1005,47 @@ bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
+ 	}
+ 	address = le32_to_cpu(status->buf_va_lo) |
+ 		((u64)le32_get_bits(status->buf_va_hi, BUFFER_ADDR_INFO1_ADDR) << 32);
++	spin_lock_bh(&ab->base_lock);
++	if (woe->tx.submitted && address == woe->tx.dma) {
++		struct ath12k_woe_tx_test *tx = &woe->tx;
++
++		if (tx->released)
++			goto consumed;
++		tx->completion_info[0] = le32_to_cpu(status->info0);
++		tx->completion_info[1] = le32_to_cpu(status->info1);
++		tx->completion_info[2] = le32_to_cpu(status->info2);
++		tx->completion_info[3] = le32_to_cpu(status->info3);
++		if (le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_WBM_INTERNAL_ERROR) ||
++		    le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_REL_SRC_MODULE) !=
++		    HAL_WBM_REL_SRC_MODULE_TQM) {
++			tx->result = -EIO;
++			goto consumed;
++		}
++		ret = woe->ops->tx_probe_complete(woe->lease, address);
++		if (ret) {
++			tx->result = ret;
++			goto consumed;
++		}
++		tx->released = true;
++		tx->result = le32_get_bits(status->info0, HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON) ==
++			HAL_WBM_TQM_REL_REASON_FRAME_ACKED ? 0 : -ENOMSG;
++		if (!ath12k_woe_tx_peer(woe))
++			tx->result = -ESTALE;
++		ath12k_dp_tx_put_bank_profile(&ab->dp, tx->bank_id);
++		*host_desc = tx->host_desc;
++		if (woe->tids_enabled)
++			mod_delayed_work(system_unbound_wq, &woe->tid_work, 0);
++		spin_unlock_bh(&ab->base_lock);
++		return false;
++	}
++	spin_unlock_bh(&ab->base_lock);
+ 	ret = woe->ops->tx_reclaim(woe->lease, address);
+ 	if (ret)
+ 		ath12k_warn(ab, "WOE payload reclaim %pad failed: %d\n", &address, ret);
+ 	return true;
++consumed:
++	spin_unlock_bh(&ab->base_lock);
++	return true;
+ }
+ 
+ 
+@@ -740,6 +1076,8 @@ void ath12k_woe_pool_init(struct ath12k_base *ab)
+ 	    !woe->ops->claim || !woe->ops->release ||
+ 	    !woe->ops->tx_prepare || !woe->ops->tx_unprepare ||
+ 	    !woe->ops->tx_reclaim || !woe->ops->rx_prepare ||
++	    !woe->ops->tx_probe_slot || !woe->ops->tx_probe_abort ||
++	    !woe->ops->tx_probe_publish || !woe->ops->tx_probe_complete || !woe->ops->ap_revoke ||
+ 	    !woe->ops->rx_unprepare || !woe->ops->tid_set || !woe->ops->tid_clear ||
+ 	    !woe->ops->rx_pool_alloc || !woe->ops->rx_test_frame) {
+ 		ret = -EOPNOTSUPP;
+@@ -813,6 +1151,26 @@ void ath12k_woe_pool_free(struct ath12k_base *ab)
+ 	ath12k_info(ab, "WOE host DMA pool released\n");
+ }
+ #else
++int ath12k_woe_tx_arm(struct ath12k_base *ab, const u8 *mac, const char *nonce)
++{
++	return -EOPNOTSUPP;
++}
++
++int ath12k_woe_tx_show(struct seq_file *s, void *unused)
++{
++	return -EOPNOTSUPP;
++}
++
++void ath12k_woe_tx_key_revoke(struct ath12k_base *ab, struct ath12k_peer *peer)
++{
++}
++
++bool ath12k_woe_try_tx(struct ath12k_link_vif *arvif, struct sk_buff *skb,
++		       const struct hal_tx_info *info, struct ath12k_tx_desc_info *tx_desc)
++{
++	return false;
++}
++
+ void ath12k_woe_submit_frame(struct ath12k_base *ab, struct sk_buff *skb)
+ {
+ 	dev_kfree_skb_any(skb);
+@@ -890,7 +1248,7 @@ u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask)
+ }
+ 
+ bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
+-			    struct hal_wbm_completion_ring_tx *status)
++			    struct hal_wbm_completion_ring_tx *status, u32 *host_desc)
+ {
+ 	return false;
+ }
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -9,14 +9,18 @@ struct ath12k_base;
+ struct ath12k_link_vif;
+ struct ath12k_peer;
+ struct ath12k_rx_desc_info;
++struct ath12k_tx_desc_info;
+ struct hal_reo_dest_ring;
+ struct sk_buff;
++struct seq_file;
++struct hal_tx_info;
+ struct hal_wbm_completion_ring_tx;
+ 
+ /* wltbl's 1,200 SDT 0x67 entries, in eight-entry allocations. */
+ #define ATH12K_WOE_TID_GROUPS 150
+ #define ATH12K_WOE_TIDS_PER_GROUP 8
+ #define ATH12K_WOE_REO_RING (HAL_SRNG_RING_ID_REO2SW8 - HAL_SRNG_RING_ID_REO2SW1)
++#define ATH12K_WOE_TX_NONCE_LEN 16
+ 
+ bool ath12k_woe_reo_host_requested(struct ath12k_base *ab);
+ void ath12k_woe_peer_route(struct ath12k_link_vif *arvif, const u8 *addr, bool enable);
+@@ -39,8 +43,13 @@ bool ath12k_woe_take_frame(struct ath12k_base *ab, const struct hal_reo_dest_rin
+ 
+ u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab);
+ u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask);
++int ath12k_woe_tx_arm(struct ath12k_base *ab, const u8 *mac, const char *nonce);
++int ath12k_woe_tx_show(struct seq_file *s, void *unused);
++void ath12k_woe_tx_key_revoke(struct ath12k_base *ab, struct ath12k_peer *peer);
++bool ath12k_woe_try_tx(struct ath12k_link_vif *arvif, struct sk_buff *skb,
++		       const struct hal_tx_info *info, struct ath12k_tx_desc_info *tx_desc);
+ bool ath12k_woe_tx_complete(struct ath12k_base *ab, int ring_id,
+-			    struct hal_wbm_completion_ring_tx *status);
++			    struct hal_wbm_completion_ring_tx *status, u32 *host_desc);
+ 
+ void ath12k_woe_pool_init(struct ath12k_base *ab);
+ void ath12k_woe_pool_free(struct ath12k_base *ab);

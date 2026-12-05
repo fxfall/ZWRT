@@ -1,0 +1,41 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: load RX consumer after the ring-enable reset
+
+v49 stage traces show that enabling RX ring 0 resets its consumer to zero
+even with the RX engine disabled. Enable the ring behind SER/read-empty
+before loading the handover cursors, then release the gates and enable RX.
+This prevents already-consumed REO descriptors from being fetched again.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -3255,6 +3255,18 @@
+ 	/* Restore the consumer before publishing its matching producer. Both
+ 	 * SER and read-empty stay asserted while the five cursors are loaded.
+ 	 */
++	/* Enabling ring 0 resets its descriptor consumer to zero. Keep SER
++	 * and read-empty asserted, then load the handover index after enable
++	 * has completed. RX stays disabled while TX may remain active.
++	 */
++	zx279133_woe_rx_mask(base, 0x205000, BIT(0), BIT(0));
++	if (!lease->rx_start_reported)
++		zx279133_woe_rx_stage(lease, "ring-enabled-gated");
++	if (!(readl(base + 0x205000) & BIT(0))) {
++		lease->rx_stop_fault = true;
++		ret = -EUCLEAN;
++		goto unlock;
++	}
+ 	zx279133_woe_rx_mask(base, 0x204d98, BIT(0), 0);
+ 	writel(index, base + 0x2051ec);
+ 	writel(index, base + 0x205354);
+@@ -3284,9 +3296,6 @@
+ 	lease->rx_started = true;
+ 	lease->rx_probe = probe;
+ 	lease->rx_head = index;
+-	zx279133_woe_rx_mask(base, 0x205000, BIT(0), BIT(0));
+-	if (!lease->rx_start_reported)
+-		zx279133_woe_rx_stage(lease, "ring-enabled");
+ 	/* A native RX exception handover leaves the downlink engine running. */
+ 	writel(control | WOE_ENABLE_RX, base + WOE_CONTROL);
+ 	writel(enable, base + WOE_CONTROL);

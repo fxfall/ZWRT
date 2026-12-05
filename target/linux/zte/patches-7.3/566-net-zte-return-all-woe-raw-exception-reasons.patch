@@ -1,0 +1,25 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: return all WOE raw exception reasons
+
+Under traffic, peer retirement emits 32-byte raw REO exceptions with
+metadata 0x0062, source 49 and no descriptor error flags. Only reason
+0x11 was recognized, so the IDM copy was recycled while its original QCA
+buffer was lost. Each reassociation grew published minus returned by
+the number of these rejected raw descriptors.
+
+Dispatch type 0x62 independently of its reason. The firmware uses this
+type for original REO descriptors across its native exception branches.
+Keep the payload size, source and error checks, and return each original
+buffer through the existing native REO completion and replenish path.
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1208,7 +1208,7 @@
+ 			 * constructing a DMA request for its Wi-Fi buffer.
+ 			 */
+ 			if (page && len == sizeof(reo) && source_port == 49 &&
+-			    tag == 0x1162 &&
++			    (tag & 0xff) == 0x62 &&
+ 			    !(word1 & GENMASK(15, 14))) {
+ 				page_pool_dma_sync_for_cpu(zx279133_rx_page_pool(page), page, 0, len);
+ 				memcpy(reo, page_address(page) + ZX279133_IDM_RX_PAYLOAD_OFFSET, len);

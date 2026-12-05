@@ -1,0 +1,31 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: route the QCN9224 WOE probe through CPU egress
+
+The IDM Q2 completion advances with the dedicated vendor Wi-Fi
+descriptor, but the active QCA microcode increments SDT 27 counter
+0x2c at PC3842 before reaching the Wi-Fi egress handler or QMG.
+
+Use the CPU Ethernet egress descriptor layout used by this driver.
+Select CPU port 15 in the IDM header, encode the destination AP's
+logical port in metadata word 0 and select Ethernet egress type 2
+in metadata word 4. PC1833 dispatches logical Wi-Fi ports to the
+native BSSID and destination station lookups.
+
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -2003,10 +2003,12 @@ int zx279133_idm_woe_xmit(struct zx279133_eth *eth, struct sk_buff *skb, u8 port)
+ 	desc = eth->tx_descs + 2 * ZX279133_IDM_TX_DEPTH + tx->producer;
+ 	*desc = (struct zx279133_idm_desc) {
+ 		.address = cpu_to_le32(lower_32_bits(dma)),
+-		.length_flags = cpu_to_le32((skb->len << 1) | (u32)port << 24),
++		.length_flags = cpu_to_le32((skb->len << 1) |
++					    (u32)zx279133_tx_selector << 24),
+ 		.metadata = {
+-			[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL),
+-			[2] = cpu_to_le32((u32)port << 26),
++			[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL |
++					  (u32)port << 16),
++			[4] = cpu_to_le32(0x08000000),
+ 		},
+ 	};
+ 	tx->slots[tx->producer] = (struct zx279133_tx_slot) {

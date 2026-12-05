@@ -1,0 +1,21 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: allow flow invalidation with WOE queues held
+
+Both QCN queues stay prepared across bridge, VLAN and port role changes.
+The host topology notifier uses flow_offload_reset() to evict flow and
+host records, drain meters and clear per-flow QoS. None of these operations
+tear down the shared DMA queues. Refusing them left the topology pending
+after network reload on G7715V5. Keep the WOE interlock in the hardware
+prepare and RSS reconfiguration paths through flow_offload_active().
+
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -302,8 +302,6 @@ int zx279133_flow_offload_reset(struct zx279133_eth *eth)
+ 
+ 	if (!np)
+ 		return 0;
+-	if (zx279133_woe_active(eth))
+-		return -EBUSY;
+ 	down_read(&np->driver_lock);
+ 	if (np->ops) {
+ 		/* Quarantined entries cannot be touched with supplier clocks off. */

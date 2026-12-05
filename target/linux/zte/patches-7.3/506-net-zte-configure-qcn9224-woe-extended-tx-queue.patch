@@ -1,0 +1,25 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: configure the QCN9224 WOE extended TX queue
+
+The WOE TX probe reaches QMG enqueue and successful scheduling while
+IDM leaves the payload ring and TCL leaves its producer index idle.
+
+Match the QCN9224 extended-queue setup in np.ko: select extended mode
+and descriptor format 1 in the NPPT global configuration, and map
+WOE TX ring 0 to extended descriptor queue 391. These settings are
+part of the stopped TX format transaction, which verifies the writes
+and restores the saved fields when TX preparation is undone.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -69,6 +69,10 @@
+ static const struct {
+ 	u32 reg, mask, value;
+ } woe_tx_format[] = {
++	/* np.ko:woeExtModeQueueInit selects QCN9224 extended descriptors. */
++	{ 0x0018c, BIT(0), BIT(0) },
++	{ 0x00190, GENMASK(2, 0), 1 },
++	{ 0x2048dc, GENMASK(8, 0), 0x187 }, /* Extended queue 391 for ring 0. */
+ 	{ 0x204070, BIT(6), 0 },
+ 	{ 0x204074, GENMASK(2, 0), 0 },
+ 	{ 0x2040c0, GENMASK(6, 0), ZTE_NPPT_WOE_DESCRIPTOR_BYTES },

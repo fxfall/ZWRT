@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Enceka <enceka@yeah.net>
+Date: Sun, 29 Nov 2026 18:20:19 +0800
+Subject: [PATCH] clk: zte: add ZX279133 PCIe TOPCRM clocks
+
+--- a/drivers/clk/clk-zx279133.c
++++ b/drivers/clk/clk-zx279133.c
+@@ -31,10 +31,11 @@
+ #define ZX279133_CPU_PLL_SAFE_PARENT	6
+ #define ZX279133_TOPCRM_SEC_WCLK_MUX_CTRL	0x08
+ #define ZX279133_TOPCRM_PON_NPPT_WCLK_MUX_CTRL	0x0c
++#define ZX279133_TOPCRM_PCIE_REF_MUX_CTRL	0x10
+ #define ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL	0x44
+ #define ZX279133_TOPCRM_PON_GATE_CTRL	0x48
+ #define ZX279133_TOPCRM_BUS_DIV_CTRL	0x5c
+-#define ZX279133_TOPCRM_NUM_CLKS	(ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK + 1)
++#define ZX279133_TOPCRM_NUM_CLKS	(ZX279133_TOPCRM_CLK_PCIE_40M + 1)
+ #define ZX279133_UART0_CLK_CTRL	0x24
+ #define ZX279133_UART_PCLK_GATE	0
+ #define ZX279133_UART_WCLK_GATE	1
+@@ -75,11 +76,11 @@
+ #define ZX279133_LSP1_NUM_RESETS	(ZX279133_LSP1_RESET_I2C1 + 1)
+ #define ZX279133_TOPCRM_PVT_PCLK_GATE_CTRL	0x30
+ #define ZX279133_TOPCRM_PVT_PCLK_GATE	12
+-#define ZX279133_TOPCRM_PVT_DIV_CTRL	0x58
++#define ZX279133_TOPCRM_MISC_DIV_CTRL	0x58
+ #define ZX279133_TOPCRM_PVT_GATE_CTRL	0x40
+ #define ZX279133_TOPCRM_SPIFC_GATE_CTRL	0x38
+ #define ZX279133_TOPCRM_SPIFC_GATE_BIT	16
+-#define ZX279133_TOPCRM_USB_GATE_CTRL	0x3c
++#define ZX279133_TOPCRM_PCIE_USB_GATE_CTRL	0x3c
+ #define ZX279133_TOPCRM_USB_GATE_FLAGS	0
+ #define ZX279133_TOPCRM_PCIE_GATE_FLAGS	CLK_IGNORE_UNUSED
+ #define ZX279133_LSP_SPIFC_CLK_CTRL	0x2c
+@@ -286,21 +287,21 @@
+ 	[ZX279133_TOPCRM_CLK_USB_PCLK] = {
+ 		.name = "usb_pclk",
+ 		.flags = ZX279133_TOPCRM_USB_GATE_FLAGS,
+-		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
++		.reg_offset = ZX279133_TOPCRM_PCIE_USB_GATE_CTRL,
+ 		.bit_idx = 4,
+ 		.parent = ZX279133_PARENT_SYS_PCLK,
+ 	},
+ 	[ZX279133_TOPCRM_CLK_USB_CCI_ACLK] = {
+ 		.name = "usb_cci_aclk",
+ 		.flags = ZX279133_TOPCRM_USB_GATE_FLAGS,
+-		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
++		.reg_offset = ZX279133_TOPCRM_PCIE_USB_GATE_CTRL,
+ 		.bit_idx = 5,
+ 		.parent = ZX279133_PARENT_CCI_ACLK,
+ 	},
+ 	[ZX279133_TOPCRM_CLK_USB_ACLK] = {
+ 		.name = "usb_aclk",
+ 		.flags = ZX279133_TOPCRM_USB_GATE_FLAGS,
+-		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
++		.reg_offset = ZX279133_TOPCRM_PCIE_USB_GATE_CTRL,
+ 		.bit_idx = 6,
+ 		.parent = ZX279133_PARENT_SYS_ACLK,
+ 	},
+@@ -372,14 +373,14 @@
+ 	[ZX279133_TOPCRM_CLK_PCIE_PCLK] = {
+ 		.name = "pcie_pclk",
+ 		.flags = ZX279133_TOPCRM_PCIE_GATE_FLAGS,
+-		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
++		.reg_offset = ZX279133_TOPCRM_PCIE_USB_GATE_CTRL,
+ 		.bit_idx = 0,
+ 		.parent = ZX279133_PARENT_SYS_PCLK,
+ 	},
+ 	[ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK] = {
+ 		.name = "pcie_cci_aclk",
+ 		.flags = ZX279133_TOPCRM_PCIE_GATE_FLAGS,
+-		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
++		.reg_offset = ZX279133_TOPCRM_PCIE_USB_GATE_CTRL,
+ 		.bit_idx = 1,
+ 		.parent = ZX279133_PARENT_CCI_ACLK,
+ 	},
+@@ -584,6 +585,7 @@
+ 	struct clk_parent_data a53_mclk_parents[8] = {};
+ 	struct clk_parent_data cci_aclk_parents[8] = {};
+ 	struct clk_parent_data pon_nppt_wclk_parents[8] = {};
++	struct clk_parent_data pcie_ref_parents[2] = {};
+ 	struct clk_hw *pvt_div;
+ 	struct clk_hw *hw;
+ 	void __iomem *base;
+@@ -717,12 +719,32 @@
+ 
+ 	hw = priv->parents[ZX279133_PARENT_CLK50M];
+ 	pvt_div = devm_clk_hw_register_divider_parent_hw(dev, "clk1m22", hw, 0,
+-							 base + ZX279133_TOPCRM_PVT_DIV_CTRL,
++							 base + ZX279133_TOPCRM_MISC_DIV_CTRL,
+ 							 0, 6, CLK_DIVIDER_READ_ONLY,
+ 							 &priv->lock);
+ 	if (IS_ERR(pvt_div))
+ 		return dev_err_probe(dev, PTR_ERR(pvt_div),
+ 				     "failed to register clk1m22 divider\n");
++
++	hw = devm_clk_hw_register_divider_parent_hw(dev, "pcie_40m",
++						  priv->parents[ZX279133_PARENT_CLK400M],
++						  0, base + ZX279133_TOPCRM_MISC_DIV_CTRL,
++						  8, 5, 0, &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "failed to register PCIe 40 MHz divider\n");
++	priv->data.hws[ZX279133_TOPCRM_CLK_PCIE_40M] = hw;
++
++	pcie_ref_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
++	pcie_ref_parents[1].hw = hw;
++	hw = zx279133_register_mux(dev, "pcie_25m_mux", pcie_ref_parents,
++				  ARRAY_SIZE(pcie_ref_parents),
++				  base + ZX279133_TOPCRM_PCIE_REF_MUX_CTRL,
++				  0, 1, 0, &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "failed to register PCIe reference mux\n");
++	priv->data.hws[ZX279133_TOPCRM_CLK_PCIE_REF] = hw;
+ 
+ 	sec_wclk_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
+ 	sec_wclk_parents[1].hw = priv->parents[ZX279133_PARENT_CLK50M];
+--- a/include/dt-bindings/clock/zte,zx279133-topcrm.h
++++ b/include/dt-bindings/clock/zte,zx279133-topcrm.h
+@@ -36,5 +36,7 @@
+ #define ZX279133_TOPCRM_CLK_SEC_WCLK		31
+ #define ZX279133_TOPCRM_CLK_PCIE_PCLK		32
+ #define ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK	33
++#define ZX279133_TOPCRM_CLK_PCIE_REF		34
++#define ZX279133_TOPCRM_CLK_PCIE_40M		35
+ 
+ #endif
+--- a/include/dt-bindings/reset/zte,zx279133-topcrm.h
++++ b/include/dt-bindings/reset/zte,zx279133-topcrm.h
+@@ -8,6 +8,7 @@
+ #define ZX279133_LOCAL_RESET_UNI_SERDES_TX	5
+ 
+ #define ZX279133_TOP_RESET_PCIE_PHY		6
++#define ZX279133_TOP_RESET_PCIE0			6
+ #define ZX279133_TOP_RESET_IPSEC		13
+ 
+ #endif

@@ -1,0 +1,360 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: pass one selected REO8 frame to WOE
+
+Allow a privileged debugfs writer to arm an authorized station with
+"real <MAC>". Divert one matching IPv4 UDP marker from its host RX
+completion, withhold that descriptor from refill, and snapshot the
+compact metadata. Pin its TID group across the sleeping transaction.
+Only return a slot with known host ownership to RXDMA.
+
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -1056,6 +1056,7 @@
+ 	struct hal_reo_dest_ring descriptor;
+ 	u8 compact_tlv[sizeof(struct hal_rx_desc_qcn9274_compact)];
+ 	bool compact_valid;
++	bool frame_only;
+ 	dma_addr_t skb_dma;
+ 	dma_addr_t shared_dma;
+ 	u32 tlv_bytes;
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -9,6 +9,8 @@
+ struct ath12k_link_vif;
+ struct ath12k_peer;
+ struct ath12k_rx_desc_info;
++struct hal_reo_dest_ring;
++struct sk_buff;
+ struct hal_wbm_completion_ring_tx;
+ 
+ /* wltbl's 1,200 SDT 0x67 entries, in eight-entry allocations. */
+@@ -28,6 +30,9 @@
+ void ath12k_woe_rx_unprepare(struct ath12k_base *ab);
+ void *ath12k_woe_rx_buffer(struct ath12k_base *ab, u32 cookie, dma_addr_t *dma);
+ struct ath12k_rx_desc_info *ath12k_woe_rx_desc(struct ath12k_base *ab, dma_addr_t dma);
++int ath12k_woe_arm_frame(struct ath12k_base *ab, struct ath12k_peer *peer);
++bool ath12k_woe_take_frame(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
++			   struct ath12k_rx_desc_info *desc, struct sk_buff *skb);
+ 
+ u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab);
+ u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask);
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -3,8 +3,10 @@
+ #include <linux/module.h>
+ #include <linux/pci.h>
+ #include <linux/xarray.h>
++#include <linux/unaligned.h>
+ #include "hif.h"
+ #include "core.h"
++#include "dp_rx.h"
+ #include "debug.h"
+ #include "peer.h"
+ #include "woe.h"
+@@ -44,6 +46,13 @@
+ struct ath12k_woe {
+ 	struct ath12k_base *ab;
+ 	struct delayed_work tid_work;
++	struct work_struct frame_work;
++	struct hal_reo_dest_ring frame_reo;
++	struct ath12k_rx_desc_info *frame_desc;
++	struct zte_nppt_woe_peer frame_peer;
++	u16 frame_group;
++	bool frame_armed;
++	bool frame_used;
+ 	/* base_lock protects all TID state and queueing of tid_work. */
+ 	struct ath12k_woe_tid tids[ATH12K_WOE_TID_GROUPS];
+ 	bool tids_enabled;
+@@ -163,6 +172,124 @@
+ 	ath12k_warn(ab, "WOE RX pool setup failed: %d, using host RX buffers\n", ret);
+ }
+ 
++int ath12k_woe_arm_frame(struct ath12k_base *ab, struct ath12k_peer *peer)
++{
++	struct ath12k_woe *woe = ab->woe;
++
++	lockdep_assert_held(&ab->base_lock);
++	if (!ab->woe_reo_host || !woe || !woe->rx_chunks || !woe->rx_prepared ||
++	    !peer->sta || peer->mlo || !peer->is_authorized || ath12k_woe_peer_tid_status(ab, peer))
++		return -ENODEV;
++	if (woe->frame_used)
++		return -EBUSY;
++	woe->frame_group = peer->woe_tid_group - 1;
++	woe->frame_peer = woe->tids[woe->frame_group].peer;
++	WRITE_ONCE(woe->frame_armed, true);
++	return 0;
++}
++
++/* A single unfragmented IPv4 UDP datagram with an explicit test payload.
++ * The sender uses the normal network stack and the real Ethernet destination.
++ */
++static bool ath12k_woe_frame_marker(const u8 *eth, u16 len)
++{
++	static const char marker[] = "G7715-WOE-RX-01";
++	const u8 *ip = eth + ETH_HLEN, *udp = ip + 20;
++	u16 udp_len = 8 + sizeof(marker) - 1;
++
++	return len >= ETH_HLEN + 20 + udp_len &&
++	       get_unaligned_be16(eth + 12) == ETH_P_IP && ip[0] == 0x45 &&
++	       get_unaligned_be16(ip + 2) == 20 + udp_len &&
++	       !(get_unaligned_be16(ip + 6) & 0x3fff) && ip[9] == IPPROTO_UDP &&
++	       get_unaligned_be16(udp + 2) == 49199 && get_unaligned_be16(udp + 4) == udp_len &&
++	       !memcmp(udp + 8, marker, sizeof(marker) - 1);
++}
++
++bool ath12k_woe_take_frame(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
++			   struct ath12k_rx_desc_info *desc, struct sk_buff *skb)
++{
++	struct ath12k_woe *woe = ab->woe;
++	struct ath12k_skb_rxcb *rxcb = ATH12K_SKB_RXCB(skb);
++	struct hal_rx_desc *rx = (void *)skb->data;
++	const u8 *eth;
++	u32 flags = le32_to_cpu(reo->rx_msdu_info.info0);
++	u32 required = RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU | RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU;
++	u32 meta = le32_to_cpu(reo->rx_mpdu_info.peer_meta_data);
++	u16 len;
++	bool take = false;
++	struct ath12k_peer *peer;
++
++	if (likely(!woe || !READ_ONCE(woe->frame_armed)))
++		return false;
++	if (ab->hal_rx_ops != &hal_rx_qcn9274_compact_ops || ab->hal.hal_desc_sz != 128 ||
++	    ab->dp.peer_metadata_ver != ATH12K_PEER_METADATA_V1B || rxcb->reinjected ||
++	    desc->magic != ATH12K_DP_RX_DESC_MAGIC ||
++	    desc->cookie != le32_get_bits(reo->buf_addr_info.info1, BUFFER_ADDR_INFO1_SW_COOKIE) ||
++	    le32_get_bits(reo->buf_addr_info.info1, BUFFER_ADDR_INFO1_ADDR) ||
++	    rxcb->paddr != le32_to_cpu(reo->buf_addr_info.info0) ||
++	    ath12k_woe_rx_desc(ab, rxcb->paddr) != desc ||
++	    le32_get_bits(reo->info0, HAL_REO_DEST_RING_INFO0_BUFFER_TYPE) != HAL_REO_DEST_RING_BUFFER_TYPE_MSDU ||
++	    (flags & required) != required || flags & (RX_MSDU_DESC_INFO0_MSDU_CONTINUATION | RX_MSDU_DESC_INFO0_MSDU_DROP) ||
++	    le32_get_bits(reo->rx_mpdu_info.info0, RX_MPDU_DESC_INFO0_MSDU_COUNT) != 1 ||
++	    le32_get_bits(reo->rx_mpdu_info.info0, RX_MPDU_DESC_INFO0_TID) >= ATH12K_WOE_TIDS_PER_GROUP ||
++	    !ab->hal_rx_ops->dp_rx_h_msdu_done(rx) ||
++	    ab->hal_rx_ops->rx_desc_get_decap_type(rx) != DP_RX_DECAP_TYPE_ETHERNET2_DIX ||
++	    ab->hal_rx_ops->rx_desc_get_l3_pad_bytes(rx) != 2)
++		return false;
++	len = FIELD_GET(RX_MSDU_DESC_INFO0_MSDU_LENGTH, flags);
++	eth = skb->data + 130;
++	if (len > DP_RX_BUFFER_SIZE - 130 || ab->hal_rx_ops->rx_desc_get_msdu_len(rx) != len ||
++	    !ath12k_woe_frame_marker(eth, len))
++		return false;
++	spin_lock(&ab->base_lock);
++	peer = ath12k_peer_find(ab, woe->frame_peer.vdev_id, eth + ETH_ALEN);
++	if (woe->frame_armed && !woe->frame_used && peer && peer->sta && peer->is_authorized &&
++	    !peer->mlo && peer->woe_tid_group == woe->frame_group + 1 &&
++	    peer->peer_id == FIELD_GET(RX_MPDU_DESC_META_DATA_V1B_PEER_ID, meta) &&
++	    peer->vdev_id == FIELD_GET(RX_MPDU_DESC_META_DATA_V1B_VDEV_ID, meta) &&
++	    !ath12k_woe_peer_tid_status(ab, peer)) {
++		WRITE_ONCE(woe->frame_armed, false);
++		woe->frame_used = true;
++		woe->frame_desc = desc;
++		woe->frame_reo = *reo;
++		queue_work(system_unbound_wq, &woe->frame_work);
++		take = true;
++	}
++	spin_unlock(&ab->base_lock);
++	return take;
++}
++
++static void ath12k_woe_frame_work(struct work_struct *work)
++{
++	struct ath12k_woe *woe = container_of(work, struct ath12k_woe, frame_work);
++	struct ath12k_base *ab = woe->ab;
++	struct ath12k_rx_desc_info *desc = woe->frame_desc;
++	dma_addr_t dma = le32_to_cpu(woe->frame_reo.buf_addr_info.info0);
++	u32 cookie = desc->cookie;
++	bool ready, held = false;
++	int ret = -ESTALE;
++	LIST_HEAD(refill);
++
++	spin_lock_bh(&ab->base_lock);
++	ready = woe->tids_enabled && woe->tids[woe->frame_group].state == ATH12K_WOE_TID_READY;
++	spin_unlock_bh(&ab->base_lock);
++	if (ready)
++		ret = woe->ops->rx_test_frame(woe->lease, woe->frame_group, &woe->frame_peer,
++					      &woe->frame_reo, dma, &held);
++	if (!held) {
++		list_add(&desc->list, &refill);
++		ath12k_dp_rx_bufs_replenish(ab, &ab->dp.rx_refill_buf_ring, &refill, 1);
++	}
++	spin_lock_bh(&ab->base_lock);
++	woe->frame_desc = NULL;
++	if (woe->tids_enabled && woe->tids[woe->frame_group].state == ATH12K_WOE_TID_RETIRING)
++		mod_delayed_work(system_unbound_wq, &woe->tid_work, 0);
++	spin_unlock_bh(&ab->base_lock);
++	ath12k_info(ab, "WOE real RX peer %u vdev %u tid_first %u cookie %#x DMA %pad held %u status %d\n",
++		    woe->frame_peer.peer_id, woe->frame_peer.vdev_id, woe->frame_group * 8,
++		    cookie, &dma, held, ret);
++}
++
+ static void ath12k_woe_tid_work(struct work_struct *work)
+ {
+ 	struct ath12k_woe *woe = container_of(to_delayed_work(work), struct ath12k_woe,
+@@ -179,6 +306,8 @@
+ 		int previous = tid->error, ret = 0;
+ 
+ 		if (state != ATH12K_WOE_TID_PENDING && state != ATH12K_WOE_TID_RETIRING)
++			continue;
++		if (woe->frame_desc && woe->frame_group == group)
+ 			continue;
+ 		spin_unlock_bh(&ab->base_lock);
+ 		/* An interrupted add can own a subset of the four physical rows.
+@@ -265,6 +394,8 @@
+ 	peer->woe_tid_group = 0;
+ 	if (!woe || !woe->tids_enabled)
+ 		return;
++	if (woe->frame_group == id - 1)
++		WRITE_ONCE(woe->frame_armed, false);
+ 	woe->tids[id - 1].state = ATH12K_WOE_TID_RETIRING;
+ 	mod_delayed_work(system_unbound_wq, &woe->tid_work, 0);
+ }
+@@ -359,9 +490,11 @@
+ 	WARN_ON(test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags));
+ 	spin_lock_bh(&ab->base_lock);
+ 	woe->tids_enabled = false;
++	WRITE_ONCE(woe->frame_armed, false);
+ 	list_for_each_entry(peer, &ab->peers, list)
+ 		peer->woe_tid_group = 0;
+ 	spin_unlock_bh(&ab->base_lock);
++	flush_work(&woe->frame_work);
+ 	cancel_delayed_work_sync(&woe->tid_work);
+ 	/* The provider restores all remaining rows before dropping REO8. */
+ 	woe->ops->rx_unprepare(woe->lease);
+@@ -489,7 +622,7 @@
+ 	    !woe->ops->tx_prepare || !woe->ops->tx_unprepare ||
+ 	    !woe->ops->tx_reclaim || !woe->ops->rx_prepare ||
+ 	    !woe->ops->rx_unprepare || !woe->ops->tid_set || !woe->ops->tid_clear ||
+-	    !woe->ops->rx_pool_alloc) {
++	    !woe->ops->rx_pool_alloc || !woe->ops->rx_test_frame) {
+ 		ret = -EOPNOTSUPP;
+ 		goto free;
+ 	}
+@@ -509,6 +642,7 @@
+ 	}
+ 	woe->ab = ab;
+ 	INIT_DELAYED_WORK(&woe->tid_work, ath12k_woe_tid_work);
++	INIT_WORK(&woe->frame_work, ath12k_woe_frame_work);
+ 	spin_lock_bh(&ab->base_lock);
+ 	ab->woe = woe;
+ 	spin_unlock_bh(&ab->base_lock);
+@@ -560,6 +694,17 @@
+ 	ath12k_info(ab, "WOE host DMA pool released\n");
+ }
+ #else
++int ath12k_woe_arm_frame(struct ath12k_base *ab, struct ath12k_peer *peer)
++{
++	return -EOPNOTSUPP;
++}
++
++bool ath12k_woe_take_frame(struct ath12k_base *ab, const struct hal_reo_dest_ring *reo,
++			   struct ath12k_rx_desc_info *desc, struct sk_buff *skb)
++{
++	return false;
++}
++
+ bool ath12k_woe_reo_host_requested(struct ath12k_base *ab)
+ {
+ 	return false;
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -2957,7 +2957,7 @@
+ 
+ static inline void ath12k_dp_rx_woe_sample(struct ath12k_base *ab, u8 reo_ring,
+ 					   const struct hal_reo_dest_ring *reo,
+-					   struct sk_buff *msdu, u32 cookie)
++					   struct sk_buff *msdu, u32 cookie, bool frame)
+ {
+ #ifdef CPTCFG_ATH12K_DEBUGFS
+ 	struct ath12k_woe_rx_sample *sample = &ab->woe_sample;
+@@ -2988,7 +2988,7 @@
+ 		return;
+ 	hdr = (const void *)(msdu->data + tlv + pad);
+ 	spin_lock(&ab->woe_sample_lock);
+-	if (sample->state != ATH12K_WOE_SAMPLE_ARMED ||
++	if (sample->state != ATH12K_WOE_SAMPLE_ARMED || (sample->frame_only && !frame) ||
+ 	    (!is_zero_ether_addr(sample->filter) &&
+ 	     !ether_addr_equal(sample->filter, hdr->h_source)))
+ 		goto unlock;
+@@ -3110,15 +3110,27 @@
+ 		if (unlikely(!msdu))
+ 			continue;
+ 
+-		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
+-
+ 		rxcb = ATH12K_SKB_RXCB(msdu);
+ 
+-		num_buffs_reaped[device_id]++;
+ 		ab->device_stats.reo_rx[ring_id][ab->device_id]++;
+ 
+ 		push_reason = le32_get_bits(desc->info0,
+ 					    HAL_REO_DEST_RING_INFO0_PUSH_REASON);
++		if (push_reason == HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION && ab == partner_ab) {
++			bool frame = ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING &&
++				     ath12k_woe_take_frame(ab, desc, desc_info, msdu);
++
++			ath12k_dp_rx_woe_sample(ab, srng->ring_id, desc, msdu, cookie, frame);
++			if (frame) {
++				dev_kfree_skb_any(msdu);
++				done = true;
++				if (++total_msdu_reaped >= budget)
++					break;
++				continue;
++			}
++		}
++		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
++		num_buffs_reaped[device_id]++;
+ 		if (push_reason !=
+ 		    HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION) {
+ 			dev_kfree_skb_any(msdu);
+@@ -3127,8 +3139,6 @@
+ 		}
+ 
+ 		msdu_info = &desc->rx_msdu_info;
+-		if (ab == partner_ab)
+-			ath12k_dp_rx_woe_sample(ab, srng->ring_id, desc, msdu, desc_info->cookie);
+ 		mpdu_info = &desc->rx_mpdu_info;
+ 
+ 		rxcb->is_first_msdu = !!(le32_to_cpu(msdu_info->info0) &
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1349,18 +1349,26 @@
+ 	struct ath12k_base *ab = seq->private;
+ 	struct ath12k_woe_rx_sample *sample = &ab->woe_sample;
+ 	struct ath12k_peer *peer;
+-	char buf[3 * ETH_ALEN + 1];
++	char buf[5 + 3 * ETH_ALEN + 1], *mac;
++	bool real;
+ 	u8 addr[ETH_ALEN];
+ 	int ret;
+ 
+-	if (count != 3 * ETH_ALEN - 1 && count != 3 * ETH_ALEN)
++	if (!count || count >= sizeof(buf))
+ 		return -EINVAL;
+ 	if (copy_from_user(buf, user, count))
+ 		return -EFAULT;
+ 	buf[count] = '\0';
+-	if ((count == 3 * ETH_ALEN && buf[count - 1] != '\n') ||
+-	    !mac_pton(buf, addr) || !is_valid_ether_addr(addr))
++	if (memchr(buf, '\0', count))
+ 		return -EINVAL;
++	if (buf[count - 1] == '\n')
++		buf[count - 1] = '\0';
++	real = str_has_prefix(buf, "real ");
++	mac = real ? buf + 5 : buf;
++	if (strlen(mac) != 3 * ETH_ALEN - 1 || !mac_pton(mac, addr) || !is_valid_ether_addr(addr))
++		return -EINVAL;
++	if (real && !capable(CAP_NET_ADMIN))
++		return -EPERM;
+ 	spin_lock_bh(&ab->base_lock);
+ 	peer = ath12k_peer_find_by_addr(ab, addr);
+ 	if (!peer || !peer->sta || !peer->is_authorized || peer->mlo) {
+@@ -1370,7 +1378,8 @@
+ 	spin_lock(&ab->woe_sample_lock);
+ 	if (sample->state == ATH12K_WOE_SAMPLE_OFF) {
+ 		ret = -ENODEV;
+-	} else {
++	} else if (!real || !(ret = ath12k_woe_arm_frame(ab, peer))) {
++		sample->frame_only = real;
+ 		ether_addr_copy(sample->filter, addr);
+ 		sample->expected_peer_id = peer->peer_id;
+ 		sample->expected_hw_peer_id = peer->hw_peer_id;

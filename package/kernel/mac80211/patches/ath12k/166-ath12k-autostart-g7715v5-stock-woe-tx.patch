@@ -1,0 +1,34 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: autostart G7715V5 stock WOE TX
+
+Start the prepared TX lease only after stock RX has started on the
+G7715V5. At that point TCL3/WBM4 and the RX receiver are ready, and the
+existing provider start callback validates and serializes the handoff.
+Keep debugfs stop/start and the existing teardown callbacks unchanged.
+woe_tx_autostart=0 preserves manual TX control.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -60,6 +60,9 @@
+ static bool woe_rx_stock = true;
+ module_param(woe_rx_stock, bool, 0444);
+ MODULE_PARM_DESC(woe_rx_stock, "Let WOE consume REO8 directly like the stock driver");
++static bool woe_tx_autostart = true;
++module_param(woe_tx_autostart, bool, 0444);
++MODULE_PARM_DESC(woe_tx_autostart, "Start G7715V5 WOE TX after stock RX preparation");
+ MODULE_PARM_DESC(woe_rx_pool, "Post shared RX buffers with woe_queue_probe");
+ module_param(woe_pool_probe, bool, 0444);
+ MODULE_PARM_DESC(woe_pool_probe,
+@@ -1755,6 +1758,12 @@
+ 		else
+ 			ath12k_info(ab, "WOE owns empty REO8 at DWORD index %u\n", ring->u.dst_ring.tp);
+ 	}
++	if (woe_tx_autostart && READ_ONCE(woe->rx_stock) &&
++	    of_machine_is_compatible("zte,zx279133-g7715v5")) {
++		ret = woe->ops->tx_start(woe->lease);
++		if (ret)
++			ath12k_warn(ab, "WOE stock TX autostart failed: %d\n", ret);
++	}
+ 	spin_lock_bh(&ab->base_lock);
+ 	woe->tids_enabled = true;
+ 	spin_unlock_bh(&ab->base_lock);

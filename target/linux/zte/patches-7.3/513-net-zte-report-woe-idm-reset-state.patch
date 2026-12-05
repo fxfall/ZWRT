@@ -1,0 +1,17 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: report the WOE IDM reset state
+
+Read the CRM register used by the stock WOE band recovery sequence.
+Band 0 uses active-low reset bits 25 and 28.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1232,6 +1232,8 @@
+ 		   readl(eth->base + WOE_CONTROL), readl(eth->base + WOE_FREE_WRITE),
+ 		   readl(eth->base + WOE_FREE_READ), readl(eth->base + WOE_FREE_FIFO),
+ 		   readl(eth->base + WOE_FREE_SER), readl(eth->base + WOE_FREE_READ_OVERRIDE));
++	/* np.ko:crm_idm_rst_en clears bits 25 and 28 for band 0. */
++	seq_printf(s, "tx_free_crm reset=%#x\n", readl(eth->base + 0x2c0010));
+ 	seq_printf(s, "rx_raw matched %lld dropped %lld\n",
+ 		   atomic64_read(&eth->woe_raw_matched), atomic64_read(&eth->woe_raw_dropped));
+ 	mutex_lock(&zx279133_woe_lock);

@@ -1,0 +1,77 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: sample compact RX metadata for a selected WOE peer
+
+Capture the 128-byte compact descriptor when the selected station's REO8
+sample uses its shared DMA and the expected REO peer. Print its software
+peer ID, peer metadata, completion flag and raw TLV together with the REO
+length and pad. Recheck the station identity and authorization before
+displaying the compact descriptor. Read only the descriptor prefix.
+
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -1054,6 +1054,8 @@
+ 	u8 expected_pdev_idx;
+ 	u8 metadata_version;
+ 	struct hal_reo_dest_ring descriptor;
++	u8 compact_tlv[sizeof(struct hal_rx_desc_qcn9274_compact)];
++	bool compact_valid;
+ 	dma_addr_t skb_dma;
+ 	dma_addr_t shared_dma;
+ 	u32 tlv_bytes;
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -3006,6 +3006,14 @@
+ 	sample->msdu_len = len;
+ 	sample->l3_pad = pad;
+ 	sample->reo_ring = reo_ring;
++	sample->compact_valid = !is_zero_ether_addr(sample->filter) &&
++				reo_ring == HAL_SRNG_RING_ID_REO2SW8 &&
++				sample->shared_dma && sample->shared_dma == sample->skb_dma &&
++				sample->decoded_peer_id == sample->expected_peer_id &&
++				ab->hal_rx_ops == &hal_rx_qcn9274_compact_ops &&
++				tlv == sizeof(sample->compact_tlv);
++	if (sample->compact_valid)
++		memcpy(sample->compact_tlv, msdu->data, tlv);
+ 	WRITE_ONCE(sample->state, ATH12K_WOE_SAMPLE_READY);
+ unlock:
+ 	spin_unlock(&ab->woe_sample_lock);
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1285,6 +1285,8 @@
+ 	struct ath12k_base *ab = s->private;
+ 	struct ath12k_woe_rx_sample sample;
+ 	struct ath12k_buffer_addr *buf = &sample.descriptor.buf_addr_info;
++	const struct hal_rx_desc_qcn9274_compact *tlv = (const void *)sample.compact_tlv;
++	struct ath12k_peer *peer;
+ 	dma_addr_t addr;
+ 	s64 delta;
+ 	u32 cookie;
+@@ -1315,6 +1317,28 @@
+ 			   sample.expected_peer_id, sample.expected_hw_peer_id);
+ 	seq_printf(s, "reo_descriptor %*phN\n", (int)sizeof(sample.descriptor),
+ 		   &sample.descriptor);
++	if (sample.compact_valid) {
++		unsigned int i;
++		bool authorized;
++
++		spin_lock_bh(&ab->base_lock);
++		peer = ath12k_peer_find_by_addr(ab, sample.filter);
++		authorized = peer && peer->sta && peer->is_authorized && !peer->mlo &&
++			     peer->vdev_id == sample.expected_vdev_id &&
++			     peer->peer_id == sample.expected_peer_id &&
++			     peer->hw_peer_id == sample.expected_hw_peer_id;
++		spin_unlock_bh(&ab->base_lock);
++		if (!authorized)
++			return 0;
++		seq_printf(s, "compact_peer %u\ncompact_peer_meta %#x\ncompact_done %u\nreo_len %u\nreo_l3_pad %u\n",
++			   le16_to_cpu(tlv->mpdu_start.sw_peer_id), le32_to_cpu(tlv->mpdu_start.peer_meta_data),
++			   le32_get_bits(tlv->msdu_end.info14, RX_MSDU_END_INFO14_MSDU_DONE),
++			   le32_get_bits(sample.descriptor.rx_msdu_info.info0, RX_MSDU_DESC_INFO0_MSDU_LENGTH),
++			   2 * le32_get_bits(sample.descriptor.rx_msdu_info.info0, RX_MSDU_DESC_INFO0_L3_HDR_PAD_MSB));
++		static_assert(sizeof(sample.compact_tlv) == 128);
++		for (i = 0; i < sizeof(sample.compact_tlv); i += 32)
++			seq_printf(s, "compact_tlv_%03u %32phN\n", i, sample.compact_tlv + i);
++	}
+ 	return 0;
+ }
+ 

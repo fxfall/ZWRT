@@ -1,0 +1,72 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: enable the WOE TX DMA ring for QCN9224
+
+np.ko:woe_tx_dmad_wifichip_ring_init enables the ring in TXQM after
+programming its base and depth. Global WOE TX enable alone leaves the
+per-ring selection at its reset value. Select ring zero for the TCL3
+descriptor and use the PCIe head doorbell mode from woeSetTxWrPtrAddr.
+Trigger on one descriptor for the single-frame probe. Save and restore
+the fields with the TX format while the engine is stopped.
+
+Sample the shared IDM Q2 completion counter and the TX payload pool read
+index across the submission to help locate a stall upstream of TCL3.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -75,6 +75,10 @@
+ 	{ 0x2042c4, U32_MAX, 0 },
+ 	{ 0x2042c8, U32_MAX, 0 },
+ 	{ 0x2042cc, U32_MAX, 0 },
++	/* TXQM ring 0 feeds TCL3. Send its head to the configured PCIe doorbell. */
++	{ 0x204644, U32_MAX, 1 },
++	{ 0x204740, BIT(0), 0 },
++	{ 0x204754, BIT(0), BIT(0) },
+ 	/* QCA ring indices are DWORD offsets, eight DWORDs per entry. */
+ 	{ 0x204d8c, GENMASK(22, 14), FIELD_PREP_CONST(GENMASK(22, 14), 3) },
+ };
+@@ -1204,6 +1208,7 @@
+ 	struct zte_nppt_woe *lease = NULL;
+ 	struct zx279133_woe_sta *sta;
+ 	void __iomem *base = eth->base;
++	void __iomem *q2_done = base + ZX279133_IDM_BASE + zx279133_idm_tx_done_reg(2);
+ 	struct sk_buff *skb = NULL;
+ 	struct ethhdr *hdr;
+ 	dma_addr_t completion_dma;
+@@ -1211,6 +1216,8 @@
+ 	u32 old_head, head, tail, expected;
+ 	u32 dma = 0;
+ 	u64 reclaimed, before;
++	u32 free_before;
++	u16 done_before;
+ 	bool submitted = false;
+ 	unsigned int i;
+ 	int ret;
+@@ -1281,6 +1288,8 @@
+ 	expected = (old_head + ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32)) %
+ 		   (ZTE_NPPT_WOE_ENTRIES * ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32));
+ 	before = READ_ONCE(lease->tx_reclaimed);
++	done_before = readl(q2_done);
++	free_before = readl(base + 0x280470);
+ 	writel(WOE_ENABLE_TX, base + WOE_CONTROL);
+ 	writel(enable, base + WOE_CONTROL);
+ 	ret = -EIO;
+@@ -1314,6 +1323,9 @@
+ 	if (!ret && (head != expected || tail != expected || reclaimed != 1 ||
+ 		     !dma || dma != completion_dma))
+ 		ret = -EIO;
++	dev_info(eth->dev, "WOE TX ring0 txqm %#x trigger %#x threshold %u Q2 done %#x->%#x pool read %#x->%#x\n",
++		 readl(base + 0x204754), readl(base + 0x204740), readl(base + 0x204644),
++		 done_before, readl(q2_done) & 0xffff, free_before, readl(base + 0x280470));
+ 	if (readl(base + WOE_CONTROL)) {
+ 		lease->npu_tx_fault = true;
+ 		ret = -EIO;
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1860,6 +1860,7 @@
+ 		0x2041a0, 0x2041a4,
+ 		0x2042c0, 0x2042c4, 0x2042c8, 0x2042cc,
+ 		0x204300, 0x204304,
++		0x204644, 0x204740, 0x204754, 0x204c20,
+ 		0x204d84, 0x204d8c, 0x204d90, 0x204d94,
+ 		0x205000, 0x205004, 0x205008, 0x20500c, 0x205010, 0x205048,
+ 		/* IDM interrupt mask, release selection, pending, pool config and base. */

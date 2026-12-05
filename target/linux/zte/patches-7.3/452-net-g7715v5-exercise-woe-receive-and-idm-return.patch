@@ -1,0 +1,235 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: exercise WOE receive and verify the IDM return
+
+Writing an installed station's first TID to the WOE debugfs file starts
+one RX-only hardware transaction. Supply one 32-byte native descriptor,
+a local experimental Ethernet frame and private pointer writeback from
+board-reserved IDM DDR. The ordinary ath12k ring stays host-owned.
+
+Compare the hardware read pointer, RXQM counts and the BE32 normal IDM
+release against the one published address. Acknowledge only an exact
+single release. Stop the engine and restore the stopped ring. Keep the
+scratch mapping valid across errors and limit publication to one attempt
+per Ethernet device lifetime.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -3,6 +3,7 @@
+ /* G7715V5 QCN9224 WOE shared DMA resources. */
+ #include <linux/dma-map-ops.h>
+ #include <linux/etherdevice.h>
++#include <linux/iopoll.h>
+ #include <linux/kref.h>
+ #include <linux/list.h>
+ #include <linux/module.h>
+@@ -533,6 +534,137 @@
+ 	0x2052a8, 0x205194, 0x2051e8, 0x2051ec, 0x20516c,
+ };
+ 
++/* Board-reserved IDM DDR after the last CPU133 retrieval ring. A late
++ * WOE read, writeback or IDM release can only refer to this scratch area.
++ */
++#define WOE_TEST_RING ALIGN(ZX279133_IDM_REQUIRED_SIZE, SZ_64K)
++#define WOE_TEST_PAYLOAD (WOE_TEST_RING + SZ_64K)
++#define WOE_TEST_WRITEBACK (WOE_TEST_PAYLOAD + SZ_4K)
++
++static int zx279133_woe_test_station(struct zx279133_eth *eth, unsigned int group,
++				      struct zte_nppt_woe_peer *peer)
++{
++	struct zx279133_woe_provider *p;
++	int ret = -ENOENT;
++
++	mutex_lock(&zx279133_woe_lock);
++	list_for_each_entry(p, &zx279133_woe_providers, node) {
++		struct zx279133_woe_sta *sta = &p->stations[group];
++
++		if (p->eth == eth && p->owner && p->owner->rx_prepared &&
++		    sta->v2.words && sta->mac.words && !sta->peer.bssid) {
++			*peer = sta->peer;
++			ret = 0;
++			break;
++		}
++	}
++	mutex_unlock(&zx279133_woe_lock);
++	return ret;
++}
++
++int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid)
++{
++	struct zte_nppt_woe_peer peer;
++	void __iomem *base = eth->base;
++	u32 ring = eth->idm_base + WOE_TEST_RING;
++	u32 payload = eth->idm_base + WOE_TEST_PAYLOAD;
++	u32 writeback = eth->idm_base + WOE_TEST_WRITEBACK;
++	u32 config[] = { ring, SZ_64K / 32, 0, 0, writeback };
++	u32 saved[ARRAY_SIZE(woe_rx_registers)];
++	u32 rd = 0, enters, exits, pending = 0, returned = 0, pending_after = 0;
++	struct ethhdr hdr = { .h_dest = { 0x01, 0x80, 0xc2, 0, 0, 0x0e },
++			      .h_proto = htons(ETH_P_802_EX1) };
++	__le32 reo[8] = {};
++	unsigned int i;
++	int ret;
++
++	if (!IS_ALIGNED(tid, 8) || tid / 8 >= ZTE_NPPT_WOE_TID_GROUPS)
++		return -EINVAL;
++	if (!mutex_trylock(&eth->datapath_lock))
++		return -EAGAIN;
++	ret = -EOPNOTSUPP;
++	if (!eth->hardware_prepared || !eth->ppu_qca9224 || !eth->tx_prepared ||
++	    eth->idm_size < WOE_TEST_WRITEBACK + SZ_4K)
++		goto out;
++	ret = -EBUSY;
++	if (eth->woe_rx_test_used || readl(base + 0x204000) || readl(base + 0x205000) ||
++	    readl(base + 0x205004) || readl(base + 0x2051e8) || readl(base + 0x2051ec) ||
++	    (readl(base + 0x204d8c) & (GENMASK(31, 23) | GENMASK(13, 8) | BIT(1))) ||
++	    readl(base + 0x28008c) || readl(base + 0x28004c) ||
++	    readl(base + 0x280118) != eth->idm_base + ZX279133_IDM_FREE_RING2 ||
++	    ioread32be(eth->idm_mem + ZX279133_IDM_FREE_RING2) == payload)
++		goto out;
++	ret = zx279133_woe_test_station(eth, tid / 8, &peer);
++	if (ret)
++		goto out;
++	/* One Ethernet-II MSDU, 128-byte compact TLV and two bytes of padding.
++	 * Keep the virtual descriptor address zero in case firmware traps it.
++	 */
++	reo[0] = cpu_to_le32(payload);
++	reo[1] = cpu_to_le32(8 << 8);
++	reo[2] = cpu_to_le32(1 | BIT(27));
++	reo[3] = cpu_to_le32(peer.vdev_id << 14 | peer.peer_id);
++	reo[4] = cpu_to_le32(3 | ETH_ZLEN << 3 | BIT(18) | BIT(20) |
++			     BIT(21) | BIT(25) | BIT(30));
++	reo[7] = cpu_to_le32(BIT(1) | 8 << 20 | BIT(28));
++	ether_addr_copy(hdr.h_source, peer.mac);
++	memset_io(eth->idm_mem + WOE_TEST_RING, 0, SZ_64K + 2 * SZ_4K);
++	memcpy_toio(eth->idm_mem + WOE_TEST_RING, reo, sizeof(reo));
++	memcpy_toio(eth->idm_mem + WOE_TEST_PAYLOAD + 130, &hdr, sizeof(hdr));
++	wmb();
++	static_assert(ARRAY_SIZE(config) == ARRAY_SIZE(woe_rx_registers));
++	for (i = 0; i < ARRAY_SIZE(config); i++)
++		saved[i] = readl(base + woe_rx_registers[i]);
++	for (i = 0; i < ARRAY_SIZE(config); i++) {
++		writel(config[i], base + woe_rx_registers[i]);
++		if (readl(base + woe_rx_registers[i]) != config[i]) {
++			ret = -EIO;
++			goto restore;
++		}
++	}
++	enters = readl(base + 0x205914);
++	exits = readl(base + 0x205918);
++	eth->woe_rx_test_used = true;
++	writel(BIT(0), base + 0x205000);
++	writel(BIT(1), base + 0x204000);
++	writel(BIT(1) | BIT(2), base + 0x204000);
++	ret = -EIO;
++	if (readl(base + 0x205000) == BIT(0) && readl(base + 0x204000) == 6) {
++		/* This private ring uses unshifted WOE entry indices. */
++		writel(1, base + 0x2051e8);
++		ret = readl_poll_timeout(base + 0x2051ec, rd, rd == 1, 50, 50000);
++		if (!ret)
++			ret = readl_poll_timeout(base + 0x28008c, pending, pending, 50, 200000);
++	}
++	writel(0, base + 0x205000);
++	writel(0, base + 0x204000);
++	if (readl(base + 0x204000) || readl(base + 0x205000)) {
++		dev_err(eth->dev, "WOE RX test stop failed, keeping scratch ring\n");
++		ret = -EIO;
++		goto out;
++	}
++	if (pending) {
++		returned = ioread32be(eth->idm_mem + ZX279133_IDM_FREE_RING2);
++		if (pending == 1 && returned == payload) {
++			writel(1, base + 0x28007c);
++			ret = readl_poll_timeout(base + 0x28008c, pending_after,
++						 !pending_after, 10, 10000);
++		} else {
++			ret = -ESTALE;
++		}
++	}
++	dev_info(eth->dev, "WOE RX test tid %u rd %u enter %u exit %u return %#x expected %#x pending %u after %u status %d\n",
++		 tid, rd, readl(base + 0x205914) - enters, readl(base + 0x205918) - exits,
++		 returned, payload, pending, pending_after, ret);
++restore:
++	for (i = ARRAY_SIZE(config); i; i--)
++		writel(saved[i - 1], base + woe_rx_registers[i - 1]);
++	readl(base + woe_rx_registers[0]);
++out:
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++
+ static void zx279133_woe_rx_format_restore(struct zte_nppt_woe *lease, unsigned int count)
+ {
+ 	void __iomem *base = lease->provider->eth->base;
+@@ -820,9 +952,15 @@
+ 		if (ret)
+ 			dev_err(eth->dev, "WOE TID group %u restoration failed: %d\n", i, ret);
+ 	}
+-	for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
+-		writel(lease->rx_saved[i], eth->base + woe_rx_registers[i]);
+-	zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
++	/* A test engine that failed to stop must keep pointing at reserved
++	 * scratch memory, including after the WLAN lease is released.
++	 */
++	if (!(eth->woe_rx_test_used && (readl(eth->base + 0x204000) ||
++				       readl(eth->base + 0x205000)))) {
++		for (i = 0; i < ARRAY_SIZE(woe_rx_registers); i++)
++			writel(lease->rx_saved[i], eth->base + woe_rx_registers[i]);
++		zx279133_woe_rx_format_restore(lease, ARRAY_SIZE(woe_rx_format));
++	}
+ 	lease->rx_prepared = false;
+ 	dma_unmap_resource(eth->dev, lease->rx_doorbell_dma, sizeof(u32),
+ 			   DMA_FROM_DEVICE, 0);
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1916,7 +1916,22 @@
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return 0;
+ }
+-DEFINE_SHOW_ATTRIBUTE(zx279133_woe_debug);
++
++static ssize_t zx279133_woe_debug_write(struct file *file, const char __user *buf,
++					 size_t len, loff_t *pos)
++{
++	struct seq_file *s = file->private_data;
++	u16 tid;
++	int ret;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	ret = kstrtou16_from_user(buf, len, 0, &tid);
++	if (!ret)
++		ret = zx279133_woe_test_rx(s->private, tid);
++	return ret ? ret : len;
++}
++DEFINE_SHOW_STORE_ATTRIBUTE(zx279133_woe_debug);
+ 
+ static void zx279133_wanid_debugfs_remove(void *data)
+ {
+@@ -1951,7 +1966,7 @@
+ 	if (ret || eth->is_zx279132)
+ 		return ret;
+ 
+-	woe_dentry = debugfs_create_file("zx279133-woe", 0400, NULL, eth,
++	woe_dentry = debugfs_create_file("zx279133-woe", 0600, NULL, eth,
+ 					 &zx279133_woe_debug_fops);
+ 	return devm_add_action_or_reset(eth->dev,
+ 					zx279133_wanid_debugfs_remove,
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -16,5 +16,6 @@
+ int zx279133_woe_init(struct zx279133_eth *eth);
+ 
+ bool zx279133_woe_active(struct zx279133_eth *eth);
++int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid);
+ 
+ #endif
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1012,6 +1012,7 @@
+ 	void __iomem *se_hash_mem;
+ 	phys_addr_t idm_base;
+ 	phys_addr_t idm_size;
++	bool woe_rx_test_used;
+ 	void __iomem *idm_mem;
+ 	phys_addr_t se_ddr_base;
+ 	phys_addr_t se_ddr_size;

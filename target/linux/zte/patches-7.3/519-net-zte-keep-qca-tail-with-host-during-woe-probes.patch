@@ -1,0 +1,101 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: keep the QCA tail under host control during RX probes
+
+Disable the ring 0 PCIe tail update for temporary WOE windows before
+programming any cursors. Restore the saved setting after stopping the
+reader. The host commits the confirmed tail when it resumes.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -47,6 +47,8 @@
+ #define WOE_FREE_FIFO		0x2804d8
+ #define WOE_FREE_FIFO_COUNT	GENMASK(8, 0)
+ #define WOE_MISS_COOKIE_TAG	0x5a5
++#define WOE_RX_PCIE_TP_UPDATE	0x205030
++#define WOE_RX_PCIE_TP_RING0	BIT(0)
+ 
+ static_assert(ZTE_NPPT_WOE_PAYLOAD_BYTES % 64 == 0);
+ 
+@@ -219,6 +221,7 @@
+ 	u32 rx_entries;
+ 	__le32 *rx_ring;
+ 	u32 rx_step_saved;
++	u32 rx_probe_tp_saved;
+ 	u32 rx_head;
+ 	u64 rx_windows, rx_window_frames, rx_window_raw;
+ 	u64 rx_window_misses;
+@@ -2935,6 +2938,15 @@
+ 	return ret;
+ }
+ 
++static void zx279133_woe_probe_tp_restore(struct zte_nppt_woe *lease)
++{
++	void __iomem *reg = lease->provider->eth->base + WOE_RX_PCIE_TP_UPDATE;
++	u32 val = readl(reg);
++
++	writel((val & ~WOE_RX_PCIE_TP_RING0) | lease->rx_probe_tp_saved, reg);
++	readl(reg);
++}
++
+ static int zx279133_woe_rx_stop_locked(struct zte_nppt_woe *lease)
+ {
+ 	struct zx279133_eth *eth = lease->provider->eth;
+@@ -2955,6 +2967,8 @@
+ 	}
+ 	writel(lease->rx_step_saved, base + 0x204d8c);
+ 	readl(base + 0x204d8c);
++	if (lease->rx_probe)
++		zx279133_woe_probe_tp_restore(lease);
+ 	lease->rx_started = false;
+ 	if (!lease->rx_stop_fault)
+ 		atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
+@@ -2967,7 +2981,7 @@
+ 	const u32 enable = WOE_ENABLE_RX | WOE_ENABLE_GLOBAL;
+ 	struct zx279133_eth *eth = lease->provider->eth;
+ 	void __iomem *base = eth->base;
+-	u32 step;
++	u32 step, update;
+ 	int ret = -EBUSY;
+ 
+ 	mutex_lock(&eth->datapath_lock);
+@@ -2981,6 +2995,16 @@
+ 	if (atomic_cmpxchg(&eth->woe_test_owner, WOE_TEST_NONE,
+ 			   probe ? WOE_PROBE_RX : WOE_DIRECT_RX) != WOE_TEST_NONE)
+ 		goto unlock;
++	if (probe) {
++		/* np.ko:woe_set_rx_pcie_rd_ptr_update_en. The temporary
++		 * observer leaves the QCA tail with the host until completion.
++		 */
++		update = readl(base + WOE_RX_PCIE_TP_UPDATE);
++		lease->rx_probe_tp_saved = update & WOE_RX_PCIE_TP_RING0;
++		writel(update & ~WOE_RX_PCIE_TP_RING0, base + WOE_RX_PCIE_TP_UPDATE);
++		if (readl(base + WOE_RX_PCIE_TP_UPDATE) & WOE_RX_PCIE_TP_RING0)
++			goto restore_probe;
++	}
+ 	lease->rx_step_saved = readl(base + 0x204d8c);
+ 	step = (lease->rx_step_saved & ~WOE_RX_RING_STEP) | FIELD_PREP(WOE_RX_RING_STEP, ilog2(dwords));
+ 	writel(step, base + 0x204d8c);
+@@ -2991,9 +3015,7 @@
+ 		writel(0, base + 0x2051e8);
+ 		writel(0, base + 0x2051ec);
+ 		writel(lease->rx_step_saved, base + 0x204d8c);
+-		atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
+-		ret = -EIO;
+-		goto unlock;
++		goto restore_probe;
+ 	}
+ 	lease->rx_started = true;
+ 	lease->rx_probe = probe;
+@@ -3005,6 +3027,12 @@
+ 		ret = zx279133_woe_rx_stop_locked(lease) ?: -EIO;
+ 	else
+ 		ret = 0;
++	goto unlock;
++restore_probe:
++	if (probe)
++		zx279133_woe_probe_tp_restore(lease);
++	atomic_set(&eth->woe_test_owner, WOE_TEST_NONE);
++	ret = -EIO;
+ unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;

@@ -1,0 +1,151 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: resolve shared REO8 buffers by DMA address
+
+Index each 2048-byte shared slot when constructing the RX pool. Resolve
+its ath12k descriptor from the exact buffer DMA returned by REO8 and
+cross-check the wire cookie and optional hardware-converted pointer
+before detaching the skb. Fragment reinjection and streaming allocations
+continue through the regular host path. Tear down the reverse index
+after synchronizing NAPI on pool release.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2026 Enceka <enceka@yeah.net> */
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#include <linux/xarray.h>
+ #include "hif.h"
+ #include "core.h"
+ #include "debug.h"
+@@ -50,6 +51,7 @@
+ 	struct zte_nppt_woe *lease;
+ 	struct zte_nppt_woe_resources resources;
+ 	struct zte_nppt_woe_rx_chunk *rx_chunks;
++	struct xarray rx_dma_cookies;
+ 	u32 first_cookie;
+ 	struct hal_srng_params original_tcl;
+ 	bool queue_prepared;
+@@ -113,15 +115,41 @@
+ 	return chunk->cpu + offset;
+ }
+ 
++struct ath12k_rx_desc_info *ath12k_woe_rx_desc(struct ath12k_base *ab, dma_addr_t dma)
++{
++	struct ath12k_woe *woe = ab->woe;
++	void *index;
++
++	if (!woe || !woe->rx_chunks || upper_32_bits(dma) ||
++	    !IS_ALIGNED(dma, DP_RX_BUFFER_SIZE))
++		return NULL;
++	index = xa_load(&woe->rx_dma_cookies, dma / DP_RX_BUFFER_SIZE);
++	if (!index)
++		return NULL;
++	return ath12k_dp_get_rx_desc(ab, woe->first_cookie + xa_to_value(index));
++}
++
+ static void ath12k_woe_rx_pool_init(struct ath12k_base *ab, struct ath12k_woe *woe)
+ {
+ 	struct zte_nppt_woe_rx_chunk *chunks;
+ 	u32 count = DIV_ROUND_UP(ATH12K_RX_DESC_COUNT(ab), ZTE_NPPT_WOE_RX_PER_CHUNK);
++	u32 slot;
+ 	int ret = -ENOMEM;
+ 
+ 	chunks = kvcalloc(count, sizeof(*chunks), GFP_KERNEL);
+ 	if (chunks) {
+ 		ret = woe->ops->rx_pool_alloc(woe->lease, chunks, count);
++		for (slot = 0; !ret && slot < ATH12K_RX_DESC_COUNT(ab); slot++) {
++			dma_addr_t base = chunks[slot / ZTE_NPPT_WOE_RX_PER_CHUNK].dma;
++			u32 offset = slot % ZTE_NPPT_WOE_RX_PER_CHUNK;
++
++			if (!IS_ALIGNED(base, DP_RX_BUFFER_SIZE)) {
++				ret = -ERANGE;
++				break;
++			}
++			ret = xa_insert(&woe->rx_dma_cookies, base / DP_RX_BUFFER_SIZE + offset,
++					xa_mk_value(slot), GFP_KERNEL);
++		}
+ 		if (!ret) {
+ 			woe->rx_chunks = chunks;
+ 			woe->first_cookie = ab->dp.rxbaddr[0][0].cookie;
+@@ -129,6 +157,7 @@
+ 				    ATH12K_RX_DESC_COUNT(ab), DP_RX_BUFFER_SIZE, &chunks[0].dma);
+ 			return;
+ 		}
++		xa_destroy(&woe->rx_dma_cookies);
+ 		kvfree(chunks);
+ 	}
+ 	ath12k_warn(ab, "WOE RX pool setup failed: %d, using host RX buffers\n", ret);
+@@ -447,6 +476,7 @@
+ 		ret = -ENOMEM;
+ 		goto put_symbol;
+ 	}
++	xa_init(&woe->rx_dma_cookies);
+ 	woe->ops = get_ops();
+ 	if (!woe->ops || woe->ops->version != ZTE_NPPT_WOE_API_VERSION ||
+ 	    !woe->ops->claim || !woe->ops->release ||
+@@ -517,6 +547,7 @@
+ 	ab->woe = NULL;
+ 	spin_unlock_bh(&ab->base_lock);
+ 	woe->ops->release(woe->lease);
++	xa_destroy(&woe->rx_dma_cookies);
+ 	kvfree(woe->rx_chunks);
+ 	symbol_put(zte_nppt_woe_get_ops);
+ 	kfree(woe);
+@@ -533,6 +564,11 @@
+ }
+ 
+ void *ath12k_woe_rx_buffer(struct ath12k_base *ab, u32 cookie, dma_addr_t *dma)
++{
++	return NULL;
++}
++
++struct ath12k_rx_desc_info *ath12k_woe_rx_desc(struct ath12k_base *ab, dma_addr_t dma)
+ {
+ 	return NULL;
+ }
+--- a/drivers/net/wireless/ath/ath12k/woe.h
++++ b/drivers/net/wireless/ath/ath12k/woe.h
+@@ -8,6 +8,7 @@
+ struct ath12k_base;
+ struct ath12k_link_vif;
+ struct ath12k_peer;
++struct ath12k_rx_desc_info;
+ struct hal_wbm_completion_ring_tx;
+ 
+ /* wltbl's 1,200 SDT 0x67 entries, in eight-entry allocations. */
+@@ -26,6 +27,7 @@
+ void ath12k_woe_rx_prepare(struct ath12k_base *ab);
+ void ath12k_woe_rx_unprepare(struct ath12k_base *ab);
+ void *ath12k_woe_rx_buffer(struct ath12k_base *ab, u32 cookie, dma_addr_t *dma);
++struct ath12k_rx_desc_info *ath12k_woe_rx_desc(struct ath12k_base *ab, dma_addr_t dma);
+ 
+ u8 ath12k_woe_host_tx_rings(struct ath12k_base *ab);
+ u32 ath12k_woe_wbm_cc_mask(struct ath12k_base *ab, u32 mask);
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -3066,6 +3066,24 @@
+ 		/* A removed partner's pool is reclaimed by its own CC cleanup. */
+ 		if (unlikely(!partner_ab))
+ 			continue;
++		/* IDM returns only the payload DMA. Use the same independent
++		 * lookup for shared REO8 buffers before the host takes the skb.
++		 * Reinjected and ordinary streaming buffers use the CC path.
++		 */
++		if (ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING && ab == partner_ab &&
++		    !le32_get_bits(desc->buf_addr_info.info1, BUFFER_ADDR_INFO1_ADDR)) {
++			struct ath12k_rx_desc_info *shared;
++
++			shared = ath12k_woe_rx_desc(ab, le32_to_cpu(desc->buf_addr_info.info0));
++			if (shared) {
++				if (unlikely(shared->cookie != cookie ||
++					     (desc_info && shared != desc_info))) {
++					dev_warn_ratelimited(ab->dev, "REO8 DMA/cookie mismatch %#x\n", cookie);
++					continue;
++				}
++				desc_info = shared;
++			}
++		}
+ 
+ 		/* retry manual desc retrieval */
+ 		if (!desc_info) {

@@ -1,0 +1,399 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: add exclusive QCN9224 WOE shared DMA pools
+
+Provide an exclusive ring-0 resource lease for G7715V5 QCN9224. Allocate
+8192 32-byte TCL descriptors, 8192 aligned 1600-byte payload buffers and
+the big-endian IDM payload-address ring used by the factory WOE path.
+Split payload storage into 64 KiB chunks to support wireless restart.
+
+Share each coherent allocation through dma_get_sgtable and map it for
+the PCIe master, verifying the same contiguous 32-bit DMA address on both
+devices. Retain both devices and the supplier until all mappings are
+released. Serialize claim, allocation failure unwind, release and provider
+removal. A managed device link orders consumer unbind before the supplier.
+
+This establishes host-owned DMA resources for the ath12k setup/teardown
+hooks. It does not publish addresses or enable WOE/QCA hardware. Hardware
+ownership transfer, completion recycling and peer tables follow separately.
+
+--- /dev/null
++++ b/include/linux/zte_nppt_woe.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 Enceka <enceka@yeah.net> */
++#ifndef _LINUX_ZTE_NPPT_WOE_H
++#define _LINUX_ZTE_NPPT_WOE_H
++
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++
++#define ZTE_NPPT_WOE_API_VERSION 1
++#define ZTE_NPPT_WOE_ENTRIES 8192
++#define ZTE_NPPT_WOE_DESCRIPTOR_BYTES 32
++#define ZTE_NPPT_WOE_PAYLOAD_BYTES 1600
++
++struct zte_nppt_woe;
++
++/* Claim reserves the QCN9224 ring-0 resources. These buffers remain owned by
++ * the host until a separate hardware attach protocol hands them to WOE/QCA.
++ * Claim/release never program registers or publish a DMA pointer to hardware.
++ * Both masters must map every region to the same 32-bit DMA address because
++ * WOE copies the payload address directly into the QCA TCL descriptor.
++ */
++struct zte_nppt_woe_resources {
++	void *tx_descriptors;
++	dma_addr_t tx_dma;
++	__be32 *free_addresses;
++	dma_addr_t free_dma;
++	const dma_addr_t *payload_dma;
++	u32 entries;
++	u32 descriptor_bytes;
++	u32 payload_bytes;
++	u32 free_write_index;
++};
++
++/* The caller holds a module reference acquired with symbol_get() on get_ops
++ * for the entire lease. Release follows removal of every consumer reference
++ * to resources, including reset/error paths. The returned layout belongs to
++ * the lease and is invalid after release. Claim is exclusive per NPU.
++ */
++struct zte_nppt_woe_ops {
++	u32 version;
++	int (*claim)(struct device *wifi, struct zte_nppt_woe **lease,
++		     struct zte_nppt_woe_resources *resources);
++	void (*release)(struct zte_nppt_woe *lease);
++};
++
++const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void);
++
++#endif
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ZTE_NPPT_WOE_INTERNAL_H
++#define _ZTE_NPPT_WOE_INTERNAL_H
++
++struct zx279133_eth;
++
++int zx279133_woe_init(struct zx279133_eth *eth);
++
++#endif
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -0,0 +1,284 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 Enceka <enceka@yeah.net> */
++/* G7715V5 QCN9224 WOE shared DMA resources. */
++#include <linux/dma-map-ops.h>
++#include <linux/kref.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pci.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++#include <linux/zte_nppt_woe.h>
++#include "zx279133.h"
++#include "zx279133-woe.h"
++
++/* Forty aligned 1600-byte frames fit in each 64 KiB allocation. Avoid a
++ * multi-megabyte contiguous payload allocation during wireless restart.
++ */
++#define WOE_BUFFERS_PER_CHUNK 40
++#define WOE_PAYLOAD_CHUNKS DIV_ROUND_UP(ZTE_NPPT_WOE_ENTRIES, WOE_BUFFERS_PER_CHUNK)
++
++static_assert(ZTE_NPPT_WOE_PAYLOAD_BYTES % 64 == 0);
++
++struct zx279133_woe_provider {
++	struct list_head node;
++	struct kref ref;
++	struct device *dev;
++	struct zte_nppt_woe *owner;
++};
++
++struct zx279133_woe_dma {
++	void *cpu;
++	dma_addr_t dma;
++	size_t bytes;
++	struct sg_table sgt;
++	bool mapped;
++};
++
++struct zte_nppt_woe {
++	struct zx279133_woe_provider *provider;
++	struct device *wifi;
++	struct zx279133_woe_dma tx;
++	struct zx279133_woe_dma free;
++	struct zx279133_woe_dma payload[WOE_PAYLOAD_CHUNKS];
++	dma_addr_t payload_dma[ZTE_NPPT_WOE_ENTRIES];
++};
++
++static DEFINE_MUTEX(zx279133_woe_lock);
++static LIST_HEAD(zx279133_woe_providers);
++
++static void zx279133_woe_provider_free(struct kref *ref)
++{
++	struct zx279133_woe_provider *provider;
++
++	provider = container_of(ref, struct zx279133_woe_provider, ref);
++	put_device(provider->dev);
++	kfree(provider);
++}
++
++static void zx279133_woe_dma_free(struct zte_nppt_woe *lease,
++				     struct zx279133_woe_dma *region)
++{
++	if (region->mapped)
++		dma_unmap_sgtable(lease->wifi, &region->sgt, DMA_BIDIRECTIONAL, 0);
++	if (region->sgt.sgl)
++		sg_free_table(&region->sgt);
++	if (region->cpu)
++		dma_free_coherent(lease->provider->dev, region->bytes,
++				  region->cpu, region->dma);
++}
++
++static int zx279133_woe_dma_alloc(struct zte_nppt_woe *lease,
++				     struct zx279133_woe_dma *region,
++				     size_t bytes)
++{
++	struct device *dev = lease->provider->dev;
++	int ret;
++
++	region->bytes = PAGE_ALIGN(bytes);
++	region->cpu = dma_alloc_coherent(dev, region->bytes, &region->dma,
++					GFP_KERNEL);
++	if (!region->cpu)
++		return -ENOMEM;
++	if (region->dma > U32_MAX - (region->bytes - 1))
++		return -ERANGE;
++
++	/* This is the same coherent-allocation sharing mechanism used by DMA
++	 * exporters: obtain its pages through the DMA API, then map those pages
++	 * for the importing master. Never apply virt_to_phys to a DMA mapping.
++	 */
++	ret = dma_get_sgtable(dev, &region->sgt, region->cpu, region->dma,
++			      region->bytes);
++	if (ret)
++		return ret;
++	ret = dma_map_sgtable(lease->wifi, &region->sgt, DMA_BIDIRECTIONAL, 0);
++	if (ret)
++		return ret;
++	region->mapped = true;
++	if (region->sgt.nents != 1 ||
++	    sg_dma_address(region->sgt.sgl) != region->dma ||
++	    sg_dma_len(region->sgt.sgl) < region->bytes)
++		return -ERANGE;
++
++	return 0;
++}
++
++static void zx279133_woe_pool_free(struct zte_nppt_woe *lease)
++{
++	unsigned int i;
++
++	for (i = 0; i < WOE_PAYLOAD_CHUNKS; i++)
++		zx279133_woe_dma_free(lease, &lease->payload[i]);
++	zx279133_woe_dma_free(lease, &lease->free);
++	zx279133_woe_dma_free(lease, &lease->tx);
++}
++
++static int zx279133_woe_pool_alloc(struct zte_nppt_woe *lease)
++{
++	unsigned int chunk, i, index = 0;
++	__be32 *addresses;
++	int ret;
++
++	ret = zx279133_woe_dma_alloc(lease, &lease->tx,
++		ZTE_NPPT_WOE_ENTRIES * ZTE_NPPT_WOE_DESCRIPTOR_BYTES);
++	if (ret)
++		return ret;
++	ret = zx279133_woe_dma_alloc(lease, &lease->free,
++		ZTE_NPPT_WOE_ENTRIES * sizeof(*addresses));
++	if (ret)
++		return ret;
++	addresses = lease->free.cpu;
++	for (chunk = 0; chunk < WOE_PAYLOAD_CHUNKS; chunk++) {
++		unsigned int count = min_t(unsigned int, WOE_BUFFERS_PER_CHUNK,
++					 ZTE_NPPT_WOE_ENTRIES - index);
++
++		ret = zx279133_woe_dma_alloc(lease, &lease->payload[chunk],
++			count * ZTE_NPPT_WOE_PAYLOAD_BYTES);
++		if (ret)
++			return ret;
++		for (i = 0; i < count; i++, index++) {
++			dma_addr_t dma = lease->payload[chunk].dma +
++				i * ZTE_NPPT_WOE_PAYLOAD_BYTES;
++
++			lease->payload_dma[index] = dma;
++			/* np.ko woeTxBufferAndTxBufferAddrRingsInit() stores
++			 * payload addresses byte-swapped in the IDM free ring.
++			 */
++			addresses[index] = cpu_to_be32(lower_32_bits(dma));
++		}
++	}
++	dma_wmb();
++	return 0;
++}
++
++static int zx279133_woe_claim(struct device *wifi,
++				struct zte_nppt_woe **out,
++				struct zte_nppt_woe_resources *resources)
++{
++	struct zx279133_woe_provider *provider, *selected = NULL;
++	struct zte_nppt_woe *lease;
++	int ret = -EPROBE_DEFER;
++
++	if (!wifi || !out || !resources)
++		return -EINVAL;
++	*out = NULL;
++	memset(resources, 0, sizeof(*resources));
++	if (!dev_is_pci(wifi) || to_pci_dev(wifi)->vendor != 0x17cb ||
++	    to_pci_dev(wifi)->device != 0x1109)
++		return -ENODEV;
++	/* PCIe consumes frames written by NPU without a CPU cache transition. */
++	if (!dev_is_dma_coherent(wifi))
++		return -EOPNOTSUPP;
++
++	mutex_lock(&zx279133_woe_lock);
++	list_for_each_entry(provider, &zx279133_woe_providers, node) {
++		selected = provider;
++		break;
++	}
++	if (!selected)
++		goto unlock;
++	if (selected->owner) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	lease = kvzalloc(sizeof(*lease), GFP_KERNEL);
++	if (!lease) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++	lease->provider = selected;
++	lease->wifi = get_device(wifi);
++	ret = zx279133_woe_pool_alloc(lease);
++	if (ret)
++		goto free;
++	/* Managed link makes the wireless driver unbind before its supplier.
++	 * The driver core removes it on consumer unbind, including probe failure.
++	 * Keep it across pool release/reclaim during a wireless firmware restart.
++	 */
++	if (!device_link_add(wifi, selected->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
++		ret = -EINVAL;
++		goto free;
++	}
++	kref_get(&selected->ref);
++	selected->owner = lease;
++	*resources = (struct zte_nppt_woe_resources) {
++		.tx_descriptors = lease->tx.cpu,
++		.tx_dma = lease->tx.dma,
++		.free_addresses = lease->free.cpu,
++		.free_dma = lease->free.dma,
++		.payload_dma = lease->payload_dma,
++		.entries = ZTE_NPPT_WOE_ENTRIES,
++		.descriptor_bytes = ZTE_NPPT_WOE_DESCRIPTOR_BYTES,
++		.payload_bytes = ZTE_NPPT_WOE_PAYLOAD_BYTES,
++		.free_write_index = ZTE_NPPT_WOE_ENTRIES - 1,
++	};
++	*out = lease;
++	mutex_unlock(&zx279133_woe_lock);
++	return 0;
++free:
++	zx279133_woe_pool_free(lease);
++	put_device(lease->wifi);
++	kvfree(lease);
++unlock:
++	mutex_unlock(&zx279133_woe_lock);
++	return ret;
++}
++
++static void zx279133_woe_release(struct zte_nppt_woe *lease)
++{
++	struct zx279133_woe_provider *provider;
++
++	if (!lease)
++		return;
++	provider = lease->provider;
++	mutex_lock(&zx279133_woe_lock);
++	zx279133_woe_pool_free(lease);
++	provider->owner = NULL;
++	mutex_unlock(&zx279133_woe_lock);
++	put_device(lease->wifi);
++	kref_put(&provider->ref, zx279133_woe_provider_free);
++	kvfree(lease);
++}
++
++static const struct zte_nppt_woe_ops zx279133_woe_ops = {
++	.version = ZTE_NPPT_WOE_API_VERSION,
++	.claim = zx279133_woe_claim,
++	.release = zx279133_woe_release,
++};
++
++const struct zte_nppt_woe_ops *zte_nppt_woe_get_ops(void)
++{
++	return &zx279133_woe_ops;
++}
++EXPORT_SYMBOL_GPL(zte_nppt_woe_get_ops);
++
++static void zx279133_woe_unregister(void *data)
++{
++	struct zx279133_woe_provider *provider = data;
++
++	mutex_lock(&zx279133_woe_lock);
++	list_del(&provider->node);
++	mutex_unlock(&zx279133_woe_lock);
++	kref_put(&provider->ref, zx279133_woe_provider_free);
++}
++
++int zx279133_woe_init(struct zx279133_eth *eth)
++{
++	struct zx279133_woe_provider *provider;
++
++	if (eth->is_zx279132 ||
++	    !of_machine_is_compatible("zte,zx279133-g7715v5"))
++		return 0;
++	provider = kzalloc(sizeof(*provider), GFP_KERNEL);
++	if (!provider)
++		return -ENOMEM;
++	provider->dev = get_device(eth->dev);
++	kref_init(&provider->ref);
++	mutex_lock(&zx279133_woe_lock);
++	list_add_tail(&provider->node, &zx279133_woe_providers);
++	mutex_unlock(&zx279133_woe_lock);
++	return devm_add_action_or_reset(eth->dev, zx279133_woe_unregister,
++				       provider);
++}
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -13,7 +13,7 @@
+ 	       zx279133-ptp.o
+ 
+ npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
+-	 zx279133-seddr.o zx279133-wifi.o zx279133-woe.o
++	 zx279133-seddr.o zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+ obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -20,6 +20,7 @@
+ #include "zx279133-host.h"
+ #include "zx279133-native.h"
+ #include "zx279133-meter.h"
++#include "zx279133-woe.h"
+ 
+ #define ZX279133_SE_ALG_WR_DONE 0x50000
+ #define ZX279133_SE_ALG_WR_CMD  0x50004
+@@ -3502,6 +3503,9 @@
+ 				       zx279133_nppt_endpoint_cleanup, np);
+ 	if (ret)
+ 		return ret;
++	ret = zx279133_woe_init(eth);
++	if (ret)
++		return ret;
+ 	return devm_device_add_group(eth->dev, &zx279133_wan_ports_group);
+ fail:
+ 	eth->flow_offload = NULL;

@@ -1,0 +1,147 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] wifi: ath12k: wake outstanding WOE RX without a jiffy delay
+
+Retry an in-flight REO window after 50 us using a one-shot soft hrtimer.
+Wake the same worker earlier when IDM copies or REO NAPI work arrive.
+The provider continues to validate the actual return0 counter and raw
+exceptions before retiring buffers. No timer runs between windows.
+
+Serialize wakeup admission under base_lock so an expired timer and NAPI
+queue the worker once. Cancel the old timer at worker entry before it can
+arm another retry, and close all wakeup admission before teardown cancels
+the timer and synchronizes the worker.
+
+The stock WOE RX descriptor-consumed IRQ updates the REO consumer pointer.
+Payload recycling uses the separate IDM release0 counter. Use the existing
+NAPI opportunities with a bounded timer fallback for hardware-only flows.
+
+--- a/drivers/net/wireless/ath/ath12k/woe.c
++++ b/drivers/net/wireless/ath/ath12k/woe.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ /* Copyright (C) 2026 Enceka <enceka@yeah.net> */
+ #include <linux/module.h>
++#include <linux/hrtimer.h>
+ #include <linux/if_vlan.h>
+ #include <linux/pci.h>
+ #include <linux/seq_file.h>
+@@ -21,6 +22,12 @@
+ #include <linux/zte_nppt_woe.h>
+ 
+ static_assert(ATH12K_WOE_TX_BATCH == ZTE_NPPT_WOE_TX_BATCH);
++
++/* Return0 has a polled completion counter. Retry only an outstanding
++ * window, independently of CONFIG_HZ, and allow incoming NAPI work to wake
++ * the same worker before the timer expires.
++ */
++#define ATH12K_WOE_RX_RETRY_NS (50 * NSEC_PER_USEC)
+ 
+ static bool woe_queue_probe;
+ module_param(woe_queue_probe, bool, 0444);
+@@ -117,6 +124,8 @@
+ 	bool batch_pending, batch_ready, batch_delivering;
+ 	bool rx_direct;
+ 	struct delayed_work direct_work;
++	struct hrtimer direct_timer;
++	bool direct_waiting;
+ 	struct zte_nppt_woe_rx_window direct_window;
+ 	struct sk_buff_head direct_rx;
+ 	struct ath12k_rx_desc_info *direct_descs[ZTE_NPPT_WOE_RX_BATCH];
+@@ -792,6 +801,29 @@
+ 	return valid;
+ }
+ 
++/* base_lock makes a timer expiry and an IDM/REO NAPI wake a single event.
++ * Clearing waiting before queueing also prevents a late timer from queuing
++ * the same window a second time while its worker is running.
++ */
++static void ath12k_woe_direct_wake(struct ath12k_woe *woe)
++{
++	lockdep_assert_held(&woe->ab->base_lock);
++	if (!woe->tids_enabled || !woe->direct_waiting)
++		return;
++	woe->direct_waiting = false;
++	queue_delayed_work(system_unbound_wq, &woe->direct_work, 0);
++}
++
++static enum hrtimer_restart ath12k_woe_direct_timer(struct hrtimer *timer)
++{
++	struct ath12k_woe *woe = container_of(timer, struct ath12k_woe, direct_timer);
++
++	spin_lock_bh(&woe->ab->base_lock);
++	ath12k_woe_direct_wake(woe);
++	spin_unlock_bh(&woe->ab->base_lock);
++	return HRTIMER_NORESTART;
++}
++
+ static void ath12k_woe_direct_work(struct work_struct *work)
+ {
+ 	struct ath12k_woe *woe = container_of(to_delayed_work(work), struct ath12k_woe, direct_work);
+@@ -804,6 +836,10 @@
+ 	bool probe = window->probe_raw || window->probe_miss;
+ 	bool host_handover = woe->direct_action == ATH12K_WOE_DIRECT_HOST;
+ 
++	/* Finish a timer callback displaced by NAPI before this worker can
++	 * arm the next retry. Cancellation never runs under base_lock.
++	 */
++	hrtimer_cancel(&woe->direct_timer);
+ 	if (host_handover) {
+ 		/* direct_poll requests this only after the preceding window retired. */
+ 		ret = woe->ops->rx_stop(woe->lease);
+@@ -847,8 +883,11 @@
+ 		ret = woe->ops->rx_window_poll(woe->lease);
+ 		if (ret == -EAGAIN) {
+ 			spin_lock_bh(&ab->base_lock);
+-			if (woe->tids_enabled)
+-				queue_delayed_work(system_unbound_wq, &woe->direct_work, 1);
++			if (woe->tids_enabled) {
++				woe->direct_waiting = true;
++				hrtimer_start(&woe->direct_timer, ATH12K_WOE_RX_RETRY_NS,
++					      HRTIMER_MODE_REL_SOFT);
++			}
+ 			spin_unlock_bh(&ab->base_lock);
+ 			return;
+ 		}
+@@ -908,6 +947,9 @@
+ 	window = &woe->direct_window;
+ 	/* The worker owns the snapshots and RX list until it publishes completion. */
+ 	if (smp_load_acquire(&woe->direct_pending) || woe->direct_held) {
++		spin_lock_bh(&ab->base_lock);
++		ath12k_woe_direct_wake(woe);
++		spin_unlock_bh(&ab->base_lock);
+ 		*host = false;
+ 		return 0;
+ 	}
+@@ -1359,6 +1401,7 @@
+ 	ar = pdev->ar;
+ 	if (test_bit(ATH12K_FLAG_CAC_RUNNING, &ar->dev_flags))
+ 		goto unlock;
++	ath12k_woe_direct_wake(woe);
+ 	sta = peer->sta;
+ 	if (sta->valid_links) {
+ 		status.link_valid = 1;
+@@ -1505,6 +1548,7 @@
+ 	WARN_ON(test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags));
+ 	spin_lock_bh(&ab->base_lock);
+ 	woe->tids_enabled = false;
++	woe->direct_waiting = false;
+ 	ath12k_woe_tx_revoke(&woe->tx);
+ 	WRITE_ONCE(woe->frame_armed, false);
+ 	for (group = 0; group < ARRAY_SIZE(woe->tids); group++)
+@@ -1514,6 +1558,7 @@
+ 	spin_unlock_bh(&ab->base_lock);
+ 	flush_work(&woe->frame_work);
+ 	flush_work(&woe->batch_work);
++	hrtimer_cancel(&woe->direct_timer);
+ 	cancel_delayed_work_sync(&woe->direct_work);
+ 	__skb_queue_purge(&woe->direct_rx);
+ 	__skb_queue_purge(&woe->deferred_rx);
+@@ -1931,6 +1976,8 @@
+ 	INIT_WORK(&woe->frame_work, ath12k_woe_frame_work);
+ 	INIT_WORK(&woe->batch_work, ath12k_woe_batch_work);
+ 	INIT_DELAYED_WORK(&woe->direct_work, ath12k_woe_direct_work);
++	hrtimer_setup(&woe->direct_timer, ath12k_woe_direct_timer,
++		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+ 	__skb_queue_head_init(&woe->deferred_rx);
+ 	__skb_queue_head_init(&woe->direct_rx);
+ 	spin_lock_bh(&ab->base_lock);

@@ -1,0 +1,114 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: bind raw WOE traps to live DMA returns
+
+Use the published DMA ownership record to match the native REO copy.
+Reject a payload return for a slot already completed by a native trap.
+Close the trap lookup before retiring the batch records.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1096,6 +1096,7 @@
+ 	u32 cookie;
+ 	u64 sta_generation, ap_generation;
+ 	bool observed;
++	bool native_trap;
+ };
+ 
+ /* Release ring zero belongs to IDM across Wi-Fi lease changes. Keep the
+@@ -1281,7 +1282,7 @@
+ 
+ 		*returned = ioread32be(ring + sizeof(u32) * idx);
+ 		slot = zx279133_woe_return_lookup(r, *returned);
+-		if (!slot || slot->observed)
++		if (!slot || slot->observed || slot->native_trap)
+ 			break;
+ 		slot->observed = true;
+ 		slot->next_ack = ack;
+@@ -1546,8 +1547,10 @@
+ 	struct completion seen;
+ 	atomic_t claimed;
+ 	bool published;
++	bool raw_open;
+ 	struct zte_nppt_woe *lease;
+ 	struct zte_nppt_woe_rx_batch *batch;
++	struct zx279133_woe_returns *returns;
+ 	unsigned long raw_seen;
+ 	struct zte_nppt_woe_endpoint endpoint;
+ 	u32 queue, flags, metadata[6];
+@@ -1624,6 +1627,7 @@
+ 			}
+ 			lease->rx_held = real_count;
+ 			trap->published = true;
++			trap->raw_open = !!batch;
+ 		}
+ 		r->outstanding += target - *submitted;
+ 		*submitted = target;
+@@ -1711,7 +1715,9 @@
+ bool zx279133_woe_rx_raw_trap(struct zx279133_eth *eth, const __le32 *reo)
+ {
+ 	struct zx279133_woe_trap *trap;
++	struct zx279133_woe_return *slot;
+ 	struct zte_nppt_woe *lease;
++	const struct zte_nppt_woe_rx_frame *frame;
+ 	unsigned int i;
+ 	bool matched = false;
+ 
+@@ -1722,20 +1728,25 @@
+ 		goto out;
+ 	lease = trap->lease;
+ 	spin_lock_bh(&lease->provider->ap_lock);
+-	if (!trap->published)
++	if (!trap->raw_open)
+ 		goto unlock;
+-	for (i = 0; i < ARRAY_SIZE(trap->batch->frames); i++) {
+-		const struct zte_nppt_woe_rx_frame *frame = &trap->batch->frames[i];
+-
+-		if (memcmp(frame->reo, reo, sizeof(frame->reo)))
+-			continue;
+-		if (!test_and_set_bit(i, &trap->raw_seen)) {
+-			matched = true;
+-			if (!frame->redirected && atomic_inc_return(&trap->claimed) == ZTE_NPPT_WOE_RX_BATCH)
+-				complete(&trap->seen);
+-		}
+-		break;
+-	}
++	/* The batch's DMA hash is immutable from head publication until
++	 * raw_open closes under ap_lock. The ring consumer can then retire it.
++	 */
++	slot = zx279133_woe_return_lookup(trap->returns, le32_to_cpu(reo[0]));
++	if (!slot || slot->native_trap)
++		goto unlock;
++	i = slot - trap->returns->slots;
++	if (i >= ARRAY_SIZE(trap->batch->frames))
++		goto unlock;
++	frame = &trap->batch->frames[i];
++	if (memcmp(frame->reo, reo, sizeof(frame->reo)))
++		goto unlock;
++	slot->native_trap = true;
++	set_bit(i, &trap->raw_seen);
++	matched = true;
++	if (!frame->redirected && atomic_inc_return(&trap->claimed) == ZTE_NPPT_WOE_RX_BATCH)
++		complete(&trap->seen);
+ unlock:
+ 	spin_unlock_bh(&lease->provider->ap_lock);
+ out:
+@@ -2057,6 +2068,7 @@
+ 		returns->idm_generation = eth->idm_ring_generation;
+ 		eth->woe_returns = returns;
+ 	}
++	trap.returns = returns;
+ 	memset(returns->slots, 0, count * sizeof(*returns->slots));
+ 	/* One Ethernet-II MSDU, 128-byte compact TLV and two bytes of padding.
+ 	 * Keep the virtual descriptor address zero in case firmware traps it.
+@@ -2161,6 +2173,11 @@
+ 	if (count > 1 && returns->outstanding > completed)
+ 		read_poll_timeout(zx279133_woe_rx_pending, completed, completed >= returns->outstanding,
+ 				  50, 20000, false, eth, &trap, &pending);
++	if (batch) {
++		spin_lock_bh(&lease->provider->ap_lock);
++		trap.raw_open = false;
++		spin_unlock_bh(&lease->provider->ap_lock);
++	}
+ 	{
+ 		int err = zx279133_woe_return_drain(eth, pending, &returned, &pending_after);
+ 

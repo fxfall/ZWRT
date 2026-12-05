@@ -1,0 +1,81 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: restore G7715 companion SerDes after XMAC reset
+
+Use the G7715V5 plat_132.ko 10GBASE-R profile at UNI offset 0x18.
+The SR1010 USXGMII profile has a different value at that offset.
+Reinitialize the G7715V5 UNI after resetting XMAC0, matching the stock
+xmac_init_by_work_mode() ordering before programming the 10GBASE-R PCS.
+Save PCS control before entering low power and explicitly write the exit
+value: the clock-stopped readback hides LPOWER, so modify() skips the
+release write and leaves the transmitter powered down.
+
+--- a/drivers/phy/zte/phy-zx279133-uni-serdes.c
++++ b/drivers/phy/zte/phy-zx279133-uni-serdes.c
+@@ -274,6 +274,10 @@
+ 	for (i = 0; i < count; i++) {
+ 		u32 val = profile[i];
+ 
++		if (!priv->is_zx279132 && i == 6 &&
++		    priv->interface == PHY_INTERFACE_MODE_10GBASER &&
++		    of_machine_is_compatible("zte,zx279133-g7715v5"))
++			val = 0x0b016000;
+ 		/*
+ 		 * OEM plat_132.ko:uni_serdes1_mode_set() keeps offset +0x258
+ 		 * at 0x08b80050 (whereas uni_serdes_init(0) overrides +0x58 to
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -534,23 +534,29 @@
+ /* The companion uplink uses the vendor mode-1 10GBASE-R PCS sequence. */
+ static int zx279133_xpcs_10gbaser_quirk(struct zx279133_eth *eth)
+ {
++	int control;
+ 	int ret;
+ 
+ 	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL2, 0);
+ 	if (ret)
+ 		return ret;
+-	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS, MDIO_CTRL1,
+-				    MDIO_CTRL1_LPOWER, MDIO_CTRL1_LPOWER);
++	control = zx279133_xpcs_read(eth, MDIO_MMD_PCS, MDIO_CTRL1);
++	if (control < 0)
++		return control;
++	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
++				   control | MDIO_CTRL1_LPOWER);
+ 	if (ret)
+ 		return ret;
+ 	usleep_range(1000, 1100);
+-	return zx279133_xpcs_modify(eth, MDIO_MMD_PCS, MDIO_CTRL1,
+-				     MDIO_CTRL1_LPOWER, 0);
++	return zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
++				   control & ~MDIO_CTRL1_LPOWER);
+ }
+ 
+ static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
+ 				       phy_interface_t interface)
+ {
++	bool restart_uni = eth->zx201_tagging &&
++			   interface == PHY_INTERFACE_MODE_10GBASER;
+ 	u32 gate, value;
+ 	int ret;
+ 
+@@ -561,7 +567,20 @@
+ 	ret = zx279133_xpcs_init(eth);
+ 	if (ret)
+ 		return ret;
++	if (restart_uni) {
++		ret = phy_power_off(eth->serdes);
++		if (ret)
++			return ret;
++		eth->serdes_powered = false;
++	}
+ 	zx279133_xmac_reset(eth);
++	if (restart_uni) {
++		ret = phy_power_on(eth->serdes);
++		if (ret)
++			return ret;
++		eth->serdes_powered = true;
++		usleep_range(2000, 2500);
++	}
+ 	if (interface == PHY_INTERFACE_MODE_10GBASER)
+ 		ret = zx279133_xpcs_10gbaser_quirk(eth);
+ 	else

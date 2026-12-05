@@ -1,0 +1,242 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: select G7715V5 QCA PPU image and native port entries
+
+G7715V5 uses mcode_qca9224_v2.bin (CRC32 29612d8e), whose PORT_FLOW
+metadata selects PC538 for WAN ingress, PC533 for companion14, and PC4311
+for Wi-Fi ports. The Intel image uses different PCs even though both files
+share size 103456 and version 10001.1. Select the fingerprinted QCA image
+only on the G7715V5 machine and retain the Intel image on other boards.
+
+Keep each firmware PORT_FLOW word and use it when programming native port
+and companion entry points. On QCA, native LAN ports use PC10/flow1 while
+WAN ports use the image's port0 entry. Skip Intel SG351/PPPoE trampolines
+and VLAN key rewrites, whose instruction anchors differ in QCA. Keep the
+Intel OMCI RX trampoline disabled on QCA as well. RX hash
+and SQM extensions already require the Intel fingerprint. Reject the
+Intel-only fast-flow constructor on QCA until that metadata ABI is ported.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -11,6 +11,7 @@
+ #include <linux/iopoll.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/regmap.h>
+ #include <linux/seq_file.h>
+ #include <linux/unaligned.h>
+@@ -2191,7 +2192,7 @@
+ 	 * has no PON; route them to our SG351-ported downstream OMCI RX
+ 	 * trampoline at PC 6828 (0x00f7c000 | 6828 = 0x00f7daac).
+ 	 */
+-	if (eth->multi_port_mode && eth->has_pon_port) {
++	if (eth->multi_port_mode && eth->has_pon_port && !eth->ppu_qca9224) {
+ 		for (i = 0; i < ARRAY_SIZE(omci_idx); i++) {
+ 			int ret = zx279133_spa_indirect_write(eth, 0x40,
+ 							      omci_idx[i],
+@@ -2580,6 +2581,15 @@
+ 	ret = zx279133_proto_table_write(eth, hw_port, table);
+ 	if (ret)
+ 		return ret;
++
++	if (eth->ppu_qca9224) {
++		u32 native_entry = eth->ppu_port_entry[wan ? 0 : hw_port];
++
++		ret = zx279133_spa_indirect_write(eth, hw_port, 0,
++						 native_entry);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = zx279133_spa_indirect_write(eth, hw_port, 19, attr19);
+ 	if (ret)
+@@ -2612,9 +2622,12 @@
+ 		if (ret)
+ 			return ret;
+ 		for (k = 0; k < ARRAY_SIZE(comp_cfg); k++) {
++			u32 value = comp_cfg[k].val;
++
++			if (eth->ppu_qca9224 && comp_cfg[k].word == 0)
++				value = eth->ppu_port_entry[comp_mem];
+ 			ret = zx279133_spa_indirect_write(eth, comp_mem,
+-							  comp_cfg[k].word,
+-							  comp_cfg[k].val);
++							  comp_cfg[k].word, value);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -2649,9 +2662,12 @@
+ 		if (ret)
+ 			return ret;
+ 		for (k = 0; k < ARRAY_SIZE(mem14_cfg); k++) {
++			u32 value = mem14_cfg[k].val;
++
++			if (eth->ppu_qca9224 && mem14_cfg[k].word == 0)
++				value = eth->ppu_port_entry[14];
+ 			ret = zx279133_spa_indirect_write(eth, 14,
+-							  mem14_cfg[k].word,
+-							  mem14_cfg[k].val);
++							  mem14_cfg[k].word, value);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -2890,11 +2906,11 @@
+ 	u32 reg;
+ 	int ret;
+ 
+-	/* Program CPU port memory 0 with start PC 561 (0x463) */
++	/* Preserve the selected firmware's native WAN/CPU entry program. */
+ 	ret = zx279133_spa_indirect_read(eth, 0, 0, &reg);
+ 	if (ret)
+ 		return ret;
+-	reg = (reg & ~GENMASK(23, 0)) | 0x463;
++	reg = (reg & ~GENMASK(23, 0)) | eth->ppu_port_entry[0];
+ 	ret = zx279133_spa_indirect_write(eth, 0, 0, reg);
+ 	if (ret)
+ 		return ret;
+@@ -2973,7 +2989,7 @@
+ 	ret = zx279133_spa_indirect_read(eth, 0, 0, &reg);
+ 	if (ret)
+ 		return ret;
+-	reg = (reg & ~GENMASK(23, 0)) | 0x463;
++	reg = (reg & ~GENMASK(23, 0)) | eth->ppu_port_entry[0];
+ 	ret = zx279133_spa_indirect_write(eth, 0, 0, reg);
+ 	if (ret)
+ 		return ret;
+@@ -6674,6 +6690,12 @@
+ 
+ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ {
++	bool qca = !eth->is_zx279132 &&
++		of_machine_is_compatible("zte,zx279133-g7715v5");
++	const char *firmware = qca ?
++		"zte/zx279133/mcode_qca9224_v2.bin" :
++		"zte/zx279133/mcode_intel.bin";
++	bool vlan = vlan_offload && !qca;
+ 	const struct firmware *fw;
+ 	const u8 *p;
+ 	const u8 *end;
+@@ -6696,7 +6718,9 @@
+ 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+-	ret = request_firmware(&fw, "zte/zx279133/mcode_intel.bin", eth->dev);
++	eth->ppu_qca9224 = qca;
++	memset(eth->ppu_port_entry, 0, sizeof(eth->ppu_port_entry));
++	ret = request_firmware(&fw, firmware, eth->dev);
+ 	if (ret)
+ 		return dev_err_probe(eth->dev, ret,
+ 				     "failed to load PPU microcode\n");
+@@ -6714,11 +6738,21 @@
+ 		goto err_fw;
+ 	first = ALIGN(first, 4);
+ 	fw_crc = crc32_le(~0U, fw->data, fw->size) ^ ~0U;
++	/* QCA and Intel use the same file version and size, with different
++	 * packet entry PCs and wireless metadata programs. Pin the board's
++	 * factory QCA image before writing instruction SRAM or SPA tables.
++	 */
++	if (qca && (fw->size != 103456 || fw_crc != 0x29612d8e))
++		goto err_fw;
++	if (qca && vlan_offload)
++		dev_warn(eth->dev, "QCA PPU selected; Intel VLAN key extension unavailable\n");
++	dev_info(eth->dev, "PPU firmware %s crc32=%08x entry_words=%u\n",
++		 firmware, fw_crc, first);
+ 	hash = rx_hash && fw->size == 103456 && fw_crc == 0xef1d7647;
+ 	if (rx_hash && !hash)
+ 		dev_warn(eth->dev, "uncalibrated PPU firmware; retaining native RX queues\n");
+ 
+-	if (vlan_offload &&
++	if (vlan &&
+ 	    (fw_crc != 0xef1d7647 || fw->size != 103456 ||
+ 	     get_unaligned_be64(fw->data + 16 + 139 * 8) !=
+ 					0x0010c0000000001fULL ||
+@@ -6743,7 +6777,7 @@
+ 		}
+ 		for (i = 0; i < first; i++)
+ 			img[i] = get_unaligned_be64(fw->data + 16 + i * 8);
+-		if (vlan_offload) {
++		if (vlan) {
+ 			img[139] = 0x0500c09c0000852bULL;
+ 			img[650] = 0x0500c09c0000852bULL;
+ 		}
+@@ -6777,11 +6811,11 @@
+ 			 * WAN PC582 loads SPR19 from packet metadata word 13. Keep the
+ 			 * following gap/packing instructions and both IPv6 paths intact.
+ 			 */
+-			if (vlan_offload && i == 136) {
++			if (vlan && i == 136) {
+ 				hi[3] = 0x0500c09c;
+ 				lo[3] = 0x0000852b;
+ 			}
+-			if (vlan_offload && i == 648) {
++			if (vlan && i == 648) {
+ 				hi[2] = 0x0500c09c;
+ 				lo[2] = 0x0000852b;
+ 			}
+@@ -6820,12 +6854,12 @@
+ 		if (ret)
+ 			goto out_gate;
+ 	}
+-	if (vlan_offload) {
++	if (vlan) {
+ 		ret = zx279133_ppu_v6_vid_prepare(eth, fw);
+ 		if (ret)
+ 			goto out_gate;
+ 	}
+-	if (eth->multi_port_mode) {
++	if (eth->multi_port_mode && !qca) {
+ 		ret = zx279133_ppu_sg351_pppoe_prepare(eth, fw);
+ 		if (ret)
+ 			goto out_gate;
+@@ -6890,6 +6924,11 @@
+ 			 * other.
+ 			 */
+ 			entry = value >> 26;
++			if (value & BIT(25))
++				eth->ppu_port_entry[entry] =
++					((value & 0x3fff) << 1) |
++					((value >> 16 & 0x3f) << 15) |
++					((value >> 22 & 0x7) << 21) | BIT(0);
+ 			if ((value & BIT(25)) && entry != 62) {
+ 				u32 v;
+ 
+@@ -6920,8 +6959,8 @@
+ 	eth->ppu_version_major = version_major;
+ 	eth->ppu_version_minor = version_minor;
+ 	WRITE_ONCE(eth->ppu_firmware_crc32, fw_crc);
+-	WRITE_ONCE(eth->vid_key_active, vlan_offload);
+-	WRITE_ONCE(eth->ipv6_vid_key_active, vlan_offload);
++	WRITE_ONCE(eth->vid_key_active, vlan);
++	WRITE_ONCE(eth->ipv6_vid_key_active, vlan);
+ 	eth->ppu_version_valid = version_valid;
+ 	WRITE_ONCE(eth->rx_hash_active, hash);
+ 	WRITE_ONCE(eth->rx_hash_ipv6_active, hash && rx_hash_ipv6);
+@@ -7459,3 +7498,5 @@
+ 		return zx279133_spa_indirect_write(eth, mem, word, *data);
+ 	return zx279133_spa_indirect_read(eth, mem, word, data);
+ }
++
++MODULE_FIRMWARE("zte/zx279133/mcode_qca9224_v2.bin");
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1155,6 +1155,8 @@
+ 	bool se_hash_prepared;
+ 	bool se_age_done;
+ 	bool ppu_mcode_prepared;
++	bool ppu_qca9224;
++	u32 ppu_port_entry[64];
+ 	u32 ppu_firmware_crc32;
+ 	bool vid_key_active;
+ 	bool ppu_version_valid;
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -372,6 +372,9 @@
+ 
+ int zte_nppt_flow_ready(struct zte_nppt *np)
+ {
++	/* The current flow constructor and Intel PC hooks form one ABI. */
++	if (np->eth->ppu_qca9224)
++		return -EOPNOTSUPP;
+ 	return zx279133_hosts_ready(np->hosts);
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_flow_ready);

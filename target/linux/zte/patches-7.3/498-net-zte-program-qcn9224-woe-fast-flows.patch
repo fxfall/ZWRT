@@ -1,0 +1,316 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: program native QCN9224 Wi-Fi WAN fast flows
+
+The QCA microcode consumes the same compact SDT 43 and indexed SDT 44
+responses and full SDT 14 entries as the existing fast-flow allocator.
+PC 336/883 dispatches a logical AP port to the Wi-Fi egress program.
+That program looks up the rewritten destination MAC and takes the base
+TID from the station response, using the packet traffic class for QoS.
+
+Admit untagged IPv4 TCP/UDP between a current WOE station and the active
+Ethernet WAN under a read-only, default-off test parameter. Require
+sustained WOE RX and TX before allocating any entry. Keep both flow
+directions tied to the same station and AP generations and use the
+existing IKEY, ZCAM, DDR and ageing lifecycle.
+
+The native tuple has no ingress port or station discriminator. The
+opt-in is for isolated datapath validation.
+
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -766,6 +766,22 @@
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port_pon);
+ EXPORT_SYMBOL_GPL(zte_nppt_dev_port);
++
++int zte_nppt_active_eth_wan_port(struct zte_nppt *np, struct net_device *dev)
++{
++	struct zx279133_eth *eth = np->eth;
++	struct net_device *base_dev;
++	u8 port;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!eth->multi_port_mode || !dev ||
++	    zx279133_multi_dev_hw_port(eth, dev, &port, &base_dev) ||
++	    base_dev != dev || zx279133_is_pon_hw_port(eth, port) ||
++	    port != eth->active_global_wan_port)
++		return -EOPNOTSUPP;
++	return port;
++}
++EXPORT_SYMBOL_GPL(zte_nppt_active_eth_wan_port);
+ 
+ static int zx279133_zcam_access(struct zte_nppt *np, u8 zblock, u8 zcell,
+ 			      u8 zaddr, const u32 *src, u32 *dst, unsigned int words)
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -91,6 +91,9 @@
+ static bool multi_port_queues;
+ module_param(multi_port_queues, bool, 0644);
+ MODULE_PARM_DESC(multi_port_queues, "Enable multi-queue SQM hashing on multi-port PON boards (disabled pre-32M; flat Q0)");
++static bool qca_woe_flow;
++module_param(qca_woe_flow, bool, 0444);
++MODULE_PARM_DESC(qca_woe_flow, "Test QCN9224 IPv4 Wi-Fi to Ethernet WAN fast flows with an active WOE datapath");
+ 
+ static bool zx279133_tun_4in6_enabled(struct zte_nppt *np)
+ {
+@@ -698,7 +701,13 @@
+ 	for (i = 0; i < ETH_ALEN; i++)
+ 		fast[8 + i] = data->eth.h_dest[ETH_ALEN - 1 - i];
+ 
+-	put_unaligned(spec->gemport, (u16 *)(fast + 20));
++	/* The QCA response selects the logical AP port. PC 336/883 goes to
++	 * PC 4403, which resolves the rewritten destination MAC in SDT 110
++	 * and combines its base TID with the packet's traffic class.
++	 */
++	put_unaligned(spec->woe_egress.lease_id ?
++		      spec->woe_egress.logical_port : spec->gemport,
++		      (u16 *)(fast + 20));
+ 	/* Bits 4:0 select the WANID entry that supplies the source MAC. */
+ 	fast[23] = wanid;
+ 	put_unaligned(ikey, (u16 *)(fast + 26));
+@@ -710,7 +719,9 @@
+ 			       (ingress == ZX279133_FLOW_PORT_LAN)) {
+ 		/*
+ 		 * PPU single-bit conditional MOVI (0x4d25 / 0x2525) is Active-Low:
+-		 * multi_port BIT(1): 0 = WAN/USCH (SPR[15]=0), 1 = LAN/SSCH; SR1010: 1 = LAN->WAN.
++		 * multi_port BIT(1): 0 = WAN/USCH (SPR[15]=0), 1 = LAN/SSCH.
++		 * QCA uses the same bit to keep the logical WOE port in SPR15.
++		 * SR1010 uses 1 for LAN->WAN.
+ 		 */
+ 		fast[29] |= BIT(1);
+ 	}
+@@ -1060,7 +1071,7 @@
+ static int
+ zx279133_flow_parse(struct zx279133_flow_offload *offload,
+ 		    struct zx279133_flow_block *block, struct flow_cls_offload *f,
+-		    struct zx279133_flow_spec *spec)
++		    struct zx279133_flow_spec *spec, bool qca)
+ {
+ 	struct net_device *bind_dev = block->ndev;
+ 	struct zx279133_flow_data *data = &spec->data;
+@@ -1087,9 +1098,10 @@
+ 	bool vlan_inner_ipv4 = false;
+ 	bool vlan_inner_ipv6 = false;
+ 	bool nat66_rewrite = false;
+-	bool wireless_in;
++	bool wireless_in, wireless_out;
+ 	const u8 *sta_mac = NULL;
+ 	u16 igemport;
++	int wan_in = -EOPNOTSUPP;
+ 	int i, ret;
+ 	const u64 supported_keys = BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+ 		BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
+@@ -1187,10 +1199,13 @@
+ 	if (wireless_in)
+ 		ret = sta_mac ? zte_nppt_woe_resolve(offload->np, idev, sta_mac,
+ 						    &spec->woe_ingress) : -EOPNOTSUPP;
+-	else
++	else {
+ 		*ingress = zte_nppt_dev_vlan_port(offload->np, idev,
+ 						 data->vlan.tagged ? data->vlan.vid : 0,
+ 						 &igemport);
++		if (qca)
++			wan_in = zte_nppt_active_eth_wan_port(offload->np, idev);
++	}
+ 	rcu_read_unlock();
+ 	if (wireless_in && ret) {
+ 		if (sta_mac)
+@@ -1437,21 +1452,43 @@
+ 			return -EOPNOTSUPP;
+ 		}
+ 	}
+-	if (wireless_in) {
+-		NL_SET_ERR_MSG_MOD(f->common.extack,
+-				   "WOE ingress STA resolved, hardware flow unavailable");
++	wireless_out = spec->woe_egress.lease_id;
++	if (qca) {
++		int wan_port;
++
++		if (!qca_woe_flow) {
++			if (wireless_in)
++				NL_SET_ERR_MSG_MOD(f->common.extack, "WOE ingress STA resolved, QCA flow test disabled");
++			else if (wireless_out)
++				NL_SET_ERR_MSG_MOD(f->common.extack, "WOE egress STA resolved, QCA flow test disabled");
++			else
++				NL_SET_ERR_MSG_MOD(f->common.extack, "QCA fast-flow test requires a WOE endpoint");
++			return -EOPNOTSUPP;
++		}
++		/* QCA's native 16-byte key has no input port, STA or VID. Keep
++		 * this path on an isolated test setup using the active Ethernet WAN.
++		 */
++		wan_port = wireless_in ? zte_nppt_active_eth_wan_port(offload->np, odev) : wan_in;
++		if (!block->flowtable || *ipv6 ||
++		    wireless_in == wireless_out || data->vlan.tagged ||
++		    data->vlan.edit != ZX_VLAN_KEEP ||
++		    data->police_set || data->egress_queue || spec->tun_4in6 || *pppoe_sid ||
++		    wan_port < 0 || (wireless_out && *ingress != ZX279133_FLOW_PORT_WAN)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack, "QCA flow test requires plain IPv4 between a WOE STA and the active Ethernet WAN");
++			return -EOPNOTSUPP;
++		}
++		if (wireless_in) {
++			*ingress = ZX279133_FLOW_PORT_LAN;
++			*egress = ZX279133_FLOW_PORT_WAN;
++			*gemport = wan_port;
++		} else {
++			*egress = ZX279133_FLOW_PORT_LAN;
++		}
++	} else if (wireless_in || wireless_out) {
++		NL_SET_ERR_MSG_MOD(f->common.extack, "WOE flow programming requires the QCA PPU");
+ 		return -EOPNOTSUPP;
+-	}
+-	if (spec->woe_egress.lease_id) {
+-		NL_SET_ERR_MSG_MOD(f->common.extack,
+-				   "WOE egress STA resolved, hardware flow unavailable");
+-		return -EOPNOTSUPP;
+-	}
+-	/*
+-	 * Besides LAN <-> WAN, a flow may be routed between two LAN ports,
+-	 * as when one of them serves as a second WAN.
+-	 */
+-	{
++	} else {
++		/* A second WAN can be routed through a LAN port. */
+ 		int pon_rc = 0;
+ 
+ 		*egress = zte_nppt_dev_vlan_port_pon(
+@@ -1970,7 +2007,7 @@
+ 	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)];
+ 	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
+ 	unsigned int table_words;
+-	bool pppoe, full;
++	bool pppoe, full, qca;
+ 	struct zte_nppt_info info;
+ 	int ret;
+ 
+@@ -1980,7 +2017,14 @@
+ 				   "NPPT topology synchronization pending or failed");
+ 		return ret;
+ 	}
+-	ret = zx279133_flow_parse(offload, block, f, &spec);
++	zte_nppt_get_info(offload->np, &info);
++	qca = info.capabilities & ZTE_NPPT_CAP_QCA9224_PPU;
++	ret = zx279133_flow_parse(offload, block, f, &spec, qca);
++	if (!ret && qca) {
++		ret = zte_nppt_woe_flow_ready(offload->np);
++		if (ret)
++			NL_SET_ERR_MSG_MOD(f->common.extack, "QCA fast flow awaits sustained WOE RX and TX");
++	}
+ 	if (ret) {
+ 		int remove_ret = 0;
+ 
+@@ -1999,11 +2043,6 @@
+ 		return ret;
+ 	}
+ 
+-	zte_nppt_get_info(offload->np, &info);
+-	if (info.capabilities & ZTE_NPPT_CAP_QCA9224_PPU) {
+-		NL_SET_ERR_MSG_MOD(f->common.extack, "QCA9224 fast-flow programming unavailable");
+-		return -EOPNOTSUPP;
+-	}
+ 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+ 	if (!entry) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "cannot allocate NPPT flow state");
+@@ -2126,11 +2165,11 @@
+ 		ret = -EEXIST;
+ 		goto out_free;
+ 	}
+-	if (entry->upstream && (spec.data.vlan.tagged || spec.data.vlan_push) &&
++	if (entry->upstream && (qca || spec.data.vlan.tagged || spec.data.vlan_push) &&
+ 	    rhashtable_lookup_fast(&offload->reply_flows, entry->reply_key,
+ 				  zx279133_flow_reply_ht_params)) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack,
+-			"NPPT VLAN flow has an ambiguous reverse tuple");
++			"NPPT flow has an ambiguous reverse tuple");
+ 		ret = -EEXIST;
+ 		goto out_free;
+ 	}
+@@ -2170,6 +2209,13 @@
+ 						  f->common.extack);
+ 		if (ret)
+ 			goto out_free;
++		if (qca && !zx279133_woe_endpoint_equal(&peer->spec.woe_ingress,
++						       &spec.woe_egress)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "QCA reverse rule requires the same WOE station generation");
++			ret = -EOPNOTSUPP;
++			goto out_free;
++		}
+ 		if (!!spec.tun_4in6 != !!peer->tun_4in6) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 				"NPPT 4in6 reverse action does not match upstream peer");
+@@ -2350,7 +2396,7 @@
+ 		xa_erase(&offload->flows, f->cookie);
+ 		goto out_clear_ikey;
+ 	}
+-	if (spec.egress == ZX279133_FLOW_PORT_LAN ||
++	if ((spec.egress == ZX279133_FLOW_PORT_LAN && !spec.woe_egress.lease_id) ||
+ 	    spec.wan_egress_ssch) {
+ 		entry->host = zte_nppt_host_get(offload->np,
+ 						spec.data.eth.h_dest,
+@@ -2388,7 +2434,7 @@
+ 						  &entry->reply_node,
+ 						  zx279133_flow_reply_ht_params);
+ 		entry->reply_indexed = !ret;
+-		if (ret && spec.data.vlan.tagged) {
++		if (ret && (qca || spec.data.vlan.tagged)) {
+ 			if (zx279133_flow_entry_hw_clear(offload, entry)) {
+ 				entry->stale = true;
+ 				__module_get(THIS_MODULE);
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -32,6 +32,7 @@
+ #define WOE_TEST_RELEASE_BATCH ZTE_NPPT_WOE_RX_BATCH
+ #define WOE_CONTROL		0x204000
+ #define WOE_ENABLE_TX		BIT(0)
++#define WOE_ENABLE_RX		BIT(1)
+ #define WOE_ENABLE_GLOBAL	BIT(2)
+ #define WOE_TCL_HEAD		0x2044b0
+ #define WOE_TCL_TAIL		0x2044b4
+@@ -306,6 +307,36 @@
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_woe_resolve);
+ 
++int zte_nppt_woe_flow_ready(struct zte_nppt *np)
++{
++	const u32 enable = WOE_ENABLE_GLOBAL | WOE_ENABLE_RX | WOE_ENABLE_TX;
++	struct zx279133_woe_provider *provider;
++	int ret = -EAGAIN;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(provider, &zx279133_woe_providers, node) {
++		struct zx279133_eth *eth = provider->eth;
++		struct zte_nppt_woe *lease;
++
++		if (provider->np != np)
++			continue;
++		lockdep_assert_held(&eth->datapath_lock);
++		lease = provider->owner;
++		/* A private probe owns WOE until it stops its producer. Flow
++		 * entries require the sustained RX and TX datapath together.
++		 */
++		if (lease && lease->rx_prepared && lease->tx_prepared &&
++		    !lease->npu_tx_fault &&
++		    atomic_read(&eth->woe_test_owner) == WOE_TEST_NONE &&
++		    readl(eth->base + WOE_CONTROL) == enable)
++			ret = 0;
++		break;
++	}
++	rcu_read_unlock();
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_nppt_woe_flow_ready);
++
+ static void zx279133_woe_ap_revoke(struct zte_nppt_woe *lease, u16 group, u64 generation)
+ {
+ 	struct zx279133_woe_ap *ap;
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -151,6 +151,8 @@
+  */
+ int zte_nppt_woe_resolve(struct zte_nppt *np, const struct net_device *dev,
+ 			const u8 *destination, struct zte_nppt_woe_endpoint *endpoint);
++int zte_nppt_woe_flow_ready(struct zte_nppt *np);
++int zte_nppt_active_eth_wan_port(struct zte_nppt *np, struct net_device *dev);
+ int zte_nppt_woe_retire(struct zte_nppt *np, u64 lease_id, u16 group, u64 generation);
+ enum zx279133_flow_port zte_nppt_dev_vlan_port(struct zte_nppt *np,
+ 					       struct net_device *dev,

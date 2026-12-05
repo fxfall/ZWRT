@@ -135,6 +135,15 @@ static void ensure_pon_netdev_up(void)
 #ifdef __linux__
 	if (zc_root_prefix()[0])
 		return;
+	FILE *fp = fopen("/proc/device-tree/compatible", "rb");
+	if (fp) {
+		char compatible[64];
+		bool g7715 = fgets(compatible, sizeof(compatible), fp) &&
+			     !strcmp(compatible, "zte,zx279133-g7715v5");
+		fclose(fp);
+		if (g7715)
+			return;
+	}
 	int s = socket(AF_INET, SOCK_DGRAM, 0);
 	if (s < 0)
 		return;
@@ -1386,12 +1395,11 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 		}
 		if (!matched_name)
 			continue;
-		char mnt_dir[128], blk_dev[64];
-		const char *idx_num = strncmp(pidx, "mtd", 3) == 0 ? (pidx + 3) : pidx;
+		char mnt_dir[128], mtd_source[64];
 		snprintf(mnt_dir, sizeof(mnt_dir), "/tmp/.zte-pon-calib-mnt-%zu", nmnts);
-		snprintf(blk_dev, sizeof(blk_dev), "/dev/mtdblock%s", idx_num);
+		snprintf(mtd_source, sizeof(mtd_source), "mtd:%s", matched_name);
 		(void)mkdir(mnt_dir, 0700);
-		if (mount(blk_dev, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0) {
+		if (mount(mtd_source, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0) {
 			snprintf(mounts[nmnts].dir, sizeof(mounts[nmnts].dir), "%s", mnt_dir);
 			snprintf(mounts[nmnts].part_idx, sizeof(mounts[nmnts].part_idx), "%s", pidx);
 			snprintf(mounts[nmnts].part_name, sizeof(mounts[nmnts].part_name), "%s", matched_name);

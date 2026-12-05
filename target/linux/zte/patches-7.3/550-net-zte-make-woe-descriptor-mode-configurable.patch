@@ -1,0 +1,85 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: make the WOE descriptor mode a module parameter
+
+NPPT 0x190 bits 2:0 select the WOE TX descriptor width carried from QMG
+to WSCH. tx-start writes 1, as stock np.ko does for QCN9224. Mode 0
+leaves WSCH reading 16-byte descriptors: QMG schedules entries, TCL
+advances and WBM4 never completes them.
+
+Add woe_tx_desc_mode (default 1) so the mode can be changed between
+tx-start cycles when diagnosing descriptor RAM pressure; -1 keeps the
+boot value. tx-start records and verifies the value it programs, and
+debugfs shows it as the target.
+
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -72,6 +72,16 @@
+ 
+ static bool g7715v5_woe_tx_format;
+ module_param(g7715v5_woe_tx_format, bool, 0444);
++
++/* NPPT 0x190 bits 2:0 select the width of the WOE TX descriptor carried
++ * from QMG to WSCH. QCN9224 uses 32-byte descriptors, which stock np.ko
++ * selects with 1. A negative value leaves the boot value (0 after the
++ * stock U-Boot). Read at each tx-start.
++ */
++static int woe_tx_desc_mode = 1;
++module_param(woe_tx_desc_mode, int, 0644);
++MODULE_PARM_DESC(woe_tx_desc_mode, "NPPT WOE descriptor mode written at tx-start (default 1, -1 keeps the boot value)");
++#define WOE_GLB_DESC_MODE	0x000190
+ MODULE_PARM_DESC(g7715v5_woe_tx_format, "Prepare the G7715V5 QCN9224 WOE TX descriptor format");
+ 
+ /* QCN9224 chip 6 setup in stock np.ko, cross-checked against live MMIO.
+@@ -90,7 +100,7 @@
+ } woe_tx_format[] = {
+ 	/* np.ko:woeExtModeQueueInit selects QCN9224 extended descriptors. */
+ 	{ 0x0018c, BIT(0), BIT(0) },
+-	{ 0x00190, GENMASK(2, 0), 1 },
++	{ WOE_GLB_DESC_MODE, GENMASK(2, 0), 1 },
+ 	{ 0x2048dc, GENMASK(8, 0), 0x187 }, /* Extended queue 391 for ring 0. */
+ 	{ 0x204070, BIT(6), 0 },
+ 	{ 0x204074, GENMASK(2, 0), 0 },
+@@ -381,6 +391,7 @@
+ 	u16 tx_schedule_base;
+ 	u32 tx_saved[8];
+ 	u32 tx_format_saved[ARRAY_SIZE(woe_tx_format)];
++	u32 tx_format_target[ARRAY_SIZE(woe_tx_format)];
+ 	u32 tx_default_saved[ZTE_NPPT_WOE_DESCRIPTOR_BYTES / sizeof(u32)];
+ 	u32 tx_np_saved[ARRAY_SIZE(woe_tx_np_sections)];
+ 	dma_addr_t doorbell_dma;
+@@ -876,11 +887,16 @@
+ 	unsigned int i;
+ 	u32 val, mask;
+ 
++	int desc_mode = READ_ONCE(woe_tx_desc_mode);
++
+ 	for (i = 0; i < ARRAY_SIZE(woe_tx_format); i++) {
+ 		mask = woe_tx_format[i].mask;
+ 		val = readl(base + woe_tx_format[i].reg);
+ 		lease->tx_format_saved[i] = val & mask;
+-		writel((val & ~mask) | woe_tx_format[i].value, base + woe_tx_format[i].reg);
++		lease->tx_format_target[i] = woe_tx_format[i].value;
++		if (woe_tx_format[i].reg == WOE_GLB_DESC_MODE)
++			lease->tx_format_target[i] = desc_mode < 0 ? val & mask : desc_mode & mask;
++		writel((val & ~mask) | lease->tx_format_target[i], base + woe_tx_format[i].reg);
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(lease->tx_default_saved); i++) {
+ 		lease->tx_default_saved[i] = readl(base + 0x204100 + 4 * i);
+@@ -894,7 +910,7 @@
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(woe_tx_format); i++)
+ 		if ((readl(base + woe_tx_format[i].reg) & woe_tx_format[i].mask) !=
+-		    woe_tx_format[i].value)
++		    lease->tx_format_target[i])
+ 			goto restore;
+ 	for (i = 0; i < ARRAY_SIZE(lease->tx_default_saved); i++)
+ 		if (readl(base + 0x204100 + 4 * i) != woe_tx_default[i])
+@@ -1256,7 +1272,7 @@
+ 		seq_printf(s, "tx_format_reg %2u %06x mask %08x now %08x saved %08x target %08x\n",
+ 			   i, woe_tx_format[i].reg, woe_tx_format[i].mask,
+ 			   readl(base + woe_tx_format[i].reg) & woe_tx_format[i].mask,
+-			   lease->tx_format_saved[i], woe_tx_format[i].value);
++			   lease->tx_format_saved[i], lease->tx_format_target[i]);
+ }
+ 
+ static void zx279133_woe_tx_unprepare(struct zte_nppt_woe *lease)

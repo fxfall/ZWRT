@@ -4531,7 +4531,7 @@ static bool sqm_is_direct_eth_port(const char *ifname)
 	char pbuf[320], rel[384], lbuf[256];
 	ssize_t n;
 
-	if (!ifname || !*ifname || strlen(ifname) >= 16U ||
+	if (!ifname || !*ifname || !strcmp(ifname, "mini-olt") || strlen(ifname) >= 16U ||
 	    ifname[0] == '.' || strchr(ifname, '.') != NULL)
 		return false;
 	snprintf(pbuf, sizeof(pbuf), "/sys/class/net/%.15s/device/driver", ifname);

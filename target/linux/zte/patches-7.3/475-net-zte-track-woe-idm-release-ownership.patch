@@ -1,0 +1,452 @@
+From: Enceka <enceka@yeah.net>
+Subject: [PATCH] net: zte: track published WOE RX slots across IDM release batches
+
+Keep a release-ring cursor and register each DMA address before publishing
+its REO descriptor. Drop an ownership record only after confirming its ACK.
+Preserve ambiguous records and expose them with their cookie and generation.
+Exercise two successive batches from distinct stations and QoS TIDs with
+the mixed command, sampling the first 16+16 release before the second batch.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1964,6 +1964,16 @@
+ 		return -EINVAL;
+ 	cmd[len] = '\0';
+ 	arg = strim(cmd);
++	if (str_has_prefix(arg, "mixed ")) {
++		char *rest = skip_spaces(arg + 6);
++		char *first = strsep(&rest, " \t");
++		u16 second;
++
++		if (!rest || kstrtou16(first, 0, &tid) || kstrtou16(skip_spaces(rest), 0, &second))
++			return -EINVAL;
++		ret = zx279133_woe_test_mixed(s->private, tid, second);
++		return ret ? ret : len;
++	}
+ 	batch = str_has_prefix(arg, "batch ");
+ 	ret = kstrtou16(batch ? skip_spaces(arg + 6) : arg, 0, &tid);
+ 	if (!ret)
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -3,6 +3,7 @@
+ /* G7715V5 QCN9224 WOE shared DMA resources. */
+ #include <linux/dma-map-ops.h>
+ #include <linux/etherdevice.h>
++#include <linux/hashtable.h>
+ #include <linux/if_arp.h>
+ #include <linux/iopoll.h>
+ #include <linux/kref.h>
+@@ -647,7 +648,45 @@
+ #define WOE_TEST_PAYLOAD (WOE_TEST_RING + SZ_64K)
+ #define WOE_TEST_BATCH 129
+ #define WOE_TEST_RELEASE_BATCH 32
++#define WOE_RETURN_ENTRIES (ZX279133_IDM_TX_FREE_RING_SIZE / sizeof(u32))
+ #define WOE_RX_RING_STEP GENMASK(31, 23)
++
++struct zx279133_woe_return {
++	struct hlist_node node;
++	struct zx279133_woe_return *next_ack;
++	u32 dma;
++	u32 cookie;
++	u64 sta_generation, ap_generation;
++	bool observed;
++};
++
++/* Release ring zero belongs to IDM across Wi-Fi lease changes. Keep the
++ * cursor and any unresolved DMA records with its owner until reset.
++ * Publishing, inspecting and acknowledging returns hold datapath_lock.
++ */
++struct zx279133_woe_returns {
++	DECLARE_HASHTABLE(owned, 8);
++	u32 cursor, outstanding, acked;
++	bool fault;
++	struct zx279133_woe_return slots[];
++};
++
++static u32 zx279133_woe_return_index(u32 cursor, u32 offset)
++{
++	static_assert((WOE_RETURN_ENTRIES & (WOE_RETURN_ENTRIES - 1)) == 0);
++	return (cursor + offset) & (WOE_RETURN_ENTRIES - 1);
++}
++
++static struct zx279133_woe_return *
++zx279133_woe_return_lookup(struct zx279133_woe_returns *r, u32 dma)
++{
++	struct zx279133_woe_return *slot;
++
++	hash_for_each_possible(r->owned, slot, node, dma >> 11)
++		if (slot->dma == dma)
++			return slot;
++	return NULL;
++}
+ 
+ static int zx279133_woe_test_station(struct zx279133_eth *eth, unsigned int group,
+ 				      struct zte_nppt_woe_peer *peer)
+@@ -737,6 +776,18 @@
+ 		break;
+ 	}
+ 	mutex_unlock(&zx279133_woe_lock);
++	if (eth->woe_returns) {
++		struct zx279133_woe_returns *r = eth->woe_returns;
++		struct zx279133_woe_return *slot;
++		unsigned int bkt;
++
++		seq_printf(s, "release0 cursor %u acked %u outstanding %u fault %u\n",
++			   r->cursor, r->acked, r->outstanding, r->fault);
++		hash_for_each(r->owned, bkt, slot, node)
++			seq_printf(s, "release0 held %#x cookie %#x sta_gen %llu ap_gen %llu observed %u\n",
++				   slot->dma, slot->cookie, slot->sta_generation,
++				   slot->ap_generation, slot->observed);
++	}
+ 	if (!eth->woe_rx_trace_valid)
+ 		return;
+ 	seq_puts(s, "WOE RX test counters (offset, name, before, after)\n");
+@@ -752,31 +803,58 @@
+ 	       IS_ALIGNED(address - base, SZ_2K);
+ }
+ 
+-static u32 zx279133_woe_test_prefix(void __iomem *ring, u32 pending, u32 payload,
+-				    u32 submitted, u32 real_dma, u32 *returned)
+-{
+-	DECLARE_BITMAP(seen, WOE_TEST_BATCH) = {};
+-	u32 i;
+-
+-	if (pending > submitted)
+-		return 0;
+-	for (i = 0; i < pending; i++) {
+-		u32 slot;
+-
+-		*returned = ioread32be(ring + sizeof(u32) * i);
+-		if (real_dma && *returned == real_dma)
+-			slot = 0;
+-		else if (zx279133_woe_test_address(payload, submitted, *returned)) {
+-			slot = (*returned - payload) / SZ_2K;
+-			if (real_dma && !slot)
+-				break;
+-		} else {
++static int zx279133_woe_return_drain(struct zx279133_eth *eth, u32 pending,
++				       u32 *returned, u32 *after)
++{
++	struct zx279133_woe_returns *r = eth->woe_returns;
++	void __iomem *ring = eth->idm_mem + ZX279133_IDM_FREE_RING2;
++	struct zx279133_woe_return *slot, *ack = NULL;
++	u32 valid;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	*after = pending;
++	if (r->fault || pending > r->outstanding) {
++		r->fault = true;
++		return -ESTALE;
++	}
++	for (valid = 0; valid < pending; valid++) {
++		u32 idx = zx279133_woe_return_index(r->cursor, valid);
++
++		*returned = ioread32be(ring + sizeof(u32) * idx);
++		slot = zx279133_woe_return_lookup(r, *returned);
++		if (!slot || slot->observed)
+ 			break;
+-		}
+-		if (test_and_set_bit(slot, seen))
+-			break;
+-	}
+-	return i;
++		slot->observed = true;
++		slot->next_ack = ack;
++		ack = slot;
++	}
++	if (valid) {
++		/* Only inspect a quiescent producer. No later publication may
++		 * cover up an ACK whose acceptance could not be confirmed.
++		 */
++		writel(valid, eth->base + 0x28007c);
++		if (readl_poll_timeout(eth->base + 0x28008c, *after,
++				       *after == pending - valid, 10, 10000)) {
++			r->fault = true;
++			return -ETIMEDOUT;
++		}
++		/* Hardware can reuse an acknowledged ring cell immediately. */
++		while (ack) {
++			slot = ack;
++			ack = slot->next_ack;
++			hash_del(&slot->node);
++			slot->next_ack = NULL;
++			slot->observed = false;
++		}
++		r->cursor = zx279133_woe_return_index(r->cursor, valid);
++		r->acked += valid;
++		r->outstanding -= valid;
++	}
++	if (valid != pending) {
++		r->fault = true;
++		return -ESTALE;
++	}
++	return 0;
+ }
+ 
+ static int zx279133_woe_test_submit(struct zx279133_eth *eth, unsigned int count,
+@@ -784,28 +862,58 @@
+ {
+ 	static const u16 targets[] = { 1, 127, 128, WOE_TEST_BATCH };
+ 	static const u16 padded[] = { WOE_TEST_RELEASE_BATCH };
+-	const u16 *stages = count == WOE_TEST_RELEASE_BATCH ? padded : targets;
+-	size_t n = count == WOE_TEST_RELEASE_BATCH ? ARRAY_SIZE(padded) : ARRAY_SIZE(targets);
++	static const u16 mixed[] = { WOE_TEST_RELEASE_BATCH, 2 * WOE_TEST_RELEASE_BATCH };
++	const u16 *stages = targets;
++	size_t n = ARRAY_SIZE(targets);
+ 	void __iomem *base = eth->base;
+ 	unsigned int i;
+ 	int ret = -EINVAL;
+ 
++	if (count == WOE_TEST_RELEASE_BATCH) {
++		stages = padded;
++		n = ARRAY_SIZE(padded);
++	} else if (count == 2 * WOE_TEST_RELEASE_BATCH) {
++		stages = mixed;
++		n = ARRAY_SIZE(mixed);
++	}
+ 	for (i = 0; i < n && stages[i] <= count; i++) {
+ 		u32 target = stages[i], hp = target * (ZTE_NPPT_WOE_DESCRIPTOR_BYTES / 4);
+-
++		struct zx279133_woe_returns *r = eth->woe_returns;
++		u32 j;
++
++		for (j = *submitted; j < target; j++) {
++			struct zx279133_woe_return *slot = &r->slots[j];
++
++			if (zx279133_woe_return_lookup(r, slot->dma)) {
++				while (j > *submitted)
++					hash_del(&r->slots[--j].node);
++				return -EEXIST;
++			}
++			hash_add(r->owned, &slot->node, slot->dma >> 11);
++		}
++		r->outstanding += target - *submitted;
+ 		*submitted = target;
+ 		writel(hp, base + 0x2051e8);
+ 		ret = readl_poll_timeout(base + 0x2051ec, *rd, *rd == hp, 50, 50000);
+ 		if (ret)
+ 			return ret;
+-		ret = readl_poll_timeout(base + 0x28008c, *pending, *pending >= target,
++		ret = readl_poll_timeout(base + 0x28008c, *pending, *pending >= r->outstanding,
+ 					 50, target == count ? 200000 : 10000);
+ 		if (count > 1)
+ 			dev_info(eth->dev, "WOE RX batch submit %u rd %u releases %u/%u/%u direct %u protocol %u wifi %u\n",
+ 				 target, *rd, *pending, readl(base + 0x2800f8), readl(base + 0x28041c),
+ 				 readl(base + 0x280218), readl(base + 0x280180), readl(base + 0x280184));
+-		if (*pending > target)
++		if (*pending > r->outstanding)
+ 			return -ESTALE;
++		if (stages == mixed && i == 0) {
++			u32 returned = 0, after;
++
++			ret = zx279133_woe_return_drain(eth, *pending, &returned, &after);
++			dev_info(eth->dev, "WOE mixed first 16+16 pending %u cursor %u outstanding %u status %d\n",
++				 *pending, r->cursor, r->outstanding, ret);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 	return ret;
+ }
+@@ -853,13 +961,15 @@
+ 	return redirected;
+ }
+ 
+-static int zx279133_woe_run_rx(struct zx279133_eth *eth, u16 tid, u32 count,
++static int zx279133_woe_run_rx(struct zx279133_eth *eth, u16 tid, u16 second_tid, u32 count,
+ 				struct zte_nppt_woe *lease, const struct zte_nppt_woe_peer *station,
+ 				u64 ap_generation, const void *real_reo, u32 real_dma,
+ 				struct zte_nppt_woe_rx_trap *result)
+ {
+ 	struct zx279133_woe_trap trap = {};
++	struct zx279133_woe_returns *returns = NULL;
+ 	struct zte_nppt_woe_peer peer;
++	struct zte_nppt_woe_peer second;
+ 	void __iomem *base = eth->base;
+ 	u32 ring = eth->idm_base + WOE_TEST_RING;
+ 	u32 payload_offset = WOE_TEST_PAYLOAD + (real_reo ? SZ_512K : 0);
+@@ -881,6 +991,9 @@
+ 
+ 	if (!IS_ALIGNED(tid, 8) || tid / 8 >= ZTE_NPPT_WOE_TID_GROUPS)
+ 		return -EINVAL;
++	if (second_tid != U16_MAX && (!IS_ALIGNED(second_tid, 8) || second_tid == tid ||
++				      second_tid / 8 >= ZTE_NPPT_WOE_TID_GROUPS))
++		return -EINVAL;
+ 	if (!mutex_trylock(&eth->datapath_lock))
+ 		return -EAGAIN;
+ 	ret = -EOPNOTSUPP;
+@@ -888,7 +1001,7 @@
+ 	    eth->idm_size < wb_offset + SZ_4K || eth->idm_base > U32_MAX - wb_offset - SZ_4K)
+ 		goto out;
+ 	ret = -EBUSY;
+-	if (eth->woe_rx_test_used || readl(base + 0x204000) || readl(base + 0x205000) ||
++	if (eth->woe_rx_test_used || eth->woe_returns || readl(base + 0x204000) || readl(base + 0x205000) ||
+ 	    readl(base + 0x205004) || readl(base + 0x2051e8) || readl(base + 0x2051ec) ||
+ 	    (readl(base + 0x204d8c) & (GENMASK(13, 8) | BIT(1))) ||
+ 	    readl(base + 0x28008c) || readl(base + 0x28004c) ||
+@@ -897,14 +1010,14 @@
+ 	/* Reserved DDR survives a warm boot. Require a new value in each slot
+ 	 * before accepting a matching address from this run.
+ 	 */
+-	if (real_reo) {
++	if (real_reo || second_tid != U16_MAX) {
+ 		for (i = 0; i < count; i++) {
+ 			if (!zx279133_woe_test_address(payload, count, ioread32be(release + 4 * i)))
+ 				continue;
+-			/* A previous boot used the first 64 KiB of filler. */
+-			payload_offset += SZ_64K;
+-			payload += SZ_64K;
+-			wb_offset += SZ_64K;
++			/* Use a disjoint range when scratch DDR survived a warm boot. */
++			payload_offset += ALIGN(count * SZ_2K, SZ_64K);
++			payload += ALIGN(count * SZ_2K, SZ_64K);
++			wb_offset += ALIGN(count * SZ_2K, SZ_64K);
+ 			if (eth->idm_size < wb_offset + SZ_4K ||
+ 			    eth->idm_base > U32_MAX - wb_offset - SZ_4K)
+ 				goto out;
+@@ -921,6 +1034,11 @@
+ 	ret = zx279133_woe_test_station(eth, tid / 8, &peer);
+ 	if (ret)
+ 		goto out;
++	if (second_tid != U16_MAX) {
++		ret = zx279133_woe_test_station(eth, second_tid / 8, &second);
++		if (ret)
++			goto out;
++	}
+ 	if (real_reo) {
+ 		ret = -ESTALE;
+ 		if (lease->provider->owner != lease || station->generation != peer.generation ||
+@@ -957,25 +1075,39 @@
+ 		memcpy(trap.packet, chunk->cpu + (real_dma - chunk->dma) + 130,
+ 		       sizeof(trap.packet));
+ 	}
++	returns = devm_kzalloc(eth->dev, struct_size(returns, slots, count), GFP_KERNEL);
++	if (!returns) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	hash_init(returns->owned);
+ 	/* One Ethernet-II MSDU, 128-byte compact TLV and two bytes of padding.
+ 	 * Keep the virtual descriptor address zero in case firmware traps it.
+ 	 */
+ 	reo[1] = cpu_to_le32(8 << 8);
+-	reo[2] = cpu_to_le32(1 | BIT(27));
+-	reo[3] = cpu_to_le32(peer.vdev_id << 14 | peer.peer_id);
+ 	reo[4] = cpu_to_le32(3 | ETH_ZLEN << 3 | BIT(18) | BIT(20) |
+ 			     BIT(21) | BIT(25) | BIT(30));
+ 	reo[7] = cpu_to_le32(BIT(1) | 8 << 20 | BIT(28));
+-	ether_addr_copy(hdr.h_source, peer.mac);
+ 	static_assert(WOE_TEST_BATCH * sizeof(reo) < SZ_64K);
+ 	memset_io(eth->idm_mem + WOE_TEST_RING, 0, SZ_64K);
+ 	memset_io(eth->idm_mem + payload_offset, 0, wb_offset + SZ_4K - payload_offset);
+ 	for (i = 0; i < count; i++) {
++		const struct zte_nppt_woe_peer *src = second_tid != U16_MAX && (i & 1) ? &second : &peer;
++
++		returns->slots[i].sta_generation = src->generation;
++		returns->slots[i].dma = (i || !real_reo) ? payload + i * SZ_2K : real_dma;
+ 		if (!i && real_reo) {
++			returns->slots[i].cookie = FIELD_GET(GENMASK(31, 12), get_unaligned_le32(real_reo + 4));
++			returns->slots[i].sta_generation = station->generation;
++			returns->slots[i].ap_generation = ap_generation;
+ 			memcpy_toio(eth->idm_mem + WOE_TEST_RING, real_reo, sizeof(reo));
+ 			continue;
+ 		}
+ 		reo[0] = cpu_to_le32(payload + i * SZ_2K);
++		/* RX_MPDU_DESC_INFO0_TID is bits 31:28 in the QCA descriptor. */
++		reo[2] = cpu_to_le32(1 | BIT(27) | (src == &second ? BIT(28) : 0));
++		reo[3] = cpu_to_le32(src->vdev_id << 14 | src->peer_id);
++		ether_addr_copy(hdr.h_source, src->mac);
+ 		memcpy_toio(eth->idm_mem + WOE_TEST_RING + i * sizeof(reo), reo, sizeof(reo));
+ 		memcpy_toio(eth->idm_mem + payload_offset + i * SZ_2K + 130, &hdr, sizeof(hdr));
+ 	}
+@@ -1006,6 +1138,7 @@
+ 	sop = readl(base + 0x2059c0);
+ 	eop = readl(base + 0x2059d8);
+ 	eth->woe_rx_test_used = true;
++	eth->woe_returns = returns;
+ 	writel(BIT(0), base + 0x205000);
+ 	writel(BIT(1), base + 0x204000);
+ 	writel(BIT(1) | BIT(2), base + 0x204000);
+@@ -1037,18 +1170,15 @@
+ 	 * all scratch buffers reserved for the boot, including late returns.
+ 	 */
+ 	pending = readl(base + 0x28008c);
+-	if (count > 1 && submitted > pending)
+-		readl_poll_timeout(base + 0x28008c, pending, pending >= submitted, 50, 20000);
+-	ack = zx279133_woe_test_prefix(release, pending, payload, submitted, real_dma, &returned);
+-	pending_after = pending;
+-	if (ack) {
+-		writel(ack, base + 0x28007c);
+-		if (readl_poll_timeout(base + 0x28008c, pending_after,
+-				       pending_after == pending - ack, 10, 10000))
+-			ret = -ETIMEDOUT;
+-	}
+-	if (ack != pending)
+-		ret = -ESTALE;
++	if (count > 1 && returns->outstanding > pending)
++		readl_poll_timeout(base + 0x28008c, pending, pending >= returns->outstanding, 50, 20000);
++	{
++		int err = zx279133_woe_return_drain(eth, pending, &returned, &pending_after);
++
++		if (err)
++			ret = err;
++	}
++	ack = returns->acked;
+ 	if (real_reo && !ret && submitted == count && ack == count && !pending_after)
+ 		lease->rx_held = NULL;
+ 	if (count > 1)
+@@ -1064,6 +1194,8 @@
+ 	writel(step, base + 0x204d8c);
+ 	readl(base + 0x204d8c);
+ out:
++	if (returns && !eth->woe_returns)
++		devm_kfree(eth->dev, returns);
+ 	if (rcu_access_pointer(eth->woe_trap)) {
+ 		wait_for_completion_timeout(&trap.seen, msecs_to_jiffies(250));
+ 		rcu_assign_pointer(eth->woe_trap, NULL);
+@@ -1080,7 +1212,15 @@
+ 
+ int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid, bool batch)
+ {
+-	return zx279133_woe_run_rx(eth, tid, batch ? WOE_TEST_BATCH : 1, NULL, NULL, 0, NULL, 0, NULL);
++	return zx279133_woe_run_rx(eth, tid, U16_MAX, batch ? WOE_TEST_BATCH : 1, NULL, NULL, 0, NULL, 0, NULL);
++}
++
++int zx279133_woe_test_mixed(struct zx279133_eth *eth, u16 first, u16 second)
++{
++	if (second == U16_MAX)
++		return -EINVAL;
++	return zx279133_woe_run_rx(eth, first, second, 2 * WOE_TEST_RELEASE_BATCH,
++				NULL, NULL, 0, NULL, 0, NULL);
+ }
+ 
+ static int zx279133_woe_test_frame(struct zte_nppt_woe *lease, u16 group,
+@@ -1094,7 +1234,7 @@
+ 	result->redirected = false;
+ 	if (!reo || !peer || upper_32_bits(dma) || group >= ZTE_NPPT_WOE_TID_GROUPS)
+ 		return -EINVAL;
+-	ret = zx279133_woe_run_rx(lease->provider->eth, group * 8, WOE_TEST_RELEASE_BATCH,
++	ret = zx279133_woe_run_rx(lease->provider->eth, group * 8, U16_MAX, WOE_TEST_RELEASE_BATCH,
+ 				lease, peer, ap_generation, reo, dma, result);
+ 	*held = !!lease->rx_held;
+ 	return ret;
+--- a/drivers/net/ethernet/zte/zx279133-woe.h
++++ b/drivers/net/ethernet/zte/zx279133-woe.h
+@@ -35,6 +35,7 @@
+ 
+ bool zx279133_woe_active(struct zx279133_eth *eth);
+ int zx279133_woe_test_rx(struct zx279133_eth *eth, u16 tid, bool batch);
++int zx279133_woe_test_mixed(struct zx279133_eth *eth, u16 first, u16 second);
+ void zx279133_woe_show_rx_trace(struct zx279133_eth *eth, struct seq_file *s);
+ 
+ #endif
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1016,6 +1016,7 @@
+ 	phys_addr_t idm_base;
+ 	phys_addr_t idm_size;
+ 	bool woe_rx_test_used;
++	struct zx279133_woe_returns *woe_returns;
+ 	struct zx279133_woe_trap __rcu *woe_trap;
+ 	bool woe_rx_trace_valid;
+ 	u32 woe_rx_trace[2][24];
