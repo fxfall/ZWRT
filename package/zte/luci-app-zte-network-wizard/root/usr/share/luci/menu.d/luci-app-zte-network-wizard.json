@@ -1,0 +1,24 @@
+{
+	"admin/zte-network-wizard": {
+		"title": "设备引导",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "zte-network-wizard/setup-1_4_4-r1"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-network-wizard" ]
+		}
+	},
+	"admin/network/zte-network-wizard": {
+		"title": "设备网络引导",
+		"order": 5,
+		"action": {
+			"type": "view",
+			"path": "zte-network-wizard/setup-1_4_4-r1"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-network-wizard" ]
+		}
+	}
+}

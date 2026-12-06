@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+START=46
+USE_PROCD=1
+
+start_service() {
+	local status
+	status="$(/usr/libexec/zte-network-wizard-menu)" || return 1
+	case "$status" in
+		*'"pending":true'*) /usr/libexec/zte-network-wizard-menu event ;;
+	esac
+	return 0
+}
+
+reload_service() {
+	/usr/libexec/zte-network-wizard-pon
+}
+
+service_triggers() {
+	procd_add_reload_trigger "pon"
+	procd_add_config_trigger "config.change" "network" /usr/libexec/zte-network-wizard-pon managed
+	procd_add_config_trigger "config.change" "network" /usr/libexec/zte-network-wizard-menu event
+}

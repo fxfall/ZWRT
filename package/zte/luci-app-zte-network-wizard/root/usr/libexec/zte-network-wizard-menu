@@ -1,0 +1,79 @@
+#!/bin/sh
+
+pending() {
+	[ ! -s /tmp/.uci/network ] || return 0
+	# Missing session makes this a read-only probe of rpcd's rollback window.
+	ubus -S -t 2 call uci rollback '{}' >/dev/null 2>&1
+	[ "$?" != 5 ]
+}
+
+watch_lock=''
+sync_lock=''
+menu=/usr/share/luci/menu.d/luci-app-zte-network-wizard.json
+preference=/etc/zte-network-wizard/skipped
+cleanup() {
+	rm -f "$menu.tmp.$$" "$preference.tmp.$$"
+	[ -z "$sync_lock" ] || rmdir "$sync_lock"
+	[ -z "$watch_lock" ] || rmdir "$watch_lock"
+	return 0
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+[ "$#" -le 1 ] || exit 2
+case "${1:-}" in
+event)
+	"$0" watch >/dev/null 2>&1 &
+	exit 0
+	;;
+watch)
+	mkdir /var/run/zte-network-wizard-menu.watch 2>/dev/null || exit 0
+	watch_lock=/var/run/zte-network-wizard-menu.watch
+	count=0
+	while pending; do
+		[ "$count" -lt 900 ] || exit 0
+		count=$((count + 1))
+		sleep 1
+	done
+	;;
+''|skip) ;;
+*) exit 2 ;;
+esac
+
+if pending; then
+	printf '{"pending":true}\n'
+	exit 0
+fi
+mkdir /var/run/zte-network-wizard-menu.lock 2>/dev/null || exit 1
+sync_lock=/var/run/zte-network-wizard-menu.lock
+section="$(uci -q -P /dev/null get network.zte_wizard)" || section=''
+mode="$(uci -q -P /dev/null get network.zte_wizard.mode)" || mode=''
+configured=false
+if [ "$section" = zte_wizard ]; then
+	case "$mode" in lan|router|relay) configured=true ;; esac
+fi
+if pending; then
+	printf '{"pending":true}\n'
+	exit 0
+fi
+if [ "${1:-}" = skip ] && [ ! -f "$preference" ]; then
+	mkdir -p /etc/zte-network-wizard && chmod 0700 /etc/zte-network-wizard || exit 1
+	printf '1\n' > "$preference.tmp.$$" && chmod 0600 "$preference.tmp.$$" && mv -f "$preference.tmp.$$" "$preference" || exit 1
+fi
+skipped=false
+[ ! -f "$preference" ] || skipped=true
+if [ "$configured" = true ] || [ "$skipped" = true ]; then
+	sed 's/"title": "设备引导",/"firstchild_ineligible": true,/' /usr/share/zte-network-wizard/menu.json > "$menu.tmp.$$" || exit 1
+else
+	cp /usr/share/zte-network-wizard/menu.json "$menu.tmp.$$" || exit 1
+fi
+changed=false
+if ! cmp -s "$menu.tmp.$$" "$menu"; then
+	chmod 0644 "$menu.tmp.$$" && mv -f "$menu.tmp.$$" "$menu" || exit 1
+	rm -f /tmp/luci-indexcache.*
+	changed=true
+fi
+if [ "$skipped" = true ]; then
+	printf '{"complete":%s,"changed":%s,"skipped":true}\n' "$configured" "$changed"
+else
+	printf '{"complete":%s,"changed":%s}\n' "$configured" "$changed"
+fi

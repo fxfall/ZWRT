@@ -1,0 +1,5 @@
+{
+  "source": "https://raw.githubusercontent.com/openwrt/luci/aa4865e8e6472d6ba68e541688065fc2235bbd83/modules/luci-base/htdocs/luci-static/resources/uci.js",
+  "branch": "openwrt-24.10",
+  "sha256": "69c2663c3b06a8bbbea5742ad34af39f222759a1f63200e7e7769d34844872fa"
+}

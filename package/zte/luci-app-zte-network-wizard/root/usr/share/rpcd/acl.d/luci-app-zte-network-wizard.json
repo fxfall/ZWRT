@@ -1,0 +1,58 @@
+{
+	"luci-app-zte-network-wizard": {
+		"description": "Configure ZTE LAN, Ethernet WAN and wired bridge mode",
+		"read": {
+			"cgi-io": [
+				"exec"
+			],
+			"file": {
+				"/usr/libexec/luci-peeraddr": [
+					"exec"
+				],
+				"/usr/libexec/zte-network-wizard-status": [
+					"exec"
+				]
+			},
+			"ubus": {
+				"file": [
+					"exec"
+				],
+				"luci-rpc": [
+					"getBoardJSON",
+					"getNetworkDevices"
+				],
+				"uci": [
+					"get",
+					"changes"
+				]
+			},
+			"uci": [
+				"network",
+				"dhcp",
+				"firewall",
+				"pon"
+			]
+		},
+		"write": {
+			"file": {
+				"/usr/libexec/zte-network-wizard-menu": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "exec" ],
+				"uci": [
+					"add",
+					"apply",
+					"confirm",
+					"delete",
+					"set"
+				]
+			},
+			"uci": [
+				"network",
+				"dhcp",
+				"firewall",
+				"pon"
+			]
+		}
+	}
+}

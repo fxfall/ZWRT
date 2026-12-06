@@ -1,0 +1,68 @@
+#!/bin/sh
+. /usr/share/libubox/jshn.sh
+
+capable=0
+present=0
+tx=unknown
+running=0
+page=0
+failed=0
+onu_state=
+rx_los=
+service_ready=
+authentication=
+rx_power=
+tx_power=
+temperature=
+[ -x /usr/sbin/zte-ponctl ] && [ -x /etc/init.d/zte-pond ] && [ "$(uci -q get pon.main)" = pon ] && capable=1
+if [ "$capable" = 1 ]; then
+	if status="$(/usr/sbin/zte-ponctl status-json 2>/dev/null)" && json_load "$status" && json_select driver; then
+		json_get_var present present
+		json_get_var tx tx_enabled
+		if [ "$present" = 1 ]; then
+			json_get_var onu_state onu_state
+			json_get_var rx_los rx_los
+			json_get_var service_ready service_ready
+			json_get_var authentication loid_auth_status
+			json_select ..
+			if json_select pond; then
+				json_get_var pond_auth authentication_status
+				case "$pond_auth" in 0|1|2|3|4) authentication="$pond_auth" ;; esac
+				json_select ..
+			fi
+			if json_select optical; then
+				json_get_var rx_power rx_power_dbm
+				json_get_var tx_power tx_power_dbm
+				json_get_var temperature temp_c
+			fi
+		fi
+	fi
+fi
+[ "$present" = 1 ] || present=0
+case "$tx" in 0|1) ;; *) tx=unknown ;; esac
+[ "$present" = 1 ] && [ "$tx" != unknown ] || capable=0
+pgrep -x zte-pond >/dev/null 2>&1
+case "$?" in
+	0) running=1 ;;
+	1) ;;
+	*) capable=0 failed=1 ;;
+esac
+[ -f /usr/share/luci/menu.d/luci-app-zte-pon.json ] && page=1
+[ -f /var/run/zte-network-wizard-pon.failed ] && failed=1
+json_init
+json_add_boolean capable "$capable"
+json_add_boolean present "$present"
+json_add_boolean running "$running"
+json_add_boolean page "$page"
+json_add_boolean iptv "$([ "$(uci -q get zte_iptv.main.enabled)" = 1 ] && printf 1 || printf 0)"
+json_add_string tx "$tx"
+json_add_string target "$(uci -q get pon.main.enabled)"
+json_add_boolean failed "$failed"
+json_add_string onu_state "$onu_state"
+json_add_string rx_los "$rx_los"
+json_add_string service_ready "$service_ready"
+json_add_string authentication "$authentication"
+json_add_string rx_power "$rx_power"
+json_add_string tx_power "$tx_power"
+json_add_string temperature "$temperature"
+json_dump

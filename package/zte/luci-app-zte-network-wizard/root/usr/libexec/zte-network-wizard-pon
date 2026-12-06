@@ -1,0 +1,61 @@
+#!/bin/sh
+umask 077
+failed=/var/run/zte-network-wizard-pon.failed
+fail() {
+	touch "$failed"
+	logger -t zte-network-wizard "$1"
+	exit 1
+}
+
+[ "${1:-}" != managed ] || [ "$(uci -q get network.zte_wizard.pon_managed)" = 1 ] || exit 0
+lock=/var/run/zte-network-wizard-pon.lock
+count=0
+until mkdir "$lock" 2>/dev/null; do
+	count=$((count + 1))
+	[ "$count" -lt 30 ] || fail "PON reconciliation lock timed out; inspect PON diagnostics"
+	sleep 1
+done
+trap 'rmdir "$lock"' EXIT
+trap 'fail "PON reconciliation interrupted; inspect PON diagnostics"' HUP INT TERM
+[ "${1:-}" != managed ] || [ "$(uci -q get network.zte_wizard.pon_managed)" = 1 ] || exit 0
+if [ "$(uci -q get pon.main)" != pon ]; then
+	[ "${1:-}" != managed ] && [ "$(uci -q get network.zte_wizard.pon_managed)" != 1 ] || fail "Managed PON configuration is unavailable; no optical action taken"
+	exit 0
+fi
+[ -x /usr/sbin/zte-ponctl ] && [ -x /etc/init.d/zte-pond ] || fail "PON control tools are unavailable; no optical action taken"
+enabled="$(uci -q get pon.main.enabled)"
+case "$enabled" in
+	0) expected=0 ;;
+	''|1) expected=1 ;;
+	*) fail "PON target is invalid; no optical action taken" ;;
+esac
+. /usr/share/libubox/jshn.sh
+command_failed=0
+if [ "$expected" = 0 ]; then
+	/etc/init.d/zte-pond stop >/dev/null 2>&1 || command_failed=1
+	/usr/sbin/zte-ponctl stop >/dev/null 2>&1 || command_failed=1
+else
+	/etc/init.d/zte-pond reload >/dev/null 2>&1 || command_failed=1
+fi
+[ "$command_failed" = 0 ] || fail "PON control command failed; inspect PON diagnostics"
+count=0
+while [ "$count" -lt 10 ]; do
+	present=0 tx=unknown
+	if status="$(/usr/sbin/zte-ponctl status-json 2>/dev/null)" && json_load "$status" && json_select driver; then
+		json_get_var present present
+		json_get_var tx tx_enabled
+	fi
+	pgrep -x zte-pond >/dev/null 2>&1
+	case "$?" in
+		0) running=1 ;;
+		1) running=0 ;;
+		*) running=unknown ;;
+	esac
+	if [ "$present" = 1 ] && [ "$tx" = "$expected" ] && [ "$running" = "$expected" ]; then
+		rm -f "$failed" || fail "PON failure marker could not be cleared"
+		exit 0
+	fi
+	count=$((count + 1))
+	sleep 1
+done
+fail "PON target state not confirmed; inspect PON diagnostics"
