@@ -1,6 +1,6 @@
-# ZTE ZXHN G7715V5（中国联通 FTTR Wi-Fi 7 主网关）TTL 内存引导与安全红线说明【测试 / 未实机验证】
+# ZTE ZXHN G7715V5（中国移动 FTTR Wi-Fi 7 主网关）TTL 内存引导与安全红线说明【测试 / 未实机验证】
 
-- **适用机型**：ZTE ZXHN G7715V5（中国联通 FTTR Wi-Fi 7 主网关）— **测试 / 未实机验证**
+- **适用机型**：ZTE ZXHN G7715V5（中国移动 FTTR Wi-Fi 7 主网关）— **测试 / 未实机验证**
 - **Target Profile**：`zte_g7715v5`
 - **硬件规格**：`ZX279133`（`133s` 安全启动，双核 Cortex-A53）、`512 MiB` DDR（含 `96 MiB` 可复用 CMA、统一 `32 MiB` PON `se-ddr` @ `0x91000000` + `32 MiB` Wi-Fi `woe-ddr` @ `0x93000000` + `576 KiB` EL3 `secmon` @ `0x9ff70000`）、`256 MiB` SPI-NAND、上行多模自适应 PON 光口（`GN28L97` BOSA @ `I2C0`）+ `ZX279201` 伴随芯片（经 `XMAC0` `10GBASE-R` 承载 1× 2.5G `RTL8221B` `lan1` 及可选下行 FTTR `mini-olt` `UX3326` @ `I2C1`）+ 3× 1G 直连千兆口（丝印倒序 `lan2~lan4`）+ 高通 **`QCN9224` Wi-Fi 7**（PCIe Gen3，`ath12k` + NPU Stock Direct `REO8 + TCL3/WBM4` 硬件加速）
 - **当前状态**：首阶段采用**纯内存引导方案（仅产出 `initramfs.itb`，暂不生成 `squashfs-sysupgrade.bin`）**，设备树将全部 11 个原厂 SPI-NAND 分区标为只读（`read-only;`），待实机核验 U-Boot `bootm` SecBoot 行为与持久化分区布局后再开放闪存刷写。
