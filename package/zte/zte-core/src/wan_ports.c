@@ -150,7 +150,13 @@ static bool is_eligible_wan_port(const char *ifname, bool is_dsa)
 
 	if (strcmp(drv, "zx279133-pon") == 0 ||
 	    strcmp(drv, "zx279133-eth") == 0 ||
-	    strcmp(drv, "zx279133-sg351-ge") == 0)
+	    strcmp(drv, "zx279133-sg351-ge") == 0 ||
+	    strcmp(drv, "cdc_ncm") == 0 ||
+	    strcmp(drv, "cdc_ether") == 0 ||
+	    strcmp(drv, "rndis_host") == 0 ||
+	    strcmp(drv, "huawei_cdc_ncm") == 0 ||
+	    strcmp(drv, "cdc_eem") == 0 ||
+	    strcmp(drv, "cdc_subset") == 0)
 		return true;
 
 	if (is_dsa && strchr(ifname, '.') == NULL) {
@@ -511,6 +517,63 @@ static bool has_active_l3_pon_wan(const struct zc_uci_doc *net_doc)
 	return false;
 }
 
+static bool is_pon_candidate(const char *dev, unsigned int depth)
+{
+	char base[32], path[256], rel[384];
+	struct dirent *entry;
+	bool only_pon = true;
+	DIR *dir;
+
+	if (depth > 6)
+		return false;
+	strip_vlan_or_link(dev, base, sizeof(base));
+	if (is_pon_l3_dev_name(dev) || is_pon_port_name(base))
+		return true;
+	if (strncmp(dev, "pppoe-", 6) != 0)
+		return false;
+	snprintf(path, sizeof(path), "/sys/class/net/%s", dev);
+	dir = opendir(zc_rel_path(path, rel, sizeof(rel)));
+	if (!dir)
+		return true;
+	while ((entry = readdir(dir)) != NULL) {
+		if (strncmp(entry->d_name, "lower_", 6) == 0 &&
+		    !is_pon_candidate(entry->d_name + 6, depth + 1)) {
+			only_pon = false;
+			break;
+		}
+	}
+	closedir(dir);
+	return only_pon;
+}
+
+static bool has_pon_candidate(const struct str_set *candidates)
+{
+	bool only_pon = candidates->count > 0;
+
+	for (size_t index = 0; index < candidates->count; index++) {
+		if (is_pon_l3_dev_name(candidates->items[index]))
+			return true;
+		if (!is_pon_candidate(candidates->items[index], 0))
+			only_pon = false;
+	}
+	return only_pon;
+}
+
+static bool wan_port_online(const char *ifname)
+{
+	char path[256], rel[384];
+	FILE *fp;
+	int carrier;
+
+	snprintf(path, sizeof(path), "/sys/class/net/%s/carrier", ifname);
+	fp = fopen(zc_rel_path(path, rel, sizeof(rel)), "r");
+	if (!fp)
+		return false;
+	carrier = fgetc(fp);
+	fclose(fp);
+	return carrier == '1';
+}
+
 void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 {
 	struct zc_uci_doc fw_doc, net_doc = { .secs = NULL };
@@ -561,11 +624,11 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 
 	/*
 	 * Early-boot L3 PON ONU fallback: if an enabled UCI WAN exists
-	 * (cand_devs.count > 0, e.g. pppoe-wan or upper dev not yet created
+	 * (a PON candidate or unresolved PPPoE device not yet created
 	 * in sysfs when sqm-npu starts) and no physical WAN resolved yet,
 	 * fall back to `pon` when `pon` exists and is not enslaved to a bridge.
 	 */
-	if (phys_ports.count == 0 && cand_devs.count > 0 && !is_dsa &&
+	if (phys_ports.count == 0 && has_pon_candidate(&cand_devs) && !is_dsa &&
 	    is_pon_port_name("pon") &&
 	    path_exists_rel("/sys/class/net/pon") &&
 	    !path_exists_rel("/sys/class/net/pon/brport"))
@@ -577,7 +640,7 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 	 * attaching it to firewall zone `wan`, keep `pon` registered as a WAN
 	 * port so NPU hardware flow offloading is never silently cleared.
 	 */
-	if (have_net_doc && !is_dsa && !set_contains(&phys_ports, "pon") &&
+	if (have_net_doc && !is_dsa && phys_ports.count == 0 && cand_devs.count == 0 &&
 	    is_pon_port_name("pon") &&
 	    path_exists_rel("/sys/class/net/pon") &&
 	    !path_exists_rel("/sys/class/net/pon/brport") &&
@@ -588,16 +651,19 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 		zc_uci_free(&net_doc);
 
 	/*
-	 * Keep `pon` first when both PON and an Ethernet secondary WAN are
-	 * configured simultaneously so `pon` remains Primary WAN (USCH/PPPoE)
-	 * and `sqm-npu` selects `pon` as the default primary upload shaper.
+	 * Prefer online WANs, retaining PON priority among equally ready ports.
 	 */
-	for (size_t pass = 0; pass < 2; pass++) {
+	bool online_ports[32];
+	for (size_t index = 0; index < phys_ports.count; index++)
+		online_ports[index] = wan_port_online(phys_ports.items[index]);
+	for (size_t pass = 0; pass < 4; pass++) {
 		for (size_t i = 0; i < phys_ports.count &&
 		     req_out->count < ZTE_NPU_WAN_MAX_PORTS; i++) {
 			bool is_pon = strcmp(phys_ports.items[i], "pon") == 0;
+			size_t priority = (online_ports[i] ? 0U : 2U) +
+					  (is_pon ? 0U : 1U);
 
-			if ((pass == 0) != is_pon)
+			if (pass != priority)
 				continue;
 			snprintf(req_out->ifnames[req_out->count],
 				 sizeof(req_out->ifnames[0]),

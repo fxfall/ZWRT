@@ -39,4 +39,5 @@ service_stopped() {
 
 service_triggers() {
 	procd_add_reload_trigger "sqm-npu" "network" "firewall" "system"
+	procd_add_raw_trigger "interface.*" 1000 /etc/init.d/sqm-npu reload
 }

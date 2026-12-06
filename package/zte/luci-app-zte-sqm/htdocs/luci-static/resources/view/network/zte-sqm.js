@@ -3347,7 +3347,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('basic', widgets.DeviceSelect, 'wan_ifname', _('WAN interface'),
-			'留空自动探测当前活动 WAN（支持电口 eth1、光口业务 pon.<VLAN>、pppoe-wan 或 @wan 逻辑别名；光口自动保护 GPON T-CONT 0 OMCI 通道并同步 EPON LLID 0）。');
+			'留空自动探测当前活动 WAN（支持 USB 共享 usb0、电口 eth1、光口业务 pon.<VLAN>、pppoe-wan 或 @wan 逻辑别名；光口自动保护 GPON T-CONT 0 OMCI 通道并同步 EPON LLID 0）。');
 		o.noaliases = false;
 		o.optional = true;
 		o.rmempty = true;

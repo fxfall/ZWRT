@@ -1,0 +1,72 @@
+Subject: [PATCH] net: zte: run D-14b host upload policer for multi-port L3 ingress
+
+PC596 tests mydmac, so routed LAN ingress bypasses the D-14 hook at PC606.
+Redirect its taken path to PC7604..7619, after D-18b. Check mac_global and
+the real SPA iswanport bit (ISA r11.17, condition 0x3220), mirror the OEM
+SMAC lookup, and meter matching hosts through CALL2450. A miss or port
+mismatch resumes PC607. Preserve r10.2 and clear the temporary r8.0.
+Validate the original hook and all 16 free slots before writing SRAM.
+All new code and targets stay below PC8192; no 0x533 or bank2 access.
+
+The actual tree calls this loader zx279133_ppu_sg351_pppoe_prepare() in
+zx279133-np.c. Keep the existing D-14 path and patches 330..429 intact.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -4577,9 +4577,35 @@
+ 		0x0000000000000000ULL, /* 7030: pad */
+ 		0x0000000000000000ULL, /* 7031: pad */
+ 	};
++	static const u64 sg351_d14b_l3_mac_up_plcr_tramp[16] = {
++		0x01080eda812fdf40ULL,
++		0x01080edb012fb220ULL,
++		0x029012960003e027ULL,
++		0x0010c0000000001fULL,
++		0x0500c09c00005a0bULL,
++		0x0000000000000000ULL,
++		0x0550001800000521ULL,
++		0x07502000080c0525ULL,
++		0x0018000120800004ULL,
++		0x01080edf012fcbe0ULL,
++		0x0690127024b3e4a5ULL,
++		0x0502012fc0000520ULL,
++		0x0000000000000000ULL,
++		0x0110000004c91800ULL,
++		0x0102000000000520ULL,
++		0x01080ee2012f8520ULL,
++	};
+ 	u64 block[4];
+ 	unsigned int i;
+ 	int ret;
++
++	if (get_unaligned_be64(fw->data + 16 + 596 * 8) !=
++		    0x029012508003e020ULL)
++		return -ESTALE;
++	for (i = 0; i < ARRAY_SIZE(sg351_d14b_l3_mac_up_plcr_tramp); i++)
++		if (get_unaligned_be64(fw->data + 16 + (7604 + i) * 8) !=
++			    0x0018000000000040ULL)
++			return -ESTALE;
+ 
+ 	if (get_unaligned_be64(fw->data + 16 + 5 * 8) !=
+ 		    0x0700c00018580523ULL ||
+@@ -4662,6 +4688,20 @@
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_ppu_hash_write(eth, 7028, &sg351_mac_up_plcr_tramp[4]);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(sg351_d14b_l3_mac_up_plcr_tramp); i += 4) {
++		ret = zx279133_ppu_hash_write(eth, 7604 + i,
++					    &sg351_d14b_l3_mac_up_plcr_tramp[i]);
++		if (ret)
++			return ret;
++	}
++
++	for (i = 0; i < 4; i++)
++		block[i] = get_unaligned_be64(fw->data + 16 + (596 + i) * 8);
++	block[0] = 0x0290ec5080068020ULL;
++	ret = zx279133_ppu_hash_write(eth, 596, block);
+ 	if (ret)
+ 		return ret;
+ 
