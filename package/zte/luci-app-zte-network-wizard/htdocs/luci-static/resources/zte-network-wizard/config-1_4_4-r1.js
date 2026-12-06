@@ -170,7 +170,7 @@ function checkLayout(uci, hardware, devices, mode, uplink, ipv6) {
 	});
 	const dhcp = uci.get('dhcp', 'lan');
 	if (mode === 'router' && dhcp && list(dhcp.dhcp_option).concat(list(dhcp.dhcp_option_force)).some(option =>
-		/^(?:3|6|121|249|option:(?:router|dns-server|classless-static-route|ms-classless-static-route)),/.test(option)))
+		option.match(/^(?:3|6|121|249|option:(?:router|dns-server|classless-static-route|ms-classless-static-route)),/)))
 		throw new Error(_('LAN DHCP 含有自定义网关、DNS 或路由选项，请先在高级设置中处理。'));
 	if ((dhcp && dhcp.interface && dhcp.interface !== 'lan') || uci.sections('dhcp', 'dhcp').some(section => section['.name'] !== 'lan' && section.interface === 'lan'))
 		throw new Error(_('LAN DHCP 配置存在重复或名称被其他接口占用，请先在高级设置中处理。'));
