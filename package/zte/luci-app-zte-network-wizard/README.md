@@ -125,21 +125,23 @@ make package/zte/luci-app-zte-network-wizard/compile V=s
 
 产物位于 SDK 的 `bin/packages/`。包格式由该 SDK 的 `CONFIG_USE_APK` 配置决定，一次 SDK 构建不承诺同时产出两种格式；不需要执行整固件 `make`。`Makefile` 继续 include `rules.mk` 和 `feeds/luci/luci.mk`，增加的 prepare hook 仅规范化构建副本权限，不修改源码。
 
-快速入口刻意只处理此插件的无条件依赖和 `htdocs/`、`root/`。新增原生代码、`luasrc/`、`ucode/`、翻译 `po/` 或条件依赖时会拒绝快速编包，须回到匹配 SDK，不应绕过检查。当前工作片段没有完整 feeds/主机工具链，SDK 编译命令未在此片段运行验证。
+快速入口刻意只处理此插件的无条件依赖和 `htdocs/`、`root/`。新增原生代码、`luasrc/`、`ucode/`、翻译 `po/` 或条件依赖时会拒绝快速编包，须回到匹配 SDK，不应绕过检查。`make package/zte/luci-app-zte-network-wizard/compile` 已在 ZWRT 源码树（`9c7a70605b`，`CONFIG_USE_APK=y`）上验证通过，产物为 `noarch` APK。
 
 ## 网络变更的边界
 
 光猫模式默认保留已有 PON 认证与业务，仅在最终确认时应用本次明确填写的注册参数；留空密码保持不变。路由/AP 切换会检查端口、接口、路由和防火墙占用。路由模式遇到受限的 WAN `masq_src` / `masq_dest`，或被禁用、重复、缩窄或改变目标的同名 DHCP/ICMPv6 必需规则时会拒绝写入，需先在高级设置中处理。标准 DHCPv6 的 `fe80::/10` 目的范围允许保留，不会为通过向导而放宽既有策略。向导不是对所有现存防火墙规则的完整审计。
 
-## 自动生成更新包
+## 回归测试
 
-仓库集成工作流 `.github/workflows/zte-network-wizard.yml` 在插件变更、拉取请求或手动触发时运行：
+以下命令只读取本目录源码并用模拟数据运行，不改动主机网络，也不连接设备：
 
-- 网络配置与页面逻辑回归，以及隔离文件系统内的光口开关/回滚测试。
-- 获取固定哈希的工具，构建真实 APK/IPK，检查包内容、权限、依赖和安装/卸载钩子。
-- 重新构建并逐字节比较，上传 `zte-network-wizard-packages` Actions 产物。
+```sh
+node --test tests/config.test.mjs tests/modes.test.mjs tests/setup.test.mjs
+```
 
-只编插件，不编整套固件，不连接设备、不自动安装，也不自动发布 Release。合入后需要在自己的仓库启用 Actions；本地主机测试通过不代表远端工作流已执行。
+- 三个 `node --test` 文件覆盖网络配置、模式切换和页面逻辑，需要 Node.js 18+。在 ZWRT 源码树内运行时，还会把 `target/linux/zte/files/arch/arm64/boot/dts/zte/*.dts` 的机型标识逐个与 `tests/fixtures/dts-compatible.json` 快照核对；上游新增机型 DTS 时该用例会失败，需要同步更新快照和配置模块的机型表。
+- `tests/pon.test.py` 需要带 `/usr/bin/busybox` 的 x86_64 Linux；`tests/packages.test.py` 需要上文的 APK 与 IPK 工具链；`tests/browser.mjs` 需要 Playwright 以及真实 LuCI 的 `luci.js`、`ui.js`（环境变量 `LUCI_JS`、`LUCI_UI_JS`），并在本机启动 HTTP 服务验证浏览器缓存行为。
+- 页面与配置测试使用固定的 LuCI DOM / 事件实现和模拟设备响应，不代替真机登录、光口或业务测试。
 
 ## 在目标设备手动更新（以下命令不会由构建脚本执行）
 
