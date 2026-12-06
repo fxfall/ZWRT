@@ -41,7 +41,15 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	u8 primary_xmac_index;
  	u8 primary_hw_port;
  	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
-@@ -1581,6 +1590,8 @@
+@@ -1466,6 +1475,7 @@
+ int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port);
+ int zx279133_sg351_ports_bringup(struct zx279133_eth *eth);
+ int zx279133_spa_pkt_type_runtime(struct zx279133_eth *eth);
++int zx279133_spa_install_zx201_tpids(struct zx279133_eth *eth);
+ void zx279133_smac_init(struct zx279133_eth *eth, unsigned int smac_idx);
+ void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
+ 			   int speed, int duplex);
+@@ -1581,6 +1591,8 @@
  			    u16 vid, bool add);
  void zx279133_hardware_unprepare(struct zx279133_eth *eth);
  void zx279133_shutdown(struct zx279133_eth *eth);
@@ -144,9 +152,8 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  }
  
 -static int zx279133_xmac_2500basex_init(struct zx279133_eth *eth)
--{
 +static int zx279133_xpcs_10gbaser_quirk(struct zx279133_eth *eth)
-+{
+ {
 +	int control;
 +	int ret;
 +
@@ -230,7 +237,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	zx279133_wan_port_schedule_sync(eth);
  }
  
-@@ -688,17 +733,21 @@
+@@ -688,21 +733,32 @@
  			goto out_unlock;
  		}
  	} else {
@@ -257,7 +264,18 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			goto out_unlock;
  		}
  	}
-@@ -711,6 +760,7 @@
+ 
++	if (eth->zx201_tagging) {
++		ret = zx279133_spa_install_zx201_tpids(eth);
++		if (ret)
++			dev_warn(eth->dev,
++				 "ZX279201 SPA TPID setup failed: %d\n", ret);
++	}
++
+ 	zx279133_xmac_set_pause(eth, tx_pause, rx_pause);
+ 	WRITE_ONCE(eth->primary_link_up, true);
+ 
+@@ -711,6 +767,7 @@
  
  out_unlock:
  	mutex_unlock(&eth->xmac_lock);
@@ -372,7 +390,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  }
 --- a/drivers/net/ethernet/zte/zx279133-netdev.c
 +++ b/drivers/net/ethernet/zte/zx279133-netdev.c
-@@ -23,8 +23,15 @@
+@@ -23,9 +23,16 @@
  #include <net/xdp.h>
  #include <net/xdp_sock_drv.h>
  
@@ -380,14 +398,15 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
 +
  #include "zx279133.h"
  #include "zx279133-lan.h"
-+
+ 
 +static bool companion_miniolt_netdev;
 +module_param(companion_miniolt_netdev, bool, 0444);
 +MODULE_PARM_DESC(companion_miniolt_netdev,
 +		 "Expose the companion 0x0701 mini-OLT management netdev");
- 
++
  u32 zx279133_tx_pon_control = 0x080003ff;
  EXPORT_SYMBOL_GPL(zx279133_tx_pon_control);
+ module_param_named(tx_pon_control, zx279133_tx_pon_control, uint, 0644);
 @@ -130,6 +137,15 @@
  	if (eth->lan_ndev && netif_running(eth->lan_ndev))
  		netif_tx_disable(eth->lan_ndev);
@@ -422,34 +441,15 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	if ((eth->datapath_users & ZX279133_DATAPATH_USER_LAN) &&
  	    eth->lan_datapath_ready && eth->lan_ndev &&
  	    netif_running(eth->lan_ndev))
-@@ -431,7 +455,11 @@
+@@ -440,6 +464,21 @@
+ 		goto drop;
  	if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
  		zx279133_nppt_l2br_observe_skb(eth, ndev, skb);
- 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
--		hw_csum = !is_pon_tx && zx279133_tx_hw_csum &&
-+		bool zx201_sw_csum = eth->zx201_tagging &&
-+			(ndev == eth->ndev ||
-+			 ndev == rcu_access_pointer(eth->miniolt_ndev));
-+
-+		hw_csum = !is_pon_tx && !zx201_sw_csum && zx279133_tx_hw_csum &&
- 			skb->len >= ETH_ZLEN &&
- 			zx279133_tx_csum_supported(skb);
- 		if (!hw_csum) {
-@@ -440,15 +468,30 @@
- 			sw_csum = true;
- 		}
- 	}
--	if (skb_put_padto(skb, ETH_ZLEN)) {
-+	if (skb_put_padto(skb,
-+			  (eth->zx201_tagging &&
-+			   ndev == rcu_access_pointer(eth->miniolt_ndev)) ?
-+			  ETH_ZLEN + ZX279133_ZX201_TAG_LEN : ETH_ZLEN)) {
- 		spin_lock_bh(&eth->tx_lock);
- 		zx279133_idm_tx_flush_queue_locked(eth, queue);
- 		spin_unlock_bh(&eth->tx_lock);
- 		zx279133_stats_tx_dropped(eth, ndev);
- 		return NETDEV_TX_OK;
- 	}
++	/* The PPU derives the L4 insertion offset from the descriptor.  Insert
++	 * the private 0x0703 tag first so skb_network_offset()/transport_offset()
++	 * become 18/38; deciding CHECKSUM_PARTIAL before the tag would leave the
++	 * stale 14/34 offsets and write the checksum into the tag slot.
++	 */
 +	if (eth->zx201_tagging && ndev == eth->ndev) {
 +		if (skb_cow_head(skb, ZX279133_ZX201_TAG_LEN))
 +			goto drop;
@@ -460,6 +460,25 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
 +				  skb->data + 2 * ETH_ALEN);
 +		put_unaligned_be16(0, skb->data + 2 * ETH_ALEN + 2);
 +	}
+ 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+ 		hw_csum = !is_pon_tx && zx279133_tx_hw_csum &&
+ 			skb->len >= ETH_ZLEN &&
+@@ -450,7 +489,11 @@
+ 			sw_csum = true;
+ 		}
+ 	}
+-	if (skb_put_padto(skb, ETH_ZLEN)) {
++	if (skb_put_padto(skb,
++			  (eth->zx201_tagging &&
++			   (ndev == eth->ndev ||
++			    ndev == rcu_access_pointer(eth->miniolt_ndev))) ?
++			  ETH_ZLEN + ZX279133_ZX201_TAG_LEN : ETH_ZLEN)) {
+ 		spin_lock_bh(&eth->tx_lock);
+ 		zx279133_idm_tx_flush_queue_locked(eth, queue);
+ 		spin_unlock_bh(&eth->tx_lock);
+@@ -458,7 +501,9 @@
+ 		return NETDEV_TX_OK;
+ 	}
  	if (eth->multi_port_mode) {
 -		if (ndev == eth->ndev) {
 +		if (ndev == eth->ndev ||
@@ -468,7 +487,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			tx_port = eth->primary_hw_port;
  		} else if (is_pon_tx) {
  			tx_port = 6;
-@@ -582,7 +625,13 @@
+@@ -592,7 +637,13 @@
  					qid = 0U;
  			}
  		}
@@ -483,7 +502,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	}
  	slot->skb = skb;
  	slot->ndev = ndev;
-@@ -875,6 +924,8 @@
+@@ -885,6 +936,8 @@
  	int nxmit = 0;
  	int ret = 0;
  
@@ -492,17 +511,17 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
  		return -EINVAL;
  	if (unlikely(!netif_running(ndev)))
-@@ -994,6 +1045,9 @@
- {
+@@ -1005,6 +1058,9 @@
  	struct zx279133_eth *eth = netdev_priv(ndev);
  	struct bpf_prog *old_prog;
-+
+ 
 +	if (eth->zx201_tagging)
 +		return -EOPNOTSUPP;
- 
++
  	switch (bpf->command) {
  	case XDP_SETUP_PROG:
-@@ -2057,6 +2111,124 @@
+ 		break;
+@@ -2067,6 +2123,124 @@
  	return zx279133_wan_vlan_update(netdev_priv(ndev), proto, vid, false);
  }
  
@@ -720,7 +739,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  				}
  			}
 -			if (!xdp_ran && (rx_ndev->features & NETIF_F_RXCSUM) &&
-+			if (!xdp_ran && !zx201_sw_stripped &&
++			if (!xdp_ran &&
 +			    (rx_ndev->features & NETIF_F_RXCSUM) &&
  			    zx279133_idm_rx_parsed(eth, word1, lan_source) &&
  			    zx279133_idm_rx_l4_valid(skb)) {
@@ -897,16 +916,16 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  };
  
  static const u32 zx279133_se_sdt_bit_len[8] = {
-@@ -3587,6 +3628,9 @@
- 		u32 type = zx279133_core_sdt_info[i][1];
+@@ -3588,6 +3629,9 @@
  		u32 a = zx279133_core_sdt_info[i][2];
  		u32 b = zx279133_core_sdt_info[i][3];
-+
+ 
 +		if (sdt_no == 0x34 && !eth->zx201_tagging)
 +			continue;
- 
++
  		switch (type) {
  		case 1:
+ 		case 5:
 @@ -3600,6 +3644,20 @@
  				return dev_err_probe(eth->dev, ret,
  					"SE ERAM SDT %#x write failed\n",
@@ -1184,7 +1203,52 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			zx279133_spa_indirect_write(eth, mem_id, 13, value);
  		}
  	}
-@@ -7768,6 +8000,8 @@
+@@ -7354,6 +7586,44 @@
+ 	}
+ }
+ 
++static int zx279133_spa_tpid_sel_set(struct zx279133_eth *eth, u32 mem_id,
++				     u32 sel, u32 tpid)
++{
++	u32 addr = 13 + sel / 8;
++	u32 shift = 3 * (sel % 8);
++	u32 value;
++
++	if (zx279133_spa_indirect_read(eth, mem_id, addr, &value))
++		return -EIO;
++	value = (value & ~(7U << shift)) | (tpid << shift);
++	return zx279133_spa_indirect_write(eth, mem_id, addr, value);
++}
++
++/*
++ * NPU port initialization resets the per-port SPA TPID selectors.  The
++ * companion 2.5G port carries the private 0x0701/0x0702/0x0703 tags;
++ * install them again after link-up so the PPU can find the IP header
++ * behind the 0x0703 tag for hardware checksum offload.
++ */
++int zx279133_spa_install_zx201_tpids(struct zx279133_eth *eth)
++{
++	int ret;
++
++	ret = zx279133_spa_tpid_sel_set(eth, 5, 0, 4); /* 0x0701 OMCI */
++	if (ret)
++		return ret;
++	ret = zx279133_spa_tpid_sel_set(eth, 5, 1, 5); /* 0x0702 ETH */
++	if (ret)
++		return ret;
++	ret = zx279133_spa_tpid_sel_set(eth, 5, 2, 6); /* 0x0703 2.5G */
++	if (ret)
++		return ret;
++	ret = zx279133_spa_tpid_sel_set(eth, 15, 0, 5); /* 0x0702 ETH */
++	if (ret)
++		return ret;
++	return zx279133_spa_tpid_sel_set(eth, 15, 1, 6); /* 0x0703 2.5G */
++}
++
+ static void zx279133_spa_prepare(struct zx279133_eth *eth)
+ {
+ 	unsigned int i;
+@@ -7768,6 +8038,8 @@
  		const u32 *entry = zx279133_core_sdt_info[i];
  		u32 bits, depth, sdt_base;
  
