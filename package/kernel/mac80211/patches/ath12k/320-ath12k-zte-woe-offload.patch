@@ -1524,7 +1524,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	if (!woe || !woe->tids_enabled)
 +		goto out;
 +	peer = ath12k_peer_find(ab, arvif->vdev_id, addr);
-+	if (!peer || peer->woe_tid_group || peer->mlo || (peer->sta && !peer->is_authorized))
++	if (!peer || peer->woe_tid_group || peer->mlo || (peer->sta && (!peer->is_authorized || !peer->woe_pairwise_key)))
 +		goto out;
 +	if (ab->dp.peer_metadata_ver != ATH12K_PEER_METADATA_V1B ||
 +	    peer->vdev_id < 0 || peer->vdev_id > 15 ||
