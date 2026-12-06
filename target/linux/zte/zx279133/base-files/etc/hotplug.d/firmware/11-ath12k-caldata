@@ -47,6 +47,7 @@ cal-pci-*.bin|caldata.bin)
 	for cand in \
 		"$mnt/$base" \
 		"$mnt/caldata.bin" \
+		"$mnt/caldata" \
 		"$mnt/qcn9224/caldata.bin" \
 		"$mnt/qcn9224/$base" \
 		"$mnt/ath12k/$base" \
@@ -64,7 +65,8 @@ board.bin)
 		"$mnt/qcn9224/bdwlan.bin" \
 		"$mnt/qcn9224/bdwlan.b255" \
 		"$mnt/wlan/board.bin" \
-		"$mnt/wlan/bdwlan.bin"; do
+		"$mnt/wlan/bdwlan.bin" \
+		"$mnt/caldata"; do
 		[ -s "$cand" ] && { src="$cand"; break; }
 	done
 	;;
