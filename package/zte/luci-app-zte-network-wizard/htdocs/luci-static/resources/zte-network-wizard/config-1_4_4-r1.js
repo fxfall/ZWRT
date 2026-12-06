@@ -5,7 +5,7 @@ const ports = [ 'lan1', 'lan2', 'lan3', 'lan4' ];
 const onuBoards = [
 	'star,sg350h', 'zte,sg351-sg350-v1.1', 'cmdc,hx5-9salite',
 	'zte,f7005mv3', 'zte,g7615', 'zte,g7615-cu', 'zte,g7615-ct',
-	'zte,g7615av5', 'zte,g7615v2', 'zte,zxhn-g7615v2',
+	'zte,g7615av5', 'zte,zxhn-g7615av5', 'zte,g7615v2', 'zte,zxhn-g7615v2',
 	'skyworth,sk-d849n-cu', 'skyworth,sk-d840n',
 	'zte,f7615uv3b', 'zte,zxhn-f7615uv3b', 'zte,f7615uv3',
 	'zte,f7015uv3b', 'zte,zxhn-f7015uv3b', 'zte,f7015uv3',
