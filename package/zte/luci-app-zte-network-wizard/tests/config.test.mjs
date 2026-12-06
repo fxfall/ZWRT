@@ -70,7 +70,7 @@ function zone(uci, name) { return uci.sections('firewall', 'zone').find(section 
 test('all image DTS board identifiers map to an explicit profile', t => {
 	const root = new URL('../../../../target/linux/zte/files/arch/arm64/boot/dts/zte/', import.meta.url);
 	const snapshot = JSON.parse(readFileSync(new URL('./fixtures/dts-compatible.json', import.meta.url), 'utf8'));
-	assert.equal(Object.keys(snapshot).length, 13);
+	assert.equal(Object.keys(snapshot).length, 14);
 	if (existsSync(root)) {
 		assert.deepEqual(readdirSync(root).filter(file => file.endsWith('.dts')).sort(), Object.keys(snapshot).sort());
 		for (const [ file, compatible ] of Object.entries(snapshot)) {

@@ -9,7 +9,8 @@ const onuBoards = [
 	'skyworth,sk-d849n-cu', 'skyworth,sk-d840n',
 	'zte,f7615uv3b', 'zte,zxhn-f7615uv3b', 'zte,f7615uv3',
 	'zte,f7015uv3b', 'zte,zxhn-f7015uv3b', 'zte,f7015uv3',
-	'zte,f7015tv3', 'zte,zxhn-f7015tv3'
+	'zte,f7015tv3', 'zte,zxhn-f7015tv3',
+	'zte,g7715v5', 'zte,zxhn-g7715v5', 'zte,zx279133-g7715v5'
 ];
 
 function list(value) {
