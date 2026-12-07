@@ -84,16 +84,19 @@ TARGET_DEVICES += star_sg350h
 
 # CMDC HX5-9saLite (OEM board "F627"): same zxboot pure-FIT + shared-UBI layout
 # as the SG350H, but its zxboot (V32.AA1.04) resolves the FIT configuration from
-# the SOFT VID stored as "ZXICVID" at others+0x400000 (0x00180491) before
-# falling back to #conf@133, so the configuration node must carry that VID
-# instead of the SG350H's 0x00080002. The 2.5G port is a Realtek RTL8226 /
+# the per-unit SOFT VID stored as "ZXICVID" at others+0x400000 (0x00180491 and
+# 0x00180191 have both been observed) before falling back to #conf@133, so the
+# FIT carries a configuration node for every id a unit may report instead of
+# the SG350H's single 0x00080002. The 2.5G port is a Realtek RTL8226 /
 # RTL8221B (clause 45, MDIO1 address 5) rather than the SG350H's GPY211C.
 define Device/cmdc_hx5-9salite
   $(Device/zte-xgpon-onu-zxboot-ubi)
   DEVICE_VENDOR := CMDC
   DEVICE_MODEL := HX5-9saLite
   DEVICE_DTS := zx279133-cmdc-hx5-9salite
-  DEVICE_DTS_CONFIG := conf@00180491
+  # zxboot builds #conf@<SOFT VID> from that 8-digit id, so emit every known id,
+  # the unpadded form and the zxboot fallback node: any unit then matches.
+  DEVICE_DTS_CONFIG := conf@00180191 conf@180191 conf@00180491 conf@133
   SUPPORTED_DEVICES += cmdc,hx5-9salite
 endef
 TARGET_DEVICES += cmdc_hx5-9salite

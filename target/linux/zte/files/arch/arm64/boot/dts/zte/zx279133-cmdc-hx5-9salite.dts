@@ -20,9 +20,10 @@
  *  1. The 2.5G PHY is a Realtek RTL8226 (RTL8221B-compatible clause-45 PHY)
  *     at MDIO1 address 5 -- the live PHY answers C45 there with Realtek ID
  *     0x001cc849, while the SG350H's Maxlinear GPY211C (MDIO1 address 7,
- *     clause 22) does not respond. The FIT configuration node must be
- *     `conf@00180491` (DEVICE_DTS_CONFIG in pon-onus.mk): this unit's zxboot
- *     resolves it from the SOFT VID stored at others+0x400000.
+ *     clause 22) does not respond. zxboot builds the FIT configuration name
+ *     from the per-unit SOFT VID stored at others+0x400000, so
+ *     DEVICE_DTS_CONFIG in pon-onus.mk emits a node for every id seen in the
+ *     field (0x00180491, 0x00180191) plus the unpadded and fallback forms.
  *
  *  2. gpio0.9 is the front-panel power LED here, not a BOSA TX power enable,
  *     and gpio2.1 is not wired to a BOSA signal-detect line; neither
@@ -340,7 +341,8 @@
 			/*
 			 * Immutable OEM metadata:
 			 *  +0x000000 "UpModeInfo=0x00000040,BootImageNum=0x00000000,..."
-			 *  +0x400000 "ZXICVID" 0x00180491 -> FIT #conf@00180491
+			 *  +0x400000 "ZXICVID" 0x00180491 (per unit: 0x00180191 also seen)
+			 *            -> FIT #conf@<SOFT VID>
 			 */
 			partition@4200000 {
 				label = "others";

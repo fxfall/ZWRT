@@ -3,7 +3,7 @@
 - **适用机型**：CMDC HX5-9saLite（OEM F627 V6.0）— **已实测（PR #19）**
 - **Target Profile**：`cmdc_hx5-9salite`
 - **硬件规格**：`ZX279133`（双核 A53）、512 MiB DDR、256 MiB 并行 Denali NAND、10G XG-PON/10G-EPON + 1× 2.5G (`RTL8226`/`RTL8221B`) + 3× 1G + 双 USB
-- **引导特点**：**`zxboot-ubi` 零环境变量修改方案**，纯 FIT 配置节点为 `conf@00180491`（由原厂 `zxboot` 从 `others+0x400000` 的 `ZXICVID` 自动解析）
+- **引导特点**：**`zxboot-ubi` 零环境变量修改方案**，原厂 `zxboot` 从 `others+0x400000` 的 `ZXICVID`（SOFT VID）拼出 `#conf@<id>` 选中纯 FIT 配置节点；该值逐机不同（已见 `0x00180491`、`0x00180191`），镜像在同一 FIT 内为每个已知 id 各生成一个等价配置节点
 
 ---
 
@@ -37,10 +37,10 @@
 setenv ipaddr 192.168.1.1
 setenv serverip 192.168.1.100
 tftpboot 0x88000000 immortalwrt-zte-zx279133-cmdc_hx5-9salite-initramfs.itb
-bootm 0x88000000#conf@00180491
+bootm 0x88000000
 ```
 
-*(注：若直接执行 `bootm 0x88000000` 亦可命中默认配置；显式指定 `#conf@00180491` 可确保匹配原厂 `ZXICVID` 节点。)*
+*(注：`bootm 0x88000000` 命中 FIT 默认配置节点（`conf@00180191`），各节点内核/设备树完全相同，任意 SOFT VID 的机器均可引导；若需显式指定，可按开机日志中的 `ZXIC SOFT VID` 拼 `#conf@%08x`，例如 `bootm 0x88000000#conf@00180491`。)*
 
 ### 第 2 步：备份原厂只读与校准分区
 
