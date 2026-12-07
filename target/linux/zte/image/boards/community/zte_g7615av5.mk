@@ -11,9 +11,10 @@
 #    + 3x 1G + dual USB xHCI + 16-bit front-panel shift-register LEDs.
 #  - Upstream Combo PON (XG-PON/GPON/10G-EPON, GN28L95 BOSA on SoC I2C0).
 #  - MediaTek MT7916 DBDC Wi-Fi 6 (192 KiB JFFS2 0x7916 caldata in "wlan")
-#    enabled by default via mtwifi (kmod-zte-mt7916-mtwifi + 0-CPU WOE +
-#    luci-app-zte-mtwifi); users wishing to switch to open-source mt76
-#    (kmod-mt7915e) may deselect kmod-zte-mt7916-mtwifi in menuconfig.
+#    driven by the open-source mt76 stack (kmod-mt7915e + kmod-mt7916-firmware)
+#    with the in-tree ZTE 0-CPU WOE offload; zte-mtwifi-support stages the
+#    factory EEPROM.  The vendor mtwifi driver (kmod-zte-mt7916-mtwifi) is
+#    mutually exclusive and no longer selected.
 
 define Device/zte_g7615av5
   $(Device/zte-xgpon-onu-nand-ubi)
@@ -24,9 +25,10 @@ define Device/zte_g7615av5
   DEVICE_PACKAGES += \
 	kmod-zte-zx279201 \
 	kmod-leds-zx279133-sr \
-	kmod-zte-mt7916-mtwifi \
-	luci-app-zte-mtwifi \
-	luci-i18n-zte-mtwifi-zh-cn \
+	kmod-mt7915e \
+	kmod-mt7915-firmware \
+	kmod-mt7916-firmware \
+	wpad \
 	zte-mtwifi-support
   SUPPORTED_DEVICES := zte,g7615av5 zte,zxhn-g7615av5
 endef
