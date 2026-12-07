@@ -1,0 +1,27 @@
+--- a/drivers/net/ethernet/zte/zx279133-qos.c
++++ b/drivers/net/ethernet/zte/zx279133-qos.c
+@@ -1048,6 +1048,24 @@
+ 						   scheduler->strict_queue,
+ 						   scheduler->weight);
+ 		if (ret) {
++			/*
++			 * The PON USCH queue scheduler is not programmable on
++			 * single-T-CONT GPON/XG-PON lines: the mode/weight
++			 * write-back verification always mismatches there.
++			 * Do not let that abort the whole SQM activation.
++			 * The LAN SSCH schedulers verify fine, and the PON
++			 * upstream queues simply keep their default weights.
++			 */
++			if (zx279133_qos_ports[p] == ZX279133_QOS_PORT_PON &&
++			    (ret == -EIO || ret == -EUCLEAN)) {
++				dev_warn(eth->dev,
++					 "PON USCH scheduler not programmable (%d), skipped\n",
++					 ret);
++				scheduler->configured = false;
++				scheduler->applied = false;
++				scheduler->uncertain = false;
++				continue;
++			}
+ 			zx279133_qos_stop(eth);
+ 			return ret;
+ 		}

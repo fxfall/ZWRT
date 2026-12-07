@@ -1337,7 +1337,7 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +	/* OEM np.ko:usch_ind_read (0x5efc8) + 0x5e920: BIT(27) = read, 0 = write */
 +	cmd = (readl(eth->base + ZX279133_USCH_IND_CMD) &
 +	       ~ZX279133_USCH_IND_CMD_MASK) |
-+	      (write ? 0U : BIT(27)) | ((u32)ram << 24) |
++	      (write ? 0U : BIT(27)) | ((u32)(ram & 0xfU) << 22) |
 +	      (index & 0x1ffU);
 +	writel(cmd, eth->base + ZX279133_USCH_IND_CMD);
 +
