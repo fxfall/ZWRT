@@ -73,6 +73,9 @@
 					"exec",
 					"write",
 					"remove"
+				],
+				"uci": [
+					"commit"
 				]
 			},
 			"file": {
