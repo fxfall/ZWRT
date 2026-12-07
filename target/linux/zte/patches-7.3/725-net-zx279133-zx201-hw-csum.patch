@@ -1,0 +1,144 @@
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1495,6 +1495,7 @@
+ int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port);
+ int zx279133_sg351_ports_bringup(struct zx279133_eth *eth);
+ int zx279133_spa_pkt_type_runtime(struct zx279133_eth *eth);
++int zx279133_spa_install_zx201_tpids(struct zx279133_eth *eth);
+ void zx279133_smac_init(struct zx279133_eth *eth, unsigned int smac_idx);
+ void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
+ 			   int speed, int duplex);
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -464,13 +464,24 @@
+ 		goto drop;
+ 	if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
+ 		zx279133_nppt_l2br_observe_skb(eth, ndev, skb);
++	/* The PPU derives the L4 insertion offset from the descriptor.  Insert
++	 * the private 0x0703 tag first so skb_network_offset()/transport_offset()
++	 * become 18/38; deciding CHECKSUM_PARTIAL before the tag would leave the
++	 * stale 14/34 offsets and write the checksum into the tag slot.
++	 */
++	if (eth->zx201_tagging && ndev == eth->ndev) {
++		if (skb_cow_head(skb, ZX279133_ZX201_TAG_LEN))
++			goto drop;
++		skb_push(skb, ZX279133_ZX201_TAG_LEN);
++		memmove(skb->data, skb->data + ZX279133_ZX201_TAG_LEN,
++			2 * ETH_ALEN);
++		put_unaligned_be16(ZX279133_ZX201_TAG_TPID,
++				  skb->data + 2 * ETH_ALEN);
++		put_unaligned_be16(0, skb->data + 2 * ETH_ALEN + 2);
++	}
+ 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+-		bool zx201_sw_csum = eth->zx201_tagging &&
+-			(ndev == eth->ndev ||
+-			 ndev == rcu_access_pointer(eth->miniolt_ndev));
+-
+-		hw_csum = !eth->is_zx279132 && !is_pon_tx && !zx201_sw_csum &&
+-			zx279133_tx_hw_csum && skb->len >= ETH_ZLEN &&
++		hw_csum = !eth->is_zx279132 && !is_pon_tx && zx279133_tx_hw_csum &&
++			skb->len >= ETH_ZLEN &&
+ 			zx279133_tx_csum_supported(skb);
+ 		if (!hw_csum) {
+ 			if (skb_checksum_help(skb))
+@@ -480,7 +491,8 @@
+ 	}
+ 	if (skb_put_padto(skb,
+ 			  (eth->zx201_tagging &&
+-			   ndev == rcu_access_pointer(eth->miniolt_ndev)) ?
++			   (ndev == eth->ndev ||
++			    ndev == rcu_access_pointer(eth->miniolt_ndev))) ?
+ 			  ETH_ZLEN + ZX279133_ZX201_TAG_LEN : ETH_ZLEN)) {
+ 		spin_lock_bh(&eth->tx_lock);
+ 		zx279133_idm_tx_flush_queue_locked(eth, queue);
+@@ -488,16 +500,6 @@
+ 		zx279133_stats_tx_dropped(eth, ndev);
+ 		return NETDEV_TX_OK;
+ 	}
+-	if (eth->zx201_tagging && ndev == eth->ndev) {
+-		if (skb_cow_head(skb, ZX279133_ZX201_TAG_LEN))
+-			goto drop;
+-		skb_push(skb, ZX279133_ZX201_TAG_LEN);
+-		memmove(skb->data, skb->data + ZX279133_ZX201_TAG_LEN,
+-			2 * ETH_ALEN);
+-		put_unaligned_be16(ZX279133_ZX201_TAG_TPID,
+-				  skb->data + 2 * ETH_ALEN);
+-		put_unaligned_be16(0, skb->data + 2 * ETH_ALEN + 2);
+-	}
+ 	if (eth->multi_port_mode) {
+ 		if (ndev == eth->ndev ||
+ 		    (eth->zx201_tagging &&
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1615,7 +1615,7 @@
+ 					zx279133_idm_rx_prepare_dsa(skb, word1);
+ 				}
+ 			}
+-			if (!xdp_ran && !zx201_sw_stripped &&
++			if (!xdp_ran &&
+ 			    (rx_ndev->features & NETIF_F_RXCSUM) &&
+ 			    zx279133_idm_rx_parsed(eth, word1, lan_source) &&
+ 			    zx279133_idm_rx_l4_valid(skb)) {
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -8441,6 +8441,44 @@
+ 	}
+ }
+ 
++static int zx279133_spa_tpid_sel_set(struct zx279133_eth *eth, u32 mem_id,
++				     u32 sel, u32 tpid)
++{
++	u32 addr = 13 + sel / 8;
++	u32 shift = 3 * (sel % 8);
++	u32 value;
++
++	if (zx279133_spa_indirect_read(eth, mem_id, addr, &value))
++		return -EIO;
++	value = (value & ~(7U << shift)) | (tpid << shift);
++	return zx279133_spa_indirect_write(eth, mem_id, addr, value);
++}
++
++/*
++ * NPU port initialization resets the per-port SPA TPID selectors.  The
++ * companion 2.5G port carries the private 0x0701/0x0702/0x0703 tags;
++ * install them again after link-up so the PPU can find the IP header
++ * behind the 0x0703 tag for hardware checksum offload.
++ */
++int zx279133_spa_install_zx201_tpids(struct zx279133_eth *eth)
++{
++	int ret;
++
++	ret = zx279133_spa_tpid_sel_set(eth, 5, 0, 4); /* 0x0701 OMCI */
++	if (ret)
++		return ret;
++	ret = zx279133_spa_tpid_sel_set(eth, 5, 1, 5); /* 0x0702 ETH */
++	if (ret)
++		return ret;
++	ret = zx279133_spa_tpid_sel_set(eth, 5, 2, 6); /* 0x0703 2.5G */
++	if (ret)
++		return ret;
++	ret = zx279133_spa_tpid_sel_set(eth, 15, 0, 5); /* 0x0702 ETH */
++	if (ret)
++		return ret;
++	return zx279133_spa_tpid_sel_set(eth, 15, 1, 6); /* 0x0703 2.5G */
++}
++
+ static void zx279133_spa_prepare(struct zx279133_eth *eth)
+ {
+ 	unsigned int i;
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -789,6 +789,13 @@
+ 		}
+ 	}
+ 
++	if (eth->zx201_tagging) {
++		ret = zx279133_spa_install_zx201_tpids(eth);
++		if (ret)
++			dev_warn(eth->dev,
++				 "ZX279201 SPA TPID setup failed: %d\n", ret);
++	}
++
+ 	zx279133_xmac_set_pause(eth, tx_pause, rx_pause);
+ 	WRITE_ONCE(eth->primary_link_up, true);
+ 
