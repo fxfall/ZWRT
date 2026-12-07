@@ -196,6 +196,31 @@ OVCONFIGS=""
 	"
 done
 
+# DEVICE_DTS_CONFIG may name several configurations separated by spaces. The
+# first one stays the default; the remaining ones are emitted as additional
+# configurations with the same kernel, FDT and initrd, so a bootloader that
+# picks a node by hardware id (zxboot uses the ZXICVID soft VID) can match the
+# name its own unit reports.
+CONF_LIST="${CONFIG}"
+CONFIG="${CONF_LIST%% *}"
+EXTRA_CONF=""
+SEEN_CONF=" ${CONFIG} "
+for conf_alias in ${CONF_LIST}; do
+	case "${SEEN_CONF}" in
+	*" ${conf_alias} "*) continue ;;
+	esac
+	SEEN_CONF="${SEEN_CONF}${conf_alias} "
+	EXTRA_CONF="${EXTRA_CONF}
+		${conf_alias} {
+			description = \"OpenWrt ${DEVICE}\";
+			kernel = \"kernel${REFERENCE_CHAR}1\";
+			${FDT_PROP}
+			${LOADABLES:+loadables = ${LOADABLES};}
+			${COMPATIBLE_PROP}
+			${INITRD_PROP}
+		};"
+done
+
 # Create a default, fully populated DTS file
 DATA="/dts-v1/;
 
@@ -236,7 +261,7 @@ ${ROOTFS_NODE}
 			${COMPATIBLE_PROP}
 			${INITRD_PROP}
 		};
-		${OVCONFIGS}
+		${EXTRA_CONF}${OVCONFIGS}
 	};
 };"
 
