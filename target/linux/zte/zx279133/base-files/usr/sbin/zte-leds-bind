@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Keep the F7615UV3b front-panel LAN lamps bound to their netdevs.
+#
+# Started by /etc/init.d/zte-leds. /etc/init.d/led leaves the LAN classdevs on
+# the netdev trigger with an empty device_name because the switch ports are not
+# registered yet when it runs, and arming the trigger clears device_name again.
+# So instead of a one-shot bit of shell this loop simply re-asserts the binding
+# whenever it is missing. Once bound the netdev trigger follows plug/unplug by
+# itself and this loop only reads four sysfs files every two seconds.
+
+set -u
+
+bind_one() {
+	local i="$1"
+	local led="/sys/class/leds/green:lan$i"
+
+	[ -d "$led" ] || return 0
+	[ -d "/sys/class/net/lan$i" ] || return 1
+
+	# Writing trigger clears device_name, so arm the trigger first.
+	echo netdev > "$led/trigger" 2>/dev/null
+	echo "lan$i" > "$led/device_name" 2>/dev/null
+	echo 1 > "$led/link" 2>/dev/null
+	echo 1 > "$led/tx" 2>/dev/null
+	echo 1 > "$led/rx" 2>/dev/null
+
+	return 0
+}
+
+[ -d /sys/class/leds/green:lan1 ] || exit 0
+
+while :; do
+	for _i in 1 2 3 4; do
+		[ -d "/sys/class/net/lan$_i" ] || continue
+		[ "$(cat "/sys/class/leds/green:lan$_i/device_name" 2>/dev/null)" = "lan$_i" ] || bind_one "$_i"
+	done
+	sleep 2
+done

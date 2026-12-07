@@ -48,6 +48,7 @@
  */
 /dts-v1/;
 
+#include <dt-bindings/leds/common.h>
 #include "zx279133-xgpon-onu.dtsi"
 
 / {
@@ -116,6 +117,56 @@
 	sda-gpios = <&gpio0 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 };
 
+/*
+ * Front-panel Ethernet socket LEDs.
+ *
+ * These are plain GPIOs on bank 4, not the shift register used by G7615AV5:
+ * driving the panel through zte,zx279133-led-sr has no effect on this unit.
+ * gpio4.2..gpio4.5 drive the LAN1..LAN4 lamps and are wired active low
+ * (0 lights the LED).
+ *
+ * Only these four are declared. The PON, LOS and WLAN lamps on this chassis
+ * are not reachable from this SoC bank and keep their power-on state, which
+ * matches the vendor firmware.
+ */
+/ {
+	leds {
+		compatible = "gpio-leds";
+
+		led_lan1: led-lan1 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan1";
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "netdev";
+			default-state = "off";
+		};
+
+		led_lan2: led-lan2 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan2";
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "netdev";
+			default-state = "off";
+		};
+
+		led_lan3: led-lan3 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan3";
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "netdev";
+			default-state = "off";
+		};
+
+		led_lan4: led-lan4 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan4";
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "netdev";
+			default-state = "off";
+		};
+	};
+};
+
 &usb2 {
 	status = "okay";
 };
@@ -131,7 +182,7 @@
 	reset-post-delay-us = <300000>;
 
 	rtl8221b: ethernet-phy@1 {
-		compatible = "ethernet-phy-ieee802.3-c45";
+		compatible = "ethernet-phy-id0000.84b9";
 		reg = <0x1>;
 	};
 };

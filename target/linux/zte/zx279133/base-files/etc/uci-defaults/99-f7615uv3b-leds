@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# UCI entries for the ZTE F7615UV3b front-panel LAN lamps.
+#
+# The actual sysfs binding is done by /etc/init.d/zte-leds, which runs after
+# /etc/init.d/led and waits for lan1..lan4 to appear. This script only writes
+# the matching system.led_lanN sections so the lamps show up on the LuCI LED
+# page and survive a config restore.
+
+[ -d /sys/class/leds/green:lan1 ] || exit 0
+
+for i in 1 2 3 4; do
+	[ -d "/sys/class/leds/green:lan$i" ] || continue
+	sec="led_lan$i"
+	uci -q delete "system.$sec"
+	uci set "system.$sec=led"
+	uci set "system.$sec.name=LAN$i"
+	uci set "system.$sec.sysfs=green:lan$i"
+	uci set "system.$sec.trigger=netdev"
+	uci set "system.$sec.devicename=lan$i"
+	uci set "system.$sec.mode=link tx rx"
+done
+
+uci commit system
+
+exit 0
