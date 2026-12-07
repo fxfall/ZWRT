@@ -69,6 +69,14 @@ zte,zx279133-sr1010|zte,zx279133-sr1010-max)
 				"link tx rx"
 		fi
 	done
+
+	# WLAN status.  mac80211 only drives the phyXassoc trigger in STA mode,
+	# so an AP has to follow the AP interface instead.  DBDC has a single
+	# WLAN LED, tracked on the 5 GHz interface.
+	if [ -e /sys/class/leds/green:wlan ]; then
+		ucidef_set_led_netdev "wlan" "WLAN" "green:wlan" "phy1-ap0" \
+			"link tx rx"
+	fi
 	;;
 esac
 
