@@ -603,7 +603,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
 +		return -ENOMEM;
 +
 +	*(struct zx279133_eth **)netdev_priv(ndev) = eth;
-+	strscpy(ndev->name, "mini-olt", sizeof(ndev->name));
++	strscpy(ndev->name, "lan5", sizeof(ndev->name));
 +	SET_NETDEV_DEV(ndev, eth->dev);
 +	ndev->netdev_ops = &zx279133_miniolt_ops;
 +	ndev->mtu = ETH_DATA_LEN + ZX279133_ZX201_TAG_LEN;
