@@ -302,7 +302,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +#endif /* _UAPI_LINUX_ZTE_PON_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-pon.c
-@@ -0,0 +1,8954 @@
+@@ -0,0 +1,8963 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 Native Optical PON Driver (npu-pon.ko, ABI v2.0)
@@ -3495,6 +3495,15 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	zx279133_pon_apply_irq_mask(pon);
 +	zx279133_pon_clk_enable(pon, !pon->defer_tx_until_configured &&
 +				!runtime_reinit);
++	/*
++	 * Runtime mode switch: let the PON block settle after the MAC/datapath
++	 * teardown above before the PON PLL/SerDes is reset below. Resetting it
++	 * right away hard-hangs the SoC on roughly half of the runtime
++	 * XG-PON <-> 10G-EPON switches on F7005MV3. OEM np.ko zteChangePonMode
++	 * likewise waits 500 ms before zx_pon_clk_reset_init().
++	 */
++	if (runtime_reinit)
++		msleep(500);
 +	saved_mux = readl(pon->topcrm_base + 0x0c);
 +	saved_cfg0 = readl(pon->topcrm_base + 0xc0);
 +
