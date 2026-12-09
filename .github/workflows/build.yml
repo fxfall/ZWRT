@@ -82,7 +82,7 @@ jobs:
               echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
               echo "build_all=false" >> $GITHUB_OUTPUT
             else
-              echo "matrix=${{ env.ALL_DEVICES }}" >> $GITHUB_OUTPUT
+              echo "matrix=$ALL_DEVICES" >> $GITHUB_OUTPUT
               echo "build_all=true" >> $GITHUB_OUTPUT
             fi
             exit 0
@@ -100,7 +100,7 @@ jobs:
 
           # common.config changed → build all
           if echo "$CHANGED" | grep -q '^\.configs/common\.config$'; then
-            echo "matrix=${{ env.ALL_DEVICES }}" >> $GITHUB_OUTPUT
+            echo "matrix=$ALL_DEVICES" >> $GITHUB_OUTPUT
             echo "build_all=true" >> $GITHUB_OUTPUT
             exit 0
           fi
@@ -115,7 +115,7 @@ jobs:
           fi
 
           # Any other changes → build all
-          echo "matrix=${{ env.ALL_DEVICES }}" >> $GITHUB_OUTPUT
+          echo "matrix=$ALL_DEVICES" >> $GITHUB_OUTPUT
           echo "build_all=true" >> $GITHUB_OUTPUT
 
   build:
