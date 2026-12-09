@@ -213,6 +213,25 @@ jobs:
           # Re-run defconfig to resolve dependencies
           make defconfig
 
+      - name: Apply debug config (when build_type=debug)
+        if: ${{ inputs.build_type == 'debug' }}
+        run: |
+          echo "=== Applying debug build config ==="
+          cat >> .config <<'EOF'
+          # Developer/debug options
+          CONFIG_DEVEL=y
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          CONFIG_KERNEL_BPF_EVENTS=y
+          CONFIG_BPF_TOOLCHAIN_HOST=y
+          CONFIG_KERNEL_DEBUG_KERNEL=y
+          CONFIG_KERNEL_DEBUG_INFO_REDUCED=n
+          # Keep unstripped binaries for debugging
+          CONFIG_STRIP_KERNEL_EXPORTS=n
+          CONFIG_STRIP_KERNEL_MODULES=n
+          EOF
+          make defconfig
+
       - name: Download sources
         run: |
           if [ "${{ inputs.parallel }}" = "true" ]; then
