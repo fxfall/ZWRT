@@ -1,0 +1,212 @@
+name: Build Multi-Device Firmware (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      devices:
+        description: 'Comma-separated device profiles to build (see list below)'
+        required: true
+        default: 'zte_zxslc-sr1010'
+        type: string
+      build_type:
+        description: 'Build type'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      ccache_enabled:
+        description: 'Enable ccache (recommended)'
+        required: true
+        default: true
+        type: boolean
+      upload_artifacts:
+        description: 'Upload build artifacts'
+        required: true
+        default: true
+        type: boolean
+
+# Device reference (for workflow_dispatch UI):
+# zte_zxslc-sr1010, zte_zxslc-sr1010-max, star_sg350h, cmdc_hx5-9salite,
+# zte_f7005mv3, zte_g7615, zte_g7615av5, skyworth_sk-d849n-cu,
+# skyworth_sk-d840n, zte_f7615uv3b, zte_g7615v2, zte_f7015uv3b, zte_g7715v5
+
+env:
+  CCACHE_KEY_PREFIX: zwrt-ccache
+  BUILD_KEY_PREFIX: zwrt-build
+
+jobs:
+  # Parse device matrix from input
+  parse-matrix:
+    name: Parse Device Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        run: |
+          DEVICES="${{ github.event.inputs.devices }}"
+          # Convert comma-separated to JSON array
+          MATRIX=$(echo "$DEVICES" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | jq -R . | jq -s .)
+          echo "matrix={"include": $(echo "$MATRIX" | jq '[.[] | {device: .}]')}" >> $GITHUB_OUTPUT
+          echo "Building devices: $(echo "$MATRIX" | jq -r '. | join(", ")')"
+
+  # Setup build environment with ccache (runs once, caches shared across matrix)
+  setup:
+    name: Setup & Cache Warmup
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential             bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib             g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev             libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev             libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano             ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs             upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Configure ccache
+        if: ${{ inputs.ccache_enabled }}
+        run: |
+          echo "CCACHE_DIR=${{ github.workspace }}/.ccache" >> $GITHUB_ENV
+          echo "CCACHE_MAXSIZE=5G" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESSLEVEL=6" >> $GITHUB_ENV
+          ccache --set-config=max_size=5G
+          ccache --set-config=compression=true
+          ccache --set-config=compression_level=6
+          ccache -z
+
+      - name: Cache ccache (global)
+        if: ${{ inputs.ccache_enabled }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-
+            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Cache feeds, toolchain, dl (global)
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir
+            tmp
+            dl
+          key: ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-
+            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-
+
+  # Build each device in parallel
+  build:
+    name: Build ${{ matrix.device }}
+    needs: [parse-matrix, setup]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.parse-matrix.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Restore ccache (global)
+        if: ${{ inputs.ccache_enabled }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-
+            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-
+
+      - name: Restore feeds, toolchain, dl (global)
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir
+            tmp
+            dl
+          key: ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-
+            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential             bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib             g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev             libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev             libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano             ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs             upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Configure ccache
+        if: ${{ inputs.ccache_enabled }}
+        run: |
+          echo "CCACHE_DIR=${{ github.workspace }}/.ccache" >> $GITHUB_ENV
+          echo "CCACHE_MAXSIZE=5G" >> $GITHUB_ENV
+          ccache --set-config=max_size=5G
+          ccache --set-config=compression=true
+          ccache -z
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config for device
+        run: |
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${{ matrix.device }}=y
+          CONFIG_CCACHE=${{ inputs.ccache_enabled && 'y' || 'n' }}
+          CONFIG_CCACHE_DIR=${{ github.workspace }}/.ccache
+          EOF
+          make defconfig
+
+      - name: Download sources
+        run: |
+          make download -j$(nproc)
+
+      - name: Build firmware
+        run: |
+          make -j$(nproc) V=s 2>&1 | tee build.log
+
+      - name: Show ccache statistics
+        if: ${{ inputs.ccache_enabled }}
+        run: |
+          ccache -s
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p artifacts/${{ matrix.device }}
+          cp -r bin/targets/zte/zx279133/* artifacts/${{ matrix.device }}/ 2>/dev/null || true
+          echo "=== Artifacts for ${{ matrix.device }} ==="
+          ls -la artifacts/${{ matrix.device }}/
+
+      - name: Upload artifacts
+        if: ${{ inputs.upload_artifacts }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.device }}
+          path: artifacts/${{ matrix.device }}/**
+          retention-days: 30
+          compression-level: 6
+
+      - name: Save ccache (per-device for better isolation)
+        if: ${{ inputs.ccache_enabled }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}-${{ matrix.device }}
+
