@@ -21,6 +21,11 @@ on:
         required: true
         default: true
         type: boolean
+      verbose:
+        description: 'Enable verbose build output (V=s)'
+        required: true
+        default: false
+        type: boolean
 
 # Auto-trigger on relevant source changes (excludes workflow file itself)
   push:
@@ -204,7 +209,11 @@ jobs:
 
       - name: Build firmware
         run: |
-          make -j$(nproc) V=s 2>&1 | tee build.log
+          if [ "${{ inputs.verbose || github.event_name != 'workflow_dispatch' }}" = "true" ]; then
+            make -j$(nproc) V=s 2>&1 | tee build.log
+          else
+            make -j$(nproc) 2>&1 | tee build.log
+          fi
 
       - name: Show ccache statistics
         if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
