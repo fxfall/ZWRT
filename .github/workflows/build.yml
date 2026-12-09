@@ -135,6 +135,7 @@ jobs:
           - star_sg350h
           - cmdc_hx5-9salite
           - zte_f7005mv3
+          - zte_f7005tv3
           - zte_g7615
           - zte_g7615av5
           - skyworth_sk-d849n-cu
