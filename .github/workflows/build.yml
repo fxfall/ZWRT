@@ -29,12 +29,14 @@ on:
       - 'target/linux/zte/**'
       - 'package/**'
       - 'feeds.conf.default'
+      - '.configs/**'
   pull_request:
     branches: [ "branch-25.12.x" ]
     paths:
       - 'target/linux/zte/**'
       - 'package/**'
       - 'feeds.conf.default'
+      - '.configs/**'
 
 env:
   CCACHE_KEY_PREFIX: zwrt-ccache
@@ -167,7 +169,7 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Generate .config for device
+      - name: Generate base .config for device
         run: |
           cat > .config <<EOF
           CONFIG_TARGET_zte=y
@@ -176,6 +178,24 @@ jobs:
           CONFIG_CCACHE=${{ (inputs.ccache_enabled || github.event_name != 'workflow_dispatch') && 'y' || 'n' }}
           CONFIG_CCACHE_DIR=${{ github.workspace }}/.ccache
           EOF
+          make defconfig
+
+      - name: Apply config fragments (common + device-specific)
+        run: |
+          # Apply common fragment
+          if [ -f "${{ github.workspace }}/.configs/common.config" ]; then
+            echo "=== Applying common.config ==="
+            cat "${{ github.workspace }}/.configs/common.config" >> .config
+          fi
+          # Apply device-specific fragment
+          DEVICE_FRAG="${{ github.workspace }}/.configs/${{ matrix.device }}.config"
+          if [ -f "$DEVICE_FRAG" ]; then
+            echo "=== Applying ${{ matrix.device }}.config ==="
+            cat "$DEVICE_FRAG" >> .config
+          else
+            echo "=== No device fragment for ${{ matrix.device }} (skipping) ==="
+          fi
+          # Re-run defconfig to resolve dependencies
           make defconfig
 
       - name: Download sources
