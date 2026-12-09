@@ -26,6 +26,16 @@ on:
         required: true
         default: false
         type: boolean
+      parallel:
+        description: 'Enable parallel build (-jN)'
+        required: true
+        default: true
+        type: boolean
+      jobs:
+        description: 'Number of parallel jobs (0 = auto nproc)'
+        required: true
+        default: '0'
+        type: string
 
 # Auto-trigger on relevant source changes (excludes workflow file itself)
   push:
@@ -205,15 +215,37 @@ jobs:
 
       - name: Download sources
         run: |
-          make download -j$(nproc)
+          if [ "${{ inputs.parallel }}" = "true" ]; then
+            if [ "${{ inputs.jobs }}" = "0" ]; then
+              make download -j$(nproc)
+            else
+              make download -j${{ inputs.jobs }}
+            fi
+          else
+            make download
+          fi
 
       - name: Build firmware
         run: |
-          if [ "${{ inputs.verbose || github.event_name != 'workflow_dispatch' }}" = "true" ]; then
-            make -j$(nproc) V=s 2>&1 | tee build.log
+          # Determine job count
+          if [ "${{ inputs.parallel }}" = "true" ]; then
+            if [ "${{ inputs.jobs }}" = "0" ]; then
+              JOBS=$(nproc)
+            else
+              JOBS=${{ inputs.jobs }}
+            fi
+            JOBS_FLAG="-j$JOBS"
           else
-            make -j$(nproc) 2>&1 | tee build.log
+            JOBS_FLAG=""
           fi
+          # Determine verbosity
+          if [ "${{ inputs.verbose || github.event_name != 'workflow_dispatch' }}" = "true" ]; then
+            VERBOSE_FLAG="V=s"
+          else
+            VERBOSE_FLAG=""
+          fi
+          # Run make
+          make $JOBS_FLAG $VERBOSE_FLAG 2>&1 | tee build.log
 
       - name: Show ccache statistics
         if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
