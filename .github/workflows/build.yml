@@ -3,11 +3,6 @@ name: Build Multi-Device Firmware (Manual)
 on:
   workflow_dispatch:
     inputs:
-      devices:
-        description: 'Comma-separated device profiles to build (see list below)'
-        required: true
-        default: 'zte_zxslc-sr1010'
-        type: string
       build_type:
         description: 'Build type'
         required: true
@@ -41,36 +36,11 @@ on:
       - 'package/**'
       - 'feeds.conf.default'
 
-# Device reference (for workflow_dispatch UI):
-# zte_zxslc-sr1010, zte_zxslc-sr1010-max, star_sg350h, cmdc_hx5-9salite,
-# zte_f7005mv3, zte_g7615, zte_g7615av5, skyworth_sk-d849n-cu,
-# skyworth_sk-d840n, zte_f7615uv3b, zte_g7615v2, zte_f7015uv3b, zte_g7715v5
-
 env:
   CCACHE_KEY_PREFIX: zwrt-ccache
   BUILD_KEY_PREFIX: zwrt-build
 
 jobs:
-  # Parse device matrix from input
-  parse-matrix:
-    name: Parse Device Matrix
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
-    steps:
-      - id: set-matrix
-        run: |
-          if [ -n "${{ github.event.inputs.devices }}" ]; then
-            DEVICES="${{ github.event.inputs.devices }}"
-          else
-            # Auto-trigger: build all devices
-            DEVICES="zte_zxslc-sr1010,zte_zxslc-sr1010-max,star_sg350h,cmdc_hx5-9salite,zte_f7005mv3,zte_g7615,zte_g7615av5,skyworth_sk-d849n-cu,skyworth_sk-d840n,zte_f7615uv3b,zte_g7615v2,zte_f7015uv3b,zte_g7715v5"
-          fi
-          # Convert comma-separated to JSON array
-          MATRIX=$(echo "$DEVICES" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | jq -R . | jq -s .)
-          echo "matrix={"include": $(echo "$MATRIX" | jq '[.[] | {device: .}]')}" >> $GITHUB_OUTPUT
-          echo "Building devices: $(echo "$MATRIX" | jq -r '. | join(", ")')"
-
   # Setup build environment with ccache (runs once, caches shared across matrix)
   setup:
     name: Setup & Cache Warmup
@@ -85,7 +55,14 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential             bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib             g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev             libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev             libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano             ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs             upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
 
       - name: Configure ccache
         if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
@@ -126,15 +103,16 @@ jobs:
             ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-
             ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-
 
-  # Build each device in parallel
+  # Build each device in parallel (static matrix - add devices here)
   build:
     name: Build ${{ matrix.device }}
-    needs: [parse-matrix, setup]
+    needs: setup
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      matrix: ${{ fromJson(needs.parse-matrix.outputs.matrix) }}
+      matrix:
+        device: [zte_f7005mv3]  # Add more devices here when ready
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -166,7 +144,14 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential             bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib             g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev             libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev             libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano             ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs             upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
 
       - name: Configure ccache
         if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
@@ -228,4 +213,3 @@ jobs:
         with:
           path: ${{ github.workspace }}/.ccache
           key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}-${{ matrix.device }}
-
