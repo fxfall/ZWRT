@@ -27,6 +27,20 @@ on:
         default: true
         type: boolean
 
+# Auto-trigger on relevant source changes (excludes workflow file itself)
+  push:
+    branches: [ "branch-25.12.x" ]
+    paths:
+      - 'target/linux/zte/**'
+      - 'package/**'
+      - 'feeds.conf.default'
+  pull_request:
+    branches: [ "branch-25.12.x" ]
+    paths:
+      - 'target/linux/zte/**'
+      - 'package/**'
+      - 'feeds.conf.default'
+
 # Device reference (for workflow_dispatch UI):
 # zte_zxslc-sr1010, zte_zxslc-sr1010-max, star_sg350h, cmdc_hx5-9salite,
 # zte_f7005mv3, zte_g7615, zte_g7615av5, skyworth_sk-d849n-cu,
@@ -46,7 +60,12 @@ jobs:
     steps:
       - id: set-matrix
         run: |
-          DEVICES="${{ github.event.inputs.devices }}"
+          if [ -n "${{ github.event.inputs.devices }}" ]; then
+            DEVICES="${{ github.event.inputs.devices }}"
+          else
+            # Auto-trigger: build all devices
+            DEVICES="zte_zxslc-sr1010,zte_zxslc-sr1010-max,star_sg350h,cmdc_hx5-9salite,zte_f7005mv3,zte_g7615,zte_g7615av5,skyworth_sk-d849n-cu,skyworth_sk-d840n,zte_f7615uv3b,zte_g7615v2,zte_f7015uv3b,zte_g7715v5"
+          fi
           # Convert comma-separated to JSON array
           MATRIX=$(echo "$DEVICES" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | jq -R . | jq -s .)
           echo "matrix={"include": $(echo "$MATRIX" | jq '[.[] | {device: .}]')}" >> $GITHUB_OUTPUT
@@ -69,7 +88,7 @@ jobs:
           sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential             bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib             g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev             libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev             libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano             ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs             upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
 
       - name: Configure ccache
-        if: ${{ inputs.ccache_enabled }}
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
         run: |
           echo "CCACHE_DIR=${{ github.workspace }}/.ccache" >> $GITHUB_ENV
           echo "CCACHE_MAXSIZE=5G" >> $GITHUB_ENV
@@ -81,7 +100,7 @@ jobs:
           ccache -z
 
       - name: Cache ccache (global)
-        if: ${{ inputs.ccache_enabled }}
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
@@ -123,7 +142,7 @@ jobs:
           submodules: recursive
 
       - name: Restore ccache (global)
-        if: ${{ inputs.ccache_enabled }}
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
@@ -150,7 +169,7 @@ jobs:
           sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential             bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib             g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev             libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev             libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano             ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs             upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
 
       - name: Configure ccache
-        if: ${{ inputs.ccache_enabled }}
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
         run: |
           echo "CCACHE_DIR=${{ github.workspace }}/.ccache" >> $GITHUB_ENV
           echo "CCACHE_MAXSIZE=5G" >> $GITHUB_ENV
@@ -169,7 +188,7 @@ jobs:
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_${{ matrix.device }}=y
-          CONFIG_CCACHE=${{ inputs.ccache_enabled && 'y' || 'n' }}
+          CONFIG_CCACHE=${{ (inputs.ccache_enabled || github.event_name != 'workflow_dispatch') && 'y' || 'n' }}
           CONFIG_CCACHE_DIR=${{ github.workspace }}/.ccache
           EOF
           make defconfig
@@ -183,7 +202,7 @@ jobs:
           make -j$(nproc) V=s 2>&1 | tee build.log
 
       - name: Show ccache statistics
-        if: ${{ inputs.ccache_enabled }}
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
         run: |
           ccache -s
 
@@ -195,7 +214,7 @@ jobs:
           ls -la artifacts/${{ matrix.device }}/
 
       - name: Upload artifacts
-        if: ${{ inputs.upload_artifacts }}
+        if: ${{ inputs.upload_artifacts || github.event_name != 'workflow_dispatch' }}
         uses: actions/upload-artifact@v4
         with:
           name: firmware-${{ matrix.device }}
@@ -204,7 +223,7 @@ jobs:
           compression-level: 6
 
       - name: Save ccache (per-device for better isolation)
-        if: ${{ inputs.ccache_enabled }}
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
