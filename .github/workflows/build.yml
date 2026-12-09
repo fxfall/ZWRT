@@ -258,7 +258,7 @@ jobs:
             JOBS_FLAG=""
           fi
           # Determine verbosity
-          if [ "${{ inputs.verbose || github.event_name != 'workflow_dispatch' }}" = "true" ]; then
+          if [ "${{ inputs.verbose }}" = "true" ]; then
             VERBOSE_FLAG="V=s"
           else
             VERBOSE_FLAG=""
