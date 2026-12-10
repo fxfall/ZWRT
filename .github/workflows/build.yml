@@ -139,9 +139,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}
           restore-keys: |
-            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-
+            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}
             ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-
 
       - name: Restore feeds, toolchain, dl (global)
@@ -151,9 +151,9 @@ jobs:
             staging_dir
             tmp
             dl
-          key: ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}
+          key: ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**') }}
           restore-keys: |
-            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-
+            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**') }}
             ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-
 
       - name: Install build dependencies
@@ -173,9 +173,13 @@ jobs:
         run: |
           echo "CCACHE_DIR=${{ github.workspace }}/.ccache" >> $GITHUB_ENV
           echo "CCACHE_MAXSIZE=5G" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESSLEVEL=6" >> $GITHUB_ENV
+          echo "CCACHE_SLOPPINESS=file_macro,include_file_mtime,time_macros,pch_defines" >> $GITHUB_ENV
           ccache --set-config=max_size=5G
           ccache --set-config=compression=true
           ccache --set-config=compression_level=6
+          ccache --set-config=sloppiness=file_macro,include_file_mtime,time_macros,pch_defines
           ccache -z
 
       - name: Update and install feeds
@@ -280,9 +284,9 @@ jobs:
           retention-days: 30
           compression-level: 6
 
-      - name: Save ccache (per-device for better isolation)
+      - name: Save ccache (shared across devices)
         if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}-${{ matrix.device }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}
