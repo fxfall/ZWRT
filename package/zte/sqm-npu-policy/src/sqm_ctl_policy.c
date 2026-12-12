@@ -590,6 +590,31 @@ static void build_nft_table(const struct zc_uci_doc *doc,
 				    leases, nlease, neigh6, nneigh6, true);
 }
 
+static bool sqm_is_companion_conduit(const char *ifname)
+{
+	char rel[384], label[32] = "eth0";
+	struct stat sb;
+	FILE *fp;
+
+	if (!ifname || !*ifname)
+		return false;
+	if (stat(zc_rel_path("/proc/device-tree/soc/ethernet@19000000/zte,companion-lan",
+			     rel, sizeof(rel)), &sb) != 0)
+		return false;
+	fp = fopen(zc_rel_path("/proc/device-tree/soc/ethernet@19000000/label",
+			       rel, sizeof(rel)), "rb");
+	if (fp) {
+		size_t n = fread(label, 1, sizeof(label) - 1U, fp);
+
+		fclose(fp);
+		if (n > 0)
+			label[n] = '\0';
+		else
+			snprintf(label, sizeof(label), "eth0");
+	}
+	return strcmp(ifname, label) == 0;
+}
+
 static bool sqm_is_direct_eth_port(const char *ifname)
 {
 	char pbuf[320], rel[384], lbuf[256];
@@ -597,7 +622,9 @@ static bool sqm_is_direct_eth_port(const char *ifname)
 
 	if (!ifname || !*ifname || strlen(ifname) >= 16U ||
 	    ifname[0] == '.' || strchr(ifname, '.') != NULL ||
-	    strcmp(ifname, "mini-olt") == 0)
+	    strcmp(ifname, "mini-olt") == 0 ||
+	    strcmp(ifname, "fttr0") == 0 ||
+	    sqm_is_companion_conduit(ifname))
 		return false;
 	snprintf(pbuf, sizeof(pbuf), "/sys/class/net/%.15s/device/driver", ifname);
 	n = readlink(zc_rel_path(pbuf, rel, sizeof(rel)), lbuf, sizeof(lbuf) - 1);

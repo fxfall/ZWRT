@@ -1753,6 +1753,9 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 	size_t used_cnt = 0;
 	bool has_base;
 	bool has_miniolt = false;
+	bool has_fttr = false;
+	bool has_companion_lan = false;
+	char companion_conduit[32] = "eth0";
 	char pon_name[32] = { 0 };
 	char lan_names[16][32];
 	char extra_names[8][32];
@@ -1761,6 +1764,29 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 	int ret, sock, idx, max_lan_idx = 0, extra_cnt = 0, applied = 0, errors = 0;
 	DIR *net_dir;
 	struct dirent *ent;
+
+	{
+		struct stat sb;
+
+		if (stat("/proc/device-tree/soc/ethernet@19000000/zte,companion-lan",
+			 &sb) == 0) {
+			FILE *fp = fopen("/proc/device-tree/soc/ethernet@19000000/label",
+					 "rb");
+
+			has_companion_lan = true;
+			if (fp) {
+				size_t n = fread(companion_conduit, 1,
+						 sizeof(companion_conduit) - 1U, fp);
+
+				fclose(fp);
+				if (n > 0)
+					companion_conduit[n] = '\0';
+				else
+					snprintf(companion_conduit,
+						 sizeof(companion_conduit), "eth0");
+			}
+		}
+	}
 
 	ret = zte_load_factory_info(&fac, refresh);
 	has_base = (ret == 0 && zte_parse_mac_str(fac.mac, base));
@@ -1841,6 +1867,13 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 					has_miniolt = true;
 					continue;
 				}
+				if (strcmp(ent->d_name, "fttr0") == 0) {
+					has_fttr = true;
+					continue;
+				}
+				if (has_companion_lan &&
+				    strcmp(ent->d_name, companion_conduit) == 0)
+					continue;
 				idx = parse_lan_index(ent->d_name);
 				if (idx >= 1 && idx < 16) {
 					snprintf(lan_names[idx],
@@ -1970,6 +2003,8 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 				mac[0] = (uint8_t)((mac[0] | 0x02U) & 0xfeU);
 			} while (mac_in_list(mac, used_macs, used_cnt) ||
 				 memcmp(mac, br_mac, sizeof(mac)) == 0);
+			if (used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
+				memcpy(used_macs[used_cnt++], mac, 6U);
 			ret = set_iface_mac(sock, "mini-olt", mac, &chg);
 			if (ret == 0) {
 				printf(" mini-olt=%02x:%02x:%02x:%02x:%02x:%02x",
@@ -1977,6 +2012,26 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 				applied++;
 			} else {
 				fprintf(stderr, "\nzte-ponctl: set mini-olt MAC failed: %s\n",
+					strerror(-ret));
+			}
+		}
+		if (has_fttr) {
+			bool chg = false;
+
+			do {
+				mac_add_offset(base, br_off++, mac);
+				mac[0] = (uint8_t)((mac[0] | 0x02U) & 0xfeU);
+			} while (mac_in_list(mac, used_macs, used_cnt) ||
+				 memcmp(mac, br_mac, sizeof(mac)) == 0);
+			if (used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
+				memcpy(used_macs[used_cnt++], mac, 6U);
+			ret = set_iface_mac(sock, "fttr0", mac, &chg);
+			if (ret == 0) {
+				printf(" fttr0=%02x:%02x:%02x:%02x:%02x:%02x",
+				       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+				applied++;
+			} else {
+				fprintf(stderr, "\nzte-ponctl: set fttr0 MAC failed: %s\n",
 					strerror(-ret));
 			}
 		}
