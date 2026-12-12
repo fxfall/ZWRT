@@ -1741,7 +1741,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  }
  
  static bool nf_flow_hw_dir_due(const struct nf_flow_hw_dir *hw)
-@@ -1684,10 +1755,30 @@
+@@ -1675,10 +1746,30 @@
  	return offload;
  }
  
@@ -1774,7 +1774,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		return true;
  
  	return false;
-@@ -1805,6 +1896,25 @@
+@@ -1796,6 +1887,25 @@
  	flow_offload_queue_work(offload);
  }
  
@@ -1800,7 +1800,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
  bool nf_flow_offload_stats_aggregate(struct nf_flowtable *table)
  {
-@@ -1830,17 +1940,6 @@
+@@ -1821,17 +1931,6 @@
  	}
  	up_read(&table->flow_block_lock);
  	return found && supported;
