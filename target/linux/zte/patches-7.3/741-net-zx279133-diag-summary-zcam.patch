@@ -1,0 +1,80 @@
+From: zhoufla <zhoufla@users.noreply.github.com>
+Subject: [PATCH] zte: zx279133: expose O(1) zcam usage in fnoffload DIAG_SUMMARY
+
+Add zx279133_hosts_zcam_used() / zte_nppt_zcam_used() using O(1)
+bitmap_weight(manager->zcam_used, ZX279133_ZCAM_SLOTS) and print
+zcam=%u/%u in fnoffload DIAG_SUMMARY so userspace/LuCI can read
+ZCAM occupancy without walking zx279133-flows-*.
+
+---
+--- a/drivers/net/ethernet/zte/zx279133-host.h
++++ b/drivers/net/ethernet/zte/zx279133-host.h
+@@ -31,6 +31,7 @@
+ 					const u8 *mac, u16 port);
+ int zx279133_host_put(struct zx279133_host_manager *manager,
+ 		      struct zte_nppt_host *host);
++unsigned int zx279133_hosts_zcam_used(struct zx279133_host_manager *manager);
+ void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file *s);
+ int zx279133_nppt_topology_reset(struct zte_nppt *np);
+ struct zx279133_wifi_sta_snap;
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -1032,6 +1032,11 @@
+ 		   (ret && ret != -EBUSY && ret != -EAGAIN) ? ret : 0);
+ }
+ 
++unsigned int zx279133_hosts_zcam_used(struct zx279133_host_manager *manager)
++{
++	return bitmap_weight(manager->zcam_used, ZX279133_ZCAM_SLOTS);
++}
++
+ void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file *s)
+ {
+ 	struct zte_nppt_host *host;
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -151,6 +151,8 @@
+ /* VID0 LAN Host format only; no VLAN-aware FDB or automatic learning ABI. */
+ struct zte_nppt_host *zte_nppt_host_get(struct zte_nppt *np, const u8 *mac, u16 port);
+ int zte_nppt_host_put(struct zte_nppt *np, struct zte_nppt_host *host);
++#define ZTE_NPPT_ZCAM_SLOTS 5120
++unsigned int zte_nppt_zcam_used(struct zte_nppt *np);
+ void zte_nppt_hosts_show(struct zte_nppt *np, struct seq_file *s);
+ int zte_nppt_zcam_alloc_key(struct zte_nppt *np, const u8 *key, size_t key_len,
+ 			    u8 selector, u8 *block, u8 *cell, u8 *addr);
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -539,6 +539,12 @@
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_host_put);
+ 
++unsigned int zte_nppt_zcam_used(struct zte_nppt *np)
++{
++	return zx279133_hosts_zcam_used(np->hosts);
++}
++EXPORT_SYMBOL_GPL(zte_nppt_zcam_used);
++
+ void zte_nppt_hosts_show(struct zte_nppt *np, struct seq_file *s)
+ {
+ 	zx279133_hosts_show(np->hosts, s);
+--- a/drivers/net/ethernet/zte/zx279133-offload-debug.h
++++ b/drivers/net/ethernet/zte/zx279133-offload-debug.h
+@@ -480,7 +480,7 @@
+ 					tun4in6++;
+ 			}
+ 		}
+-		zx279133_diag_print(s, "submitted=%u tun4in6=%u retired=%u refused=%u uncertain=%u ikey=%u/%u stat=%u/%u age=%u/%u ddr=%u/%u full_zcam=%u hardware_reads=0\n",
++		zx279133_diag_print(s, "submitted=%u tun4in6=%u retired=%u refused=%u uncertain=%u ikey=%u/%u stat=%u/%u age=%u/%u ddr=%u/%u full_zcam=%u zcam=%u/%u hardware_reads=0\n",
+ 				    active, tun4in6, retired, refused, stale,
+ 				    bitmap_weight(o->ikey_used, ZX279133_FAST_IKEY_DEPTH),
+ 				    ZX279133_FAST_IKEY_DEPTH,
+@@ -489,7 +489,8 @@
+ 				    bitmap_weight(o->age_used, ZX279133_FAST_AGE_DEPTH),
+ 				    (unsigned int)ZX279133_FAST_AGE_DEPTH,
+ 				    o->ddr_entries, (unsigned int)ZX279133_DDR_BUCKETS,
+-				    o->fast_full_zcam_used);
++				    o->fast_full_zcam_used,
++				    zte_nppt_zcam_used(o->np), ZTE_NPPT_ZCAM_SLOTS);
+ 	}
+ 		zx279133_diag_print(s, "stat_groups=%u stats_mode=endpoint-shared group_sample_ms=3000 per_connection_bytes=not_attributed\n", o->stat_group_count);
+ 		break;
