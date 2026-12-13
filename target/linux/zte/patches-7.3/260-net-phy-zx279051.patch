@@ -162,7 +162,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +#endif /* __ZX279051_FULLMASK_H */
 --- /dev/null
 +++ b/drivers/net/phy/zx279051.c
-@@ -0,0 +1,896 @@
+@@ -0,0 +1,1077 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -209,6 +209,10 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	phy_interface_t host_interface;
 +	unsigned int host_speed_code;
 +	bool nbaset_retry_done;
++	bool nbaset_soft_an_active;
++	u16 saved_an_10g;
++	u16 saved_an_ctrl;
++	u16 saved_c22_12;
 +};
 +
 +static int zx279051_read_mmd(struct phy_device *phydev, int devad, u16 regnum)
@@ -744,9 +748,182 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	return ret;
 +}
 +
++/*
++ * Vendor speed_hold_check() / nbaset_soft_an_tx() (from G7615AV5 zx279051.ko):
++ * Some NBASE-T / multi-gigabit partners advertise proprietary NBASE-T 2.5G
++ * next-pages (MMD7 0x19[10:0] == 0x400, 0x1a & ~2 == 0x5, 0x1b == 0) that
++ * cause the ZX279051 hardware AN engine to fall back to 1G. Drive the vendor
++ * software next-page sequence and force 2.5G, then restore the saved AN
++ * registers on link drop or explicit reconfigure.
++ */
++#define ZX279051_AN_XNP_TX		0x0016
++#define ZX279051_AN_XNP_TX_UNF1		0x0017
++#define ZX279051_AN_XNP_TX_UNF2		0x0018
++#define ZX279051_AN_LP_XNP		0x0019
++#define ZX279051_AN_LP_XNP_UNF1		0x001a
++#define ZX279051_AN_LP_XNP_UNF2		0x001b
++#define ZX279051_AN_STATE_REG		0x8202
++#define ZX279051_AN_STATE_XNP		6
++#define ZX279051_AN_ADV_NP		0x91e1
++#define ZX279051_AN_ADV_RESTORE		0x11e1
++#define ZX279051_AN_10G_FORCE_MASTER	0xe081
++#define ZX279051_AN_CTRL_FORCE_2P5G	0x2000
++#define ZX279051_C22_NBASET_REG		0x12
++#define ZX279051_C22_NBASET_VAL		0x0402
++#define ZX279051_NBASET_AN_WAIT_RETRIES	4000
++#define ZX279051_NBASET_NP_DELAY_MS	128
++#define ZX279051_NBASET_LAST_DELAY_MS	80
++
++static int zx279051_c45_an_write(struct phy_device *phydev, u16 reg, u16 val);
++static int zx279051_c45_an_read(struct phy_device *phydev, u16 reg);
++
++static void zx279051_nbaset_soft_an_restore(struct phy_device *phydev)
++{
++	struct zx279051_priv *priv = phydev->priv;
++
++	if (!priv->nbaset_soft_an_active)
++		return;
++
++	zx279051_c45_an_write(phydev, MDIO_AN_10GBT_CTRL, priv->saved_an_10g);
++	zx279051_write_c22(phydev, ZX279051_C22_NBASET_REG, priv->saved_c22_12);
++	zx279051_c45_an_write(phydev, MDIO_AN_ADVERTISE,
++			      ZX279051_AN_ADV_RESTORE);
++	zx279051_c45_an_write(phydev, MDIO_CTRL1, priv->saved_an_ctrl);
++	priv->nbaset_soft_an_active = false;
++}
++
++static bool zx279051_nbaset_lp_detected(struct phy_device *phydev)
++{
++	int reg19, reg1a, reg1b;
++
++	reg1a = zx279051_c45_an_read(phydev, ZX279051_AN_LP_XNP_UNF1);
++	if (reg1a < 0)
++		return false;
++	reg19 = zx279051_c45_an_read(phydev, ZX279051_AN_LP_XNP);
++	if (reg19 < 0)
++		return false;
++	reg1b = zx279051_c45_an_read(phydev, ZX279051_AN_LP_XNP_UNF2);
++	if (reg1b < 0)
++		return false;
++
++	return (reg19 & 0x7ff) == 0x400 && (reg1a & ~0x2) == 0x5 && reg1b == 0;
++}
++
++static int zx279051_nbaset_soft_an_tx(struct phy_device *phydev)
++{
++	struct zx279051_priv *priv = phydev->priv;
++	int val, ret, i;
++
++	val = zx279051_c45_an_read(phydev, MDIO_AN_10GBT_CTRL);
++	if (val < 0)
++		return val;
++	priv->saved_an_10g = val;
++
++	val = zx279051_c45_an_read(phydev, MDIO_CTRL1);
++	if (val < 0)
++		return val;
++	priv->saved_an_ctrl = val;
++
++	val = mdiobus_read(phydev->mdio.bus, phydev->mdio.addr,
++			   ZX279051_C22_NBASET_REG);
++	if (val < 0)
++		return val;
++	priv->saved_c22_12 = val;
++
++	/* Power-cycle line PHY before entering software XNP exchange. */
++	val = mdiobus_read(phydev->mdio.bus, phydev->mdio.addr, MII_BMCR);
++	if (val < 0)
++		return val;
++	ret = zx279051_write_c22(phydev, MII_BMCR, val | BMCR_PDOWN);
++	if (ret)
++		return ret;
++	msleep(100);
++
++	val = mdiobus_read(phydev->mdio.bus, phydev->mdio.addr, MII_BMCR);
++	if (val < 0)
++		return val;
++	ret = zx279051_write_c22(phydev, MII_BMCR, val & ~BMCR_PDOWN);
++	if (ret)
++		return ret;
++	msleep(5);
++
++	ret = zx279051_c45_an_write(phydev, MDIO_AN_ADVERTISE,
++				    ZX279051_AN_ADV_NP);
++	if (ret)
++		return ret;
++	ret = zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX_UNF1, 0x07d0);
++	if (ret)
++		return ret;
++	ret = zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX_UNF2, 0x81cf);
++	if (ret)
++		return ret;
++	ret = zx279051_c45_an_write(phydev, MDIO_AN_10GBT_CTRL,
++				    ZX279051_AN_10G_FORCE_MASTER);
++	if (ret)
++		return ret;
++	ret = zx279051_write_c22(phydev, ZX279051_C22_NBASET_REG,
++				 ZX279051_C22_NBASET_VAL);
++	if (ret)
++		return ret;
++	ret = zx279051_c45_an_write(phydev, MDIO_CTRL1, 0x3200);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ZX279051_NBASET_AN_WAIT_RETRIES; i++) {
++		val = zx279051_read_mmd(phydev, MDIO_MMD_VEND1,
++					ZX279051_AN_STATE_REG);
++		if (val < 0)
++			return val;
++		if (val == ZX279051_AN_STATE_XNP)
++			break;
++		usleep_range(1000, 1500);
++	}
++
++	/* Message code 9 + 1st code 5 */
++	zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX, 0xa005);
++	msleep(ZX279051_NBASET_NP_DELAY_MS);
++	zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX, 0xa005);
++	msleep(ZX279051_NBASET_NP_DELAY_MS);
++
++	/* 1st unformatted + 2nd code 5 + 2nd unformatted + 3rd code 5 */
++	for (i = 0; i < 2; i++) {
++		zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX_UNF1, 0x0001);
++		zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX_UNF2, 0x8000);
++		zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX, 0x8400);
++		msleep(ZX279051_NBASET_NP_DELAY_MS);
++
++		zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX_UNF1, 0x07d0);
++		zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX_UNF2, 0x81cf);
++		zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX, 0xa005);
++		msleep(ZX279051_NBASET_NP_DELAY_MS);
++	}
++
++	/* 3rd unformatted (NP=0), then disable AN and force 2.5GBASE-T */
++	zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX_UNF1, 0x0001);
++	zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX_UNF2, 0x8000);
++	zx279051_c45_an_write(phydev, ZX279051_AN_XNP_TX, 0x0400);
++	msleep(ZX279051_NBASET_LAST_DELAY_MS);
++
++	ret = zx279051_write_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1,
++				 MDIO_CTRL1_SPEED2_5G);
++	if (ret)
++		return ret;
++	ret = zx279051_c45_an_write(phydev, MDIO_CTRL1,
++				    ZX279051_AN_CTRL_FORCE_2P5G);
++	if (ret)
++		return ret;
++
++	priv->nbaset_soft_an_active = true;
++	phydev_info(phydev,
++		    "NBASE-T LP detected, completed software 2.5G AN fallback\n");
++	return 0;
++}
++
 +static void zx279051_host_teardown(struct phy_device *phydev)
 +{
 +	struct zx279051_priv *priv = phydev->priv;
++
++	zx279051_nbaset_soft_an_restore(phydev);
 +
 +	if (priv->host_interface == PHY_INTERFACE_MODE_NA)
 +		return;
@@ -915,6 +1092,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	struct zx279051_priv *priv = phydev->priv;
 +	int ret;
 +
++	zx279051_nbaset_soft_an_restore(phydev);
 +	priv->nbaset_retry_done = false;
 +	ret = zx279051_set_linkmode(phydev);
 +	if (ret)
@@ -991,6 +1169,9 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +		priv->nbaset_retry_done = true;
 +		phydev->link = 0;
 +		phydev->autoneg_complete = 0;
++		if (!priv->nbaset_soft_an_active &&
++		    zx279051_nbaset_lp_detected(phydev))
++			return zx279051_nbaset_soft_an_tx(phydev);
 +		return zx279051_set_linkmode(phydev);
 +	}
 +
@@ -1025,7 +1206,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	phydev->duplex = speed_code & 1 || speed_code == 6 ?
 +			     DUPLEX_FULL : DUPLEX_HALF;
 +
-+	if (phydev->autoneg == AUTONEG_ENABLE) {
++	if (phydev->autoneg == AUTONEG_ENABLE && !priv->nbaset_soft_an_active) {
 +		ret = zx279051_read_lpa(phydev);
 +		if (ret)
 +			return ret;
