@@ -1,0 +1,22 @@
+From: zhoufla <zhoufla@users.noreply.github.com>
+Subject: [PATCH] fw4: omit flowtable counter when hardware offloading is enabled
+
+When flow_offloading_hw is enabled on platforms whose hardware NPU
+does not attribute per-connection byte counters (e.g. ZX279133 with
+per_connection_bytes=not_attributed), emitting `counter;` inside
+`flowtable ft` triggers unnecessary periodic FLOW_CLS_STATS polling.
+Keep `counter;` only for software-only flowtable mode.
+
+---
+--- a/root/usr/share/firewall4/templates/ruleset.uc
++++ b/root/usr/share/firewall4/templates/ruleset.uc
+@@ -21,7 +21,9 @@ table inet fw4 {
+ 	flowtable ft {
+ 		hook ingress priority 0;
+ 		devices = {{ fw4.set(flowtable_devices, true) }};
++{% if (!fw4.default_option("flow_offloading_hw")): %}
+ 		counter;
++{% endif %}
+ {% if (fw4.default_option("flow_offloading_hw")): %}
+ 		flags offload;
+ {% endif %}
