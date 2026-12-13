@@ -1,46 +1,48 @@
-# G7715V5 从 R4 迁移至 R5-A 的 TTL 操作教程
+# 中兴 G7715V5 原厂系统直刷 R5-A（TTL，217 MiB 单 UBI）
 
-目标是在同一片 256 MiB SPI NAND 上得到 217 MiB 单 UBI。本机最终 `/overlay` 为 152.9 MiB，复核时可用 148.1 MiB。[完整实测记录与已知问题](ttl-flash-g7715v5.md#r5a)。
+**操作路线**　原厂机备份 → 打断 U-Boot → TFTP 临时启动 NOAUTOATTACH → 写入最终内核和根卷 → 手动验证 → 保存启动命令 → 断电复测。无需先安装其他版本。本文中的 RAM 镜像只在内存中运行，不写入 NAND。
 
 > [!CAUTION]
-> 仅验证过一台中国移动版 G7715V5（ZX279133、512 MiB DDR、HeYangTek NAND、原厂 U-Boot 2021.01）。起点为已能正常引导的本地 R4。**原厂系统、R2、其他机型或不同 NAND 不可直接套用。**
+> 适用于已核对的中国移动版 G7715V5，原厂软件 V3.0.6P2N4、U-Boot 2021.01、ZX279133、512 MiB DDR、256 MiB HeYangTek SPI NAND。仅有一台样机的分步验证和[最终实测](ttl-flash-g7715v5.md#r5a)，尚未用另一台原厂机完整复跑这条直刷路线。
 >
-> 本文不提供二进制固件。上游默认 profile 仍为 RAM-only。缺少相互匹配的 R5-A 维护镜像、内核、UBI 及可信校验清单时，在此停止。不能用普通 installer、R4 维护镜像、网页升级或强制 sysupgrade 代替。
->
-> 写入内核会破坏原厂备用槽，格式化 UBI 会覆盖当前 R4。保存启动环境还会写入 mtd0。不要把整页命令一次粘贴执行。每条命令结束后等待提示符，失败、超时或结果不符立即停止。
+> 两个原厂系统槽以及 osgi1、osgi2、plugin_data 都将被覆盖。最后保存环境还会写入引导分区。不要整页复制执行。任何检查不符、命令失败或超时，立即停止，不得强制升级。
 
-## 1. 先在 R4 备份，准备独立救援
+## 1. 在原厂状态准备备份和镜像
 
-1. 准备稳定供电、隔离的有线网络、串口日志、已验证可启动的 R4 救援镜像和匹配的 R4 内核、UBI。确认能中断自动引导。串口为 115200 8N1，按实板确认电平和针脚，共地、交叉连接收发线，不接 VCC。
-2. 在 R4 执行以下命令。将备份、分区表、已有原厂各区主数据、坏块图和本机环境备份复制到电脑，核对大小及 SHA-256 并检查归档可打开。另存需要保留的插件数据。备份可能含密钥，不得上传。没有可用的本机备份和救援路径就不要继续。
+### 1.1 工具与本机备份
 
-```sh
-cat /proc/mtd
-cat /proc/device-tree/zte,flash-layout
-sysupgrade -b /tmp/r4-config.tar.gz
-tar -czf /tmp/r4-upper.tar.gz -C /overlay upper
-sha256sum /tmp/r4-config.tar.gz /tmp/r4-upper.tar.gz
-```
+准备稳定电源、USB 转 TTL、直连网线、能提供 TFTP 与 HTTP 服务的电脑。核对实板串口电平和针脚，TX/RX 交叉、共地、不接 VCC。样机为 3.3 V 逻辑、115200 8N1、无流控。开启串口日志，确认能中断自动启动。
 
-在 R4 运行时还要为下一节保留读取基准。先确认 `mtd0=u-boot`、`mtd6=kernel1`（48 MiB），再在设备执行下列只读采集。将输出文件一并备份到电脑，核对两个样本分别为 8,388,608 和 15,728,640 字节。含原厂数据的样本禁止放进下载目录。
+先通过本机已有的原厂管理或维护通道导出配置并备份 NAND。若可使用原厂 shell，以 `cat /proc/mtd` 核对下表。没有授权的分区读取通道、未完成离机备份或无法独立引导救援镜像时，到此停止。
 
-```sh
-df -h /tmp
-mtdinfo -M /dev/mtd6
-nanddump --bb=dumpbad --omitoob -f /tmp/r4-uboot.bin /dev/mtd0
-nanddump --bb=skipbad --omitoob -l 0x800000 -f /tmp/k1-8.bin /dev/mtd6
-nanddump --bb=skipbad --omitoob -l 0xf00000 -f /tmp/k1-15.bin /dev/mtd6
-wc -c /tmp/r4-uboot.bin /tmp/k1-8.bin /tmp/k1-15.bin
-sha256sum /tmp/r4-uboot.bin /tmp/k1-8.bin /tmp/k1-15.bin
-```
+| 原厂 Linux 节点（本机） | 分区 | 大小（MiB） | 操作 |
+| --- | --- | --- | --- |
+| mtd0 | whole flash | 256 | 整片别名，禁止写入 |
+| mtd1～6 | u-boot、others、parameter tags、wlan、usercfg、middle | 3、2、2、2、8、6 | 逐一备份，含启动环境、身份及校准 |
+| mtd7、8 | kernel1、kernel2 | 各 48 | 逐一备份 |
+| mtd9～11 | osgi1、osgi2、plugin_data | 44、44、49 | 逐一备份 |
+| mtd12、13 | rootfs1、rootfs2 | 与系统槽重叠 | 不重复计入容量 |
 
-电脑端在备份目录计算 CRC32：
+按名称、偏移和尺寸核对，不能仅按编号。用原厂支持的只读导出方式逐个保存 11 个物理分区的主数据，核对设备端与电脑端的长度和 SHA-256，总长应为 268,435,456 字节。另存坏块位置和原环境。保留坏块对应的位置，不可将跳坏块的紧凑文件当作线性分区备份。主数据不含完整 OOB，未验证编程器恢复。备份和日志可能包含身份、密钥及校准信息，不放入网络下载目录。
+
+例如，若已有授权的原厂 SSH shell、设备提供 `dd` 和 `sha256sum`，可在电脑端按下例逐区导出。此例只演示本机原厂表中的 `u-boot`，不假设原厂默认开放 SSH。没有 SSH 时使用可用的原厂维护导出通道，不要将二进制数据直接复制成终端文本。
 
 ```sh
-python3 -c 'import pathlib,zlib; [print(f, "%08x" % zlib.crc32(pathlib.Path(f).read_bytes())) for f in ("k1-8.bin","k1-15.bin")]'
+umask 077
+mkdir -p stock-backup
+cd stock-backup
+# 将 STOCK_HOST 设为已验证的原厂 SSH 目标。确认设备节点后再执行。
+ssh "$STOCK_HOST" 'dd if=/dev/mtd1 bs=131072' > u-boot.main.bin
+wc -c u-boot.main.bin
+shasum -a 256 u-boot.main.bin
+ssh "$STOCK_HOST" 'sha256sum /dev/mtd1'
 ```
 
-### 准备本次镜像
+此例长度应为 3,145,728 字节。两个摘要需一致。其余 10 区按表逐个核对节点和输出文件名。命令失败或读数不完整时不要继续。完成后退出备份目录，单独新建下载目录。
+
+### 1.2 只准备最终版的三个文件
+
+上游默认构建只提供 RAM 镜像。此文档 PR 不提供二进制文件和持久化构建补丁。需另行取得同一可信构建的三个文件与校验清单。普通 installer 可能自动挂接 UBI，sysupgrade 包不能从原厂网页直接安装。缺少下列文件请停止。
 
 将下表前三项按短文件名放入电脑的专用下载目录。只向直连设备提供文件，不共享备份目录。以下为基于 `2180cdb82c28ff2ef2654cc4e7cfa3886fae2000` 加本地改动的实测样本。其他构建必须重新计算长度和摘要，并重新确认分区兼容性。
 
@@ -53,9 +55,10 @@ python3 -c 'import pathlib,zlib; [print(f, "%08x" % zlib.crc32(pathlib.Path(f).r
 
 ## 2. 在 U-Boot 确认读取能力并启动 RAM
 
-电脑网卡示例为 `192.168.1.100/24`，设备为 `192.168.1.1`。先启动只读 TFTP 服务。重启 R4，在自动引导倒计时按空格。以下命令在 `=>` 执行，先记录旧环境。
+电脑网卡示例为 `192.168.1.100/24`，设备为 `192.168.1.1`。先启动只读 TFTP 服务。原厂机上电，在自动引导倒计时按空格。以下命令在 `=>` 执行，先记录旧环境。
 
 ```text
+version
 bdinfo
 printenv ipaddr serverip autostart bootcmd
 mtd list
@@ -64,7 +67,9 @@ mtd bad kernel1
 
 确认原厂 `kernel1` 从 `0x01700000` 开始，长 48 MiB。确认 RAM 下载区 `[0x88000000,0x8a99ade4)` 不与保留区冲突，地址匹配，下载不会自动启动。此时不要保存环境。
 
-**先验证本机跳坏块语义。** 使用第 1 节的两份本机 CRC32。分别比对以下结果，不启动读出的原始数据。
+如原厂网络参数不同，仅在当前 U-Boot 会话临时设置 `setenv ipaddr 192.168.1.1`、`setenv serverip 192.168.1.100` 和 `setenv autostart no`。请记录原值，禁止在此执行 saveenv。后续临时启动之前需要重启，临时参数会丢失。
+
+**读取这台机器的原厂数据作为基准。** 每次确认读取成功、页数分别为 4096 和 7680，再记录对应 CRC32。这两次都不要执行 bootm。第 3 节将使用维护系统的 Linux 读取结果交叉检查。
 
 ```text
 mtd read kernel1 0x88000000 0 0x800000
@@ -73,7 +78,7 @@ mtd read kernel1 0x88000000 0 0xf00000
 crc32 0x88000000 0xf00000
 ```
 
-本机前 16 MiB 的坏块号为 46、102，实测 CRC32 分别为 `7187b462`、`87361ceb`。**这些值取决于原厂内容，其他设备要与自己的 Linux 结果比较。** 若读取失败、跳块不一致或 15 MiB 有效读取会跨出 16 MiB 窗口，停止。
+本机前 16 MiB 的坏块号为 46、102。其他机器的原厂内容和坏块图不同，不应套用本机 CRC。若 15 MiB 有效读取会越过 16 MiB 内核区，停止。确认读取成功后，下面的 TFTP 下载会覆盖刚才的 RAM 缓冲区。
 
 ```text
 tftpboot 0x88000000 r5a-ram.itb
@@ -96,13 +101,33 @@ mtdinfo -M /dev/mtd7
 ```
 
 - 标记须为 `g7715v5-kernel1-16m-ubi217-v4`。启动参数含 `rdinit=/g7715-migrate-init`，无 `ubi.mtd`。根位于 RAM，`/tmp` 为 tmpfs，UBI 类下仅有 `version`，无闪存挂载。
-- 分区共 8 个。mtd0～5 依次为 u-boot、others、parameter tags、wlan、usercfg、middle，合计 23 MiB，均只读。只允许下表两区可写。**旧 R4 中的 mtd7 是内核，新布局中的 mtd7 是 UBI。**
+- 分区共 8 个。mtd0～5 依次为 u-boot、others、parameter tags、wlan、usercfg、middle，合计 23 MiB，均只读。只允许下表两区可写。**原厂 mtd6 是 middle、mtd7 是 kernel1。只有此维护环境中的 mtd6 和 mtd7 才对应下表。**
 - 本机页大小 2048 B，擦除块 128 KiB。以分区起点加块内相对偏移对照旧物理坏块图。若内核区超过 7 个坏块、出现不可纠正错误、坏块位置异常或布局不符，停止。
 
 | Linux 节点 | 名称 | 物理范围（不含末端） | 本机坏块 |
 | :--- | :--- | :--- | :--- |
 | `/dev/mtd6` | kernel | `0x01700000–0x02700000`，16 MiB | 2 / 128 |
 | `/dev/mtd7` | ubi | `0x02700000–0x10000000`，217 MiB | 16 / 1736 |
+
+### 对照原厂数据的跳坏块读取结果
+
+在上述 RAM shell 中读取尚未擦写的内核区。确认 `/tmp` 空间充足，逐条执行。示例使用 gzip 尾部的 CRC32，在本机小端 ARM64 上按 32 位十六进制显示。先确认工具可用。
+
+```sh
+df -h /tmp
+command -v gzip
+command -v hexdump
+nanddump --bb=skipbad --omitoob -l 0x800000 -f /tmp/k1-8.bin /dev/mtd6
+nanddump --bb=skipbad --omitoob -l 0xf00000 -f /tmp/k1-15.bin /dev/mtd6
+wc -c /tmp/k1-8.bin /tmp/k1-15.bin
+gzip -c /tmp/k1-8.bin | tail -c 8 | hexdump -n 4 -e '1/4 "%08x"'
+echo
+gzip -c /tmp/k1-15.bin | tail -c 8 | hexdump -n 4 -e '1/4 "%08x"'
+echo
+cat /sys/class/mtd/mtd6/ecc_failures
+```
+
+长度分别为 8,388,608 和 15,728,640 字节，两个 CRC32 必须分别匹配第 2 节在本机记录的值。若工具不可用，可在隔离环境将样本导出到电脑计算标准 CRC32。缺少任一对照、读取出现不可纠正错误或结果不符，停止。此处只检查原始读取，尚未证明新内核能够启动。
 
 ## 4. 用有线网络传输至 RAM
 
@@ -132,7 +157,7 @@ sha256sum /tmp/kernel.itb /tmp/rootfs.ubi
 
 ## 5. 写内核并按逻辑顺序回读
 
-**从这里开始破坏原厂 kernel1。** 仅在第 3 节全部通过时执行。在维护 shell 每次只执行一条，每步检查退出码，失败即停。
+**从这里开始破坏原厂 kernel1。** 仅在第 1～4 节全部通过时执行。在维护 shell 每次只执行一条，紧接着用 `echo $?` 确认返回 0，失败即停。
 
 ```sh
 flash_erase /dev/mtd6 0 0
@@ -143,11 +168,11 @@ sha256sum /tmp/kernel_read.bin /tmp/kernel.itb
 cat /sys/class/mtd/mtd6/ecc_failures
 ```
 
-必须回读 7,535,148 字节，两份 SHA-256 一致，ECC 失败数为 0。普通线性读取会包含坏块，不能代替跳块回读。本机出现可纠正翻转，摘要一致。尚未写 mtd7 时旧 R4 的内核及根卷仍在。
+必须回读 7,535,148 字节，两份 SHA-256 一致，ECC 失败数为 0。普通线性读取会包含坏块，不能代替跳块回读。本机出现可纠正翻转，摘要一致。此时原厂 kernel1 已受破坏，不能假定另一槽一定可启动。
 
 ## 6. 写 UBI 并验证根卷
 
-**下一条命令会覆盖 R4。完成新启动目标验证前，旧自动引导已不可用。** 确认 UBI 仍未挂接。本机工具的 `-s` 需要子页大小参数，不能作为静默选项。
+**下一条命令会覆盖 kernel1 尾部、整个 kernel2 和其余三个原厂业务分区。原厂自动引导将失去有效系统槽。** 确认 UBI 仍未挂接。本机工具的 `-s` 需要子页大小参数，不能作为静默选项。
 
 ```sh
 ubiformat /dev/mtd7 -f /tmp/rootfs.ubi -y
@@ -174,7 +199,7 @@ reboot -f
 
 ## 7. 先临时引导，再决定是否保存
 
-U-Boot 仍按原厂名称访问分区。此处必须是 `kernel1`，不能写成 Linux 的 `kernel` 或旧 `kernel2`。
+U-Boot 仍按原厂名称访问分区。此处必须是 `kernel1`，不能写成 Linux 的 `kernel` 或 `kernel2`。
 
 ```text
 mtd read kernel1 0x88000000 0x0 0xf00000
@@ -191,7 +216,7 @@ setenv bootcmd 'mtd read kernel1 0x88000000 0x0 0xf00000; bootm 0x88000000'
 printenv bootcmd
 ```
 
-分号连接的命令不会在读取失败时自动阻止 bootm。此为本机实测记录，没有验证失败自动回退。确认已备份环境、命令无误且接受失去旧引导目标后，才单独执行 `saveenv`。本机写入 mtd0 内的 `[0x280000,0x300000)`。确认写入 OK，再次 `printenv bootcmd`，随后执行 `reset`，本次不按键。
+分号连接的命令不会在读取失败时自动阻止 bootm。此为本机实测记录，没有验证失败自动回退。确认已备份环境、命令无误且接受失去旧引导目标后，才单独执行 `saveenv`。本机写入 `u-boot` 分区内的环境区，绝对地址为 `[0x280000,0x300000)`。确认写入 OK，再次 `printenv bootcmd`，随后执行 `reset`，本次不按键。
 
 ## 8. 验收与回退边界
 
@@ -210,4 +235,4 @@ logread | grep -E 'AP-ENABLED|DFS-CAC|panic|watchdog|oom'
 
 应看到 R5-A 标记、SquashFS 只读根、UBIFS 可写层、WOE 参数 N。等待 DFS 完成后分别连接双频、访问 LuCI 并打开两频段的编辑窗口。观察有无异常重启。首次进入系统后设置管理密码，按需恢复配置，不要直接覆盖旧布局的系统文件。
 
-若已覆盖 R4，改回旧 bootcmd 无法恢复数据。需通过 TTL/TFTP 进入匹配的 R4 NOAUTOATTACH，重新核对 R4 分区后重建内核和根卷，再恢复匹配的引导目标及配置。此操作也不会还原原厂备用槽和业务分区。没有完整 OOB 备份和恢复演练，不能承诺恢复原厂。
+若写入后不能启动，保留串口输出，打断自动引导并用第 2 节的专用维护 FIT 重新进入 RAM。只读复查分区、ECC、内核摘要与引导目标。不要反复格式化，不要尝试用旧 bootcmd 恢复已经覆盖的槽。恢复原厂需要这台设备自己的分区备份、坏块图和环境，并需单独制定恢复方案。未演练原厂恢复。
