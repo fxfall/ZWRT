@@ -3,7 +3,8 @@ do_config_generate() {
 
 	if [ -s /etc/board.json ]; then
 		if [ -x /usr/bin/jsonfilter ]; then
-			/usr/bin/jsonfilter -i /etc/board.json -e '@' >/dev/null 2>&1 && valid=1
+			{ /usr/bin/jsonfilter -i /etc/board.json -e '@.model' >/dev/null 2>&1 || \
+			  /usr/bin/jsonfilter -i /etc/board.json -e '@.network' >/dev/null 2>&1; } && valid=1
 		else
 			valid=1
 		fi

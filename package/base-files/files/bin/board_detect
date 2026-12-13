@@ -4,18 +4,26 @@ REAL_CFG=$1
 
 [ -n "$REAL_CFG" ] || REAL_CFG=/etc/board.json
 
+LOCK_FILE="/var/lock/board_json.lock"
+mkdir -p /var/lock 2>/dev/null
+if [ -x /bin/lock ]; then
+	/bin/lock "$LOCK_FILE"
+	trap '/bin/lock -u "$LOCK_FILE"' EXIT
+fi
+
 is_valid_board_json() {
 	[ -s "$1" ] || return 1
 	if [ -x /usr/bin/jsonfilter ]; then
-		/usr/bin/jsonfilter -i "$1" -e '@' >/dev/null 2>&1 || return 1
+		/usr/bin/jsonfilter -i "$1" -e '@.model' >/dev/null 2>&1 || \
+		/usr/bin/jsonfilter -i "$1" -e '@.network' >/dev/null 2>&1 || return 1
 	fi
 	return 0
 }
 
 if [ -d "/etc/board.d/" ] && ! is_valid_board_json "$REAL_CFG"; then
-	# Use temp file in target directory to ensure atomic rename on power-cut,
+	# Use a PID-unique temp file in target directory to ensure atomic rename on power-cut,
 	# CFG is used by the sourced scripts to read/write the file.
-	CFG="$(dirname "$REAL_CFG")/.$(basename "$REAL_CFG").tmp"
+	CFG="$(dirname "$REAL_CFG")/.$(basename "$REAL_CFG").tmp.$$"
 	rm -f "$CFG" || exit
 	for a in $(ls /etc/board.d/*); do
 		[ -s "$a" ] || continue
@@ -23,11 +31,11 @@ if [ -d "/etc/board.d/" ] && ! is_valid_board_json "$REAL_CFG"; then
 	done
 fi
 
-if [ -s "$CFG" ]; then
+if [ -n "$CFG" ] && [ -s "$CFG" ]; then
 	fsync "$CFG" 2>/dev/null || sync
 	mv "$CFG" "$REAL_CFG" || exit
 	fsync "$(dirname "$REAL_CFG")" 2>/dev/null || true
-else
+elif [ -n "$CFG" ]; then
 	rm -f "$CFG"
 	exit 1
 fi

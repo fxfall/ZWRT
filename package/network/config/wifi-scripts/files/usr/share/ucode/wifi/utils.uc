@@ -1,6 +1,6 @@
 'use strict';
 
-import { readfile, realpath, lsdir, unlink } from "fs";
+import { readfile, realpath, lsdir } from "fs";
 import * as nl80211 from "nl80211";
 
 function read_board_wlan() {
@@ -13,10 +13,9 @@ function read_board_wlan() {
 			parsed = null;
 		}
 	}
-	if (!parsed || type(parsed) != "object") {
+	if (!parsed || type(parsed) != "object" || (!parsed.model && !parsed.network)) {
 		system(["logger", "-t", "wifi-utils", "-p", "daemon.warn",
-			"/etc/board.json missing or corrupt, attempting recovery"]);
-		unlink("/etc/board.json");
+			"/etc/board.json missing or incomplete, attempting recovery"]);
 		system(["/bin/board_detect", "/etc/board.json"]);
 		system(["/usr/share/hostap/wifi-detect.uc"]);
 		raw = readfile("/etc/board.json");
