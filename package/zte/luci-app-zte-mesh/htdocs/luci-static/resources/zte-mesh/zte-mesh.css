@@ -301,6 +301,7 @@ body.dark .zmesh-modal {
 	overflow: auto;
 	resize: vertical;
 	min-height: 200px;
+	max-height: 70vh;
 	-webkit-overflow-scrolling: touch;
 	background: var(--zmesh-surface-alt);
 	border: 1px solid var(--zmesh-border);
@@ -310,7 +311,7 @@ body.dark .zmesh-modal {
 }
 
 .zmesh-topo-svg {
-	width: 100%;
+	width: auto;
 	height: auto;
 	max-width: 100%;
 	display: block;

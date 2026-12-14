@@ -444,7 +444,7 @@ function truncPx(str, maxPx, fontSize) {
 function renderMeshTopologySvg(nodes, onSelectNode) {
 	var list = Array.isArray(nodes) ? nodes : [];
 	if (!list.length)
-		return svgEl('svg', { 'class': 'zmesh-topo-svg', 'viewBox': '0 0 720 180', 'preserveAspectRatio': 'xMidYMid meet' });
+		return svgEl('svg', { 'class': 'zmesh-topo-svg', 'width': '720', 'height': '180', 'viewBox': '0 0 720 180', 'preserveAspectRatio': 'xMidYMid meet' });
 
 	var NODE_W = 268, NODE_H = 100;
 	var CLI_W = 214, CLI_H = 46;
@@ -581,6 +581,8 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 	var height = Math.max(196, treeRoot.subH + PAD_Y * 2);
 	var svg = svgEl('svg', {
 		'class': 'zmesh-topo-svg',
+		'width': String(width),
+		'height': String(height),
 		'viewBox': '0 0 ' + width + ' ' + height,
 		'preserveAspectRatio': 'xMidYMid meet',
 		'data-natural-w': String(width),
