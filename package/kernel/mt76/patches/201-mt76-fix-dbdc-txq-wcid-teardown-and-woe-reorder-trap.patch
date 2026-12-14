@@ -1,0 +1,270 @@
+From: ZWRT <zwrt@local>
+Subject: [PATCH] wifi: mt76: fix DBDC TXQ/WCID teardown races and WOE HW reorder trap handling (#228)
+
+Follow-up to c61823adda closing remaining DBDC rapid-WCID-reuse races and
+aligning WOE HW reorder trap handling with stock G7615AV5 mt7916.ko:
+- tx.c:
+  * mt76_tx_check_non_aql(): schedule sta->txq[] on mt76_phy_hw(dev,
+    wcid->phy_idx) instead of hardcoded dev->hw so 5 GHz (phy1) STA TXQs
+    are never queued onto 2.4 GHz (phy0) active_txqs.
+  * mt76_txq_schedule_list(): preserve orig_phy, verify wcid_to_sta(wcid)
+    matches txq->sta and tx_phy->hw == orig_phy->hw, and always return txq
+    to orig_phy->hw. Prevents DBDC cross-local concurrent
+    ieee80211_tx_dequeue() vs ieee80211_txq_purge() SKB double-free (which
+    corrupts eth0 page_pool pages) while staying transparent to single-wiphy
+    MLO (mt7996) where all bands share dev->hw.
+  * mt76_tx_status_sta(): verify mt76_phy_hw(dev, wcid->phy_idx) == hw so
+    cross-band WCID reuse on 802.3 HW-encap frames never passes a foreign
+    local's sta to ieee80211_tx_status_ext() (WDS/mesh/MLO safe).
+- mac80211.c & mt7915/mac.c:
+  * Unlink wcid->poll_list in mt76_sta_pre_rcu_remove() before
+    synchronize_net(), verify live dev->wcid[wcid->idx] == wcid under
+    sta_poll_lock in mt76_wcid_add_poll(), and enter rcu_read_lock() before
+    splicing sta_poll_list in mt7915_mac_sta_poll().
+- mt7915/zte_woe.c:
+  * Align info->reorder_flag handling in mt7915_woe_rx_trap_cb() with OEM
+    mt7916.ko:offload_np1_reorder_desc_process: drop BAR traps (dw4 BIT(18))
+    and non-9/11 HWReorderFlag traps, and never recycle RX slab slots when
+    (dw0 & 3) == 2 (buffer still owned by hardware).
+
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1718,6 +1718,11 @@
+ 		rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
+ 	spin_unlock_bh(&dev->status_lock);
+ 
++	spin_lock_bh(&dev->sta_poll_lock);
++	if (!list_empty(&wcid->poll_list))
++		list_del_init(&wcid->poll_list);
++	spin_unlock_bh(&dev->sta_poll_lock);
++
+ 	spin_lock_bh(&phy->tx_lock);
+ 	if (!list_empty(&wcid->tx_list))
+ 		list_del_init(&wcid->tx_list);
+@@ -1805,11 +1810,13 @@
+ 
+ void mt76_wcid_add_poll(struct mt76_dev *dev, struct mt76_wcid *wcid)
+ {
+-	if (test_bit(MT76_MCU_RESET, &dev->phy.state) || !wcid->sta)
++	if (test_bit(MT76_MCU_RESET, &dev->phy.state) || !wcid->sta ||
++	    wcid->idx >= ARRAY_SIZE(dev->wcid))
+ 		return;
+ 
+ 	spin_lock_bh(&dev->sta_poll_lock);
+-	if (list_empty(&wcid->poll_list))
++	if (rcu_access_pointer(dev->wcid[wcid->idx]) == wcid &&
++	    list_empty(&wcid->poll_list))
+ 		list_add_tail(&wcid->poll_list, &dev->sta_poll_list);
+ 	spin_unlock_bh(&dev->sta_poll_lock);
+ }
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -102,12 +102,11 @@
+ 	LIST_HEAD(sta_poll_list);
+ 	int i;
+ 
++	rcu_read_lock();
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 	list_splice_init(&dev->mt76.sta_poll_list, &sta_poll_list);
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
+-	rcu_read_lock();
+-
+ 	while (true) {
+ 		bool clear = false;
+ 		u32 addr, val;
+--- a/mt7915/zte_woe.c
++++ b/mt7915/zte_woe.c
+@@ -251,6 +251,7 @@
+ 	struct sk_buff *skb = NULL;
+ 	u32 woe_id = 0, buf_pa = 0, slot_pa = 0, frame_len = 0;
+ 	bool is_origin_desc = false, ls0 = true;
++	bool skip_recycle = false, drop_hw_reorder = false;
+ 	void *va;
+ 
+ 	if (!ctx || !READ_ONCE(ctx->active) || !trap_skb) {
+@@ -291,21 +292,39 @@
+ 		woe_id = (info->source_port == 50U || info->source_port == 51U) ?
+ 			 1U : 0U;
+ 	} else {
+-		u32 dw1, dw2, dw3, pktoffset, pktlen;
++		u32 dw0, dw1, dw2, dw3, dw4, pktoffset, pktlen;
+ 
+ 		if (trap_skb->len < 20U) {
+ 			dev_kfree_skb_any(trap_skb);
+ 			return;
+ 		}
++		dw0 = mt7915_woe_trap_word(ctx, trap_skb->data, 0U);
+ 		dw1 = mt7915_woe_trap_word(ctx, trap_skb->data, 4U);
+ 		dw2 = mt7915_woe_trap_word(ctx, trap_skb->data, 8U);
+ 		dw3 = mt7915_woe_trap_word(ctx, trap_skb->data, 12U);
++		dw4 = mt7915_woe_trap_word(ctx, trap_skb->data, 16U);
+ 		buf_pa = dw2;
+ 		pktoffset = (dw3 >> 24) & 0xffU;
+ 		pktlen = (dw3 >> 10) & 0x3fffU;
+ 		frame_len = pktoffset + pktlen;
+ 		woe_id = (info->source_port == 50U || info->source_port == 51U) ?
+ 			 1U : ((dw1 >> 13) & 1U);
++		if (info->reorder_flag) {
++			/*
++			 * Match OEM mt7916.ko:offload_np1_reorder_desc_process:
++			 * - (desc[0] & 3) == 2: buffer still owned by HW; do not recycle.
++			 * - desc[0x12] & BIT(2) (dw4 BIT(18)): BAR trap -> recycle & drop.
++			 * - (desc[0x13] & 0xd0) == 0x90 (HWReorderFlag 9/11): deliver;
++			 *   all other HW reorder traps (teardown/dup/flush) -> drop.
++			 */
++			skip_recycle = ((dw0 & 0x3U) == 2U);
++			if (dw4 & BIT(18)) {
++				drop_hw_reorder = true;
++				skip_recycle = false;
++			} else if (((dw4 >> 24) & 0xd0U) != 0x90U) {
++				drop_hw_reorder = true;
++			}
++		}
+ 	}
+ 	dev_kfree_skb_any(trap_skb);
+ 
+@@ -325,10 +344,17 @@
+ 		return;
+ 	}
+ 
++	if (drop_hw_reorder) {
++		if (!skip_recycle)
++			zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
++		return;
++	}
++
+ 	if (!READ_ONCE(b->enabled) || !b->rx_q ||
+ 	    !frame_len || frame_len > ZTE_WOE_RX_SLAB_SLOT_SIZE ||
+ 	    skb_queue_len(&b->punt_q) >= MT7915_ZTE_WOE_PUNT_Q_MAX) {
+-		zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
++		if (!skip_recycle)
++			zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
+ 		if (is_origin_desc)
+ 			mt7915_woe_band_sg_reset(b);
+ 		return;
+--- a/tx.c
++++ b/tx.c
+@@ -46,9 +46,15 @@
+ EXPORT_SYMBOL_GPL(mt76_tx_status_lock);
+ 
+ static struct ieee80211_sta *
+-mt76_tx_status_sta(struct mt76_wcid *wcid, struct sk_buff *skb)
++mt76_tx_status_sta(struct mt76_dev *dev, struct ieee80211_hw *hw,
++		   struct mt76_wcid *wcid, struct sk_buff *skb)
+ {
+-	struct ieee80211_sta *sta = wcid_to_sta(wcid);
++	struct ieee80211_sta *sta;
++
++	if (!wcid || mt76_phy_hw(dev, wcid->phy_idx) != hw)
++		return NULL;
++
++	sta = wcid_to_sta(wcid);
+ 
+ 	if (sta &&
+ 	    !(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
+@@ -90,9 +96,10 @@
+ 		struct mt76_tx_cb *cb = mt76_tx_skb_cb(skb);
+ 		struct mt76_wcid *wcid;
+ 
++		hw = mt76_tx_status_get_hw(dev, skb);
+ 		wcid = __mt76_wcid_ptr(dev, cb->wcid);
+ 		if (wcid) {
+-			status.sta = mt76_tx_status_sta(wcid, skb);
++			status.sta = mt76_tx_status_sta(dev, hw, wcid, skb);
+ 			if (status.sta && (wcid->rate.flags || wcid->rate.legacy)) {
+ 				rs.rate_idx = wcid->rate;
+ 				status.rates = &rs;
+@@ -101,8 +108,6 @@
+ 				status.n_rates = 0;
+ 			}
+ 		}
+-
+-		hw = mt76_tx_status_get_hw(dev, skb);
+ 		spin_lock_bh(&dev->rx_lock);
+ 		ieee80211_tx_status_ext(hw, &status);
+ 		spin_unlock_bh(&dev->rx_lock);
+@@ -275,11 +280,15 @@
+ 	if (!sta || pending != MT_MAX_NON_AQL_PKT - 1)
+ 		return;
+ 
+-	for (i = 0; i < ARRAY_SIZE(sta->txq); i++) {
+-		if (!sta->txq[i])
+-			continue;
++	{
++		struct ieee80211_hw *hw = mt76_phy_hw(dev, wcid->phy_idx);
++
++		for (i = 0; i < ARRAY_SIZE(sta->txq); i++) {
++			if (!sta->txq[i])
++				continue;
+ 
+-		ieee80211_schedule_txq(dev->hw, sta->txq[i]);
++			ieee80211_schedule_txq(hw, sta->txq[i]);
++		}
+ 	}
+ }
+ 
+@@ -318,7 +327,7 @@
+ 		struct ieee80211_rate_status rs = {};
+ 
+ 		hw = mt76_tx_status_get_hw(dev, skb);
+-		status.sta = mt76_tx_status_sta(wcid, skb);
++		status.sta = mt76_tx_status_sta(dev, hw, wcid, skb);
+ 		if (status.sta && (wcid->rate.flags || wcid->rate.legacy)) {
+ 			rs.rate_idx = wcid->rate;
+ 			status.rates = &rs;
+@@ -573,6 +582,7 @@
+ static int
+ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
+ {
++	struct mt76_phy *orig_phy = phy;
+ 	struct mt76_dev *dev = phy->dev;
+ 	struct ieee80211_txq *txq;
+ 	struct mt76_txq *mtxq;
+@@ -581,9 +591,10 @@
+ 	int ret = 0;
+ 
+ 	while (1) {
++		struct mt76_phy *tx_phy;
+ 		int n_frames = 0;
+ 
+-		txq = ieee80211_next_txq(phy->hw, qid);
++		txq = ieee80211_next_txq(orig_phy->hw, qid);
+ 		if (!txq)
+ 			break;
+ 
+@@ -592,14 +603,19 @@
+ 		if (!wcid || test_bit(MT_WCID_FLAG_PS, &wcid->flags))
+ 			continue;
+ 
++		if (txq->sta && wcid_to_sta(wcid) != txq->sta)
++			continue;
++
+ 		if (atomic_read(&wcid->non_aql_packets) >= MT_MAX_NON_AQL_PKT)
+ 			continue;
+ 
+-		phy = mt76_dev_phy(dev, wcid->phy_idx);
+-		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel)
++		tx_phy = mt76_dev_phy(dev, wcid->phy_idx);
++		if (tx_phy->hw != orig_phy->hw)
++			continue;
++		if (test_bit(MT76_RESET, &tx_phy->state) || tx_phy->offchannel)
+ 			continue;
+ 
+-		q = phy->q_tx[qid];
++		q = tx_phy->q_tx[qid];
+ 		if (dev->queue_ops->tx_cleanup &&
+ 		    q->queued + 2 * MT_TXQ_FREE_THR >= q->ndesc) {
+ 			dev->queue_ops->tx_cleanup(dev, q, false);
+@@ -617,9 +633,9 @@
+ 		}
+ 
+ 		if (!mt76_txq_stopped(q))
+-			n_frames = mt76_txq_send_burst(phy, q, mtxq, wcid);
++			n_frames = mt76_txq_send_burst(tx_phy, q, mtxq, wcid);
+ 
+-		ieee80211_return_txq(phy->hw, txq, false);
++		ieee80211_return_txq(orig_phy->hw, txq, false);
+ 
+ 		if (unlikely(n_frames < 0))
+ 			return n_frames;

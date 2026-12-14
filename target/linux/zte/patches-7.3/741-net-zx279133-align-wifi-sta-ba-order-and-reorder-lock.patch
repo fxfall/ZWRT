@@ -1,0 +1,745 @@
+From: ZWRT <zwrt@local>
+Subject: [PATCH] net: zx279133: align Wi-Fi STA/BA teardown order with OEM and avoid IRQ-off reorder lock (#228)
+
+Follow-up to c61823adda aligning ZX279133 WLTBL/Reorder lifecycle and
+locking with stock OEM G7615AV5 firmware:
+- zx279133-wifi.c:
+  * Run BA Delete -> STA DOWN (clear TIDs -> delete ZCAM -> release slot) ->
+    STA UP (write TIDs -> write ZCAM) -> BA Setup inside a single
+    zte_nppt_begin() critical section so HW Reorder BAIDs are detached and
+    deleted before STA teardown releases ZCAM/sta_slot, and retry on HW
+    ZTE_REORDER_CMD_DELETE failure/timeout while preserving c61823adda's
+    tid_reused guard and dual_slot/companion_reserved cleanup.
+  * Skip redundant live ZCAM teardown/reprogramming on identical
+    ASSOC -> AUTHORIZE zte_wltbl_sta_update() calls.
+  * Invalidate STA BAIDs in zx279133_wifi_roam_flush_mac().
+- zx279133-np.c & zx279133-wifi.c:
+  * Switch eth->wifi_reorder_lock (never used in hardirq) from
+    spin_lock_irqsave() to spin_lock_bh() so 10-14 ms HW Reorder polling
+    does not mask hard IRQs / timer ticks / watchdogs.
+  * Use spin_trylock_bh() in zx279133_np_reorder_bar_ssn_sync() and fall
+    back to bar_dirty + wifi_sta_work on -EBUSY so mt76 RX NAPI never spins
+    behind workqueue BA commands.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -6892,7 +6892,6 @@
+ {
+ 	phys_addr_t ba_ddr_pa = 0;
+ 	size_t ba_ddr_sz = 0;
+-	unsigned long rflags;
+ 	u32 stride, cap, baid, done = 0, sta = 0, saved_gate, en_reg, tu;
+ 	int ret;
+ 
+@@ -6901,7 +6900,7 @@
+ 		return -ENODEV;
+ 
+ 	if (!enable) {
+-		spin_lock_irqsave(&eth->wifi_reorder_lock, rflags);
++		spin_lock_bh(&eth->wifi_reorder_lock);
+ 		saved_gate = zx279133_reorder_gate_enter(eth);
+ 		en_reg = readl(eth->base + ZTE_REORDER_EN) &
+ 			 ZTE_REORDER_ECO_MASK;
+@@ -6909,7 +6908,7 @@
+ 		zx279133_reorder_gate_exit(eth, saved_gate);
+ 		eth->wifi_reorder_enabled = false;
+ 		eth->wifi_reorder_max_baids = 0;
+-		spin_unlock_irqrestore(&eth->wifi_reorder_lock, rflags);
++		spin_unlock_bh(&eth->wifi_reorder_lock);
+ 		return 0;
+ 	}
+ 
+@@ -6929,13 +6928,13 @@
+ 	if (max_active_baids > cap)
+ 		max_active_baids = cap;
+ 
+-	spin_lock_irqsave(&eth->wifi_reorder_lock, rflags);
++	spin_lock_bh(&eth->wifi_reorder_lock);
+ 	eth->wifi_reorder_enabled = false;
+ 	eth->wifi_reorder_max_baids = 0;
+ 	saved_gate = zx279133_reorder_gate_enter(eth);
+ 	en_reg = readl(eth->base + ZTE_REORDER_EN) & ZTE_REORDER_ECO_MASK;
+ 	writel(en_reg, eth->base + ZTE_REORDER_EN);
+-	spin_unlock_irqrestore(&eth->wifi_reorder_lock, rflags);
++	spin_unlock_bh(&eth->wifi_reorder_lock);
+ 
+ 	writel(ZTE_REORDER_RAM_INIT_ALL, eth->base + ZTE_REORDER_RAM_INIT);
+ 	ret = readl_poll_timeout(eth->base + ZTE_REORDER_RAM_INIT_DONE,
+@@ -6990,14 +6989,14 @@
+ 		writel(tu, eth->base + ZTE_REORDER_TU_TIME);
+ 	}
+ 
+-	spin_lock_irqsave(&eth->wifi_reorder_lock, rflags);
++	spin_lock_bh(&eth->wifi_reorder_lock);
+ 	en_reg = (readl(eth->base + ZTE_REORDER_EN) & ZTE_REORDER_ECO_MASK) |
+ 		 BIT(0);
+ 	writel(en_reg, eth->base + ZTE_REORDER_EN);
+ 	eth->wifi_reorder_max_baids = max_active_baids;
+ 	eth->wifi_reorder_enabled = true;
+ 	zx279133_reorder_gate_exit(eth, saved_gate);
+-	spin_unlock_irqrestore(&eth->wifi_reorder_lock, rflags);
++	spin_unlock_bh(&eth->wifi_reorder_lock);
+ 
+ 	dev_info(eth->dev,
+ 		 "Hardware BA Reorder enabled (en=%#x, tu=%#x, ram_init=0xff, ba_ddr=%pa, baids=%u x %uKiB)\n",
+@@ -7056,26 +7055,26 @@
+ 
+ int zx279133_np_reorder_bar_ssn_sync(struct zx279133_eth *eth, u8 baid, u16 ssn)
+ {
+-	unsigned long flags;
+ 	u32 saved_gate;
+ 	int ret;
+ 
+ 	if (!eth)
+ 		return -ENODEV;
+ 
+-	spin_lock_irqsave(&eth->wifi_reorder_lock, flags);
++	if (!spin_trylock_bh(&eth->wifi_reorder_lock))
++		return -EBUSY;
+ 	if (!READ_ONCE(eth->hardware_prepared) || !eth->wifi_reorder_enabled) {
+-		spin_unlock_irqrestore(&eth->wifi_reorder_lock, flags);
++		spin_unlock_bh(&eth->wifi_reorder_lock);
+ 		return -ENODEV;
+ 	}
+ 	if (baid >= eth->wifi_reorder_max_baids) {
+-		spin_unlock_irqrestore(&eth->wifi_reorder_lock, flags);
++		spin_unlock_bh(&eth->wifi_reorder_lock);
+ 		return -EINVAL;
+ 	}
+ 	saved_gate = zx279133_reorder_gate_enter(eth);
+ 	ret = __zx279133_np_reorder_bar_ssn_atomic(eth, baid, ssn);
+ 	zx279133_reorder_gate_exit(eth, saved_gate);
+-	spin_unlock_irqrestore(&eth->wifi_reorder_lock, flags);
++	spin_unlock_bh(&eth->wifi_reorder_lock);
+ 	return ret;
+ }
+ 
+@@ -7086,18 +7085,17 @@
+ 	u32 sta_off = (baid < 32U) ? ZTE_REORDER_STA_31_0 :
+ 				     ZTE_REORDER_STA_63_32;
+ 	u32 bit = BIT(baid & 31U);
+-	unsigned long rflags;
+ 	u32 sta, saved_gate, val = 0;
+ 	int ret = 0;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
+-	spin_lock_irqsave(&eth->wifi_reorder_lock, rflags);
++	spin_lock_bh(&eth->wifi_reorder_lock);
+ 	if (!eth->hardware_prepared || !eth->wifi_reorder_enabled) {
+-		spin_unlock_irqrestore(&eth->wifi_reorder_lock, rflags);
++		spin_unlock_bh(&eth->wifi_reorder_lock);
+ 		return -ENODEV;
+ 	}
+ 	if (baid >= eth->wifi_reorder_max_baids) {
+-		spin_unlock_irqrestore(&eth->wifi_reorder_lock, rflags);
++		spin_unlock_bh(&eth->wifi_reorder_lock);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -7148,7 +7146,7 @@
+ 
+ out:
+ 	zx279133_reorder_gate_exit(eth, saved_gate);
+-	spin_unlock_irqrestore(&eth->wifi_reorder_lock, rflags);
++	spin_unlock_bh(&eth->wifi_reorder_lock);
+ 	return ret;
+ }
+ 
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -1976,10 +1976,91 @@
+ 		return;
+ 
+ 	/*
+-	 * Two-pass STA sync: Pass 0 deletes/evicts stale entries first so a
+-	 * cross-band roaming client always releases its old ZCAM slot before
+-	 * Pass 1 allocates and programs the new WCID's ZCAM slot.
++	 * OEM-ordered STA & HW Reorder BA sync under a single zte_nppt_begin()
++	 * critical section (holding datapath_lock with hardware_prepared verified):
++	 *  1. BA Delete pass: detach SDT 0x67/0x66 and DELETE invalidated BAIDs
++	 *     first (with retry on HW DELETE error/timeout).
++	 *  2. STA Pass 0 (DOWN): clear 8 TIDs in SDT 0x67 -> delete ZCAM last ->
++	 *     release sta_slot.
++	 *  3. STA Pass 1 (UP): populate 8 TIDs in SDT 0x67 -> write ZCAM last.
++	 *  4. BA Setup pass: install new/updated valid BAIDs and deferred BAR SSN
++	 *     updates after all deletions have completed.
+ 	 */
++	for (unsigned int b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
++		struct zx279133_wifi_ba_entry bsnap;
++		unsigned long flags;
++		u16 sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
++		u8 band_idx = 0;
++		bool sta_has_slot = false, sta_alive = false, tid_reused = false;
++		int del_ret = 0;
++
++		spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++		if ((!eth->wifi_bas[b].dirty && !eth->wifi_bas[b].bar_dirty) ||
++		    eth->wifi_bas[b].valid) {
++			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++			continue;
++		}
++		bsnap = eth->wifi_bas[b];
++		eth->wifi_bas[b].dirty = false;
++		eth->wifi_bas[b].bar_dirty = false;
++		if (bsnap.wcid < ZX279133_WIFI_MAX_WCIDS &&
++		    (eth->wifi_stas[bsnap.wcid].valid ||
++		     eth->wifi_stas[bsnap.wcid].hw_programmed) &&
++		    eth->wifi_stas[bsnap.wcid].vport == bsnap.vport &&
++		    eth->wifi_stas[bsnap.wcid].sta_slot <
++		    ZX279133_WIFI_MAX_STA_SLOTS) {
++			sta_slot = eth->wifi_stas[bsnap.wcid].sta_slot;
++			band_idx = eth->wifi_stas[bsnap.wcid].band_idx;
++			sta_alive = eth->wifi_stas[bsnap.wcid].valid;
++			sta_has_slot = true;
++		}
++		if (sta_alive) {
++			unsigned int k;
++
++			for (k = 0; k < ZTE_WOE_REORDER_MAX_BAIDS; k++) {
++				if (k == b)
++					continue;
++				if (eth->wifi_bas[k].valid &&
++				    eth->wifi_bas[k].hw_programmed &&
++				    eth->wifi_bas[k].wcid == bsnap.wcid &&
++				    eth->wifi_bas[k].vport == bsnap.vport &&
++				    eth->wifi_bas[k].tid == bsnap.tid) {
++					tid_reused = true;
++					break;
++				}
++			}
++		}
++		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++
++		if (bsnap.hw_programmed) {
++			if (sta_has_slot && !tid_reused)
++				(void)zx279133_np_wltbl_tid_write_locked(
++					eth, sta_slot * 8U + (bsnap.tid & 7U),
++					band_idx, 0, false, sta_alive);
++			(void)zx279133_np_wltbl_baid_update_locked(
++				eth, (u8)b, bsnap.wcid,
++				bsnap.vport, bsnap.tid, false);
++			if (eth->wifi_reorder_enabled)
++				del_ret = zx279133_np_reorder_ba_cmd_locked(
++					eth, (u8)b, ZTE_REORDER_CMD_DELETE,
++					0, 0, 0);
++		}
++		spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++		if (del_ret) {
++			eth->wifi_bas[b].dirty = true;
++			retry = true;
++		} else if (!eth->wifi_bas[b].valid && !eth->wifi_bas[b].dirty) {
++			eth->wifi_bas[b].hw_programmed = false;
++			eth->wifi_bas[b].setup_pending = false;
++			if (eth->wifi_bas[b].dual_slot) {
++				eth->wifi_bas[b].dual_slot = false;
++				if (b + 1U < ZTE_WOE_REORDER_MAX_BAIDS)
++					eth->wifi_bas[b + 1U].companion_reserved = false;
++			}
++		}
++		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++	}
++
+ 	for (unsigned int pass = 0; pass < 2U; pass++) {
+ 		for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
+ 			struct zx279133_wifi_sta_entry snap;
+@@ -2020,25 +2101,8 @@
+ 			}
+ 			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 
+-			/* Unconditionally release transferred ZCAM slot ownership first */
+-			if (snap.zcam_valid) {
+-				(void)zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
+-							  snap.zaddr, zeros, 8);
+-				zte_nppt_zcam_release(np, snap.zblock, snap.zcell,
+-						      snap.zaddr);
+-				snap.zcam_valid = false;
+-			}
+-			if (snap.mul_zcam_valid) {
+-				(void)zte_nppt_zcam_write(np, snap.mul_zblock,
+-							  snap.mul_zcell,
+-							  snap.mul_zaddr, zeros, 4);
+-				zte_nppt_zcam_release(np, snap.mul_zblock,
+-						      snap.mul_zcell,
+-						      snap.mul_zaddr);
+-				snap.mul_zcam_valid = false;
+-			}
+-
+ 			if (!snap.valid) {
++				/* OEM STA DOWN order: invalidate TIDs first, delete ZCAM last */
+ 				if (snap.hw_programmed &&
+ 				    snap.sta_slot < ZX279133_WIFI_MAX_STA_SLOTS) {
+ 					u16 base = snap.sta_slot * 8U;
+@@ -2048,6 +2112,22 @@
+ 							eth, base + t, snap.band_idx,
+ 							0, false, false);
+ 				}
++				if (snap.zcam_valid) {
++					(void)zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
++								  snap.zaddr, zeros, 8);
++					zte_nppt_zcam_release(np, snap.zblock, snap.zcell,
++							      snap.zaddr);
++					snap.zcam_valid = false;
++				}
++				if (snap.mul_zcam_valid) {
++					(void)zte_nppt_zcam_write(np, snap.mul_zblock,
++								  snap.mul_zcell,
++								  snap.mul_zaddr, zeros, 4);
++					zte_nppt_zcam_release(np, snap.mul_zblock,
++							      snap.mul_zcell,
++							      snap.mul_zaddr);
++					snap.mul_zcam_valid = false;
++				}
+ 				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+ 				if (!eth->wifi_stas[i].valid && !eth->wifi_stas[i].dirty) {
+ 					if (eth->wifi_stas[i].sta_slot <
+@@ -2066,6 +2146,24 @@
+ 				continue;
+ 			}
+ 
++			/* Release prior ZCAM slots before reprogramming valid STA */
++			if (snap.zcam_valid) {
++				(void)zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
++							  snap.zaddr, zeros, 8);
++				zte_nppt_zcam_release(np, snap.zblock, snap.zcell,
++						      snap.zaddr);
++				snap.zcam_valid = false;
++			}
++			if (snap.mul_zcam_valid) {
++				(void)zte_nppt_zcam_write(np, snap.mul_zblock,
++							  snap.mul_zcell,
++							  snap.mul_zaddr, zeros, 4);
++				zte_nppt_zcam_release(np, snap.mul_zblock,
++						      snap.mul_zcell,
++						      snap.mul_zaddr);
++				snap.mul_zcam_valid = false;
++			}
++
+ 			if (!is_valid_ether_addr(snap.mac) ||
+ 			    snap.sta_slot >= ZX279133_WIFI_MAX_STA_SLOTS)
+ 				continue;
+@@ -2091,6 +2189,13 @@
+ 			if (ret)
+ 				continue;
+ 
++			/* OEM STA UP order: populate all 8 TIDs in SDT 0x67 BEFORE writing ZCAM */
++			for (t = 0; t < 8U; t++)
++				(void)zx279133_np_wltbl_tid_write_locked(
++					eth, snap.sta_slot * 8U + t,
++					snap.band_idx, tid_baid[t],
++					tid_ba_valid[t], true);
++
+ 			zx279133_wifi_staid_zcam_build(words, snap.mac, snap.wcid,
+ 						       snap.vport, snap.sta_slot * 8U,
+ 						       snap.bss_idx,
+@@ -2139,13 +2244,6 @@
+ 					}
+ 				}
+ 
+-				/* Preserve active BAID bindings in SDT 0x67 across STA reprograms */
+-				for (t = 0; t < 8U; t++)
+-					(void)zx279133_np_wltbl_tid_write_locked(
+-						eth, snap.sta_slot * 8U + t,
+-						snap.band_idx, tid_baid[t],
+-						tid_ba_valid[t], true);
+-
+ 				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+ 				eth->wifi_stas[i].zblock = zb;
+ 				eth->wifi_stas[i].zcell = zc;
+@@ -2166,184 +2264,115 @@
+ 		}
+ 	}
+ 
+-	zte_nppt_end(np);
+-
+-	mutex_lock(&eth->datapath_lock);
+-	if (eth->hardware_prepared) {
+-		unsigned int ba_pass;
++	for (unsigned int b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
++		struct zx279133_wifi_ba_entry bsnap;
++		unsigned long flags;
++		u16 sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
++		u8 band_idx = 0;
++		bool sta_owned = false;
+ 
+-		/*
+-		 * Two-pass BA hardware sync: Pass 0 deletes all invalidated
+-		 * BA sessions first, Pass 1 installs active sessions. This
+-		 * prevents a stale higher-index BA delete from clobbering
+-		 * SDT 0x67[sta_slot*8 + tid] after a rapid same-WCID reconnect
+-		 * allocates a lower-index BAID.
+-		 */
+-		for (ba_pass = 0; ba_pass < 2U; ba_pass++) {
+-			unsigned int b;
+-
+-			for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
+-				struct zx279133_wifi_ba_entry bsnap;
+-				unsigned long flags;
+-				u16 sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
+-				u8 band_idx = 0;
+-				bool sta_owned = false;
+-				bool tid_reused = false;
+-
+-				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+-				if (!eth->wifi_bas[b].dirty &&
+-				    !eth->wifi_bas[b].bar_dirty) {
+-					spin_unlock_irqrestore(&eth->wifi_sta_lock,
+-							       flags);
+-					continue;
+-				}
+-				if (ba_pass == 0U && eth->wifi_bas[b].valid) {
+-					spin_unlock_irqrestore(&eth->wifi_sta_lock,
+-							       flags);
+-					continue;
+-				}
+-				if (ba_pass == 1U && !eth->wifi_bas[b].valid) {
+-					if (eth->wifi_bas[b].dirty)
+-						retry = true;
+-					spin_unlock_irqrestore(&eth->wifi_sta_lock,
+-							       flags);
+-					continue;
+-				}
+-				bsnap = eth->wifi_bas[b];
+-				eth->wifi_bas[b].dirty = false;
+-				eth->wifi_bas[b].bar_dirty = false;
+-				if (bsnap.wcid < ZX279133_WIFI_MAX_WCIDS &&
+-				    eth->wifi_stas[bsnap.wcid].valid &&
+-				    eth->wifi_stas[bsnap.wcid].vport == bsnap.vport &&
+-				    eth->wifi_stas[bsnap.wcid].sta_slot <
+-				    ZX279133_WIFI_MAX_STA_SLOTS) {
+-					sta_slot = eth->wifi_stas[bsnap.wcid].sta_slot;
+-					band_idx = eth->wifi_stas[bsnap.wcid].band_idx;
+-					sta_owned = true;
+-				}
+-				if (!bsnap.valid && sta_owned) {
+-					unsigned int k;
++		spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++		if (!eth->wifi_bas[b].dirty && !eth->wifi_bas[b].bar_dirty) {
++			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++			continue;
++		}
++		if (!eth->wifi_bas[b].valid) {
++			if (eth->wifi_bas[b].dirty)
++				retry = true;
++			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++			continue;
++		}
++		bsnap = eth->wifi_bas[b];
++		eth->wifi_bas[b].dirty = false;
++		eth->wifi_bas[b].bar_dirty = false;
++		if (bsnap.wcid < ZX279133_WIFI_MAX_WCIDS &&
++		    eth->wifi_stas[bsnap.wcid].valid &&
++		    eth->wifi_stas[bsnap.wcid].vport == bsnap.vport &&
++		    eth->wifi_stas[bsnap.wcid].sta_slot <
++		    ZX279133_WIFI_MAX_STA_SLOTS) {
++			sta_slot = eth->wifi_stas[bsnap.wcid].sta_slot;
++			band_idx = eth->wifi_stas[bsnap.wcid].band_idx;
++			sta_owned = true;
++		}
++		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 
+-					for (k = 0; k < ZTE_WOE_REORDER_MAX_BAIDS; k++) {
+-						if (k == b)
+-							continue;
+-						if (eth->wifi_bas[k].valid &&
+-						    eth->wifi_bas[k].hw_programmed &&
+-						    eth->wifi_bas[k].wcid == bsnap.wcid &&
+-						    eth->wifi_bas[k].vport == bsnap.vport &&
+-						    eth->wifi_bas[k].tid == bsnap.tid) {
+-							tid_reused = true;
+-							break;
+-						}
+-					}
+-				}
+-				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++		if (!eth->wifi_reorder_enabled ||
++		    b >= eth->wifi_reorder_max_baids ||
++		    (bsnap.dual_slot &&
++		     b + 1U >= eth->wifi_reorder_max_baids) ||
++		    !sta_owned)
++			continue;
+ 
+-				if (!bsnap.valid) {
+-					if (bsnap.hw_programmed) {
+-						if (sta_owned && !tid_reused)
+-							(void)zx279133_np_wltbl_tid_write_locked(
+-								eth,
+-								sta_slot * 8U + (bsnap.tid & 7U),
+-								band_idx, 0, false, true);
+-						(void)zx279133_np_wltbl_baid_update_locked(
+-							eth, (u8)b, bsnap.wcid,
+-							bsnap.vport, bsnap.tid, false);
+-						if (eth->wifi_reorder_enabled)
+-							(void)zx279133_np_reorder_ba_cmd_locked(
+-								eth, (u8)b,
+-								ZTE_REORDER_CMD_DELETE,
+-								0, 0, 0);
+-					}
++		if (!bsnap.hw_programmed || bsnap.setup_pending) {
++			if (bsnap.hw_programmed) {
++				int del_ret;
++
++				(void)zx279133_np_wltbl_tid_write_locked(
++					eth, sta_slot * 8U + (bsnap.tid & 7U),
++					band_idx, 0, false, true);
++				(void)zx279133_np_wltbl_baid_update_locked(
++					eth, (u8)b, bsnap.wcid,
++					bsnap.vport, bsnap.tid, false);
++				del_ret = zx279133_np_reorder_ba_cmd_locked(
++					eth, (u8)b, ZTE_REORDER_CMD_DELETE,
++					0, 0, 0);
++				if (del_ret) {
+ 					spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+-					if (!eth->wifi_bas[b].valid && !eth->wifi_bas[b].dirty) {
+-						eth->wifi_bas[b].hw_programmed = false;
+-						eth->wifi_bas[b].setup_pending = false;
+-						if (eth->wifi_bas[b].dual_slot) {
+-							eth->wifi_bas[b].dual_slot = false;
+-							if (b + 1U < ZTE_WOE_REORDER_MAX_BAIDS)
+-								eth->wifi_bas[b + 1U].companion_reserved = false;
+-						}
+-					}
++					eth->wifi_bas[b].dirty = true;
+ 					spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++					retry = true;
+ 					continue;
+ 				}
+-
+-				if (!eth->wifi_reorder_enabled ||
+-				    b >= eth->wifi_reorder_max_baids ||
+-				    (bsnap.dual_slot &&
+-				     b + 1U >= eth->wifi_reorder_max_baids) ||
+-				    !sta_owned)
+-					continue;
+-
+-				if (!bsnap.hw_programmed || bsnap.setup_pending) {
+-					if (bsnap.hw_programmed) {
+-						(void)zx279133_np_wltbl_tid_write_locked(
+-							eth,
+-							sta_slot * 8U + (bsnap.tid & 7U),
+-							band_idx, 0, false, true);
+-						(void)zx279133_np_wltbl_baid_update_locked(
+-							eth, (u8)b, bsnap.wcid,
+-							bsnap.vport, bsnap.tid, false);
+-						(void)zx279133_np_reorder_ba_cmd_locked(
+-							eth, (u8)b,
+-							ZTE_REORDER_CMD_DELETE,
+-							0, 0, 0);
+-						spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+-						eth->wifi_bas[b].hw_programmed = false;
+-						spin_unlock_irqrestore(&eth->wifi_sta_lock,
+-								       flags);
+-					}
+-					if (!zx279133_np_reorder_ba_cmd_locked(
+-						    eth, (u8)b, ZTE_REORDER_CMD_SETUP,
+-						    bsnap.win_size, bsnap.ssn,
+-						    bsnap.max_amsdu)) {
+-						(void)zx279133_np_wltbl_baid_update_locked(
+-							eth, (u8)b, bsnap.wcid,
+-							bsnap.vport, bsnap.tid, true);
+-						(void)zx279133_np_wltbl_tid_write_locked(
+-							eth,
+-							sta_slot * 8U + (bsnap.tid & 7U),
+-							band_idx, (u8)b, true, true);
+-						if (bsnap.bar_dirty)
+-							(void)zx279133_np_reorder_ba_cmd_locked(
+-								eth, (u8)b,
+-								ZTE_REORDER_CMD_BAR_SSN,
+-								0, bsnap.bar_ssn, 0);
+-						spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+-						if (eth->wifi_bas[b].valid) {
+-							eth->wifi_bas[b].hw_programmed = true;
+-							eth->wifi_bas[b].setup_pending = false;
+-						} else {
+-							eth->wifi_bas[b].hw_programmed = true;
+-							eth->wifi_bas[b].dirty = true;
+-							retry = true;
+-						}
+-						spin_unlock_irqrestore(&eth->wifi_sta_lock,
+-								       flags);
+-					} else {
+-						spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+-						if (eth->wifi_bas[b].valid) {
+-							eth->wifi_bas[b].dirty = true;
+-							retry = true;
+-						} else if (!eth->wifi_bas[b].hw_programmed &&
+-							   eth->wifi_bas[b].dual_slot) {
+-							eth->wifi_bas[b].dual_slot = false;
+-							if (b + 1U < ZTE_WOE_REORDER_MAX_BAIDS)
+-								eth->wifi_bas[b + 1U].companion_reserved = false;
+-						}
+-						spin_unlock_irqrestore(&eth->wifi_sta_lock,
+-								       flags);
+-					}
+-				} else if (bsnap.bar_dirty) {
++				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++				eth->wifi_bas[b].hw_programmed = false;
++				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++			}
++			if (!zx279133_np_reorder_ba_cmd_locked(
++				    eth, (u8)b, ZTE_REORDER_CMD_SETUP,
++				    bsnap.win_size, bsnap.ssn,
++				    bsnap.max_amsdu)) {
++				(void)zx279133_np_wltbl_baid_update_locked(
++					eth, (u8)b, bsnap.wcid,
++					bsnap.vport, bsnap.tid, true);
++				(void)zx279133_np_wltbl_tid_write_locked(
++					eth, sta_slot * 8U + (bsnap.tid & 7U),
++					band_idx, (u8)b, true, true);
++				if (bsnap.bar_dirty)
+ 					(void)zx279133_np_reorder_ba_cmd_locked(
+-						eth, (u8)b, ZTE_REORDER_CMD_BAR_SSN,
++						eth, (u8)b,
++						ZTE_REORDER_CMD_BAR_SSN,
+ 						0, bsnap.bar_ssn, 0);
++				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++				if (eth->wifi_bas[b].valid) {
++					eth->wifi_bas[b].hw_programmed = true;
++					eth->wifi_bas[b].setup_pending = false;
++				} else {
++					eth->wifi_bas[b].hw_programmed = true;
++					eth->wifi_bas[b].dirty = true;
++					retry = true;
++				}
++				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++			} else {
++				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++				if (eth->wifi_bas[b].valid) {
++					eth->wifi_bas[b].dirty = true;
++					retry = true;
++				} else if (!eth->wifi_bas[b].hw_programmed &&
++					   eth->wifi_bas[b].dual_slot) {
++					eth->wifi_bas[b].dual_slot = false;
++					if (b + 1U < ZTE_WOE_REORDER_MAX_BAIDS)
++						eth->wifi_bas[b + 1U].companion_reserved = false;
+ 				}
++				spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 			}
++		} else if (bsnap.bar_dirty) {
++			(void)zx279133_np_reorder_ba_cmd_locked(
++				eth, (u8)b, ZTE_REORDER_CMD_BAR_SSN,
++				0, bsnap.bar_ssn, 0);
+ 		}
+ 	}
+-	mutex_unlock(&eth->datapath_lock);
++
++	zte_nppt_end(np);
+ 
+ 	if (sta_changed && READ_ONCE(eth->wifi_woe_hw_active)) {
+ 		zx279133_nppt_queue_l2_fdb_sync(np);
+@@ -2442,19 +2471,35 @@
+ 				sta->sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
+ 			}
+ 		}
+-		sta->wcid = wcid;
+-		sta->vport = vport;
+-		sta->bss_idx = READ_ONCE(vslot->bss_idx);
+-		sta->band_idx = READ_ONCE(vslot->band_idx);
+-		if (mac)
+-			ether_addr_copy(sta->mac, mac);
+-		else
+-			eth_zero_addr(sta->mac);
+-		WRITE_ONCE(sta->last_hw_active, jiffies);
+-		sta->valid = true;
+-		__set_bit(wcid, eth->wifi_wcid_valid);
+-		sta->dirty = true;
+-		need_work = true;
++		{
++			u8 new_bss = READ_ONCE(vslot->bss_idx);
++			u8 new_band = READ_ONCE(vslot->band_idx);
++			bool same_live = sta->valid && sta->hw_programmed &&
++					 sta->zcam_valid && !sta->dirty &&
++					 sta->sta_slot < ZX279133_WIFI_MAX_STA_SLOTS &&
++					 sta->wcid == wcid &&
++					 sta->vport == vport &&
++					 sta->bss_idx == new_bss &&
++					 sta->band_idx == new_band &&
++					 ((mac && ether_addr_equal(sta->mac, mac)) ||
++					  (!mac && is_zero_ether_addr(sta->mac)));
++
++			sta->wcid = wcid;
++			sta->vport = vport;
++			sta->bss_idx = new_bss;
++			sta->band_idx = new_band;
++			if (mac)
++				ether_addr_copy(sta->mac, mac);
++			else
++				eth_zero_addr(sta->mac);
++			WRITE_ONCE(sta->last_hw_active, jiffies);
++			sta->valid = true;
++			__set_bit(wcid, eth->wifi_wcid_valid);
++			if (!same_live) {
++				sta->dirty = true;
++				need_work = true;
++			}
++		}
+ 	} else {
+ 		if (sta->valid && sta->wcid == wcid && sta->vport == vport) {
+ 			unsigned int b;
+@@ -2724,10 +2769,22 @@
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+-	if (sync_baid >= 0)
+-		(void)zx279133_np_reorder_bar_ssn_sync(eth, (u8)sync_baid,
+-						       ssn & 0xfffU);
+-	else if (need_work)
++	if (sync_baid >= 0) {
++		if (zx279133_np_reorder_bar_ssn_sync(eth, (u8)sync_baid,
++						     ssn & 0xfffU) == -EBUSY) {
++			spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++			if (eth->wifi_bas[sync_baid].valid &&
++			    eth->wifi_bas[sync_baid].wcid == wcid &&
++			    eth->wifi_bas[sync_baid].vport == vport &&
++			    eth->wifi_bas[sync_baid].tid == tid) {
++				eth->wifi_bas[sync_baid].bar_ssn = ssn & 0xfffU;
++				eth->wifi_bas[sync_baid].bar_dirty = true;
++				need_work = true;
++			}
++			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++		}
++	}
++	if (need_work)
+ 		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
+ 	rcu_read_unlock();
+ }
+@@ -2914,7 +2971,6 @@
+ 	{
+ 		u32 reo_en = 0, reo_tu = 0, reo_age0 = 0, reo_age1 = 0;
+ 		s64 fakeip_bp = 0, tun_pkts = 0, tun_bytes = 0;
+-		unsigned long rflags;
+ 
+ 		for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+ 			fakeip_bp += atomic64_read(
+@@ -2925,7 +2981,7 @@
+ 				&eth->wifi_slots[i].up_tun_bytes);
+ 		}
+ 
+-		spin_lock_irqsave(&eth->wifi_reorder_lock, rflags);
++		spin_lock_bh(&eth->wifi_reorder_lock);
+ 		if (READ_ONCE(eth->hardware_prepared) &&
+ 		    eth->wifi_reorder_enabled) {
+ 			/*
+@@ -2938,7 +2994,7 @@
+ 			reo_age0 = readl(eth->base + ZTE_REORDER_AGING_31_0);
+ 			reo_age1 = readl(eth->base + ZTE_REORDER_AGING_63_32);
+ 		}
+-		spin_unlock_irqrestore(&eth->wifi_reorder_lock, rflags);
++		spin_unlock_bh(&eth->wifi_reorder_lock);
+ 
+ 		seq_printf(s,
+ 			   "soc=%s mode=%s d15=%u d16=%u d17=%u d21=%u wmm_qos=%u woe_present=%u woe_enabled=%u static_key=%u red_relaxed=%u reorder=%u(active=%u,dual=%u/cap=%u,en=%#x,tu=%#x,age=%#x/%#x,bar=%lld/%lld) stas=%u(zcam=%u,mul=%u) trap62=%lld(p49=%lld,p51=%lld,r14=%lld,last_reason=0x%02x,port=%u) trap63=%lld trap_short=%lld trap_lp13b=%lld q16_23=%lld(irqs=%lld) trap64_tx=%lld rls_recycled=%lld roam_stale_del_ignored=%lld tun_xmit=%lld(%lldB) fakeip_bypass=%lld\n",
+@@ -3149,6 +3205,14 @@
+ 		sta->valid = false;
+ 		__clear_bit(i, eth->wifi_wcid_valid);
+ 		sta->dirty = true;
++		for (unsigned int b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
++			if (eth->wifi_bas[b].valid &&
++			    eth->wifi_bas[b].wcid == i &&
++			    eth->wifi_bas[b].vport == sta->vport) {
++				eth->wifi_bas[b].valid = false;
++				eth->wifi_bas[b].dirty = true;
++			}
++		}
+ 		flushed++;
+ 	}
+ 	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
