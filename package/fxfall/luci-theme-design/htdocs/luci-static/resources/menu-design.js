@@ -166,6 +166,15 @@ return baseclass.extend({
 		return this.getConditionalMenuStamp().then(L.bind(function(stamp) {
 			var previousStamp = window.localStorage.getItem(storageKey);
 
+			/* First visit in this browser: just record the stamp.  Treating a
+			 * missing stamp as a change used to flush the menu cache and trigger
+			 * a second ui.menu.load().then(render) during the very first page
+			 * load, duplicating the sidebar menu. */
+			if (previousStamp === null) {
+				window.localStorage.setItem(storageKey, stamp);
+				return false;
+			}
+
 			if (!force && previousStamp === stamp)
 				return false;
 
@@ -307,6 +316,7 @@ return baseclass.extend({
 		if (l == 1) {
 			var container = document.querySelector('#mainmenu');
 
+			container.textContent = '';
 			container.appendChild(ul);
 			container.style.display = '';
 		}
@@ -317,7 +327,8 @@ return baseclass.extend({
 	renderModeMenu: function(tree) {
 		var ul = document.querySelector('#modemenu');
 		if (!ul) return;
-		
+
+		ul.textContent = '';
 		var children = ui.menu.getChildren(tree);
 
 		// 兼容新旧版本的 requestpath
@@ -350,6 +361,9 @@ return baseclass.extend({
 			ul = E('ul', { 'class': 'tabs' }),
 			children = ui.menu.getChildren(tree),
 			activeNode = null;
+
+		if (level === undefined)
+			container.textContent = '';
 
 		if (children.length == 0)
 			return E([]);
