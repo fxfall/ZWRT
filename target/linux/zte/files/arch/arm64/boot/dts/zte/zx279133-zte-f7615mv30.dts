@@ -304,9 +304,13 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&mdio0_pins>;
 	/* RTL8221B-VB-CG @ MDIO0 PHY1, C45 (PHY ID 0x001CC849, verified live).
-	 * reset-gpios follows the sibling board and still needs confirmation
-	 * against this vid's OEM power/driver table. */
-	reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+	 * vid=83 F7615MV30 shares the GPIO16 = gpio1.0 (p1-1, active-low) PHY_RST
+	 * wiring of the G7615V2/ZX279201 family: with GPIO16 held low, MDIO0
+	 * C45 addresses 0/1 return 0xffff and Linux reports "address 1 is
+	 * missing"; releasing GPIO16 lets the internal MCU boot and enumerate
+	 * 001c:c849 within 300 ms, bringing lan1 up at 2500Mb/s. The gpio0.8
+	 * value inherited from the sibling boards does not reset this PHY. */
+	reset-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
 	reset-delay-us = <50000>;
 	reset-post-delay-us = <300000>;
 	phy_25g: ethernet-phy@1 {
