@@ -63,60 +63,6 @@
     --primary-color-high: #2563eb;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #000;
-    --bgwhite: #000;
-    --text_color: #fefefe;
-    --active_color: #5ea69b;
-    --active_bottom: #51c291 2px solid;
-    --border_color: #2C2C3A;
-    --navbg_color: hsla(0, 0%, 7%, .8);
-    --nav_border: 1px solid #1c1c1e;
-    --sectionbg_color: #1c1c1e;
-    --sectionbg_color2: #1c1c1e;
-    --section_shaddow: 3px 3px 3px rgba(0,0,0,.05);
-    --section_border: none;
-    --sectiontab_border: none;
-    --sectionnode_border: #3d3d41 1px solid;
-    --cbiline_color: #2d2d2d 1px solid;
-    --tabbg_color: #1c1c1e;
-    --tabmenu_border_lr: none;
-    --tabmenubg_color: none;
-    --tabmenu_bottom: #2d2d2d 1px solid;
-    --tabmenu_radius: 6px 6px 0 0;
-    --inputbg_color: #2f2f2f;
-    --inputtext_color: #fefefe;
-    --input_border: 1px solid #4d4d4d;
-    --mainleftbg_color: #000;
-    --bttext_color: #fefefe;
-    --badgebg_color: #2c2c2e;
-    --badge_border: #3d3d40 1px solid;
-    --progressbar_color: #6d6d6d;
-    --progressbar: #5ea69b;
-    --progressbartxt_color: #fefefe;
-    /* --logo: url('/luci-static/design/images/logod.png');
-    --mlogo: url('/luci-static/design/images/mlogod.png'); */
-    --logo_color: #fefefe;
-    --alert_color: #ffffff;
-    --alert_background: rgb(30 30 30);
-    --model_background: #2c2c2e;
-    --model_text_color: #fefefe;
-    --scrollbar_color:#4a4a4a;
-    color-scheme: dark;
-    --background-color-high: #1c1c1e;
-    --background-color-medium: #26262a;
-    --background-color-low: #121214;
-    --text-color-high: #f1f5f9;
-    --text-color-medium: #cbd5e1;
-    --text-color-low: #94a3b8;
-    --border-color-high: #475569;
-    --border-color-medium: #334155;
-    --border-color-low: #27272a;
-    --primary-color-high: #60a5fa;
-  }
-}
-
 @font-face {
     font-family: 'icomoon';
     src: url('../fonts/font.woff') format('woff'),
@@ -543,6 +489,9 @@ header > .fill > .container > .brand {
     cursor: default;
     /*background: #51c291;*/
     display:block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     width:17rem;
     /* padding-left: 30px; */
     height:60px;
@@ -598,6 +547,44 @@ header > .fill > .container > .status > * {
 	float: none;
 	margin-left: 0.3rem;
 	cursor: pointer;
+}
+
+#design-mode {
+    order: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--logo_color);
+    box-shadow: none;
+}
+
+#design-mode:hover,
+#design-mode:focus-visible {
+    background: var(--badgebg_color);
+}
+
+#design-mode path { display: none; }
+[data-design-mode="normal"] #design-mode .mode-normal,
+[data-design-mode="light"] #design-mode .mode-light,
+[data-design-mode="dark"] #design-mode .mode-dark {
+    display: inline;
+}
+
+@media screen and (max-width: 992px) {
+    header > .fill > .container > .brand {
+        margin-left: 60px;
+        max-width: calc(100% - 210px);
+    }
+
+    header > .fill > .container > .status {
+        right: max(4px, env(safe-area-inset-right));
+    }
 }
 
 #indicators > [data-indicator] {
@@ -3920,31 +3907,6 @@ input[name="nslookup"] {
 
 @media screen and (max-width: 700px) {
 
-    #cbi-vssr-servers .cbi-button-add {
-        position: static !important; 
-        width: auto !important; 
-        height: 2rem !important;
-        line-height: 2rem !important;
-        color: #fff; 
-        display: block; 
-        padding: 0 !important;
-        font-size: 0.92rem;
-        border-radius: 10px !important;
-        box-shadow: none ;
-        background-image: none;
-    }
-	#cbi-vssr-servers .cbi-section-table-row {
-		margin:10px 0 !important;
-	}
-    #cbi-vssr-servers .p-in5 {
-        padding-bottom: 10px !important;
-        margin: 0 !important;
-    }
-
-    #cbi-vssr-servers .cbi-page-actions {
-        padding-bottom: 10px !important;
-    }
-
     #maincontent > .container {
         margin: 20px 20px;
     }
@@ -5375,27 +5337,6 @@ body.node-admin-services-dockerman-overview[data-page="admin-services-dockerman"
 #maincontent .cbi-section-create > * {
     min-width: 0;
     max-width: 100%;
-}
-
-@media (prefers-color-scheme: dark) {
-
-    code, pre {
-        background-color: #2d2d2d;
-        color: #f8f8f2;
-    }
-
-
-    .table.cbi-section-table .tr:nth-child(even) {
-        background-color: rgba(255, 255, 255, 0.05);
-    }
-
-
-    .cbi-input-text:focus,
-    .cbi-input-password:focus,
-    .cbi-input-select:focus {
-        border-color: var(--active_color);
-        box-shadow: 0 0 6px var(--active_color);
-    }
 }
 
 @media print {
