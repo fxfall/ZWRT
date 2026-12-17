@@ -1610,3 +1610,39 @@ msgstr "BOSA 尚未完成校准，校准成功前不显示原始 A2h 寄存器�
 
 msgid "Optical DDM telemetry is currently unavailable (N/A)."
 msgstr "光功率 DDM 数据当前不可用（N/A）。"
+
+msgid "Ready"
+msgstr "就绪"
+
+msgid "Starting"
+msgstr "启动中"
+
+msgid "Waiting for link"
+msgstr "等待链路"
+
+msgid "Waiting for O5"
+msgstr "等待 O5"
+
+msgid "Auth Failed"
+msgstr "认证失败"
+
+msgid "Data Path Ready"
+msgstr "数据通路就绪"
+
+msgid "OAM Running"
+msgstr "OAM 运行中"
+
+msgid "OAM Auth"
+msgstr "OAM 认证中"
+
+msgid "OAM Discovery"
+msgstr "OAM 发现中"
+
+msgid "Online"
+msgstr "在线"
+
+msgid "Offline"
+msgstr "离线"
+
+msgid "Error"
+msgstr "异常"
