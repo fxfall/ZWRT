@@ -3,7 +3,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/mfd/zte,zx279201.yaml
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,50 @@
 +# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 +%YAML 1.2
 +---
@@ -31,6 +31,9 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +  zte,miniolt-enable:
 +    type: boolean
 +    description: Enable companion mini-OLT GPON SerDes and SPI ioctl ABI.
++  zte,miniolt-only:
++    type: boolean
++    description: CPU link and mini-OLT only, without an external copper PHY.
 +  zte,split-write:
 +    type: boolean
 +    description: |
@@ -76,7 +79,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +obj-$(CONFIG_MFD_ZX279201)		+= zx279201.o
 --- /dev/null
 +++ b/drivers/mfd/zx279201.c
-@@ -0,0 +1,1208 @@
+@@ -0,0 +1,1253 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Copyright (C) 2026 Enceka <enceka@yeah.net> */
 +#include <linux/bitfield.h>
@@ -1166,6 +1169,49 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +	if (bus->frame_gap_us > 1000)
 +		bus->frame_gap_us = 1000;
 +
++	/* Qualify the CPU conduit without probing an absent copper port. */
++	if (of_property_read_bool(spi->dev.of_node, "zte,miniolt-only")) {
++		unsigned int first = 0, i;
++
++		for (i = 0; i < 3; i++) {
++			ret = zx201_reg_read(bus, ZX201_ID_REG, &id);
++			if (ret)
++				return dev_err_probe(&spi->dev, ret, "chip ID read failed\n");
++			if (i && id != first)
++				return dev_err_probe(&spi->dev, -ENODEV, "chip ID unstable\n");
++			first = id;
++		}
++		if ((first >> 16) != ZX201_ID)
++			return dev_err_probe(&spi->dev, -ENODEV, "chip ID unknown %08x\n", first);
++		if (of_property_present(spi->dev.of_node, "phy-handle") ||
++			!of_property_present(spi->dev.of_node, "zte,miniolt-enable"))
++			return -EINVAL;
++		regmap = devm_regmap_init(&spi->dev, NULL, bus, &zx201_regmap_config);
++		if (IS_ERR(regmap))
++			return PTR_ERR(regmap);
++		bus->regmap = regmap;
++		ret = regmap_set_bits(regmap, ZX201_MINIOLT_TX_DIS_REG,
++							  ZX201_MINIOLT_TX_DIS_BIT);
++		if (!ret)
++			ret = regmap_read(regmap, ZX201_MINIOLT_TX_DIS_REG, &id);
++		if (ret || !(id & ZX201_MINIOLT_TX_DIS_BIT))
++			return dev_err_probe(&spi->dev, ret ?: -EIO, "TX inhibit not verified\n");
++		ret = regmap_clear_bits(regmap, ZX201_PON_CTRL, ZX201_PON_ENABLE);
++		if (!ret)
++			ret = regmap_read(regmap, ZX201_PON_CTRL, &id);
++		if (ret || (id & ZX201_PON_ENABLE))
++			return dev_err_probe(&spi->dev, ret ?: -EIO, "PON off not verified\n");
++		ret = devm_add_action_or_reset(&spi->dev, zx201_disable_ports, regmap);
++		if (ret)
++			return ret;
++		zx201_disable_ports(regmap);
++		ret = zx201_configure_cpu_port(regmap);
++		if (ret)
++			return dev_err_probe(&spi->dev, ret, "CPU setup failed\n");
++		dev_info(&spi->dev, "mini-OLT only: %08x CPU configured; bypassing external PHY\n", first);
++		goto register_miniolt;
++	}
++
 +	regmap = devm_regmap_init(&spi->dev, NULL, bus, &zx201_regmap_config);
 +	if (IS_ERR(regmap))
 +		return dev_err_probe(&spi->dev, PTR_ERR(regmap), "regmap setup failed\n");
@@ -1200,8 +1246,10 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +		dev_info(&spi->dev, "XMAC0 innerport 10GBASE-R and XMAC3 2500BASE-X configured, CPU CDR %s\n",
 +			 id & ZX201_UNI_CDR_LOCK ? "locked" : "unlocked");
 +
++register_miniolt:
 +	dt_miniolt = of_property_read_bool(spi->dev.of_node, "zte,miniolt-enable");
-+	en_serdes = miniolt_serdes > 0;
++	en_serdes = miniolt_serdes > 0 &&
++		!of_property_read_bool(spi->dev.of_node, "zte,miniolt-only");
 +	en_compat = miniolt_compat >= 0 ? !!miniolt_compat : dt_miniolt;
 +
 +	spi_set_drvdata(spi, regmap);

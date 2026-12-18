@@ -1190,7 +1190,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	bus->split_write = of_property_read_bool(spi->dev.of_node, "zte,split-write");
  	of_property_read_u32(spi->dev.of_node, "zte,frame-gap-us", &bus->frame_gap_us);
  	if (bus->frame_gap_us > 1000)
-@@ -1090,6 +1803,7 @@
+@@ -1133,6 +1846,7 @@
  	regmap = devm_regmap_init(&spi->dev, NULL, bus, &zx201_regmap_config);
  	if (IS_ERR(regmap))
  		return dev_err_probe(&spi->dev, PTR_ERR(regmap), "regmap setup failed\n");
@@ -1198,7 +1198,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	ret = regmap_read(regmap, ZX201_ID_REG, &id);
  	if (ret)
  		return dev_err_probe(&spi->dev, ret, "chip ID read failed\n");
-@@ -1104,9 +1818,10 @@
+@@ -1147,9 +1861,10 @@
  		dev_info(&spi->dev, "ZX279201 management interface, chip ID %08x\n", id);
  	}
  
@@ -1212,7 +1212,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	ret = devm_add_action_or_reset(&spi->dev, zx201_disable_ports, regmap);
  	if (ret)
  		return ret;
-@@ -1114,11 +1829,32 @@
+@@ -1157,11 +1872,32 @@
  	ret = zx201_configure_cpu_port(regmap);
  	if (ret)
  		return dev_err_probe(&spi->dev, ret, "XMAC0 innerport 10GBASE-R setup failed\n");
@@ -1248,7 +1248,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +			 phy_modes(rj45_iface),
  			 id & ZX201_UNI_CDR_LOCK ? "locked" : "unlocked");
  
- 	dt_miniolt = of_property_read_bool(spi->dev.of_node, "zte,miniolt-enable");
+ register_miniolt:
 --- a/drivers/net/ethernet/zte/zx279133-ge.c
 +++ b/drivers/net/ethernet/zte/zx279133-ge.c
 @@ -1,6 +1,6 @@
