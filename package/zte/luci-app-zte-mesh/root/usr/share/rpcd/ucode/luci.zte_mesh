@@ -675,7 +675,9 @@ const methods = {
 			} else if (want_en && role == 'agent') {
 				const nuci = cursor();
 				const lan_p = nuci.load('network') ? trim('' + (nuci.get('network', 'lan', 'proto') || 'static')) : 'static';
-				if (cur_onboard != 'bound' || lan_p == 'static') {
+				const live_st = bus_call('zte.mesh', 'status');
+				const orphaned = (type(live_st) == 'object' && !length(live_st.controller_ip || ''));
+				if (cur_onboard != 'bound' || lan_p == 'static' || orphaned) {
 					uci.set('zte_mesh', 'global', 'onboard_state', 'unconfigured');
 					uci.delete('zte_mesh', 'global', 'controller_id');
 				}
