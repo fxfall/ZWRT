@@ -51,7 +51,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **`zfp-sqm`** | Zone E2A (`10800..10807`) | NPU Smart SQM v5 硬件队列调度、`2,028` 桶 `PLCR-4K` `O(1)` 共享限速桶、DPI 与活跃端口单字 RED/USCH 遥测 | 支持无损动态开关（关闭即摘钩透传且与 `4in6` 零冲突） |
 | **`zfp-acl`** | Zone E2A (`10808..10823`) | 本地转发 ACL 与客户端级硬件限速控制（联动 `zx279133-host` `O(1)` MAC 哈希表） | 随 `zte-client-limits` / NPU 策略联动 |
 | **`zfp-wifi`** / **`zfp-wmm`** | Zone E2A (`10824..10875`) | 无线硬件快转、`wifi_wcid_valid` 位图加速、Fake-IP 旁路、每 VAP 隔离/回环及 VLAN PCP / DSCP→WMM 优先级恢复 | 通用无线快转常驻；WMM 仅带硬件 WOE 机型启用 |
-| **`zfp-woe-mtk`** / **`zfp-woe-qca`** | Zone G (`5640..5715`)<br>Zone E2A (`10896..11099`) | 0-CPU WOE 无线硬件卸载互斥覆盖区：MT7916（`mt76`）与 QCN9224（`ath12k`，含 TX 池故障 SER 在线排空重武装自愈）独立适配 | 按无线芯片互斥加载；无 Wi-Fi 机型 0 槽 IDLE |
+| **`zfp-woe-mtk`** / **`zfp-woe-qca`** | Zone G (`5640..5715`)<br>Zone E2A (`10896..11099`)<br>ZX279133 MT7916 RX：10964 隔离 SPR3 写读，10967 命中转 11099，未命中仍至 10992；复用原槽，不扩容。 | 0-CPU WOE 无线硬件卸载互斥覆盖区：MT7916（`mt76`）与 QCN9224（`ath12k`，含 TX 池故障 SER 在线排空重武装自愈）独立适配 | 按无线芯片互斥加载；无 Wi-Fi 机型 0 槽 IDLE |
 | **`zfp-x2g5`** | Zone G (`5324..5355`)<br>Zone E2A (`11124..11179`) | `ZX279201` 伴随桥 10GBASE-R `UNI57` 2.5G 网口硬件卸载（保留硬件四元组 `RXHASH` 并支持 SSCH Port 4 硬件整形） | 仅配备 `ZX279201` 伴随桥机型启用 |
 | **`zfp-mesh`** | Zone E2A (`11180..11195`) | FTTR `UNI56` 及 802.11s / 4-addr WDS Mesh 回程与漫游硬件快转预留 | 伴随桥 / FTTR & Mesh 场景按需启用 |
 | **`zfp-usb`** | Zone E2A (`11136..11163`) | USB 网卡 / 外设 NPU 硬件回环快转（独立 vport 47 / SSCH Port 0） | 按设备树活跃 xHCI 节点动态门控加载 |
