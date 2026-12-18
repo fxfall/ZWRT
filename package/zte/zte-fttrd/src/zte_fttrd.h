@@ -239,6 +239,7 @@ struct fttr_cfg {
 	bool enabled;
 	bool auto_auth;
 	bool hairpin;
+	bool hw_upstream;
 	bool rogue_detect;
 	uint32_t guaranteed_mbps;
 	uint32_t max_mbps;
@@ -257,6 +258,10 @@ struct fttr_ctx {
 	bool sysfs_synced;
 	uint32_t last_onu_mask;
 	bool last_hairpin;
+	bool last_hw_upstream;
+	bool up_hw_active;
+	bool up_hw_armed;
+	bool up_hw_tripped;
 	uint32_t idle_ticks;
 	uint32_t poll_tick;
 	bool dba_active;
