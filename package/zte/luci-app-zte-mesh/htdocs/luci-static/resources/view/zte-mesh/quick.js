@@ -137,7 +137,7 @@ return view.extend({
 		var wifi5CompatChk = E('input', { 'type': 'checkbox', 'checked': cfg.wifi5_compat ? 'checked' : null });
 
 		var iotEn = E('input', { 'type': 'checkbox', 'checked': cfg.iot_enabled ? 'checked' : null });
-		var iotSsid = E('input', { 'class': 'zmesh-input', 'type': 'text', 'maxlength': '32', 'value': cfg.iot_ssid || ((cfg.ssid || 'ZWRT') + '-IoT') });
+		var iotSsid = E('input', { 'class': 'zmesh-input', 'type': 'text', 'maxlength': '32', 'value': cfg.iot_ssid || ((cfg.ssid || 'ZWRT') + '-IoT').slice(0, 32) });
 		var iotKey = E('input', { 'class': 'zmesh-input', 'type': 'password', 'value': cfg.iot_key || '', 'placeholder': '8~63 位 WPA2-PSK 密码（留空为开放网络）' });
 		var iotBox = E('div', { 'style': 'display:' + (cfg.iot_enabled ? 'flex' : 'none') + ';flex-direction:column;gap:12px;' }, [
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '2.4G IoT 专网名称 (SSID)'), iotSsid ]),
@@ -325,8 +325,9 @@ return view.extend({
 						ui.addTimeLimitedNotification(null, E('p', {}, 'Mesh 服务已关闭，后台进程已停止'), 3000, 'notice');
 					else
 						ui.addTimeLimitedNotification(null, E('p', {}, 'Mesh 服务已启动，Wi-Fi 与组网设置已保存并同步下发至全网在线节点'), 3000, 'notice');
-				}).catch(function() {
+				}).catch(function(err) {
 					saveBtn.removeAttribute('disabled');
+					ui.addTimeLimitedNotification(null, E('p', {}, '保存失败：' + ((err && err.message) ? err.message : '通信超时或服务异常')), 4000, 'danger');
 				});
 			}
 		}, cfg.enabled ? '保存并全网同步' : '保存（关闭 Mesh 服务）');
