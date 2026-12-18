@@ -189,6 +189,9 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blob_buf_init(&b, 0);
 
 	blobmsg_add_u8(&b, "hw_ready", g_ctx.hw_ready);
+	blobmsg_add_u32(&b, "bip_errors", g_ctx.bip_watch_total);
+	blobmsg_add_u32(&b, "bip_last_delta", g_ctx.bip_watch_last_delta);
+	blobmsg_add_u32(&b, "relocks", g_ctx.relocks);
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
 	blobmsg_add_u8(&b, "calibrated", g_ctx.bosa.calibrated);
 	blobmsg_add_u32(&b, "cal_crc32", g_ctx.bosa.cal_crc32);
