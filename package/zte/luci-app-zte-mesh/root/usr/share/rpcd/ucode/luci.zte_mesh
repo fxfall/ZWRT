@@ -424,6 +424,7 @@ const methods = {
 				role: canonical_role(g.role),
 				onboard_state: g.onboard_state || (uci_bool(g.enabled, false) ? 'standalone' : 'unconfigured'),
 				blind_plug_wan: uci_bool(g.blind_plug_wan, true),
+				fttr_cascade: uci_bool(g.fttr_cascade, false),
 				oem_direct_pair: uci_bool(g.oem_direct_pair, true),
 				wps_gate_1905: uci_bool(g.wps_gate_1905, true),
 				ssid: g.ssid || 'ZWRT',
@@ -593,10 +594,16 @@ const methods = {
 				uci.set('zte_mesh', 'global', 'mesh');
 
 			uci.set('zte_mesh', 'global', 'enabled', want_en ? '1' : '0');
+			if (want_en)
+				uci.delete('zte_mesh', 'global', 'user_disabled');
+			else
+				uci.set('zte_mesh', 'global', 'user_disabled', '1');
 			if (want_en) {
 				uci.set('zte_mesh', 'global', 'role', role);
 				if (p.blind_plug_wan != null)
 					uci.set('zte_mesh', 'global', 'blind_plug_wan', p.blind_plug_wan ? '1' : '0');
+				if (p.fttr_cascade != null)
+					uci.set('zte_mesh', 'global', 'fttr_cascade', p.fttr_cascade ? '1' : '0');
 			}
 
 			if (need_wifi_cfg) {

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static inline uint16_t flow_be16(const uint8_t *p)
 {
@@ -139,6 +140,12 @@ uint32_t zte_pon_scan_subif_hash(const char *netdev)
 	 */
 	if (pon_bare_port_in_use(netdev)) {
 		h ^= 0x5a5aU;
+		h *= 16777619U;
+	}
+	/* Re-evaluate untagged FTTR multicast GEM admission when zte-meshd
+	 * arms or disarms bare-port 0x893A blind-plug listening. */
+	if (access(ZTE_MESH_PON_LISTEN_FLAG, F_OK) == 0) {
+		h ^= 0xa5a5U;
 		h *= 16777619U;
 	}
 	return h;
@@ -284,6 +291,18 @@ bool zte_pon_mc_flow_in_use(const struct zte_pond_ctx *ctx,
 	 * does ZTE_PON_VLAN_UNTAGGED, which lands on the bare port only.
 	 */
 	if (pon_bare_port_in_use(netdev))
+		return true;
+
+	/*
+	 * Before pon joins br-lan, zte-meshd listens on bare pon for IEEE 1905.1
+	 * CTRL_ANNOUNCE frames carried over the FTTR mini-OLT untagged multicast /
+	 * broadcast GEMs (0x0ffd / 0x0ffe). zte-fttrd sets ME 131 equipment ID to
+	 * "ZWRT-FTTR" at step 0 and provisions 0x0ffd / 0x0ffe with ZTE_PON_VLAN_UNSPEC.
+	 * Gate strictly on ZWRT-FTTR so carrier ISP OLTs keep full IPTV storm filtering.
+	 */
+	if ((f->uni_vid == ZTE_PON_VLAN_UNTAGGED ||
+	     f->uni_vid == ZTE_PON_VLAN_UNSPEC) &&
+	    strncmp(ctx->olt_equipment_id, "ZWRT-FTTR", 9) == 0)
 		return true;
 
 	/*
