@@ -108,8 +108,10 @@ return view.extend({
 			if (!q)
 				return true;
 			var hay = [
-				f.me_name, f.class_id, f.entity_id,
-				f.action_name, f.tci, f.hex, f.dir
+				f.protocol, f.me_name, f.class_id, f.entity_id,
+				f.action_name, f.tci, f.oam_code_name, f.oam_code,
+				f.ext_opcode_name, f.vendor, f.oui, f.flags,
+				f.summary, f.hex, f.dir
 			].join(' ').toLowerCase();
 			return hay.indexOf(q) !== -1;
 		});
@@ -137,18 +139,31 @@ return view.extend({
 				]),
 				E('tbody', {}, filtered.map(function(f, idx) {
 					var isRx = String(f.dir || '').toUpperCase() === 'RX';
+					var isEponOam = f.protocol === 'epon_oam';
 					var ts = isFinite(Number(f.mono_ns)) ? (Number(f.mono_ns) / 1e9).toFixed(3) : '-';
 					var tciHex = isFinite(Number(f.tci)) ? ('0x' + Number(f.tci).toString(16).padStart(4, '0')) : '-';
 					var eidHex = isFinite(Number(f.entity_id)) ? ('0x' + Number(f.entity_id).toString(16).padStart(4, '0')) : '-';
 					var actLabel = (f.action_name || String(f.action || '-')) + (f.ak ? ' Resp' : '');
+					var micOrProto = isEponOam
+						? api.pill('info', 'OAM')
+						: api.pill(f.mic_ok ? 'ok' : 'warn', f.mic_ok ? 'OK' : 'N/A');
+					var tciOrFlags = isEponOam
+						? (f.flags || (isFinite(Number(f.flags_num)) ? ('0x' + Number(f.flags_num).toString(16).padStart(4, '0')) : '-'))
+						: tciHex;
+					var actionOrCode = isEponOam
+						? (f.ext_opcode_name ? ((f.vendor ? f.vendor + ' ' : '') + f.ext_opcode_name) : (f.oam_code_name || String(f.oam_code || '-')))
+						: actLabel;
+					var entityOrSummary = isEponOam
+						? (f.summary || (f.oam_code_name || 'EPON OAM 0x8809'))
+						: ((f.me_name || 'ME') + '(' + f.class_id + '):' + eidHex);
 					return E('tr', {}, [
 						E('td', { 'class': 'zpon-mono' }, String(idx + 1)),
 						E('td', { 'class': 'zpon-mono' }, ts),
 						E('td', {}, api.pill(isRx ? 'info' : 'ok', isRx ? 'RX' : 'TX')),
-						E('td', {}, api.pill(f.mic_ok ? 'ok' : 'warn', f.mic_ok ? 'OK' : 'N/A')),
-						E('td', { 'class': 'zpon-mono' }, tciHex),
-						E('td', {}, actLabel),
-						E('td', { 'class': 'zpon-mono' }, (f.me_name || 'ME') + '(' + f.class_id + '):' + eidHex),
+						E('td', {}, micOrProto),
+						E('td', { 'class': 'zpon-mono' }, tciOrFlags),
+						E('td', {}, actionOrCode),
+						E('td', { 'class': 'zpon-mono' }, entityOrSummary),
 						E('td', { 'class': 'zpon-mono', 'style': 'font-size:11px;word-break:break-all;min-width:220px;' }, f.hex || '')
 					]);
 				}))
@@ -275,6 +290,7 @@ return view.extend({
 					dirSelect,
 					searchInput,
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function(ev) {
 							var b = ev.currentTarget;
@@ -296,6 +312,7 @@ return view.extend({
 					E('div', { 'class': 'zpon-card-sub' }, _('Recent OMCI / OAM provisioning and state transition events'))
 				]),
 				E('button', {
+					'type': 'button',
 					'class': 'zpon-btn',
 					'click': function(ev) {
 						var b = ev.currentTarget;
@@ -340,6 +357,7 @@ return view.extend({
 						E('div', { 'class': 'zpon-backup-desc' }, _('Dump raw parameter tags partition containing SN, MAC, and TAGH0201 factory fields.'))
 					]),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function(ev) {
 							self.runBackupDownload(ev.currentTarget, 'backup-param', 'zte-pon-mtd-param.bin', _('Factory parameter backup'));
@@ -352,6 +370,7 @@ return view.extend({
 						E('div', { 'class': 'zpon-backup-desc' }, _('Dump raw optical calibration partition (SG350H GN25L95_datas or F7005MV3 usercfg/parameter tags).'))
 					]),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function(ev) {
 							self.runBackupDownload(ev.currentTarget, 'backup-calib', 'zte-pon-mtd-calib.bin', _('BOSA calibration backup'));
@@ -364,6 +383,7 @@ return view.extend({
 						E('div', { 'class': 'zpon-backup-desc' }, _('Collect PON telemetry, OMCI captures, NPU status, and redacted system logs (.tar.gz).'))
 					]),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function(ev) {
 							self.runBackupDownload(ev.currentTarget, 'collect-debug', 'zte-pon-debug.tar.gz', _('Diagnostic bundle'));
@@ -385,6 +405,7 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zpon-toolbar' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function(ev) {
 							var b = ev.currentTarget;
@@ -401,6 +422,7 @@ return view.extend({
 						}
 					}, _('Load Registers')),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function() {
 							if (!self.regsText)

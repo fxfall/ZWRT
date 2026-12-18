@@ -1,0 +1,621 @@
+#
+# Translation template for luci-app-sr7420-led
+#
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:155
+msgid " (confirm sr7420-led and rpcd are installed and /usr/sbin/sr7420-mlo exists)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:658
+msgid " (confirm sr7420-led and rpcd are installed and running)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:400
+msgid " (not found)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:169
+msgid " 2.4G + 5G dual-link (uncheck for plain dual-band AP)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:615
+msgid " Enable "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:592
+msgid " Enable LED service"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:619
+msgid " Scene "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:282
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:316
+msgid " failed"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:617
+#: root/usr/share/rpcd/acl.d/luci-app-sr7420-led.json
+#: root/usr/share/rpcd/acl.d/luci-app-sr7420-mlo.json
+msgid " to "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:366
+msgid " · brightness "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:366
+msgid "% · speed "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:99
+msgid "1 fastest"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:100
+msgid "2 fast"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:101
+msgid "3 medium"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:102
+msgid "4 slower"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:103
+msgid "5 slowest"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:503
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:526
+msgid "Action"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:192
+msgid "After changing, use sr7420-mlo status json to check whether ap-mld* interfaces appeared."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:95
+msgid "All off"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:176
+msgid "Apply and reload"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:463
+msgid "Apply preview"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:548
+msgid "Apply ready scene"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:116
+msgid "Attacked ATTACKED"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:104
+msgid "Available (/sbin/wifi)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:88
+msgid "Blink (experimental)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:415
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:468
+msgid "Blink twice"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:111
+msgid "Boot STARTING"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:595
+msgid "Boot scene"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:607
+msgid "Boot-to-ready delay (seconds)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:578
+msgid "Both off"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:577
+msgid "Both on"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:87
+msgid "Breathe"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:500
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:520
+msgid "Brightness"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:450
+msgid "Brightness (%)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:668
+msgid "Brightness is a 0-100 byte in the MCU frame (not the same scale as the kernel LED class 0-255 channels)."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:672
+msgid "CLI equivalent: sr7420-led {status|scene|preview|color|blink|gpio|set-scene|set-global}."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:191
+msgid "CLI equivalent: sr7420-mlo status / on / off / toggle; "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:189
+msgid "Clients briefly disconnect and reconnect during the switch; established MLO sessions drop once."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:147
+msgid "Clients can use both links simultaneously. The switch writes to /etc/config/wireless "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:133
+msgid "Clients should now see MLD APs named ap-mld0 / ap-mld1 and can connect over both 2.4G and 5G links."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:438
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:499
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:518
+msgid "Color"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:431
+msgid "Color + brightness + speed + nine MCU modes. Preview applies immediately without writing config; click \"Save scene\" after adjusting."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:93
+msgid "Color blink (experimental)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:92
+msgid "Color breathe (experimental)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:91
+msgid "Color gradient (experimental)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:94
+msgid "Color strobe (experimental)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:369
+msgid "Control mode"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:364
+msgid "Current scene"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:119
+msgid "Do Not Disturb NOBREAK"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:162
+msgid "Enable MLO"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:502
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:524
+msgid "Enabled"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:587
+msgid "Event mapping and status LEDs"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:658
+msgid "Failed to read LED status: "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:154
+msgid "Failed to read MLO state: "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:58
+msgid "Failed to save MLO settings"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:90
+msgid "Flow"
+msgstr ""
+
+#: root/usr/share/rpcd/acl.d/luci-app-sr7420-mlo.json
+msgid "Grant access to the SR7420 MLO hot switch"
+msgstr ""
+
+#: root/usr/share/rpcd/acl.d/luci-app-sr7420-led.json
+msgid "Grant access to the SR7420 RGB LED board and status LED control"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:115
+msgid "High load HIGHLOAD"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:190
+msgid "If MLO causes client compatibility issues, turn it off to return to plain dual-band without reflashing."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:579
+msgid "Keep unchanged"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:360
+msgid "LED board (MCU)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:246
+msgid "LED board off"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:341
+msgid "LED control taken over; legacy ledboard script disabled"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:383
+msgid "Legacy /etc/init.d/ledboard is still running; both components will overwrite each other."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:371
+msgid "Legacy ledboard script is still driving (tool in passive mode)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:361
+msgid "MCU not found"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:117
+msgid "MESH"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:99
+msgid "MLD interfaces"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:146
+msgid "MLO (Multi-Link Operation) groups the 2.4 GHz and 5 GHz APs into one MLD; "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:62
+msgid "MLO disabled; reloading WiFi (about 3 seconds, clients will briefly reconnect)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:61
+msgid "MLO enabled; reloading WiFi (about 3 seconds, clients will briefly reconnect)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:96
+msgid "MLO state"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:589
+msgid "Master switch"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:433
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:498
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:516
+msgid "Mode"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:114
+msgid "Night NIGHT"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:612
+msgid "Night mode"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:535
+msgid "Nine scenes (matching vendor STARTING…NOBREAK events)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:86
+msgid "No AP wifi-iface found for radio0/radio1 (is /etc/config/wireless generated?)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:129
+msgid "No usable radio0/radio1 AP configuration found; create 2.4G/5G APs under Network → Wireless first."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:100
+msgid "None (MLO off or reload not finished)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:111
+msgid "Not configured"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:371
+msgid "Not running"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:666
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:186
+msgid "Notes"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:112
+msgid "Off (mlo=0)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:92
+msgid "Off (plain 2.4G / 5G dual-band APs)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:118
+msgid "Offline OFFLINE"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:88
+msgid "On (2.4G + 5G form an MLD; clients can use both links)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:112
+msgid "On (mlo=1)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:361
+msgid "Online "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:202
+msgid "Operation failed"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:207
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:49
+msgid "Operation failed: "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:90
+msgid "Partially on (only some radios have mlo=1; re-apply once)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:530
+msgid "Preview"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:237
+msgid "Preview applied: "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:260
+msgid "Previewed scene "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:429
+msgid "Quick controls (MCU effects)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:599
+msgid "Ready / WAN up"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:112
+msgid "Ready STARTUP"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:264
+msgid "Ready scene applied"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:332
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:335
+msgid "Red"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:395
+msgid "Red RED"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:576
+msgid "Red on, white off"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:181
+msgid "Refresh"
+msgstr ""
+
+#: root/usr/share/luci/menu.d/luci-app-sr7420-led.json
+msgid "SR7420 LED"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:649
+msgid "SR7420 LED board and status LEDs"
+msgstr ""
+
+#: root/usr/share/luci/menu.d/luci-app-sr7420-mlo.json
+#: root/usr/share/rpcd/acl.d/luci-app-sr7420-mlo.json
+msgid "SR7420 MLO"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:144
+msgid "SR7420 MLO switch"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:316
+msgid "Save "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:639
+msgid "Save and apply"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:543
+msgid "Save scene"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:282
+msgid "Save scene "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:497
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:512
+msgid "Scene"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:288
+msgid "Scene saved (written to /etc/config/sr7420-led)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:324
+msgid "Settings saved; LED service restarted"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:455
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:501
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:522
+msgid "Speed"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:669
+msgid "Speed 1 is fastest and 5 slowest; applies to animated modes (breathe/blink/strobe/flow/etc.)."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:113
+msgid "Speedup SPEEDUP"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:376
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:122
+msgid "Status"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:624
+msgid "Status LED at boot"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:632
+msgid "Status LED when offline"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:628
+msgid "Status LED when ready"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:86
+msgid "Steady"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:89
+msgid "Strobe"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:160
+msgid "Switch"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:188
+msgid "Switching only affects the hostapd layer (whether MLD APs are created) and does not reboot the device; wifi reload usually takes about 3 seconds."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:387
+msgid "Take over LEDs (disable legacy script)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:670
+msgid "The \"Do Not Disturb\" scene is off by default; night mode switches scenes on schedule and is skipped while the clock is unsynchronised early in boot."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:652
+msgid "The kernel LED class only supports steady-on, so effects use the raw MCU frame channel. The red/white status LEDs are ordinary gpio-leds (active low)."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:671
+msgid "The red/white status LEDs are managed by \"config led\" in /etc/config/system and /etc/init.d/led; the buttons on this page only override them immediately."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:651
+msgid "The three RGB LED boards are driven by a PY32F030 MCU (i2c0 0x38) using an 8-byte frame [mode][R][G][B][brightness][speed][00][00]; "
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:130
+msgid "This image lacks the wifi command, so MLO changes cannot be reloaded live; check that wifi-scripts is installed."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:473
+msgid "Turn LED board off"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:410
+msgid "Turn off"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:405
+msgid "Turn on"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:105
+msgid "Unavailable: wifi command not found; cannot apply without reboot"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:537
+msgid "Vendor behaviour for modes 2/3/5/6/7/8 has not been individually verified on this board and is marked \"experimental\"; 0/1/4 are confirmed by vendor firmware logs."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:603
+msgid "WAN down"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:135
+msgid "When MLO is off, the plain 2.4G and 5G APs return; driver-level MLO support remains available and can be re-enabled at any time."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:332
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:335
+msgid "White"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:395
+msgid "White WHITE"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:575
+msgid "White on, red off"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/network/sr7420-mlo.js:149
+msgid "and applies it live via wifi reload (no reboot required)."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:250
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:332
+msgid "blinked twice"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:335
+#: root/usr/share/rpcd/acl.d/luci-app-sr7420-led.json
+msgid "off"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:335
+#: root/usr/share/luci/menu.d/luci-app-sr7420-led.json
+#: root/usr/share/luci/menu.d/luci-app-sr7420-mlo.json
+#: root/usr/share/rpcd/acl.d/luci-app-sr7420-led.json
+#: root/usr/share/rpcd/acl.d/luci-app-sr7420-mlo.json
+msgid "on"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/system/sr7420-led.js:370
+msgid "sr7420-led is driving the LEDs"
+msgstr ""
+

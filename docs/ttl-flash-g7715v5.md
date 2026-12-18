@@ -1,87 +1,84 @@
-# ZTE ZXHN G7715V5（中国移动 FTTR Wi-Fi 7 主网关）TTL 内存引导与安全红线说明【测试 / 实机验证中】
+# ZTE ZXHN G7715V5 持久化刷写与已知问题
 
-- **适用机型**：ZTE ZXHN G7715V5（中国移动 FTTR Wi-Fi 7 主网关）— **测试 / 实机验证中**
-- **Target Profile**：`zte_g7715v5`
-- **硬件规格**：`ZX279133`（`133s` 安全启动，双核 Cortex-A53）、`512 MiB` DDR（含 `96 MiB` 可复用 CMA、统一 `32 MiB` PON `se-ddr` @ `0x91000000` + `32 MiB` Wi-Fi `woe-ddr` @ `0x93000000` + `576 KiB` EL3 `secmon` @ `0x9ff70000`）、`256 MiB` SPI-NAND、上行多模自适应 PON 光口（`GN28L97` BOSA @ `I2C0`）+ `ZX279201` 伴随芯片（经 `XMAC0` `10GBASE-R` 承载 1× 2.5G `RTL8221B` `lan1` 及可选下行 FTTR `mini-olt` `UX3326` @ `I2C1`）+ 3× 1G 直连千兆口（丝印倒序 `lan2~lan4`）+ 高通 **`QCN9224` Wi-Fi 7**（PCIe Gen3，`ath12k` + NPU Stock Direct `REO8 + TCL3/WBM4` 硬件加速）
-- **当前状态**：首阶段采用**纯内存引导方案（仅产出 `initramfs.itb`，暂不生成 `squashfs-sysupgrade.bin`）**，设备树将全部 11 个原厂 SPI-NAND 分区标为只读（`read-only;`），待实机核验 U-Boot `bootm` SecBoot 行为与持久化分区布局后再开放闪存刷写。
+2026-12-14 / 12-15：G7715V5 在上游 `next` 采用与 G7615AV5 相同的 nand-ubi 布局并开启双路 USB xHCI，实机验证持久化、重启自恢复、sysupgrade、PON O5、PPPoE 与 USB 存储枚举。
 
-## 一、当前固件产物与预装驱动
+## 一、分区布局（8 分区）
 
-| 用途 | 文件名 |
-| :--- | :--- |
-| **内存引导测试包**（FIT `#config-1`） | `immortalwrt-zte-zx279133-zte_g7715v5-initramfs.itb` |
-| **正式持久化包** | *(首阶段暂不生成，全闪存分区只读保护)* |
-
-默认自动选装：`kmod-zte-zx279201`（`SSP0` SPI 伴随桥驱动）、`kmod-ath12k` + `ath12k-firmware-qcn9274` + `wpad-openssl`（Wi-Fi 7 驱动与固件），开机由 `/etc/hotplug.d/firmware/11-ath12k-caldata` 只读挂载原厂 `wlan` JFFS2 分区自动提取 `caldata`（无后缀，122,880 B）至 `board.bin` / `cal-pci-0000:01:00.0.bin`，并由 DT 门控热插拔脚本自动派生双频独立本地管理 MAC 与 5 GHz `EHT160` 频宽；下行 FTTR 从光口实验工具 `zte-miniolt` 可在 `make menuconfig` → `Network` 按需选装。
-
-## 二、串口参数与 `512 MiB` 内存防撞硬约束
-
-1. **TTL 串口参数**：必须使用 **`3.3V` USB-TTL**，仅接 **`TX`、`RX`、`GND`** 三线（**严禁连接 `VCC`**），波特率 **`115200 8N1`**，流控 `None`（控制台 `ttyAMA0`）。
-2. **严禁刷写 `mtd0`（`u-boot`）或提前执行 `saveenv`**：
-   - 本机启用 `133s` 硬件安全启动，严禁擦写或替换 `u-boot` 分区。
-   - **ZWRT 统一安全顺序铁律**：首次上机测试 `initramfs.itb` 时，**严禁修改 `mtdparts` / `bootcmd` 或执行 `saveenv`**；即便后续开放 `nand-ubi` 持久化升级，也必须严格遵循**「先纯内存 TFTP 启动 `initramfs.itb` → 验证硬件并完整备份全分区 → 在内存版执行 `sysupgrade -n` → 重启打断进入 U-Boot 最后修改 `env` 并 `saveenv`」**的顺序，杜绝因提前改掉 `zxboot` 导致无法回退原厂系统。
-3. **必须设置 `initrd_high=0x8f800000`**：
-   - 本机 `512 MiB` DDR（`0x80000000..0xa0000000`）高位分布有 `0x8f800000`（`2 MiB` IPsec）、`0x91000000`（`32 MiB` `se-ddr`）、`0x93000000`（`32 MiB` `woe-ddr`）、`0x9ff70000`（`576 KiB` EL3 `secmon`）及 `45 MiB` 动态 `no-map` NPU DMA 池（`bmu` + `se-hash` + `idm`）。
-   - TFTP 引导前执行 `setenv initrd_high 0x8f800000` 并加载至 `0x88000000`，可将 FIT 镜像与 ramdisk 严格约束在 `0x84000000..0x8f800000` 连续空闲内存区内，同时为 `ath12k` 保留充足的 `96 MiB` CMA 连续物理内存。
-
-## 三、TTL + TFTP 纯内存引导与实机核验步骤
-
-### 第 1 步：打断 U-Boot 并留存原厂环境快照
-
-电脑网卡设为静态 IP **`192.168.1.100/24`**（网关 `192.168.1.1`），网线直连光猫千兆口（优先接 **LAN2~LAN4** 直连千兆口），启动 TFTP 服务端（放行 **UDP 69**）并放入 `immortalwrt-zte-zx279133-zte_g7715v5-initramfs.itb`。上电瞬间连续敲击回车或空格进入 U-Boot，先记录原厂信息：
-
-```text
-printenv
-help bootm
-mtd list
-```
-
-### 第 2 步：单次 TFTP 纯内存启动（不写闪存、不执行 `saveenv`）
-
-```text
-setenv ipaddr 192.168.1.1
-setenv serverip 192.168.1.100
-setenv initrd_high 0x8f800000
-ping 192.168.1.100
-tftpboot 0x88000000 immortalwrt-zte-zx279133-zte_g7715v5-initramfs.itb
-bootm 0x88000000#config-1
-```
-
-若 `bootm` 正常引导，系统将纯内存运行（默认管理地址 `http://192.168.1.1`，`root` 无密码）；断电重启即可 100% 无损回到原厂固件。
-
-### 第 3 步：备份原厂只读分区与核验关键子系统
-
-1. **备份全部原厂关键分区至电脑留底**：
-   ```bash
-   cat /proc/mtd
-   mkdir -p /tmp/factory_backup
-   for n in 0 1 2 3 4 5; do
-       dd if=/dev/mtd${n} of=/tmp/factory_backup/mtd${n}.bin bs=131072
-   done
-   ```
-   在电脑端执行 `scp -O root@192.168.1.1:/tmp/factory_backup/*.bin ./` 拉回本地妥善保管。
-
-2. **核验 `ZX279201` 2.5G 口、`QCN9224` Wi-Fi 7 WOE 与 PON 光口**：
-   ```bash
-   lspci
-   dmesg | grep -iE 'pcie|msi|zx279201|ath12k|woe|nppt|pon'
-   cat /sys/kernel/debug/zx279133_wifi   # QCA WOE 状态统一在此导出（无 zx279133_woe）
-   cat /sys/kernel/debug/ath12k/*/woe_peers
-   zte-ponctl status
-   ```
-
-## 四、原厂 SPI-NAND 只读保护分区表
-
-当前 `zx279133-zte-g7715v5.dts` 按原厂精确偏移将全部分区锁定为只读（`platform.sh` 亦内置 `MTD_WRITEABLE` 硬门禁拦截任何误刷操作）：
-
-| MTD | 分区标签 | 起始偏移 | 大小 | 保护说明 |
+| MTD | 名称 | 偏移 | 大小 | 属性 |
 | :--- | :--- | :--- | :--- | :--- |
-| `mtd0` | `u-boot` | `0x00000000` | `3 MiB` | **RO，严禁擦写**（`133s` 加密 SPL/U-Boot、EL3 安全监控与环境变量） |
-| `mtd1` | `others` | `0x00300000` | `2 MiB` | **RO，严禁擦写**（原厂双槽启动标志等元数据） |
-| `mtd2` | `parameter tags` | `0x00500000` | `2 MiB` | **RO，严禁擦写**（出厂 MAC/SN 与 `GN28L97` BOSA 光校准数据） |
-| `mtd3` | `wlan` | `0x00700000` | `2 MiB` | **RO，严禁擦写**（原厂 JFFS2 格式，含 QCN9224 `caldata` 射频校准与 `paramtag`） |
-| `mtd4` | `usercfg` | `0x00900000` | `8 MiB` | **RO，严禁擦写**（备份光校准与原厂用户配置） |
-| `mtd5` | `middle` | `0x01100000` | `6 MiB` | **RO，只读保留**（原厂中间件分区） |
-| `mtd6` / `mtd7` | `kernel1` / `kernel2` | `0x01700000` / `0x04700000` | 各 `48 MiB` | **RO，只读保留**（原厂主备签名系统槽） |
-| `mtd8` / `mtd9` | `osgi1` / `osgi2` | `0x07700000` / `0x0a300000` | 各 `44 MiB` | **RO，只读保留**（原厂双槽插件框架） |
-| `mtd10` | `plugin_data` | `0x0cf00000` | `49 MiB` | **RO，只读保留**（原厂数据区，覆盖至 `0x10000000`） |
+| mtd0 | `u-boot` | `0x0000000` | 3 MiB | 只读 |
+| mtd1 | `others` | `0x0300000` | 2 MiB | 只读 |
+| mtd2 | `parameter tags` | `0x0500000` | 2 MiB | 只读 |
+| mtd3 | `wlan` | `0x0700000` | 2 MiB | 只读 |
+| mtd4 | `usercfg` | `0x0900000` | 8 MiB | 只读 |
+| mtd5 | `middle` | `0x1100000` | 6 MiB | 只读 |
+| mtd6 | `kernel` | `0x1700000` | 16 MiB | 裸 FIT（`config-1`），可写 |
+| mtd7 | `ubi` | `0x2700000` | 217 MiB | `linux,ubi`，可写 |
+
+- 硬件/批次参考：中国移动版 `vid=115`，256 MiB SPI-NAND（擦除块 `0x20000`、页 `0x800`、OOB `256 B`，实测批次含 HeYangTek）；原厂 `U-Boot 2021.01`（`V3.0.6P1N1`）`133s` 启动链 `bootm` 可直接引导未签名裸 FIT。不同运营商/批次刷前请先核对 `mtd list` 与 `/proc/mtd`。
+- 前 6 个原厂分区（共 23 MiB）保持 `read-only`；注意 U-Boot 的 `saveenv` 实际会擦写 `u-boot` 分区内 `[0x280000, 0x300000)` 区域，操作前务必完成 `mtd0..mtd5` 备份与 `printenv` 留档。
+- 原厂 `kernel1` / `kernel2` / `osgi1` / `osgi2` / `plugin_data` 已全部并入 UBI，**没有原厂系统回退槽**；刷坏只能走 TTL + TFTP 救砖。
+- UBI：本机 7 个出厂坏块、33 个保留 PEB；卷 0 `rootfs`（SquashFS，126 LEB ≈ 15.2 MiB）、卷 1 `rootfs_data`（UBIFS overlay，1566 LEB ≈ 189.6 MiB）。
+- U-Boot 环境（`saveenv` 后）：`mtdparts` 同步为上述 8 分区；`bootcmd='mtd read kernel 0x88000000; bootm 0x88000000#config-1'`。
+
+## 二、首次刷入流程
+
+1. TTL：3.3V、115200 8N1、TX/RX/GND（不接 VCC），上电连按回车停在 U-Boot。先 `printenv`、`mtd list` 留档，并 `dd` 备份 mtd0–mtd5（含 `parameter tags` 身份/光校准）。
+2. TFTP 启动 initramfs：
+
+   ```text
+   tftpboot 0x88000000 zwrt-zte-zx279133-zte_g7715v5-initramfs.itb
+   bootm 0x88000000#config-1
+   ```
+
+3. 核对 `/proc/mtd` 已是 8 分区（`mtd6=kernel`、`mtd7=ubi`）后，先分离可能自动挂载的 UBI 再格式化并刷入：
+
+   ```bash
+   ubidetach -m 7 2>/dev/null || true
+   ubiformat /dev/mtd7 -y
+   sysupgrade -n /tmp/zwrt-zte-zx279133-zte_g7715v5-squashfs-sysupgrade.bin
+   ```
+
+   首次 `sysupgrade -n` 会写 `mtd6`（kernel）与 UBI 的 `rootfs` 并重建干净的 `rootfs_data`（不保留配置）；后续日常升级在 LuCI 上传或执行不带 `-n` 的 `sysupgrade` 会保留 `rootfs_data` 配置。
+
+4. `sysupgrade` 完成后重启时立即打断进入 U-Boot，按实际 `mtd list` 显示的设备名（通常为 `spi-nand0`）设置 `mtdparts` 与 `bootcmd` 并保存：
+
+   ```text
+   setenv mtdparts 'mtdparts=spi-nand0:256m@0x0(whole flash),3m@0x0(u-boot),2m@0x300000(others),2m@0x500000(parameter tags),2m@0x700000(wlan),8m@0x900000(usercfg),6m@0x1100000(middle),16m@0x1700000(kernel),217m@0x2700000(ubi)'
+   setenv bootcmd 'mtd read kernel 0x88000000; bootm 0x88000000#config-1'
+   mtd list
+   saveenv
+   reset
+   ```
+
+   *(等价裸片偏移写法：`setenv bootcmd 'mtd read spi-nand0 0x88000000 0x1700000 0x1000000; bootm 0x88000000#config-1'`；若需还原 U-Boot 环境变量，请以第 1 步 `printenv` 留档为准。)*
+
+5. 断电冷启动确认：`mtd6` 与包内 kernel 的 sha256 一致、`ubiblock0_0` 与包内 root 一致、overlay 可写。
+
+注意事项：`flash_erase` 必须整段擦，U-Boot 的 `mtd write` 不自动擦除（只擦头会得到 ECC -74 / FIT 校验失败）；写入长度按 2048 页对齐；U-Boot 没有 `iminfo`/`md5sum`，以 `bootm` 的 crc32+sha1 OK 为准；`ping` 可能被主机防火墙挡 ICMP，但 `tftpboot` 正常。
+
+## 三、实机验证
+
+- **持久化**：断电冷启动进入系统，`/` 为 `overlayfs on /overlay (ubifs)`，配置跨重启保留。
+- **sysupgrade**：升级后 `mtd6` 更新为包内 kernel（sha256 实测一致），重启后 PON 自动回到 O5。
+- **PON（XG-PON，华为 OLT）**：LOID 认证通过 → `O5`，ONU-ID 2，OMCI rx/tx ≈ 393/397，`service_ready=1`，3 条 flow（VLAN 50 / 3502 / multicast）；DDM RX ≈ -23.3 dBm、TX ≈ 2.6 dBm、Bias ≈ 10.6 mA。
+- **PPPoE**：`pon.3502`（8021q VLAN 3502）拨号成功，IPv4/IPv6 正常。
+- **USB（xHCI）**：`&usb2`（`0x15008000`）与 `&usb3`（`0x15010000`）均已开启，`/sys/bus/usb/devices` 注册 4 个 root hub（`1-0..4-0`），实机插入 U 盘枚举通过（`usb-storage 2-1:1.0`、`uas` 注册）。
+- **救砖**：TTL + TFTP 重写 `mtd6`（`flash_erase` 整段 + `nandwrite -p`）；UBI 分区用 `ubiformat` 重建。
+
+PON 使用注意：
+
+- `pon.main.enabled` 默认 `0`，首次需 `uci set pon.main.enabled=1 && uci commit pon`（或 LuCI 打开 PON Optical Master Switch）再 `zte-ponctl apply`。
+- `uci pon.main.loid` 需设为 OLT 认可的 LOID（默认可能来自工厂值）。
+- 光模块校准来自 `parameter tags` 的 `bob_GN28L96_gpon.bin`，每次开机自动重写（BOSA 的 LUT 在 RAM 中）。**不要**改用 `bobdefault_gpon.bin`，其 APD LUT 会导致 RX 读数为 -40 dBm、无法注册。
+
+## 四、已知问题
+
+- **Wi-Fi（QCN9224 / ath12k）**：当前仍待修复。本批次出现 `invalid OTP board id 0x0` → `board_id 0xff`、`VDEV_START` 超时 `-110` → 固件 recovery，`scan` 可用但无法起 AP（`woe_enable=0` 在本批次同样无效）；另有其他批次反馈开启 WOE 时触发 `ath12k_dp_tx_completion_handler` kernel panic，写入 `ath12k woe_enable=0` 到 `/etc/modules.d/ath12k` 曾可作为双频 AP 兼容绕行（具体表现受硬件批次与 `caldata` 影响）。
+- **FTTR 下行**：`UX3326` mini-OLT 无驱动，`port@2` 未启用。
+- **外设**：双路 USB xHCI 已启用（见第三节）；当前尚无面板 LED 与复位键 DTS 节点。
+- **无原厂回退**：见第一节布局说明。
+
+---
+
+规范参考：[新机型与 PR 规范](new-device-and-pr-guide.md)。

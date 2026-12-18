@@ -1,0 +1,16 @@
+{
+	"admin/network/sr7420-mlo": {
+		"title": "SR7420 MLO",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "network/sr7420-mlo"
+		},
+		"depends": {
+			"acl": [ "luci-app-sr7420-mlo" ],
+			"fs": {
+				"/usr/sbin/sr7420-mlo": "executable"
+			}
+		}
+	}
+}

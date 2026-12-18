@@ -564,9 +564,9 @@ Subject: [PATCH] soc: zte: add ZX279133 dual-slot and generic kernel1/kernel0 ro
 +	if (sg351_mode) {
 +		if (mtd_is_partition(mtd) && mtd->name &&
 +		    (!strcmp(mtd->name, "kernel1") || !strcmp(mtd->name, "kernel0")))
-+			schedule_work(&zx279133_rootfs_work_item);
++			queue_work(system_percpu_wq, &zx279133_rootfs_work_item);
 +	} else if (zx279133_is_selected_slot(mtd)) {
-+		schedule_work(&zx279133_rootfs_work_item);
++		queue_work(system_percpu_wq, &zx279133_rootfs_work_item);
 +	}
 +}
 +

@@ -1,6 +1,6 @@
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1226,6 +1226,7 @@
+@@ -1217,6 +1217,7 @@
  	bool epon_usch_quiesced;
  	bool epon_1g_cap_applied;
  	bool serdes_powered;
@@ -18,7 +18,7 @@
  	usleep_range(2000, 2500);
  	eth->hardware_prepared = true;
  	zx279133_wifi_hw_reprogram_locked(eth);
-@@ -325,6 +326,7 @@
+@@ -334,6 +335,7 @@
  	} else {
  		eth->serdes_powered = false;
  		eth->serdes_interface = PHY_INTERFACE_MODE_NA;
@@ -80,16 +80,16 @@
  	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
  				   ZX279133_XPCS_VR_MII_AN_CTRL,
  				  ZX279133_XPCS_PCS_MODE_MASK,
-@@ -404,6 +429,7 @@
+@@ -504,6 +529,7 @@
  		eth->serdes_powered = true;
  		eth->serdes_interface = interface;
  		eth->host_interface = interface;
 +		eth->serdes_rearm_needed = true;
  		usleep_range(2000, 2500);
- 		return 0;
- 	}
-@@ -555,14 +581,37 @@
- 				   control & ~MDIO_CTRL1_LPOWER);
+ 		/*
+ 		 * Program the XPCS for 10GBASE-R right after the SerDes is up:
+@@ -642,15 +668,38 @@
+ 		zx279133_xmac_stats_start(eth);
  }
  
 -static int zx279132_xmac_post_uni_rearm(struct zx279133_eth *eth,
@@ -103,7 +103,7 @@
 -	if (!eth->is_zx279132 || !eth->serdes)
 +	if (!eth->serdes)
  		return 0;
-+
+ 
 +	if (eth->is_zx279132) {
 +		link_timeout_us = 1000000;
 +	} else {
@@ -125,10 +125,11 @@
 +		usleep_range(2000, 2500);
 +		link_timeout_us = 50000;
 +	}
- 
++
  	if (eth->serdes_powered) {
  		ret = phy_power_off(eth->serdes);
-@@ -574,10 +623,16 @@
+ 		if (ret)
+@@ -661,10 +710,16 @@
  	if (ret)
  		return ret;
  	eth->serdes_powered = true;
@@ -147,7 +148,7 @@
  		eth->primary_xmac_index, mode, xmac_link);
  	return 0;
  }
-@@ -628,7 +683,7 @@
+@@ -743,7 +798,7 @@
  
  	zx279133_xmac_program(eth,
  		interface == PHY_INTERFACE_MODE_10GBASER ? 0 : 6, DUPLEX_FULL);
@@ -156,7 +157,7 @@
  	if (ret)
  		goto out_restore_gate;
  	value = readl(eth->base + 0x343f0);
-@@ -682,7 +737,7 @@
+@@ -823,7 +878,7 @@
  
  	zx279133_xmac_program(eth, speed_code, duplex);
  

@@ -1,0 +1,78 @@
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -246,18 +246,32 @@
+ 		eth->serdes_powered = false;
+ 	}
+ 
++	/*
++	 * The SFP+ SerDes belongs to XMAC1/eth4, but this hardware lifetime
++	 * is shared with the XMAC0/RTL8372N LAN switch.  A missing or
++	 * unlocked SFP module must not abort the shared datapath (otherwise
++	 * all 2.5G LAN/WAN ports disappear when the SFP+ cage is empty).
++	 * Leave XMAC1 down and retry its SerDes when eth4 is opened.
++	 */
+ 	ret = phy_set_mode_ext(eth->serdes, PHY_MODE_ETHERNET,
+ 			       eth->host_interface);
+-	if (ret)
+-		goto err_route_off;
+-
+-	ret = phy_power_on(eth->serdes);
+-	if (ret)
+-		goto err_route_off;
+-	eth->serdes_powered = true;
+-	eth->serdes_interface = eth->host_interface;
+-	eth->serdes_rearm_needed = false;
+-	usleep_range(2000, 2500);
++	if (ret) {
++		dev_warn(eth->dev,
++			 "SFP SerDes mode set failed (%d); XMAC1 link remains down\n",
++			 ret);
++	} else {
++		ret = phy_power_on(eth->serdes);
++		if (ret) {
++			dev_warn(eth->dev,
++				 "SFP SerDes power-on failed (%d); XMAC1 link remains down\n",
++				 ret);
++		} else {
++			eth->serdes_powered = true;
++			eth->serdes_interface = eth->host_interface;
++			eth->serdes_rearm_needed = false;
++			usleep_range(2000, 2500);
++		}
++	}
+ 	eth->hardware_prepared = true;
+ 	zx279133_wifi_hw_reprogram_locked(eth);
+ 	if (eth->multi_port_mode) {
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -13,6 +13,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/of_mdio.h>
+ #include <linux/phy.h>
++#include <linux/phy/phy.h>
+ #include <linux/phylink.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/rtnetlink.h>
+@@ -293,6 +294,22 @@
+ 				goto out_unlock;
+ 		}
+ 		zx279133_program_spa_uc_macs(eth);
++		if (!eth->serdes_powered) {
++			ret = phy_set_mode_ext(eth->serdes, PHY_MODE_ETHERNET,
++					       eth->host_interface);
++			if (!ret)
++				ret = phy_power_on(eth->serdes);
++			if (!ret) {
++				eth->serdes_powered = true;
++				eth->serdes_interface = eth->host_interface;
++				eth->serdes_rearm_needed = false;
++				usleep_range(2000, 2500);
++			} else {
++				dev_warn(eth->dev,
++					 "SFP SerDes still unavailable (%d); XMAC1 link remains down\n",
++					 ret);
++			}
++		}
+ 	}
+ 
+ 	/* The XPCS platform runtime reference belongs to the shared

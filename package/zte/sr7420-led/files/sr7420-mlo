@@ -1,0 +1,371 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# sr7420-mlo - hot MLO (Multi-Link Operation) switch for the ZTE SR7420.
+#
+# MLO is a hostapd feature: the two AP wifi-iface sections of the 2.4 GHz and
+# 5 GHz radios are marked with "option mlo '1'".  On the SR7420 (ath12k, one
+# wiphy with two radios, WSI grouped) this produces the MLD AP interfaces
+# ap-mld0 / ap-mld1 and lets a client use both links at once.
+#
+# The setting lives in /etc/config/wireless:
+#
+#   wireless.default_radio0.mlo=1     # AP on radio0
+#   wireless.default_radio1.mlo=1     # AP on radio1
+#
+# "wifi reload" asks netifd/wifi-scripts to tear down and re-create the AP
+# interfaces, so the change takes effect in a few seconds without rebooting.
+# Turning the option off is the supported fallback to plain dual-band WiFi:
+# the ath12k MLO patch stays loaded, only hostapd stops building the MLD.
+#
+# The MLD state is read from the live kernel interfaces (/sys/class/net/ap-mld*)
+# so the web UI can show whether a reload really took effect.
+#
+# Environment overrides (used by test/run-mlo.sh):
+#   SR7420_MLO_UCI        uci command or path             (default: uci)
+#   SR7420_MLO_WIFI       wifi command or path            (default: /sbin/wifi)
+#   SR7420_MLO_NET_DIR    sysfs net directory             (default: /sys/class/net)
+#   SR7420_MLO_RADIOS     radios to manage                (default: "radio0 radio1")
+#   SR7420_MLO_NO_RELOAD  1 = never run "wifi reload"
+
+CONFIG=wireless
+UCI="${SR7420_MLO_UCI:-uci}"
+if [ -n "${SR7420_MLO_WIFI:-}" ]; then
+	WIFI="$SR7420_MLO_WIFI"
+elif [ -x /sbin/wifi ]; then
+	WIFI=/sbin/wifi
+else
+	WIFI=wifi
+fi
+NET_DIR="${SR7420_MLO_NET_DIR:-/sys/class/net}"
+RADIOS="${SR7420_MLO_RADIOS:-radio0 radio1}"
+NO_RELOAD="${SR7420_MLO_NO_RELOAD:-0}"
+LOG_TAG="sr7420-mlo"
+
+log() { logger -t "$LOG_TAG" "$*" 2>/dev/null; }
+err() { printf 'sr7420-mlo: %s\n' "$*" >&2; }
+
+# Refuse to change another board's wireless config if manually copied.
+# Host tests have no /proc/device-tree and keep working.
+board=$(cat /tmp/sysinfo/board_name 2>/dev/null)
+if [ -e /proc/device-tree ] && [ "$board" != "zte,zx279133-sr7420" ]; then
+	log "not an SR7420 board ($board); refusing MLO changes"
+	exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# uci helpers (wrapped so the test harness can substitute a fake uci)
+# ---------------------------------------------------------------------------
+
+uci_get() { "$UCI" -q get "$1" 2>/dev/null; }
+uci_set() { "$UCI" -q set "$1=$2" 2>/dev/null; }
+uci_commit() { "$UCI" -q commit "$CONFIG" 2>/dev/null; }
+uci_show() { "$UCI" -q show "$CONFIG" 2>/dev/null; }
+
+# Name of the AP wifi-iface bound to a radio.
+#
+# Preference order:
+#   1. default_<radio> (the name used by the SR7420 image and by LuCI),
+#   2. the first wifi-iface whose "device" is <radio> and whose mode is AP.
+#
+# Returns 1 when the board has no AP on that radio.
+radio_iface() {
+	local radio="$1" sec mode
+
+	sec="default_$radio"
+	if [ "$(uci_get "$CONFIG.$sec")" = wifi-iface ]; then
+		mode=$(uci_get "$CONFIG.$sec.mode")
+		case "$mode" in
+		''|ap) printf '%s\n' "$sec"; return 0 ;;
+		esac
+	fi
+
+	for sec in $(uci_show | sed -n \
+		"s/^$CONFIG\.\([A-Za-z0-9_-]*\)=wifi-iface\$/\1/p"); do
+		[ "$(uci_get "$CONFIG.$sec.device")" = "$radio" ] || continue
+		mode=$(uci_get "$CONFIG.$sec.mode")
+		case "$mode" in
+		''|ap) printf '%s\n' "$sec"; return 0 ;;
+		esac
+	done
+
+	return 1
+}
+
+# normalize any accepted on/off spelling to 1/0; fail on garbage
+bool_value() {
+	case "$1" in
+	1|on|enable|enabled|true|yes) printf '1' ;;
+	0|off|disable|disabled|false|no) printf '0' ;;
+	'') return 1 ;;
+	*) return 1 ;;
+	esac
+}
+
+# current mlo value of a section, defaulting to 0 when unset
+iface_mlo() {
+	local v
+	v=$(bool_value "$(uci_get "$CONFIG.$1.mlo")") || v=0
+	printf '%s' "$v"
+}
+
+wifi_available() {
+	command -v "$WIFI" >/dev/null 2>&1
+}
+
+reload_wifi() {
+	local out
+
+	if ! wifi_available; then
+		err "wifi command not found ($WIFI); configuration is saved but not applied"
+		return 1
+	fi
+
+	if out=$("$WIFI" reload 2>&1); then
+		log "wifi reload completed"
+		return 0
+	fi
+
+	err "wifi reload failed: ${out:-unknown error}"
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# state
+# ---------------------------------------------------------------------------
+
+# overall state: on / off / partial / unknown
+overall() {
+	local r sec on=0 off=0 count=0 v
+
+	for r in $RADIOS; do
+		if ! sec=$(radio_iface "$r"); then
+			printf 'unknown'
+			return 0
+		fi
+		v=$(iface_mlo "$sec")
+		count=$((count + 1))
+		[ "$v" = 1 ] && on=$((on + 1))
+		[ "$v" = 0 ] && off=$((off + 1))
+	done
+
+	if [ "$count" -eq 0 ]; then
+		printf 'unknown'
+	elif [ "$on" -eq "$count" ]; then
+		printf 'on'
+	elif [ "$off" -eq "$count" ]; then
+		printf 'off'
+	else
+		printf 'partial'
+	fi
+}
+
+status_text() {
+	local r sec state
+
+	state=$(overall)
+	printf 'MLO: %s\n' "$state"
+	for r in $RADIOS; do
+		if sec=$(radio_iface "$r"); then
+			printf '%s: mlo=%s (%s.%s)\n' "$r" "$(iface_mlo "$sec")" \
+				"$CONFIG" "$sec"
+		else
+			printf '%s: no AP wifi-iface\n' "$r"
+		fi
+	done
+	printf 'MLD interfaces: %s\n' "$(mld_names_text)"
+	if wifi_available; then
+		printf 'wifi reload: available (%s)\n' "$WIFI"
+	else
+		printf 'wifi reload: unavailable (%s)\n' "$WIFI"
+	fi
+}
+
+mld_names_text() {
+	local d out=""
+
+	for d in "$NET_DIR"/ap-mld*; do
+		[ -e "$d" ] || continue
+		out="$out ${d##*/}"
+	done
+
+	if [ -n "$out" ]; then
+		printf '%s\n' "${out# }"
+	else
+		printf 'none\n'
+	fi
+}
+
+json_escape() {
+	printf '%s' "$1" | tr -d '\n' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+status_json() {
+	local r sec present mlo radios="" sep="" all=1 configured=1
+	local mld="" msep="" d
+
+	for r in $RADIOS; do
+		if sec=$(radio_iface "$r"); then
+			present=1
+			mlo=$(iface_mlo "$sec")
+			[ "$mlo" = 1 ] || all=0
+		else
+			present=0
+			sec=""
+			mlo=0
+			configured=0
+			all=0
+		fi
+		radios="$radios$sep{\"radio\":\"$r\",\"section\":\"$(json_escape "$sec")\",\"present\":$present,\"mlo\":$mlo}"
+		sep=","
+	done
+
+	for d in "$NET_DIR"/ap-mld*; do
+		[ -e "$d" ] || continue
+		mld="$mld$msep\"$(json_escape "${d##*/}")\""
+		msep=","
+	done
+
+	[ "$all" = 1 ] && [ "$configured" = 1 ] || all=0
+
+	printf '{"enabled":%s,"configured":%s,"radios":[%s],"mld":[%s],"wifi_available":%s}\n' \
+		"$all" "$configured" "$radios" "$mld" \
+		"$(wifi_available && printf 1 || printf 0)"
+}
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+set_mlo() {
+	local want="$1" s0 s1
+
+	want=$(bool_value "$want") || {
+		err "invalid value: $1 (use on/off or 1/0)"
+		return 2
+	}
+
+	if ! s0=$(radio_iface radio0); then
+		err "wireless.radio0 has no AP wifi-iface (missing /etc/config/wireless?)"
+		return 2
+	fi
+	if ! s1=$(radio_iface radio1); then
+		err "wireless.radio1 has no AP wifi-iface"
+		return 2
+	fi
+
+	uci_set "$CONFIG.$s0.mlo" "$want" || {
+		err "cannot set $CONFIG.$s0.mlo"
+		return 1
+	}
+	uci_set "$CONFIG.$s1.mlo" "$want" || {
+		err "cannot set $CONFIG.$s1.mlo"
+		return 1
+	}
+	uci_commit || {
+		err "uci commit $CONFIG failed"
+		return 1
+	}
+
+	if [ "$want" = 1 ]; then
+		log "MLO enabled (radio0=$s0 radio1=$s1)"
+	else
+		log "MLO disabled (radio0=$s0 radio1=$s1)"
+	fi
+
+	if [ "$NO_RELOAD" = 1 ]; then
+		printf 'MLO %s saved, wifi reload skipped (--no-reload)\n' \
+			"$([ "$want" = 1 ] && echo enabled || echo disabled)"
+		return 0
+	fi
+
+	reload_wifi || return 1
+
+	if [ "$want" = 1 ]; then
+		printf 'MLO enabled: %s + %s, wifi reload done (clients reconnect)\n' \
+			"$s0" "$s1"
+	else
+		printf 'MLO disabled: %s + %s, wifi reload done (plain dual-band AP)\n' \
+			"$s0" "$s1"
+	fi
+	return 0
+}
+
+toggle_mlo() {
+	case "$(overall)" in
+	on) set_mlo 0 ;;
+	off|partial) set_mlo 1 ;;
+	*)
+		err "cannot determine the current MLO state"
+		return 2
+		;;
+	esac
+}
+
+usage() {
+	cat <<'EOF'
+Usage: sr7420-mlo <command> [options]
+
+  status [json]      show MLO state (uci + live ap-mld* interfaces)
+  on                 set mlo=1 on both AP interfaces and run "wifi reload"
+  off                set mlo=0 on both AP interfaces and run "wifi reload"
+  toggle             flip the current state
+  set <on|off|1|0>   explicit form used by the rpcd/LuCI backend
+  reload             only run "wifi reload" (apply pending wireless config)
+
+Options:
+  -n, --no-reload    update /etc/config/wireless without reloading WiFi
+
+Environment:
+  SR7420_MLO_WIFI=/path/to/wifi   override the wifi command
+  SR7420_MLO_RADIOS="radio0 radio1"
+
+The MLO switch is a hostapd-level hot change: "wifi reload" re-creates the
+AP interfaces in a few seconds and the device is not rebooted.  Turning MLO
+off is the supported fallback to normal 2.4 GHz + 5 GHz operation; turning it
+on again restores ap-mld0 / ap-mld1.
+EOF
+}
+
+main() {
+	local cmd="$1" arg positional=""
+
+	[ $# -gt 0 ] && shift
+
+	for arg in "$@"; do
+		case "$arg" in
+		-n|--no-reload) NO_RELOAD=1 ;;
+		-*) err "unknown option: $arg"; return 2 ;;
+		*) positional="$positional $arg" ;;
+		esac
+	done
+	set -- $positional
+
+	case "$cmd" in
+	''|help|-h|--help)
+		usage
+		;;
+	status)
+		if [ "$1" = json ]; then
+			status_json
+		else
+			status_text
+		fi
+		;;
+	on) set_mlo 1 ;;
+	off) set_mlo 0 ;;
+	toggle) toggle_mlo ;;
+	set)
+		[ -n "$1" ] || { err "set needs on|off|1|0"; return 2; }
+		set_mlo "$1"
+		;;
+	reload) reload_wifi ;;
+	*)
+		err "unknown command: $cmd"
+		usage >&2
+		return 2
+		;;
+	esac
+}
+
+main "$@"

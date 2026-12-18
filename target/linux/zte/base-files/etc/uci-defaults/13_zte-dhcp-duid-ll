@@ -52,7 +52,7 @@ read_netdev_mac() {
 discover_hw_mac() {
 	local dev mac p
 
-	for dev in wan pon eth0 lan1 lan2 lan3 lan4; do
+	for dev in wan pon eth0 lan1 lan2 lan3; do
 		mac="$(read_netdev_mac "$dev")" && { printf '%s' "$mac"; return 0; }
 	done
 

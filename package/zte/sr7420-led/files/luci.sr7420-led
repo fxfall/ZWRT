@@ -1,0 +1,131 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# rpcd plugin for the SR7420 RGB LED boards / front-panel status LEDs.
+# All validation and sysfs/uci work happens in /usr/sbin/sr7420-led; this
+# script only translates the ubus method arguments.
+#
+#   ubus call luci.sr7420-led status
+#   ubus call luci.sr7420-led preview '{"mode":4,"red":255,"green":255,"blue":255,"bright":100,"speed":5}'
+
+LED="${SR7420_LED:-/usr/sbin/sr7420-led}"
+
+esc() {
+	printf '%s' "$1" | tr -d '\n' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+jget() {
+	jsonfilter -s "$1" -e "@.$2" 2>/dev/null
+}
+
+reply() {
+	printf '{"ok":%s,"message":"%s"}\n' "$1" "$(esc "$2")"
+}
+
+run() {
+	local out
+	if out=$("$@" 2>&1); then
+		reply 1 ''
+	else
+		reply 0 "${out:-command failed}"
+	fi
+}
+
+case "$1" in
+list)
+	cat <<'EOF'
+{
+	"status": {},
+	"get_config": {},
+	"preview": { "mode": 0, "red": 255, "green": 0, "blue": 0, "bright": 100, "speed": 5 },
+	"apply": { "event": "ready" },
+	"off": {},
+	"blink": { "count": 2, "on_ms": 200, "off_ms": 250 },
+	"set_scene": { "name": "", "mode": 0, "red": 255, "green": 255, "blue": 255, "bright": 100, "speed": 5, "enable": 1 },
+	"set_global": { "key": "", "value": "" },
+	"set_gpio": { "led": "red", "state": "on", "count": 2, "on_ms": 500, "off_ms": 500 },
+	"restart": {},
+	"takeover": {}
+}
+EOF
+	;;
+call)
+	method="$2"
+	input="$(cat)"
+	case "$method" in
+	status)
+		"$LED" status json
+		;;
+	get_config)
+		"$LED" config
+		;;
+	preview)
+		mode=$(jget "$input" mode)
+		red=$(jget "$input" red)
+		green=$(jget "$input" green)
+		blue=$(jget "$input" blue)
+		bright=$(jget "$input" bright)
+		speed=$(jget "$input" speed)
+		run "$LED" preview "${mode:-0}" "${red:-255}" "${green:-0}" \
+			"${blue:-0}" "${bright:-100}" "${speed:-5}"
+		;;
+	apply)
+		run "$LED" event "$(jget "$input" event)"
+		;;
+	off)
+		run "$LED" off
+		;;
+	blink)
+		count=$(jget "$input" count)
+		on_ms=$(jget "$input" on_ms)
+		off_ms=$(jget "$input" off_ms)
+		run "$LED" blink "${count:-2}" "${on_ms:-200}" "${off_ms:-250}"
+		;;
+	set_scene)
+		name=$(jget "$input" name)
+		mode=$(jget "$input" mode)
+		red=$(jget "$input" red)
+		green=$(jget "$input" green)
+		blue=$(jget "$input" blue)
+		bright=$(jget "$input" bright)
+		speed=$(jget "$input" speed)
+		enable=$(jget "$input" enable)
+		run "$LED" set-scene "$name" "${mode:-0}" "${red:-255}" \
+			"${green:-255}" "${blue:-255}" "${bright:-100}" \
+			"${speed:-5}" "${enable:-1}"
+		;;
+	set_global)
+		run "$LED" set-global \
+			"$(jget "$input" key)" \
+			"$(jget "$input" value)"
+		;;
+	set_gpio)
+		led="$(jget "$input" led)"
+		state="$(jget "$input" state)"
+		if [ -z "$led" ] || [ -z "$state" ]; then
+			reply 0 'set_gpio needs "led" and "state"'
+			exit 0
+		fi
+		if [ "$state" = blink ]; then
+			run "$LED" gpio "$led" blink \
+				"$(jget "$input" count)" \
+				"$(jget "$input" on_ms)" \
+				"$(jget "$input" off_ms)"
+		else
+			run "$LED" gpio "$led" "$state" \
+				"$(jget "$input" on_ms)" \
+				"$(jget "$input" off_ms)"
+		fi
+		;;
+	restart)
+		run "$LED" restart
+		;;
+	takeover)
+		run "$LED" legacy takeover
+		;;
+	*)
+		reply 0 "unknown method: ${method:-none}"
+		;;
+	esac
+	;;
+esac

@@ -1329,6 +1329,12 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 	return true;
 }
 
+static inline bool omci_enh_sec_active(const struct zte_pond_ctx *ctx)
+{
+	return ctx && ctx->cfg.enh_sec_enable &&
+	       ctx->cfg.pon_mode != ZTE_PON_MODE_GPON;
+}
+
 void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 {
 	struct zte_omci_me *e;
@@ -1364,14 +1370,16 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 
 	/* ME 256: ONU-G */
 	e = mib_instantiate(ctx, find_me_spec(256), 0, false);
-	set_ascii(e, 1, ctx->cfg.vendor_id);
-	set_ascii(e, 2, ctx->cfg.hw_ver);
-	memcpy(e->attrs[3].val, ctx->cfg.sn_bytes, 8);
-	set_u8(e, 4, 2); /* Priority + rate controlled */
-	set_ascii(e, 10, ctx->cfg.loid);
-	set_ascii(e, 11, ctx->cfg.loid_passwd);
-	set_u8(e, 12, ctx->auth_status >= 0 ? (uint8_t)ctx->auth_status : 0U);
-	set_u16(e, 13, 0x0003U);
+	if (e) {
+		set_ascii(e, 1, ctx->cfg.vendor_id);
+		set_ascii(e, 2, ctx->cfg.hw_ver);
+		memcpy(e->attrs[3].val, ctx->cfg.sn_bytes, 8);
+		set_u8(e, 4, 2); /* Priority + rate controlled */
+		set_ascii(e, 10, ctx->cfg.loid);
+		set_ascii(e, 11, ctx->cfg.loid_passwd);
+		set_u8(e, 12, ctx->auth_status >= 0 ? (uint8_t)ctx->auth_status : 0U);
+		set_u16(e, 13, 0x0003U);
+	}
 
 	/* ME 257: ONU2-G */
 	e = mib_instantiate(ctx, find_me_spec(257), 0, false);
@@ -1410,11 +1418,13 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 	set_ascii(e, 5, ctx->cfg.equipment_id);
 
 	e = mib_instantiate(ctx, find_me_spec(6), 0x0101U, false);
-	set_u8(e, 1, 47U);
-	set_u8(e, 2, ctx->cfg.ge_ports ? ctx->cfg.ge_ports : 4U);
-	memcpy(e->attrs[3].val, ctx->cfg.sn_bytes, 8);
-	set_ascii(e, 4, ctx->cfg.hw_ver);
-	set_ascii(e, 5, ctx->cfg.vendor_id);
+	if (e) {
+		set_u8(e, 1, 47U);
+		set_u8(e, 2, ctx->cfg.ge_ports ? ctx->cfg.ge_ports : 4U);
+		memcpy(e->attrs[3].val, ctx->cfg.sn_bytes, 8);
+		set_ascii(e, 4, ctx->cfg.hw_ver);
+		set_ascii(e, 5, ctx->cfg.vendor_id);
+	}
 
 	/* ME 329 & ME 264: VEIP (0x0101) for HGU L3 routing */
 	e = mib_instantiate(ctx, find_me_spec(329), 0x0101U, false);
@@ -1454,7 +1464,8 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 		uint16_t tcont_id = (uint16_t)(0x8000U | tc);
 
 		e = mib_instantiate(ctx, find_me_spec(262), tcont_id, false);
-		set_u16(e, 1, 0xffffU);
+		set_u16(e, 1, (ctx->cfg.pon_mode == ZTE_PON_MODE_GPON) ?
+			      0x00ffU : 0xffffU);
 		set_u8(e, 2, 1U);
 		set_u8(e, 3, 1U);
 
@@ -1479,7 +1490,8 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 
 	/* ME 134: IP Host Config Data */
 	e = mib_instantiate(ctx, find_me_spec(134), 1U, false);
-	memcpy(e->attrs[2].val, ctx->local_mac, 6);
+	if (e)
+		memcpy(e->attrs[2].val, ctx->local_mac, 6);
 
 	/* ME 131: OLT-G */
 	mib_instantiate(ctx, find_me_spec(131), 0U, false);
@@ -1490,40 +1502,51 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 		struct zte_omci_table *mt = ensure_attr_table(ctx, &e->attrs[1]);
 
 		if (mt) {
+			uint16_t row_seq = 0;
+
 			for (i = 0; i < sizeof(g_me_specs) / sizeof(g_me_specs[0]) &&
 				    mt->row_count < ZTE_MAX_TABLE_ROWS; i++) {
 				uint8_t row[2], key[2];
 
+				if (g_me_specs[i].class_id == 332U &&
+				    !omci_enh_sec_active(ctx))
+					continue;
 				put_be16(row, g_me_specs[i].class_id);
-				put_be16(key, (uint16_t)i);
+				put_be16(key, row_seq++);
 				tbl_insert_sorted(mt, key, 2U, row, 2U);
 			}
 		}
 	}
 
-	/* ME 332: Enhanced Security Control */
-	if (ctx->cfg.enh_sec_enable) {
+	/* ME 332: Enhanced Security Control (ITU-T G.987.3 / G.9807.1 10G PON only) */
+	if (omci_enh_sec_active(ctx)) {
 		e = mib_instantiate(ctx, find_me_spec(332), 0U, false);
-		set_u8(e, 4, (uint8_t)ctx->esc_active_crypto);
-		set_u8(e, 9, 1U);
-		memset(e->attrs[10].val, 0xff, 16U);
-		ensure_attr_table(ctx, &e->attrs[2]);
-		ensure_attr_table(ctx, &e->attrs[5]);
-		ensure_attr_table(ctx, &e->attrs[6]);
-		ensure_attr_table(ctx, &e->attrs[7]);
+		if (e) {
+			set_u8(e, 4, (uint8_t)ctx->esc_active_crypto);
+			set_u8(e, 9, 1U);
+			memset(e->attrs[10].val, 0xff, 16U);
+			ensure_attr_table(ctx, &e->attrs[2]);
+			ensure_attr_table(ctx, &e->attrs[5]);
+			ensure_attr_table(ctx, &e->attrs[6]);
+			ensure_attr_table(ctx, &e->attrs[7]);
+		}
 	}
 
 	/* ME 65529 & ME 65530: CTC Extended ONU Info & LOID Auth */
 	e = mib_instantiate(ctx, find_me_spec(65529), 0U, false);
-	memcpy(e->attrs[1].val, op_id, 4);
-	set_ascii(e, 2, ctx->cfg.loid);
-	set_ascii(e, 3, ctx->cfg.loid_passwd);
+	if (e) {
+		memcpy(e->attrs[1].val, op_id, 4);
+		set_ascii(e, 2, ctx->cfg.loid);
+		set_ascii(e, 3, ctx->cfg.loid_passwd);
+	}
 
 	e = mib_instantiate(ctx, find_me_spec(65530), 0U, false);
-	memcpy(e->attrs[1].val, op_id, 4);
-	set_ascii(e, 2, ctx->cfg.loid);
-	set_ascii(e, 3, ctx->cfg.loid_passwd);
-	set_u8(e, 4, ctx->auth_status >= 0 ? (uint8_t)ctx->auth_status : 0U);
+	if (e) {
+		memcpy(e->attrs[1].val, op_id, 4);
+		set_ascii(e, 2, ctx->cfg.loid);
+		set_ascii(e, 3, ctx->cfg.loid_passwd);
+		set_u8(e, 4, ctx->auth_status >= 0 ? (uint8_t)ctx->auth_status : 0U);
+	}
 }
 
 void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
@@ -1603,7 +1626,7 @@ void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
 			ZTE_ESC_CRYPTO_HMAC_SHA256 : ZTE_ESC_CRYPTO_AES_CMAC_128;
 	}
 	e = mib_find(ctx, 332, 0U);
-	if (ctx->cfg.enh_sec_enable && !e) {
+	if (omci_enh_sec_active(ctx) && !e) {
 		e = mib_instantiate(ctx, find_me_spec(332), 0U, false);
 		if (e) {
 			set_u8(e, 4, (uint8_t)ctx->esc_active_crypto);
@@ -1614,9 +1637,9 @@ void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
 			ensure_attr_table(ctx, &e->attrs[6]);
 			ensure_attr_table(ctx, &e->attrs[7]);
 		}
-	} else if (ctx->cfg.enh_sec_enable && e && ctx->esc_auth_state <= 1U) {
+	} else if (omci_enh_sec_active(ctx) && e && ctx->esc_auth_state <= 1U) {
 		set_u8(e, 4, (uint8_t)ctx->esc_active_crypto);
-	} else if (!ctx->cfg.enh_sec_enable && e) {
+	} else if (!omci_enh_sec_active(ctx) && e) {
 		e->used = false;
 	}
 }
@@ -1675,6 +1698,7 @@ static void copy_trimmed_ascii(const uint8_t *src, size_t len, char *dst,
 static void build_mib_upload_snapshot(struct zte_pond_ctx *ctx)
 {
 	size_t i;
+	bool logged_oversize = false, logged_trunc = false;
 
 	ctx->upload_count = 0;
 	for (i = 0; i < ctx->mib_count; i++) {
@@ -1686,16 +1710,29 @@ static void build_mib_upload_snapshot(struct zte_pond_ctx *ctx)
 
 		if (!e->used)
 			continue;
-		/* Hide ME 332 from MIB Upload when enhanced security is disabled */
-		if (e->class_id == 332 && !ctx->cfg.enh_sec_enable)
+		/* Hide ME 332 from MIB Upload when enhanced security is inactive */
+		if (e->class_id == 332 && !omci_enh_sec_active(ctx))
 			continue;
 
 		for (aidx = 1; aidx <= ZTE_MAX_ATTRS; aidx++) {
 			const struct zte_omci_attr *a = &e->attrs[aidx];
 
 			if (!a->present || !a->upload || a->is_table ||
-			    a->len == 0 || a->len > 26U)
+			    a->len == 0)
 				continue;
+			if (a->len > 26U) {
+				if (!logged_oversize) {
+					logged_oversize = true;
+					zte_pond_log_event_prio(
+						ctx, LOG_WARNING, "omci",
+						"MIB upload skipped >26B scalar attr (ME %u.%u attr %u len=%u)",
+						(unsigned int)e->class_id,
+						(unsigned int)e->entity_id,
+						(unsigned int)aidx,
+						(unsigned int)a->len);
+				}
+				continue;
+			}
 
 			if (cur_len + a->len > 26U && cur_mask != 0) {
 				if (ctx->upload_count < ZTE_MAX_UPLOAD_RECS) {
@@ -1706,6 +1743,12 @@ static void build_mib_upload_snapshot(struct zte_pond_ctx *ctx)
 					r->mask = cur_mask;
 					memcpy(r->vals, cur_vals, cur_len);
 					r->val_len = cur_len;
+				} else if (!logged_trunc) {
+					logged_trunc = true;
+					zte_pond_log_event_prio(
+						ctx, LOG_WARNING, "omci",
+						"MIB upload snapshot reached %u records; remaining attributes truncated",
+						(unsigned int)ZTE_MAX_UPLOAD_RECS);
 				}
 				cur_mask = 0;
 				cur_len = 0;
@@ -1716,14 +1759,22 @@ static void build_mib_upload_snapshot(struct zte_pond_ctx *ctx)
 			cur_mask |= attr_bit(aidx);
 		}
 
-		if (cur_mask != 0 && ctx->upload_count < ZTE_MAX_UPLOAD_RECS) {
-			struct zte_omci_upload_rec *r =
-				&ctx->upload_recs[ctx->upload_count++];
-			r->class_id = e->class_id;
-			r->entity_id = e->entity_id;
-			r->mask = cur_mask;
-			memcpy(r->vals, cur_vals, cur_len);
-			r->val_len = cur_len;
+		if (cur_mask != 0) {
+			if (ctx->upload_count < ZTE_MAX_UPLOAD_RECS) {
+				struct zte_omci_upload_rec *r =
+					&ctx->upload_recs[ctx->upload_count++];
+				r->class_id = e->class_id;
+				r->entity_id = e->entity_id;
+				r->mask = cur_mask;
+				memcpy(r->vals, cur_vals, cur_len);
+				r->val_len = cur_len;
+			} else if (!logged_trunc) {
+				logged_trunc = true;
+				zte_pond_log_event_prio(
+					ctx, LOG_WARNING, "omci",
+					"MIB upload snapshot reached %u records; remaining attributes truncated",
+					(unsigned int)ZTE_MAX_UPLOAD_RECS);
+			}
 		}
 	}
 }
@@ -1933,7 +1984,7 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 	if (ak || !ar)
 		return 0;
 
-	if (class_id == 332 && !ctx->cfg.enh_sec_enable) {
+	if (class_id == 332 && !omci_enh_sec_active(ctx)) {
 		*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 					       class_id, entity_id,
 					       OMCI_RES_UNKNOWN_ME, tx, tx_cap);

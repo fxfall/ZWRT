@@ -1,0 +1,15 @@
+{
+	"luci-app-sr7420-mlo": {
+		"description": "Grant access to the SR7420 MLO hot switch",
+		"read": {
+			"ubus": {
+				"luci.sr7420-mlo": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.sr7420-mlo": [ "set", "reload" ]
+			}
+		}
+	}
+}

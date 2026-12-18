@@ -245,6 +245,8 @@ static size_t decode_chunked_inplace(char *buf, size_t len)
 
 int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 {
+	if (!resp)
+		return -1;
 	memset(resp, 0, sizeof(*resp));
 	if (!req || !req->url) {
 		snprintf(resp->err, sizeof(resp->err), "missing url");

@@ -1,0 +1,15 @@
+{
+	"luci-app-sr7420-led": {
+		"description": "Grant access to the SR7420 RGB LED board and status LED control",
+		"read": {
+			"ubus": {
+				"luci.sr7420-led": [ "status", "get_config" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.sr7420-led": [ "preview", "apply", "off", "blink", "set_scene", "set_global", "set_gpio", "restart", "takeover" ]
+			}
+		}
+	}
+}

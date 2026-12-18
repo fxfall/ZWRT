@@ -4,8 +4,8 @@
 'require rpc';
 'require ui';
 
-var CSS_ID = 'zpon-stylesheet-v3-r10';
-var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=3.0.0-10';
+var CSS_ID = 'zpon-stylesheet-v3-r12';
+var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=3.0.0-12';
 
 var MGR_RPC_METHODS = {
 	'status-json': 'status_json',
@@ -244,7 +244,11 @@ function downloadTmpFile(tmpPath, filename) {
 }
 
 function notify(type, message) {
-	ui.addNotification(null, E('p', {}, message), type || 'info');
+	var t = type || 'info';
+	if (t === 'info' || t === 'notice' || t === 'success')
+		ui.addTimeLimitedNotification(null, E('p', {}, message), 3500, 'notice');
+	else
+		ui.addNotification(null, E('p', {}, message), t);
 }
 
 function flagOn(v) {
@@ -288,6 +292,8 @@ function modeLabel(mode) {
 function stateTone(drv) {
 	if (!drv || !drv.present)
 		return 'err';
+	if (drv.init_stage === 'disabled' || (!flagOn(drv.initialized) && !flagOn(drv.tx_enabled)))
+		return 'muted';
 	var s = String(drv.onu_state || '');
 	if (flagOn(drv.rx_los))
 		return 'err';

@@ -1,0 +1,89 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# First boot / install setup for the SR7420 LED management package:
+#   1. create "config led" entries for the front-panel RED/WHITE status LEDs
+#      so the standard /etc/init.d/led service drives them (the built-in
+#      mechanism is perfectly adequate for max_brightness=1 GPIO LEDs),
+#   2. enable /etc/init.d/sr7420-led,
+#   3. migrate away from the legacy /etc/init.d/ledboard scene scripts when the
+#      MCU is reachable, so only one component writes LED frames.
+#
+# Idempotent: existing user configuration is never overwritten.
+
+[ -x /usr/sbin/sr7420-led ] || exit 0
+
+is_sr7420() {
+	case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+	zte,zx279133-sr7420*) return 0 ;;
+	esac
+	case "$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null)" in
+	*zte,zx279133-sr7420*) return 0 ;;
+	esac
+	[ -d /sys/class/leds/sr7420:white:status ] && return 0
+	ls -d /sys/bus/i2c/devices/*-0038 >/dev/null 2>&1 && return 0
+	return 1
+}
+
+is_sr7420 || exit 0
+
+CHANGED=0
+
+add_system_led() {
+	local sec="led_$1" name="$2" sysfs="$3" trigger="$4" default="$5"
+
+	[ -d "/sys/class/leds/$sysfs" ] || return 0
+	[ -n "$(uci -q get "system.$sec")" ] && return 0
+
+	uci -q set "system.$sec=led"
+	uci -q set "system.$sec.name=$name"
+	uci -q set "system.$sec.sysfs=$sysfs"
+	uci -q set "system.$sec.trigger=$trigger"
+	uci -q set "system.$sec.default=$default"
+	CHANGED=1
+}
+
+# WHITE = ready/steady, RED = boot/fault; both are active-low gpio-leds and
+# the kernel LED class hides the polarity.
+add_system_led white 'Status white' 'sr7420:white:status' 'default-on' '1'
+add_system_led red 'Status red' 'sr7420:red:status' 'none' '0'
+
+[ "$CHANGED" = 1 ] && uci -q commit system
+
+/etc/init.d/sr7420-led enable 2>/dev/null
+
+frame_ok=0
+ls /sys/bus/i2c/devices/*-0038/frame >/dev/null 2>&1 && frame_ok=1
+
+legacy=$(uci -q get sr7420-led.main.legacy)
+[ -n "$legacy" ] || legacy=auto
+
+case "$legacy" in
+ignore)
+	logger -t sr7420-led 'legacy=ignore: keeping /etc/init.d/ledboard as owner, sr7420-led stays passive while it is enabled'
+	;;
+takeover)
+	if [ -x /etc/init.d/ledboard ]; then
+		/etc/init.d/ledboard stop >/dev/null 2>&1
+		/etc/init.d/ledboard disable >/dev/null 2>&1
+	fi
+	logger -t sr7420-led 'legacy=takeover: /etc/init.d/ledboard disabled, scenes driven by sr7420-led'
+	;;
+*)
+	# auto: only take over when the MCU is actually reachable, otherwise the
+	# known-good legacy scripts keep running.
+	if [ "$frame_ok" = 1 ] && [ -x /etc/init.d/ledboard ]; then
+		/etc/init.d/ledboard stop >/dev/null 2>&1
+		/etc/init.d/ledboard disable >/dev/null 2>&1
+		uci -q set sr7420-led.main.legacy='takeover'
+		uci -q commit sr7420-led
+		logger -t sr7420-led 'legacy /etc/init.d/ledboard disabled, scenes now driven by sr7420-led'
+	fi
+	;;
+esac
+
+# Apply the new /etc/config/system entries right away (harmless during boot,
+# the standard LED service would read them on its own start as well).
+[ -x /etc/init.d/led ] && /etc/init.d/led restart >/dev/null 2>&1
+
+exit 0

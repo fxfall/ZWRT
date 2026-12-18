@@ -726,6 +726,8 @@ body.dark .zpon-modal,
 .zpon-modal {
 	max-width: 620px !important;
 	width: min(calc(100% - 1rem), 620px) !important;
+	max-height: none !important;
+	overflow: visible !important;
 	background: var(--zpon-surface) !important;
 	color: var(--zpon-text) !important;
 	border: 1px solid var(--zpon-border-strong);

@@ -1,0 +1,16 @@
+{
+	"admin/system/sr7420-led": {
+		"title": "SR7420 LED",
+		"order": 62,
+		"action": {
+			"type": "view",
+			"path": "system/sr7420-led"
+		},
+		"depends": {
+			"acl": [ "luci-app-sr7420-led" ],
+			"fs": {
+				"/usr/sbin/sr7420-led": "executable"
+			}
+		}
+	}
+}

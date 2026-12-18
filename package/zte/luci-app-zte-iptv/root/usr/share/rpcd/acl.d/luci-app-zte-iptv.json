@@ -22,6 +22,9 @@
 				],
 				"network.device": [
 					"status"
+				],
+				"luci.zte-iptv": [
+					"status"
 				]
 			},
 			"file": {

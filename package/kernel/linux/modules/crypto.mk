@@ -1210,3 +1210,21 @@ endef
 
 $(eval $(call KernelPackage,crypto-xxhash))
 
+
+define KernelPackage/crypto-krb5
+  TITLE:=Kerberos 5 CryptoAPI support
+  DEPENDS:=+kmod-crypto-aead +kmod-crypto-authenc +kmod-crypto-cmac \
+	+kmod-crypto-hmac +kmod-crypto-manager +kmod-crypto-sha1 \
+	+kmod-crypto-sha256 +kmod-crypto-sha512
+  KCONFIG:= \
+	CONFIG_CRYPTO_KRB5 \
+	CONFIG_CRYPTO_KRB5ENC
+  FILES:=$(if $(K618), \
+	$(LINUX_DIR)/crypto/krb5/krb5.ko \
+	$(LINUX_DIR)/crypto/krb5enc.ko)
+  AUTOLOAD:=$(if $(K618),$(call AutoLoad,09,krb5enc krb5))
+  $(call AddDepends/crypto)
+endef
+
+$(eval $(call KernelPackage,crypto-krb5))
+

@@ -1,0 +1,90 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# rpcd plugin for the SR7420 MLO hot switch.
+#
+# All uci validation and the "wifi reload" call happen in
+# /usr/sbin/sr7420-mlo; this script only translates the ubus arguments.
+#
+#   ubus call luci.sr7420-mlo status
+#   ubus call luci.sr7420-mlo set '{"enable":1,"reload":1}'
+#   ubus call luci.sr7420-mlo set '{"enable":0}'
+#   ubus call luci.sr7420-mlo reload
+
+MLO="${SR7420_MLO:-/usr/sbin/sr7420-mlo}"
+
+esc() {
+	printf '%s' "$1" | tr -d '\n' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+jget() {
+	jsonfilter -s "$1" -e "@.$2" 2>/dev/null
+}
+
+reply() {
+	printf '{"ok":%s,"message":"%s"}\n' "$1" "$(esc "$2")"
+}
+
+run() {
+	local out
+	if out=$("$@" 2>&1); then
+		reply 1 ''
+	else
+		reply 0 "${out:-command failed}"
+	fi
+}
+
+# Accept both 0/1 and true/false from ubus callers (LuCI sends numbers, a
+# hand-written "ubus call" may send booleans).
+norm_bool() {
+	case "$1" in
+	1|true|on|yes) printf '1' ;;
+	0|false|off|no) printf '0' ;;
+	'') printf '' ;;
+	*) printf '' ;;
+	esac
+}
+
+case "$1" in
+list)
+	cat <<'EOF'
+{
+	"status": {},
+	"set": { "enable": 1, "reload": 1 },
+	"reload": {}
+}
+EOF
+	;;
+call)
+	method="$2"
+	input="$(cat)"
+
+	case "$method" in
+	status)
+		"$MLO" status json
+		;;
+	set)
+		enable=$(norm_bool "$(jget "$input" enable)")
+		reload=$(norm_bool "$(jget "$input" reload)")
+
+		if [ -z "$enable" ]; then
+			reply 0 'set needs "enable": 1|0'
+			exit 0
+		fi
+		[ -n "$reload" ] || reload=1
+
+		if [ "$reload" = 0 ]; then
+			run "$MLO" set "$enable" --no-reload
+		else
+			run "$MLO" set "$enable"
+		fi
+		;;
+	reload)
+		run "$MLO" reload
+		;;
+	*)
+		reply 0 "unknown method: ${method:-none}"
+		;;
+	esac
+	;;
+esac

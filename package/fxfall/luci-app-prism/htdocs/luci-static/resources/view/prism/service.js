@@ -147,6 +147,7 @@ return view.extend({
 					E('td', { 'class': 'td left' }, E('strong', {}, _('快捷控制'))),
 					E('td', { 'class': 'td left' }, E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;' }, [
 						E('button', {
+							'type': 'button',
 							'class': 'btn cbi-button cbi-button-apply',
 							'click': function(ev) {
 								ev.preventDefault();
@@ -154,6 +155,7 @@ return view.extend({
 							}
 						}, st.running ? _('重启服务') : _('启动服务')),
 						E('button', {
+							'type': 'button',
 							'class': 'btn cbi-button cbi-button-reload',
 							'click': function(ev) {
 								ev.preventDefault();
@@ -161,6 +163,7 @@ return view.extend({
 							}
 						}, _('重载防火墙')),
 						E('button', {
+							'type': 'button',
 							'class': 'btn cbi-button cbi-button-reset',
 							'click': function(ev) {
 								ev.preventDefault();
@@ -278,10 +281,6 @@ return view.extend({
 		o = s.taboption('advanced', form.Value, 'tun_mtu', _('接口 MTU'));
 		o.datatype = 'range(1280,9000)';
 		o.default = '1500';
-
-		o = s.taboption('advanced', form.Flag, 'use_reserved_mem', _('预留物理内存状态持久化'),
-			_('使用设备保留内存自动缓存地址映射与配置快照，降低闪存写入磨损并加速重启恢复。'));
-		o.default = '1';
 
 		o = s.taboption('advanced', form.DynamicList, 'lan_ifaces', _('额外受管局域网接口'),
 			_('留空默认自动识别主局域网桥接接口 (br-lan)。'));

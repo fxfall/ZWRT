@@ -24,7 +24,7 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
 ---
 --- a/drivers/phy/zte/phy-zx279133-uni-serdes.c
 +++ b/drivers/phy/zte/phy-zx279133-uni-serdes.c
-@@ -274,6 +274,10 @@
+@@ -275,6 +275,10 @@
  	for (i = 0; i < count; i++) {
  		u32 val = profile[i];
  
@@ -35,7 +35,7 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  		/*
  		 * OEM plat_132.ko:uni_serdes1_mode_set() keeps offset +0x258
  		 * at 0x08b80050 (whereas uni_serdes_init(0) overrides +0x58 to
-@@ -334,9 +338,15 @@
+@@ -335,9 +339,15 @@
  		zx279133_uni_serdes_disable_hw(priv);
  	}
  
@@ -56,7 +56,7 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  		u32 lane_off = zx279132_uni_lane_off(priv);
 --- a/drivers/net/ethernet/zte/zx279133-mac.c
 +++ b/drivers/net/ethernet/zte/zx279133-mac.c
-@@ -347,12 +347,16 @@
+@@ -347,6 +347,7 @@
  				      ZX279133_XPCS_AN_INTR_EN |
  				      ZX279133_XPCS_SGMII_LINK_STS |
  				      ZX279133_XPCS_PCS_MODE_MASK,
@@ -64,16 +64,17 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  				      FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2));
  }
  
- int zx279133_xpcs_set_bypass(struct zx279133_eth *eth, bool enabled)
+@@ -354,6 +355,9 @@
  {
  	int value;
-+
+ 
 +	if (eth->is_zx279132)
 +		enabled = false;
- 
++
  	value = zx279133_xpcs_read(eth, MDIO_MMD_PCS, ZX279133_XPCS_BYPASS_REG);
  	if (value < 0)
-@@ -473,7 +477,7 @@
+ 		return value;
+@@ -580,7 +584,7 @@
  	else
  		writel(value & ~ZX279133_XMAC_HALF_DUPLEX,
  		       xmac + ZX279133_XMAC_DUPLEX);
@@ -82,8 +83,8 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  	       xmac + ZX279133_XMAC_RX_CTRL);
  	writel(0x80000001, xmac + ZX279133_XMAC_FRAME_CFG);
  	writel(2, xmac + ZX279133_XMAC_MODE_CFG);
-@@ -551,10 +555,37 @@
- 				   control & ~MDIO_CTRL1_LPOWER);
+@@ -638,10 +642,49 @@
+ 		zx279133_xmac_stats_start(eth);
  }
  
 +static int zx279132_xmac_post_uni_rearm(struct zx279133_eth *eth,
@@ -117,11 +118,23 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  				    phy_interface_t interface)
  {
 -	bool restart_uni = eth->zx201_tagging &&
-+	bool restart_uni = !eth->is_zx279132 && eth->zx201_tagging &&
++	/*
++	 * The XMAC1 soft reset below pulses SYS_SOFT_RESET BIT(11) in the
++	 * shared 0x2c0004 word.  On SR7420 the PON SerDes RX channel then
++	 * loses CDR lock: 0x160000e4 bit1 goes 1 -> 0 while bit0 (LOS)
++	 * stays 0, i.e. light is still present but the RX channel is no
++	 * longer locked.  A plain delay does not restore the 49-word SerDes
++	 * profile or the RX adaptation state.
++	 * The vendor xmac_init_by_work_mode() always re-runs uni_serdes_init()
++	 * (PON SerDes mode 13 via zx_pon_clk_reset_init()) after xmac_reset(),
++	 * so power-cycle the SerDes for every 10GBASE-R user, not only the
++	 * ZX201 companion.
++	 */
++	bool restart_uni = !eth->is_zx279132 &&
  			   interface == PHY_INTERFACE_MODE_10GBASER;
  	u32 gate, value;
  	int ret;
-@@ -592,6 +623,9 @@
+@@ -686,6 +729,9 @@
  
  	zx279133_xmac_program(eth,
  		interface == PHY_INTERFACE_MODE_10GBASER ? 0 : 6, DUPLEX_FULL);
@@ -131,7 +144,7 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  	gate = readl(eth->base + 0x00b8);
  	if (gate & BIT(4))
  		writel(gate & ~BIT(4), eth->base + 0x00b8);
-@@ -635,6 +669,9 @@
+@@ -729,6 +775,9 @@
  
  	zx279133_xmac_program(eth, speed_code, duplex);
  
@@ -143,7 +156,7 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  		writel(gate & ~BIT(4), eth->base + 0x00b8);
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -1913,8 +1913,8 @@
+@@ -1990,8 +1990,8 @@
  	ndev->netdev_ops = &zx279133_netdev_ops;
  	ndev->ethtool_ops = &zx279133_ethtool_ops;
  	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
@@ -193,35 +206,8 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  		of_node_put(phy_np);
 --- a/drivers/clk/clk-zx279133.c
 +++ b/drivers/clk/clk-zx279133.c
-@@ -790,7 +790,7 @@
- 
- 	hw = devm_clk_hw_register_gate_parent_hw(dev, "uni_serdes_pclk",
- 						 priv->parents[ZX279133_PARENT_SYS_PCLK],
--						 0,
-+						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
- 						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
- 						 8, 0, &priv->lock);
- 	if (IS_ERR(hw))
-@@ -800,7 +800,7 @@
- 
- 	hw = devm_clk_hw_register_gate_parent_hw(dev, "uni_serdes_50m",
- 						 priv->parents[ZX279133_PARENT_CLK50M],
--						 0,
-+						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
- 						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
- 						 9, 0, &priv->lock);
- 	if (IS_ERR(hw))
-@@ -821,7 +821,7 @@
- 	/* NPPT uses the vendor-named PON WOE1 working-clock path. */
- 	hw = devm_clk_hw_register_gate_parent_hw(dev, "pon_woe1_wclk",
- 						 priv->parents[ZX279133_PARENT_PON_NPPT_WCLK_MUX],
--						 0,
-+						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
- 						 base + ZX279133_TOPCRM_PON_GATE_CTRL,
- 						 10, 0, &priv->lock);
- 	if (IS_ERR(hw))
-@@ -844,9 +844,15 @@
- 								 &priv->lock);
+@@ -1075,9 +1075,15 @@
+ 								 &zx279133_topcrm_lock);
  		} else {
  			struct clk_hw *parent = priv->parents[desc->parent];
 +			unsigned long gflags = desc->flags;
@@ -235,7 +221,7 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
 -								 parent, desc->flags,
 +								 parent, gflags,
  								 reg, desc->bit_idx, 0,
- 								 &priv->lock);
+ 								 &zx279133_topcrm_lock);
  		}
 --- a/drivers/net/phy/realtek/realtek_main.c
 +++ b/drivers/net/phy/realtek/realtek_main.c
@@ -309,7 +295,7 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  static int rtl822x_serdes_write(struct phy_device *phydev, u16 reg, u16 val)
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -2070,6 +2070,33 @@
+@@ -2068,6 +2068,33 @@
  						    ZX279133_VLAN_ERAM_BASE_BLOCK);
  	u16 vid;
  	int ret;

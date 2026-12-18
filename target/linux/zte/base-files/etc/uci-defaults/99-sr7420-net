@@ -1,0 +1,151 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# SR7420 (ZXSLC BE7200 MAX) board defaults (standard router mode):
+# - the rear panel has LAN3/LAN2/LAN1/WAN 2.5G RJ45 ports and an SFP+ 10G
+#   cage; the RTL8372N PHY 7 (DT label "wan") is the panel WAN port and
+#   eth4 (XMAC1/SFP+) plus lan1..lan3 are LAN
+# - WAN gets DHCP from the uplink; LAN is br-lan (eth4 lan1..lan3 + Wi-Fi)
+#   with the standard 192.168.1.1/24 address and LAN DHCP server enabled
+# - an optional local /etc/sr7420-site.sh hook (site-specific Wi-Fi settings)
+#   is run once the wiphy is registered
+#
+# A previous AP/bridge default (marker value 1) is migrated unless its LAN
+# address was customised, in which case the existing bridge setup is left
+# alone.  The marker lives in /etc/config/system so keep-settings upgrades
+# preserve it.
+
+board="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
+if [ -z "$board" ] && [ -r /proc/device-tree/compatible ]; then
+	board="$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | sed -n '1p')"
+fi
+[ "$board" = "zte,zx279133-sr7420" ] || exit 0
+
+# /etc/uci-defaults/15_odhcpd only initializes dhcp.odhcpd when the section
+# is absent.  An inherited pre-ipv6only configuration can therefore keep
+# maindhcp=1: dnsmasq then disables DHCPv4 while odhcpd-ipv6only cannot
+# serve it.  Fresh installs get maindhcp=0 from 15_odhcpd; normalize stale
+# configurations explicitly here (this is a config-migration fix, not an
+# upstream default change).
+if [ -x /usr/sbin/dnsmasq ] && [ "$(uci -q get dhcp.odhcpd.maindhcp)" = "1" ]; then
+	uci set dhcp.odhcpd.maindhcp='0'
+	uci commit dhcp
+fi
+
+
+# Standard router mode: physical WAN is the panel WAN RJ45 ("wan"), LAN is
+# the 10G SFP+ cage (eth4) and lan1..lan3, with the LAN DHCP server serving
+# clients.  Run only once per installation; a customised old AP/bridge
+# installation (marker 1 with a non-default LAN address) is left untouched.
+marker="$(uci -q get system.@system[0].sr7420_net_defaults)"
+lan_ip="$(uci -q get network.lan.ipaddr)"
+if [ "$marker" != "2" ] && ! { [ "$marker" = "1" ] && [ -n "$lan_ip" ] && [ "$lan_ip" != "192.168.1.1" ]; }; then
+	uci -q delete network.wan
+	uci -q delete network.wan6
+	uci -q delete network.rj45
+	uci -q delete network.brlan
+	for _d in $(uci -q show network | sed -n "s/^network\.\([^.]*\)\.name='br-lan'/\1/p"); do
+		uci -q delete "network.$_d"
+	done
+	uci set network.brlan=device
+	uci set network.brlan.name='br-lan'
+	uci set network.brlan.type='bridge'
+	uci set network.brlan.ports='eth4 lan1 lan2 lan3'
+	uci -q delete network.lan
+	uci set network.lan=interface
+	uci set network.lan.device='br-lan'
+	uci set network.lan.proto='static'
+	uci set network.lan.ipaddr='192.168.1.1'
+	uci set network.lan.netmask='255.255.255.0'
+	uci set network.wan=interface
+	uci set network.wan.device='wan'
+	uci set network.wan.proto='dhcp'
+	uci set network.wan6=interface
+	uci set network.wan6.device='wan'
+	uci set network.wan6.proto='dhcpv6'
+	# Some older AP installations dropped the dnsmasq section from
+	# /etc/config/dhcp; restore a minimal one so the LAN DHCP server runs.
+	if ! uci -q get dhcp.@dnsmasq[0] >/dev/null; then
+		uci add dhcp dnsmasq >/dev/null
+		uci set dhcp.@dnsmasq[0].domain='lan'
+		uci set dhcp.@dnsmasq[0].local='/lan/'
+		uci set dhcp.@dnsmasq[0].authoritative='1'
+		uci set dhcp.@dnsmasq[0].expandhosts='1'
+		uci set dhcp.@dnsmasq[0].leasefile='/tmp/dhcp.leases'
+		uci set dhcp.@dnsmasq[0].resolvfile='/tmp/resolv.conf.d/resolv.conf.auto'
+		uci set dhcp.@dnsmasq[0].localuse='1'
+	fi
+	uci -q get dhcp.lan >/dev/null || uci set dhcp.lan=dhcp
+	uci set dhcp.lan.interface='lan'
+	uci set dhcp.lan.dhcpv4='server'
+	# odhcpd normally only does IPv6/RA here; a stale maindhcp=1 would
+	# make dnsmasq disable DHCPv4 while odhcpd-ipv6only cannot serve it.
+	uci -q get dhcp.odhcpd >/dev/null || uci set dhcp.odhcpd=odhcpd
+	uci set dhcp.odhcpd.maindhcp='0'
+	uci -q delete dhcp.lan.ignore
+	uci commit network
+	uci commit dhcp
+	uci -q set system.@system[0].sr7420_net_defaults='2'
+	uci commit system
+fi
+
+# Root SSH login: dropbear is the default SSH server; make sure it is enabled.
+[ -x /etc/init.d/dropbear ] && /etc/init.d/dropbear enable 2>/dev/null || true
+
+# Attach an interface to br-lan; ignore missing tools or a bridge that is not
+# up yet (the caller retries while the AP interfaces appear).
+attach_to_bridge() {
+	local dev="$1"
+
+	[ -d "/sys/class/net/$dev" ] || return 0
+	[ -d /sys/class/net/br-lan/brif ] || return 0
+	[ -e "/sys/class/net/$dev/master" ] && return 0
+	if command -v brctl >/dev/null 2>&1; then
+		brctl addif br-lan "$dev" 2>/dev/null && return 0
+	fi
+	if command -v ip >/dev/null 2>&1; then
+		ip link set dev "$dev" master br-lan 2>/dev/null && return 0
+	fi
+	return 0
+}
+
+# Wait for the ath12k AP interfaces and make sure they are in br-lan.  The
+# kernel interface names vary with the wireless configuration (for example
+# phy0.0-ap0 / phy0.1-ap0, or ap-mld0 / ap-mld1 when MLO is enabled), so
+# discover them instead of hardcoding one naming scheme.  netifd normally
+# bridges them through the wireless "network" option; this is a safety net
+# for configurations where the bridge line is missing.
+(
+	i=0
+	while [ $i -lt 60 ]; do
+		for ape in /sys/class/net/*; do
+			ape="${ape##*/}"
+			case "$ape" in
+			*-ap*|ap-mld*) attach_to_bridge "$ape" ;;
+			esac
+		done
+		sleep 1
+		i=$((i + 1))
+	done
+) &
+
+# wpad starts before ath12k has finished probing the two QCN6224 cards (about
+# 25 seconds in).  The first hostapd run then races the driver and leaves no
+# AP interface behind, so wait for the wiphy, apply the optional site settings
+# and re-run wifi once.
+(
+	i=0
+	while [ $i -lt 90 ]; do
+		[ -d /sys/class/ieee80211/phy0 ] && break
+		sleep 2
+		i=$((i + 1))
+	done
+	# /etc/config/wireless is generated once the wiphy is registered; run the
+	# optional local site hook here, then reload.
+	[ -x /etc/sr7420-site.sh ] && /etc/sr7420-site.sh
+	# give ath12k_mac_register() and the first hostapd attempt time to settle
+	sleep 8
+	command -v wifi >/dev/null 2>&1 && wifi reload >/dev/null 2>&1
+) &
+
+exit 0

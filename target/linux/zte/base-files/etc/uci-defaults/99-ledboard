@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Enable the SR7420 RGB LED state machine on first boot.
+#
+# The image build enables every init script by default, so this script must
+# not blindly re-enable the legacy writer when the sr7420-led package is
+# present and owns the MCU.  Doing so would leave two services competing for
+# the same i2c0 0x38 MCU on every fresh install/sysupgrade.
+
+board="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
+[ -n "$board" ] || [ ! -e /proc/device-tree ] || exit 0
+[ -z "$board" ] || [ "$board" = "zte,zx279133-sr7420" ] || exit 0
+
+LEDBOARD_INIT="${SR7420_LED_LEGACY_INIT:-/etc/init.d/ledboard}"
+SR7420_LED_BIN="${SR7420_LED_BIN:-/usr/sbin/sr7420-led}"
+FRAME_GLOB="${SR7420_LED_FRAME_GLOB:-/sys/bus/i2c/devices/*-0038/frame}"
+
+[ -x "$LEDBOARD_INIT" ] || exit 0
+
+if [ -x "$SR7420_LED_BIN" ]; then
+	legacy=$(uci -q get sr7420-led.main.legacy 2>/dev/null)
+	[ -n "$legacy" ] || legacy=auto
+	case "$legacy" in
+	takeover)
+		"$LEDBOARD_INIT" disable
+		exit 0
+		;;
+	auto)
+		# The 437 driver exposes the raw frame attribute; 99-sr7420-led (or
+		# the daemon itself) is the owner from this point on.
+		if ls $FRAME_GLOB >/dev/null 2>&1; then
+			"$LEDBOARD_INIT" disable
+			exit 0
+		fi
+		;;
+	esac
+fi
+
+"$LEDBOARD_INIT" enable
+exit 0

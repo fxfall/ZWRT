@@ -1,6 +1,10 @@
-# ZWRT 各机型 TTL 刷机教程总览
+# ZWRT 文档导航与各机型 TTL 刷机教程总览
 
-本目录汇总 ZWRT（ImmortalWrt 7.3 for ZTE `ZX279133` / `ZX279132`）全部受支持机型的 **TTL 串口刷机办法、分区保护红线与避坑说明**。
+本目录汇总 ZWRT（面向 ZTE `ZX279133` / `ZX279132` 的开源统一适配项目）的 **开发者适配与 PR 提交标准规范**，以及全部受支持机型的 **TTL 串口刷机办法、分区保护红线与避坑说明**。
+
+> [!TIP]
+> **开发者与社区贡献者必读**：
+> - 🛠 **[`new-device-and-pr-guide.md`](new-device-and-pr-guide.md) — ZWRT（v4.0 / ZFP V4.0）新机型适配与 Pull Request 提交标准规范**（含原厂 10 项硬件真值采集清单、通配准入 `.dts` + `community/*.mk` 模板与通用功能扩展规范、`ZFP V4.0` 四分区指令槽「登记 · 注册 · 销毁」生命周期红线、补丁 `100% 0-offset` 归口折叠门禁与实机 `zwrt-ppu-selftest` 验收流程；**提交任何 PR 前必读**）。
 
 > [!WARNING]
 > **刷机前必读安全红线**
@@ -18,6 +22,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **ZTE ZXSLC SR1010** | `zte_zxslc-sr1010` | 已实测 | 原厂双槽（Web / `sysupgrade` 直刷，免拆机） | [ttl-flash-sr1010.md](ttl-flash-sr1010.md) |
 | **ZTE ZXSLC SR1010 Max** | `zte_zxslc-sr1010-max` | 已实测 | 合并大空间单槽（`16M kernel + 106M ubi`） | [ttl-flash-sr1010.md](ttl-flash-sr1010.md) |
+| **ZTE ZXSLC SR7420** *(问天 BE7200 MAX，Wi-Fi 7)* | `zte_zxslc-sr7420` | v4.0 已实测（WiFi 客户端/2.5G 对端吞吐未测） | 原厂双槽（A 槽保留原厂作回退，命令行 `fw_flashing -f` 首刷 B 槽，trial + `bootfail` 回退） | [ttl-flash-sr7420.md](ttl-flash-sr7420.md) · [机型简介](sr7420.md) |
 | **STAR SG350H** *(兼容 SG351 / SG350 v1.1)* | `star_sg350h` | 已实测 | `zxboot-ubi`（免改 U-Boot 环境变量，`conf@00080002`） | [ttl-flash-sg350h.md](ttl-flash-sg350h.md) |
 | **CMDC HX5-9saLite** *(OEM F627 V6.0)* | `cmdc_hx5-9salite` | 已实测 | `zxboot-ubi`（免改 U-Boot 环境变量，FIT 内含按 SOFT VID 生成的多个配置节点） | [ttl-flash-hx5-9salite.md](ttl-flash-hx5-9salite.md) |
 | **Skyworth SK-D840N** *(移动无 Wi-Fi)* | `skyworth_sk-d840n` | 已实测 | `zxboot-ubi`（免改 U-Boot 环境变量，`conf@133`） | [ttl-flash-sk-d840n.md](ttl-flash-sk-d840n.md) |
@@ -29,7 +34,7 @@
 | **ZTE ZXHN F7615UV3b** *(联通 FTTR 主网关)* | `zte_f7615uv3b` | 测试 / 实机验证中 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 216M ubi`） | [ttl-flash-f7615uv3b.md](ttl-flash-f7615uv3b.md) |
 | **ZTE ZXHN G7615V2** *(联通 FTTR 主网关)* | `zte_g7615v2` | 测试 / 未实机验证 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 216M ubi`） | [ttl-flash-g7615v2.md](ttl-flash-g7615v2.md) |
 | **ZTE ZXHN F7015UV3b** *(联通无 Wi-Fi)* | `zte_f7015uv3b` | 测试 / 未实机验证 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 216M ubi`） | [ttl-flash-f7015uv3b.md](ttl-flash-f7015uv3b.md) |
-| **ZTE ZXHN G7715V5** *(移动 FTTR Wi-Fi 7 主网关)* | `zte_g7715v5` | 测试 / 实机验证中 | 纯内存 FIT `config-1`（首阶段仅产出 `initramfs.itb`，全闪存只读） | [ttl-flash-g7715v5.md](ttl-flash-g7715v5.md) |
+| **ZTE ZXHN G7715V5** *(移动 FTTR Wi-Fi 7 主网关)* | `zte_g7715v5` | 已实测 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 217M ubi`） | [ttl-flash-g7715v5.md](ttl-flash-g7715v5.md) |
 
 ---
 
@@ -46,6 +51,7 @@
    - `*-initramfs.itb`：内存运行版（RAM 引导），用于 TTL + TFTP 首次引导、备份原厂分区与救砖，重启后不写入闪存。
    - `*-squashfs-sysupgrade.bin`：正式持久化固件包，在内存版或已有 ZWRT 系统内通过 LuCI 或 `sysupgrade -n` 刷写至闪存。
    - *(注：自 2026-12-02 起，仓库已统一取消 `initramfs-factory.bin` 过渡包，请直接使用 `initramfs.itb` + `squashfs-sysupgrade.bin`。)*
+   - *(**SR7420 例外**：首次安装不使用 TTL + TFTP，而是从原厂 A 槽命令行执行 `/bin/fw_flashing -f` 写入 `squashfs-sysupgrade.bin`；原厂 Web 上传自制包会报“完整性校验失败”，不可用。ZWRT 内升级用 `sysupgrade`（建议不带 `-n` 以保留配置）或 LuCI，写入当前 B 槽。详见 [ttl-flash-sr7420.md](ttl-flash-sr7420.md)。)*
 
 ---
 
@@ -58,6 +64,6 @@
 - **默认网关**：`192.168.1.1`
 - **设备 U-Boot IP**：`192.168.1.1`
 
-进入内存版 ImmortalWrt 后：
+进入内存版 ZWRT 后：
 - **默认管理地址**：`http://192.168.1.1`
 - **默认用户名 / 密码**：`root` / 无密码

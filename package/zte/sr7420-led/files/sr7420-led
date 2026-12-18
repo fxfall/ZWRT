@@ -1,0 +1,1197 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# sr7420-led - drive the ZTE SR7420 (ZXSLC BE7200 MAX) RGB LED boards and the
+# front-panel RED/WHITE status LEDs.
+#
+# The three RGB LED boards are controlled by a Puya PY32F030 MCU on the SoC
+# i2c0 bus (7-bit address 0x38).  The leds-zx279133-ledboard driver exposes
+# one raw sysfs attribute for it, on the i2c client device:
+#
+#   /sys/bus/i2c/devices/<bus>-0038/frame     (glob: *-0038/frame)
+#
+# Each write is one 8-byte frame:
+#
+#   [LedMode][R][G][B][brightness 0-100][speed][00][00]
+#
+#   LedMode : 0 solid, 1 breathe, 2 blink, 3 strobe, 4 flow,
+#             5 colour gradient, 6 colour breathe, 7 colour blink,
+#             8 colour strobe, 254 (0xfe) all off
+#   speed   : 1 fastest .. 5 slowest
+#
+# The multicolor LED class device "sr7420::rgb" is a coarse view of the same
+# MCU: the kernel driver always sends LedMode=0 (solid) with brightness=100
+# and speed=5, and its "frame" readback always reports those defaults.  That
+# is why every effect in this tool goes through the raw frame attribute and
+# why the applied state is cached in /var/run/sr7420-led instead of being
+# read back from sysfs.
+#
+# The front-panel RED/WHITE LEDs are plain gpio-leds (max_brightness=1):
+#   /sys/class/leds/sr7420:red:status
+#   /sys/class/leds/sr7420:white:status
+# They are normally managed by /etc/config/system ("config led") and
+# /etc/init.d/led; this tool only applies runtime overrides for the
+# boot/ready/offline events and for the "blink" helper.
+#
+# Environment overrides (used by the test harness):
+#   SR7420_LED_ROOT         LED class root (default /sys/class/leds)
+#   SR7420_LED_FRAME_GLOB   frame attribute glob
+#   SR7420_LED_STATE_DIR    runtime state directory
+
+CONF="sr7420-led"
+LED_ROOT="${SR7420_LED_ROOT:-/sys/class/leds}"
+FRAME_GLOB="${SR7420_LED_FRAME_GLOB:-/sys/bus/i2c/devices/*-0038/frame}"
+STATE_DIR="${SR7420_LED_STATE_DIR:-/var/run/sr7420-led}"
+LEGACY_RC_GLOB="${SR7420_LED_LEGACY_RC_GLOB:-/etc/rc.d/S*ledboard}"
+LEGACY_INIT="${SR7420_LED_LEGACY_INIT:-/etc/init.d/ledboard}"
+LEGACY_HOTPLUG="${SR7420_LED_LEGACY_HOTPLUG:-/etc/hotplug.d/iface/90-ledboard}"
+SCENE_ORDER="starting startup speedup night highload attacked mesh offline nobreak"
+OFF_FRAME="fe00000000040000"
+# Retries for the MCU frame write (see frame_write): 20 attempts with an
+# exponential 0.5s..5s back-off, so a frame that the LED MCU NACKs right
+# after a warm reboot still gets through once the MCU answers again.
+FRAME_RETRIES="${SR7420_LED_FRAME_RETRIES:-20}"
+FRAME_RETRY_MS="${SR7420_LED_FRAME_RETRY_MS:-500}"
+
+log() { logger -t sr7420-led "$*" 2>/dev/null; }
+err() { printf 'sr7420-led: %s\n' "$*" >&2; }
+
+# ---------------------------------------------------------------------------
+# uci helpers (wrapped so the test harness can stub them)
+# ---------------------------------------------------------------------------
+
+uci_get() { uci -q get "$1" 2>/dev/null; }
+uci_show() { uci -q show "$1" 2>/dev/null; }
+uci_set() { uci -q set "$1=$2" 2>/dev/null; }
+uci_commit() { uci -q commit "$CONF" 2>/dev/null; }
+
+conf_get() {
+	local v
+	v=$(uci_get "$CONF.main.$1")
+	if [ -n "$v" ]; then
+		printf '%s' "$v"
+	else
+		printf '%s' "$2"
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# validation helpers
+# ---------------------------------------------------------------------------
+
+# valid_num <value> <min> <max>   (decimal, 0..999, no leading zeroes)
+valid_num() {
+	case "$1" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	case "$1" in
+	0|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;;
+	*) return 1 ;;
+	esac
+	[ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+# opt_num <value> <default> <min> <max>
+opt_num() {
+	if valid_num "$1" "$3" "$4"; then
+		printf '%s' "$1"
+	else
+		printf '%s' "$2"
+	fi
+}
+
+valid_name() {
+	local n="$1"
+	[ -n "$n" ] && [ "${#n}" -le 24 ] || return 1
+	case "$n" in
+	*[!A-Za-z0-9_]*) return 1 ;;
+	esac
+	return 0
+}
+
+# LedMode 0..8 are defined by the vendor protocol, 254 means all off.
+valid_mode() {
+	case "$1" in
+	0|1|2|3|4|5|6|7|8|254) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+valid_hhmm() {
+	case "$1" in
+	[0-9][0-9]:[0-9][0-9]) ;;
+	*) return 1 ;;
+	esac
+	local h="${1%%:*}" m="${1#*:}"
+	[ "$h" -le 23 ] && [ "$m" -le 59 ]
+}
+
+to_minutes() {
+	local h="${1%%:*}" m="${1#*:}"
+	h="${h#0}"; [ -n "$h" ] || h=0
+	m="${m#0}"; [ -n "$m" ] || m=0
+	printf '%s' $((h * 60 + m))
+}
+
+# ---------------------------------------------------------------------------
+# JSON helpers
+# ---------------------------------------------------------------------------
+
+esc() {
+	printf '%s' "$1" | tr -d '\n' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# ---------------------------------------------------------------------------
+# MCU / LED class helpers
+# ---------------------------------------------------------------------------
+
+frame_path() {
+	local f
+	for f in $FRAME_GLOB; do
+		if [ -f "$f" ] && [ -w "$f" ]; then
+			printf '%s' "$f"
+			return 0
+		fi
+	done
+	return 1
+}
+
+frame_hex() {
+	printf '%02x%02x%02x%02x%02x%02x0000' "$1" "$2" "$3" "$4" "$5" "$6"
+}
+
+valid_frame_hex() {
+	[ "${#1}" -eq 16 ] || return 1
+	case "$1" in
+	*[!0-9a-fA-F]*) return 1 ;;
+	esac
+	return 0
+}
+
+# Return the exact error the kernel driver recorded for the last failed
+# frame write (-ENXIO = MCU NACK, -EBUSY/-ETIMEDOUT = bus/controller timeout,
+# ...).  The attribute is optional; older drivers do not export it.
+mcu_last_error() {
+	local path dir
+	path=$(frame_path 2>/dev/null) || return 1
+	dir=${path%/*}
+	[ -r "$dir/last_error" ] || return 1
+	cat "$dir/last_error" 2>/dev/null
+}
+
+# Serialize every user-space writer of the LED MCU (daemon, CLI, hotplug).
+# The kernel driver has its own mutex, but keeping user-space writes apart
+# prevents a slow retry loop from overlapping with another writer and makes
+# the ownership rules deterministic.
+mcu_lock() {
+	local lock="$STATE_DIR/mcu.lock" pid i=0
+
+	state_dir
+	while ! mkdir "$lock" 2>/dev/null; do
+		if [ -r "$lock/pid" ]; then
+			pid=$(cat "$lock/pid" 2>/dev/null)
+			if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+				rm -rf "$lock"
+				continue
+			fi
+		fi
+		i=$((i + 1))
+		[ "$i" -ge 100 ] && return 1
+		sleep_ms 50
+	done
+	printf '%s\n' "$$" > "$lock/pid" 2>/dev/null
+	return 0
+}
+
+mcu_unlock() {
+	rm -rf "$STATE_DIR/mcu.lock" 2>/dev/null
+}
+
+# One frame write without retries.  Used by frame_write (retry wrapper below)
+# and by the daemon's boot/ready retry loop, which applies its own schedule.
+frame_write_once() {
+	local hex="$1" path
+
+	valid_frame_hex "$hex" || { err "invalid frame: $hex"; return 1; }
+	quiet_rgb
+	path=$(frame_path) || { err "LED MCU is not available (no *-0038/frame)"; return 1; }
+	mcu_lock || { err "timed out waiting for the LED MCU lock"; return 1; }
+	# procd sets LD_PRELOAD=/lib/libsetlbf.so for logged services, which
+	# makes stdout unbuffered.  BusyBox printf then splits "%s\n" into two
+	# write() calls; the 16-byte frame is accepted by sysfs but the trailing
+	# newline write returns -EINVAL, so the shell reports a false failure
+	# while the MCU actually applied the frame.  Send one exact 16-byte
+	# write with echo -n (verified single write under libsetlbf).
+	if echo -n "$hex" > "$path" 2>/dev/null; then
+		mcu_unlock
+		return 0
+	fi
+	mcu_unlock
+	return 1
+}
+
+frame_write() {
+	local hex="$1" attempt=0 delay="$FRAME_RETRY_MS" ok=0 last_err
+
+	valid_frame_hex "$hex" || { err "invalid frame: $hex"; return 1; }
+	frame_path >/dev/null 2>&1 || { err "LED MCU is not available (no *-0038/frame)"; return 1; }
+	# The MCU occasionally NACKs or the i2c0 controller times out on the
+	# first frame after a warm reboot.  Retry with backoff; the kernel
+	# driver re-initialises the controller after a timeout, so a retry
+	# can recover a transfer that failed before the bus settled.  Only
+	# report a failure once every attempt has been used.
+	while :; do
+		attempt=$((attempt + 1))
+		if frame_write_once "$hex"; then
+			[ "$attempt" -gt 1 ] &&
+				log "frame write recovered after $((attempt - 1)) retry(ies): $hex"
+			ok=1
+			break
+		fi
+		[ "$attempt" -ge "$FRAME_RETRIES" ] && break
+		sleep_ms "$delay"
+		delay=$((delay * 2))
+		[ "$delay" -gt 5000 ] && delay=5000
+		# The adapter may have been unbound/re-probed during the retry.
+		frame_path >/dev/null 2>&1 || break
+	done
+	if [ "$ok" != 1 ]; then
+		last_err=$(mcu_last_error)
+		log "frame write failed: $hex (attempts=$attempt${last_err:+, mcu last_error=$last_err})"
+		err "LED MCU did not accept the frame (i2c write failed)"
+		return 1
+	fi
+	[ -n "$SR7420_LED_TRACE" ] && printf '%s\n' "$hex" >> "$SR7420_LED_TRACE"
+	return 0
+}
+
+rgb_dev() {
+	local d
+	for d in "$LED_ROOT/sr7420::rgb" "$LED_ROOT/sr7420:rgb"; do
+		if [ -d "$d" ]; then
+			printf '%s' "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Keep the LED class trigger from fighting the raw MCU frames.  The driver's
+# brightness callback always sends LedMode=0, so any active software trigger
+# (timer/heartbeat) would overwrite a scene we just applied.
+quiet_rgb() {
+	local d trig
+	d=$(rgb_dev) || return 0
+	[ -e "$d/trigger" ] || return 0
+	trig=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$d/trigger" 2>/dev/null)
+	if [ "$trig" != none ]; then
+		if echo none > "$d/trigger" 2>/dev/null; then
+			log "disabled sr7420::rgb trigger '$trig' so raw MCU frames stay authoritative"
+		fi
+	fi
+	return 0
+}
+
+gpio_dev() {
+	local d
+	case "$1" in
+	red)
+		set -- "$LED_ROOT/sr7420:red:status" $(ls -d "$LED_ROOT"/*red*status* 2>/dev/null)
+		;;
+	white)
+		set -- "$LED_ROOT/sr7420:white:status" $(ls -d "$LED_ROOT"/*white*status* 2>/dev/null)
+		;;
+	*)
+		return 1
+		;;
+	esac
+	for d in "$@"; do
+		if [ -n "$d" ] && [ -d "$d" ]; then
+			printf '%s' "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+gpio_trigger() {
+	sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$1/trigger" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# runtime state (kernel readback is not trustworthy for MCU scenes)
+# ---------------------------------------------------------------------------
+
+state_dir() {
+	[ -d "$STATE_DIR" ] || mkdir -p "$STATE_DIR" 2>/dev/null
+}
+
+state_set() {
+	state_dir
+	printf '%s\n' "$2" > "$STATE_DIR/$1" 2>/dev/null
+}
+
+state_get() {
+	cat "$STATE_DIR/$1" 2>/dev/null
+}
+
+# Only one scene daemon may own the MCU.  A stale lock left by a killed
+# daemon is reclaimed when its PID is no longer alive.
+daemon_try_lock() {
+	local lock="$STATE_DIR/daemon.lock" pid
+
+	state_dir
+	if mkdir "$lock" 2>/dev/null; then
+		printf '%s\n' "$$" > "$lock/pid" 2>/dev/null
+		return 0
+	fi
+	pid=$(cat "$lock/pid" 2>/dev/null)
+	if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+		return 1
+	fi
+	rm -rf "$lock"
+	mkdir "$lock" 2>/dev/null || return 1
+	printf '%s\n' "$$" > "$lock/pid" 2>/dev/null
+	return 0
+}
+
+daemon_unlock() {
+	rm -rf "$STATE_DIR/daemon.lock" 2>/dev/null
+}
+
+daemon_cleanup() {
+	[ "$(state_get control)" = active ] && state_set control inactive
+	daemon_unlock
+}
+
+current_scene() {
+	local s
+	s=$(state_get scene)
+	if [ -n "$s" ]; then
+		printf '%s' "$s"
+	else
+		conf_get ready_scene startup
+	fi
+}
+
+# last_params -> "mode red green blue bright speed" of the last frame sent
+last_params() {
+	local m r g b br sp
+	m=$(opt_num "$(state_get mode)" 0 0 254)
+	r=$(opt_num "$(state_get red)" 255 0 255)
+	g=$(opt_num "$(state_get green)" 255 0 255)
+	b=$(opt_num "$(state_get blue)" 255 0 255)
+	br=$(opt_num "$(state_get bright)" 100 0 100)
+	sp=$(opt_num "$(state_get speed)" 5 1 5)
+	printf '%s %s %s %s %s %s\n' "$m" "$r" "$g" "$b" "$br" "$sp"
+}
+
+# ---------------------------------------------------------------------------
+# frame application
+# ---------------------------------------------------------------------------
+
+frame_apply() {
+	local mode="$1" r="$2" g="$3" b="$4" br="$5" sp="$6"
+
+	if [ "$mode" = 254 ]; then
+		# Use the vendor's exact all-off frame (the speed byte differs
+		# from a regular scene frame and cspd always sends 0x04 there).
+		frame_write "$OFF_FRAME" || return 1
+	else
+		frame_write "$(frame_hex "$mode" "$r" "$g" "$b" "$br" "$sp")" || return 1
+	fi
+	state_set mode "$mode"
+	state_set red "$r"
+	state_set green "$g"
+	state_set blue "$b"
+	state_set bright "$br"
+	state_set speed "$sp"
+	return 0
+}
+
+off_frame() {
+	frame_write "$OFF_FRAME" || return 1
+	state_set scene off
+	return 0
+}
+
+scene_params() {
+	local name="$1" m r g b br sp
+
+	[ -n "$(uci_get "$CONF.$name.enable")" ] || return 1
+	m=$(opt_num "$(uci_get "$CONF.$name.mode")" 0 0 254)
+	r=$(opt_num "$(uci_get "$CONF.$name.red")" 255 0 255)
+	g=$(opt_num "$(uci_get "$CONF.$name.green")" 255 0 255)
+	b=$(opt_num "$(uci_get "$CONF.$name.blue")" 255 0 255)
+	br=$(opt_num "$(uci_get "$CONF.$name.bright")" 100 0 100)
+	sp=$(opt_num "$(uci_get "$CONF.$name.speed")" 5 1 5)
+	printf '%s %s %s %s %s %s\n' "$m" "$r" "$g" "$b" "$br" "$sp"
+}
+
+scene_apply() {
+	local name="$1" en params
+
+	valid_name "$name" || { err "invalid scene name: $name"; return 2; }
+	en=$(uci_get "$CONF.$name.enable")
+	[ -n "$en" ] || { err "unknown scene: $name"; return 2; }
+
+	if [ "$en" = 0 ]; then
+		off_frame || return 1
+	else
+		params=$(scene_params "$name") || { err "bad scene config: $name"; return 2; }
+		set -- $params
+		frame_apply "$1" "$2" "$3" "$4" "$5" "$6" || return 1
+	fi
+	state_set scene "$name"
+	return 0
+}
+
+# Single-attempt variant used by the daemon's boot/ready retry loop.
+# frame_write() (used by the CLI and hotplug events) already applies the
+# normal retry/backoff schedule.
+scene_apply_once() {
+	local name="$1" en params
+
+	valid_name "$name" || { err "invalid scene name: $name"; return 2; }
+	en=$(uci_get "$CONF.$name.enable")
+	[ -n "$en" ] || { err "unknown scene: $name"; return 2; }
+
+	if [ "$en" = 0 ]; then
+		frame_write_once "$OFF_FRAME" || return 1
+		state_set scene off
+	else
+		params=$(scene_params "$name") || { err "bad scene config: $name"; return 2; }
+		set -- $params
+		frame_write_once "$(frame_hex "$1" "$2" "$3" "$4" "$5" "$6")" || return 1
+		state_set mode "$1"
+		state_set red "$2"
+		state_set green "$3"
+		state_set blue "$4"
+		state_set bright "$5"
+		state_set speed "$6"
+	fi
+	state_set scene "$name"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# GPIO (RED/WHITE) helpers
+# ---------------------------------------------------------------------------
+
+gpio_set() {
+	local name="$1" state="$2" on_ms="${3:-500}" off_ms="${4:-500}" dev
+
+	dev=$(gpio_dev "$name") || { err "no $name status LED on this board"; return 1; }
+	case "$state" in
+	on|off|timer|none) ;;
+	*) err "invalid state '$state' (on|off|timer|none)"; return 1 ;;
+	esac
+
+	case "$state" in
+	on)
+		echo none > "$dev/trigger" 2>/dev/null
+		echo 1 > "$dev/brightness" 2>/dev/null
+		;;
+	off)
+		echo none > "$dev/trigger" 2>/dev/null
+		echo 0 > "$dev/brightness" 2>/dev/null
+		;;
+	timer)
+		echo 0 > "$dev/brightness" 2>/dev/null
+		echo timer > "$dev/trigger" 2>/dev/null || { err "$name: timer trigger unavailable"; return 1; }
+		echo "$on_ms" > "$dev/delay_on" 2>/dev/null
+		echo "$off_ms" > "$dev/delay_off" 2>/dev/null
+		;;
+	none)
+		echo none > "$dev/trigger" 2>/dev/null
+		;;
+	esac
+	return 0
+}
+
+gpio_apply_preset() {
+	case "$1" in
+	white) gpio_set white on; gpio_set red off ;;
+	red) gpio_set red on; gpio_set white off ;;
+	both) gpio_set red on; gpio_set white on ;;
+	off) gpio_set red off; gpio_set white off ;;
+	keep|'') ;;
+	*) err "invalid status LED preset '$1' (white|red|both|off|keep)"; return 1 ;;
+	esac
+	return 0
+}
+
+# sleep for <ms> milliseconds.  The busybox in this image has no fractional
+# sleep, so use usleep (microseconds) and fall back to whole seconds.
+sleep_ms() {
+	local ms="$1"
+	case "$ms" in
+	''|*[!0-9]*) ms=200 ;;
+	esac
+	if command -v usleep >/dev/null 2>&1; then
+		usleep $((ms * 1000))
+	else
+		sleep $(((ms + 999) / 1000))
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# legacy /etc/init.d/ledboard coexistence
+# ---------------------------------------------------------------------------
+
+legacy_enabled() {
+	local f
+	for f in $LEGACY_RC_GLOB; do
+		[ -e "$f" ] && return 0
+	done
+	return 1
+}
+
+legacy_mode() {
+	conf_get legacy auto
+}
+
+# Passive means: the legacy ledboard scripts still own the LED boards, so the
+# automatic scene handling must stay out of the way.  Manual commands always
+# work, which keeps CLI/ubus usable while the migration is being evaluated.
+# "takeover" always makes this tool the owner; "auto" and "ignore" stay
+# passive while the legacy service is still enabled (ignore never means
+# "run both at once").
+is_passive() {
+	[ "$(state_get control)" = active ] && return 1
+	legacy_enabled || return 1
+	[ "$(legacy_mode)" = takeover ] && return 1
+	return 0
+}
+
+legacy_disable() {
+	if [ -x "$LEGACY_INIT" ]; then
+		"$LEGACY_INIT" stop >/dev/null 2>&1
+		"$LEGACY_INIT" disable >/dev/null 2>&1
+		log "disabled legacy /etc/init.d/ledboard"
+	fi
+	return 0
+}
+
+legacy_takeover() {
+	legacy_disable
+	uci_set "$CONF.main.legacy" takeover
+	uci_commit
+	/etc/init.d/sr7420-led restart >/dev/null 2>&1
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# events
+# ---------------------------------------------------------------------------
+
+apply_event() {
+	case "$1" in
+	boot)
+		scene_apply "$(conf_get boot_scene starting)"
+		gpio_apply_preset "$(conf_get gpio_boot red)"
+		;;
+	ready)
+		scene_apply "$(conf_get ready_scene startup)"
+		gpio_apply_preset "$(conf_get gpio_ready white)"
+		;;
+	offline)
+		scene_apply "$(conf_get offline_scene offline)"
+		gpio_apply_preset "$(conf_get gpio_offline red)"
+		;;
+	night)
+		scene_apply "$(conf_get night_scene night)"
+		;;
+	endnight)
+		scene_apply "$(conf_get ready_scene startup)"
+		;;
+	*)
+		err "invalid event: $1 (boot|ready|offline|night|endnight)"
+		return 2
+		;;
+	esac
+}
+
+# One attempt of the boot/ready event; used by the daemon's startup loop.
+# GPIO failures are not fatal for the scene state (for example a board
+# without the optional front-panel LEDs).
+apply_event_once() {
+	case "$1" in
+	boot)
+		scene_apply_once "$(conf_get boot_scene starting)" || return 1
+		gpio_apply_preset "$(conf_get gpio_boot red)" >/dev/null 2>&1
+		;;
+	ready)
+		scene_apply_once "$(conf_get ready_scene startup)" || return 1
+		gpio_apply_preset "$(conf_get gpio_ready white)" >/dev/null 2>&1
+		;;
+	*)
+		apply_event "$1" || return 1
+		;;
+	esac
+	return 0
+}
+
+event_cmd() {
+	case "$1" in
+	wan-up)
+		if is_passive; then
+			log "passive: ignoring wan-up (legacy ledboard owns the LEDs)"
+			return 0
+		fi
+		if [ "$(state_get night)" = 1 ]; then
+			apply_event night
+		else
+			apply_event ready
+		fi
+		;;
+	wan-down)
+		if is_passive; then
+			log "passive: ignoring wan-down (legacy ledboard owns the LEDs)"
+			return 0
+		fi
+		apply_event offline
+		;;
+	'') err "event: missing event name"; return 2 ;;
+	*) apply_event "$1" ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+usage() {
+	cat <<'EOF'
+Usage: sr7420-led <command> [arguments]
+
+LED board (PY32F030 MCU, i2c0 0x38):
+  scene <name>                 apply a configured scene
+  event <boot|ready|offline|night|endnight>
+  preview <mode> <r> <g> <b> <bright> <speed>
+  color <r> <g> <b> [bright] [speed]   solid colour (mode 0)
+  mode <0-8|254>               change mode, keep colour/brightness/speed
+  bright <0-100>               change brightness, keep mode/colour
+  speed <1-5>                  change speed (1 fastest, 5 slowest)
+  off                          send the vendor all-off frame
+  frame <16 hex>               write a raw 8-byte frame (debugging)
+  blink [count] [on_ms] [off_ms]  flash N times, then restore the scene
+
+Front-panel RED/WHITE status LEDs:
+  gpio <red|white> <on|off|timer|none> [on_ms] [off_ms]
+  gpio <red|white> blink [count] [on_ms] [off_ms]
+  gpio-preset <white|red|both|off|keep>
+
+Configuration (uci /etc/config/sr7420-led):
+  config                       dump the configuration as JSON
+  set-scene <name> <mode> <r> <g> <b> <bright> <speed> <enable>
+  set-global <key> <value>
+  status [json]                runtime status (human readable / JSON)
+  restart                      restart /etc/init.d/sr7420-led
+  legacy [status|takeover]     show / migrate the legacy ledboard service
+  daemon                       internal: scene daemon run by procd
+EOF
+}
+
+status_text() {
+	local frame rgb scene params mcu_err
+	frame=$(frame_path) || frame=""
+	scene=$(current_scene)
+	printf 'MCU: %s\n' "${frame:-offline (no *-0038/frame)}"
+	mcu_err=$(mcu_last_error 2>/dev/null)
+	printf 'mcu-last-error: %s\n' "${mcu_err:-n/a}"
+	printf 'control: %s\n' "$(state_get control)"
+	printf 'scene: %s\n' "$scene"
+	params=$(last_params)
+	set -- $params
+	printf 'frame: %s (mode=%s rgb=%s,%s,%s bright=%s speed=%s)\n' \
+		"$(frame_hex "$1" "$2" "$3" "$4" "$5" "$6")" "$1" "$2" "$3" "$4" "$5" "$6"
+	if rgb=$(rgb_dev); then
+		printf 'rgb-class: %s brightness=%s/%s intensity=%s\n' \
+			"${rgb##*/}" "$(cat "$rgb/brightness" 2>/dev/null)" \
+			"$(cat "$rgb/max_brightness" 2>/dev/null)" \
+			"$(tr '\n' ' ' < "$rgb/multi_intensity" 2>/dev/null | sed 's/ *$//')"
+	else
+		printf 'rgb-class: missing\n'
+	fi
+	printf 'red: %s\n' "$(gpio_text red)"
+	printf 'white: %s\n' "$(gpio_text white)"
+	printf 'legacy ledboard: %s (mode %s)\n' \
+		"$(legacy_enabled && echo enabled || echo disabled)" "$(legacy_mode)"
+}
+
+gpio_text() {
+	local dev b t
+	if ! dev=$(gpio_dev "$1"); then
+		printf 'missing'
+		return
+	fi
+	b=$(cat "$dev/brightness" 2>/dev/null)
+	t=$(gpio_trigger "$dev")
+	printf 'brightness=%s trigger=%s' "${b:-0}" "${t:-none}"
+}
+
+rgb_json() {
+	local dev
+	if ! dev=$(rgb_dev); then
+		printf '{"present":0}'
+		return
+	fi
+	printf '{"present":1,"name":"%s","brightness":%s,"max_brightness":%s,"multi_index":"%s","multi_intensity":"%s"}' \
+		"$(esc "${dev##*/}")" \
+		"$(cat "$dev/brightness" 2>/dev/null || echo 0)" \
+		"$(cat "$dev/max_brightness" 2>/dev/null || echo 0)" \
+		"$(esc "$(tr '\n' ' ' < "$dev/multi_index" 2>/dev/null | sed 's/ *$//')")" \
+		"$(esc "$(tr '\n' ' ' < "$dev/multi_intensity" 2>/dev/null | sed 's/ *$//')")"
+}
+
+gpio_json() {
+	local dev b t
+	if ! dev=$(gpio_dev "$1"); then
+		printf '{"present":0}'
+		return
+	fi
+	b=$(cat "$dev/brightness" 2>/dev/null)
+	t=$(gpio_trigger "$dev")
+	printf '{"present":1,"brightness":%s,"trigger":"%s"}' "${b:-0}" "$(esc "${t:-none}")"
+}
+
+status_json() {
+	local frame="" params
+
+	frame=$(frame_path) || frame=""
+	params=$(last_params)
+	set -- $params
+	printf '{"enabled":%s,"mcu":%s,"frame":"%s","control":"%s","scene":"%s","mode":%s,"red":%s,"green":%s,"blue":%s,"bright":%s,"speed":%s,"legacy":{"ledboard":%s,"mode":"%s"},"rgb":%s,"gpio":{"red":%s,"white":%s}}\n' \
+		"$(opt_num "$(conf_get enabled 1)" 1 0 1)" \
+		"$([ -n "$frame" ] && echo 1 || echo 0)" \
+		"$(esc "$frame")" \
+		"$(esc "$(state_get control)")" \
+		"$(esc "$(current_scene)")" \
+		"$1" "$2" "$3" "$4" "$5" "$6" \
+		"$(legacy_enabled && echo 1 || echo 0)" \
+		"$(esc "$(legacy_mode)")" \
+		"$(rgb_json)" \
+		"$(gpio_json red)" \
+		"$(gpio_json white)"
+}
+
+scene_list() {
+	local name
+	for name in $SCENE_ORDER; do
+		[ -n "$(uci_get "$CONF.$name.enable")" ] && printf '%s\n' "$name"
+	done
+	for name in $(uci_show "$CONF" | sed -n "s/^$CONF\.\([A-Za-z0-9_]*\)=scene$/\1/p"); do
+		case " $SCENE_ORDER " in
+		*" $name "*) ;;
+		*) printf '%s\n' "$name" ;;
+		esac
+	done
+}
+
+scene_json() {
+	local name="$1"
+	printf '{"name":"%s","label":"%s","mode":%s,"red":%s,"green":%s,"blue":%s,"bright":%s,"speed":%s,"enable":%s}' \
+		"$(esc "$name")" \
+		"$(esc "$(uci_get "$CONF.$name.label")")" \
+		"$(opt_num "$(uci_get "$CONF.$name.mode")" 0 0 254)" \
+		"$(opt_num "$(uci_get "$CONF.$name.red")" 255 0 255)" \
+		"$(opt_num "$(uci_get "$CONF.$name.green")" 255 0 255)" \
+		"$(opt_num "$(uci_get "$CONF.$name.blue")" 255 0 255)" \
+		"$(opt_num "$(uci_get "$CONF.$name.bright")" 100 0 100)" \
+		"$(opt_num "$(uci_get "$CONF.$name.speed")" 5 1 5)" \
+		"$(opt_num "$(uci_get "$CONF.$name.enable")" 1 0 1)"
+}
+
+config_json() {
+	local sep="" name
+	printf '{"global":{'
+	printf '"enabled":%s,' "$(opt_num "$(conf_get enabled 1)" 1 0 1)"
+	printf '"boot_scene":"%s",' "$(esc "$(conf_get boot_scene starting)")"
+	printf '"ready_scene":"%s",' "$(esc "$(conf_get ready_scene startup)")"
+	printf '"offline_scene":"%s",' "$(esc "$(conf_get offline_scene offline)")"
+	printf '"night_scene":"%s",' "$(esc "$(conf_get night_scene night)")"
+	printf '"night_enable":%s,' "$(opt_num "$(conf_get night_enable 0)" 0 0 1)"
+	printf '"night_start":"%s",' "$(esc "$(conf_get night_start 23:00)")"
+	printf '"night_end":"%s",' "$(esc "$(conf_get night_end 07:00)")"
+	printf '"ready_delay":%s,' "$(opt_num "$(conf_get ready_delay 8)" 8 0 600)"
+	printf '"gpio_boot":"%s",' "$(esc "$(conf_get gpio_boot red)")"
+	printf '"gpio_ready":"%s",' "$(esc "$(conf_get gpio_ready white)")"
+	printf '"gpio_offline":"%s",' "$(esc "$(conf_get gpio_offline red)")"
+	printf '"legacy":"%s",' "$(esc "$(legacy_mode)")"
+	printf '"control":"%s"' "$(esc "$(state_get control)")"
+	printf '},"scenes":['
+	for name in $(scene_list); do
+		printf '%s' "$sep"
+		scene_json "$name"
+		sep=","
+	done
+	printf ']}\n'
+}
+
+scene_save() {
+	local name="$1" mode="$2" r="$3" g="$4" b="$5" br="$6" sp="$7" en="$8"
+
+	valid_name "$name" || { err "invalid scene name: $name"; return 2; }
+	case "$name" in main) err "reserved section name: $name"; return 2 ;; esac
+	valid_mode "$mode" || { err "invalid mode: $mode (0-8 or 254)"; return 2; }
+	valid_num "$r" 0 255 || { err "invalid red: $r"; return 2; }
+	valid_num "$g" 0 255 || { err "invalid green: $g"; return 2; }
+	valid_num "$b" 0 255 || { err "invalid blue: $b"; return 2; }
+	valid_num "$br" 0 100 || { err "invalid brightness: $br"; return 2; }
+	valid_num "$sp" 1 5 || { err "invalid speed: $sp"; return 2; }
+	valid_num "$en" 0 1 || { err "invalid enable: $en"; return 2; }
+
+	[ -n "$(uci_get "$CONF.$name.enable")" ] || {
+		uci_set "$CONF.$name" scene
+	}
+	uci_set "$CONF.$name.mode" "$mode"
+	uci_set "$CONF.$name.red" "$r"
+	uci_set "$CONF.$name.green" "$g"
+	uci_set "$CONF.$name.blue" "$b"
+	uci_set "$CONF.$name.bright" "$br"
+	uci_set "$CONF.$name.speed" "$sp"
+	uci_set "$CONF.$name.enable" "$en"
+	uci_commit
+	return 0
+}
+
+valid_preset() {
+	case "$1" in
+	white|red|both|off|keep) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+global_save() {
+	local key="$1" value="$2"
+
+	case "$key" in
+	enabled|night_enable)
+		valid_num "$value" 0 1 || { err "invalid $key: $value"; return 2; }
+		;;
+	boot_scene|ready_scene|offline_scene|night_scene)
+		valid_name "$value" || { err "invalid scene name: $value"; return 2; }
+		[ -n "$(uci_get "$CONF.$value.enable")" ] || { err "unknown scene: $value"; return 2; }
+		;;
+	night_start|night_end)
+		valid_hhmm "$value" || { err "invalid time (HH:MM): $value"; return 2; }
+		;;
+	ready_delay)
+		valid_num "$value" 0 600 || { err "invalid ready_delay: $value"; return 2; }
+		;;
+	gpio_boot|gpio_ready|gpio_offline)
+		valid_preset "$value" || { err "invalid preset: $value"; return 2; }
+		;;
+	legacy)
+		case "$value" in
+		auto|takeover|ignore) ;;
+		*) err "invalid legacy mode: $value (auto|takeover|ignore)"; return 2 ;;
+		esac
+		;;
+	*)
+		err "unknown global option: $key"
+		return 2
+		;;
+	esac
+
+	uci_set "$CONF.main.$key" "$value"
+	uci_commit
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# daemon (started by procd)
+# ---------------------------------------------------------------------------
+
+in_window() {
+	local n s e
+	n=$(to_minutes "$1")
+	s=$(to_minutes "$2")
+	e=$(to_minutes "$3")
+	if [ "$s" -le "$e" ]; then
+		[ "$n" -ge "$s" ] && [ "$n" -lt "$e" ]
+	else
+		[ "$n" -ge "$s" ] || [ "$n" -lt "$e" ]
+	fi
+}
+
+night_check() {
+	local year start end now
+
+	[ "$(conf_get night_enable 0)" = 1 ] || return 0
+	year=$(date +%Y 2>/dev/null)
+	[ -n "$year" ] && [ "$year" -ge 2020 ] || return 0
+	start=$(conf_get night_start 23:00)
+	end=$(conf_get night_end 07:00)
+	valid_hhmm "$start" || start=23:00
+	valid_hhmm "$end" || end=07:00
+	now=$(date +%H:%M 2>/dev/null)
+
+	if in_window "$now" "$start" "$end"; then
+		[ "$(state_get night)" = 1 ] && return 0
+		state_set night 1
+		log "night window ($start-$end): applying night scene"
+		apply_event night
+	else
+		[ "$(state_get night)" = 1 ] || return 0
+		state_set night 0
+		log "night window over: back to the ready scene"
+		apply_event endnight
+	fi
+	return 0
+}
+
+# Retry a boot/ready event until the MCU accepts it.  Unlike frame_write()
+# (which gives up after FRAME_RETRIES and is right for a one-shot CLI or
+# hotplug call), the daemon must eventually apply the scene even when the MCU
+# is late, so it retries with the same capped backoff but without giving up.
+daemon_wait_apply() {
+	local label="$1" event="$2" attempt=0 delay="$FRAME_RETRY_MS" last_err
+
+	while :; do
+		attempt=$((attempt + 1))
+		if ! frame_path >/dev/null 2>&1; then
+			if [ "$attempt" -eq 1 ] || [ $((attempt % 12)) -eq 0 ]; then
+				log "LED MCU frame attribute not available (attempt $attempt); waiting"
+			fi
+			sleep_ms "$delay"
+			delay=$((delay * 2))
+			[ "$delay" -gt 5000 ] && delay=5000
+			continue
+		fi
+		if apply_event_once "$event"; then
+			[ "$attempt" -gt 1 ] &&
+				log "$label scene applied after $((attempt - 1)) retry(ies)"
+			return 0
+		fi
+		if [ "$attempt" -eq 1 ] || [ $((attempt % 12)) -eq 0 ]; then
+			last_err=$(mcu_last_error)
+			log "LED MCU not ready for $label ($event) frame: attempt $attempt${last_err:+, mcu last_error=$last_err}; retrying"
+		fi
+		sleep_ms "$delay"
+		delay=$((delay * 2))
+		[ "$delay" -gt 5000 ] && delay=5000
+	done
+}
+
+daemon() {
+	local i=0 mode delay iters=0
+
+	daemon_try_lock || {
+		log "another sr7420-led daemon already owns the MCU, exiting"
+		return 0
+	}
+	trap daemon_cleanup EXIT
+	trap 'daemon_cleanup; exit 0' INT TERM
+	state_dir
+	state_set control passive
+
+	# The i2c driver is built in, but i2c0 may probe a moment after rcS.
+	while ! frame_path >/dev/null 2>&1; do
+		i=$((i + 1))
+		[ "$i" -ge 20 ] && break
+		sleep_ms 500
+	done
+
+	mode=$(legacy_mode)
+	log "ownership: mode=$mode legacy_service=$(legacy_enabled && echo enabled || echo disabled) legacy_hotplug=$([ -e "$LEGACY_HOTPLUG" ] && echo present || echo absent)"
+
+	# Never drive the MCU while the legacy service is still the owner.  In
+	# auto/ignore mode the daemon stays resident but passive (so procd does
+	# not respawn it in a loop) until the mode becomes takeover or the legacy
+	# service is disabled.
+	if [ "$mode" != takeover ] && legacy_enabled; then
+		state_set control passive
+		log "legacy /etc/init.d/ledboard owns the LEDs (mode=$mode): staying passive (run 'sr7420-led legacy takeover')"
+		while :; do
+			sleep 30
+			mode=$(legacy_mode)
+			[ "$mode" = takeover ] && break
+			legacy_enabled || break
+		done
+		log "legacy ledboard no longer owns the LEDs, taking over"
+	fi
+
+	[ "$mode" = takeover ] && legacy_enabled && legacy_disable
+
+	state_set control active
+	state_set night 0
+	daemon_wait_apply boot boot
+	delay=$(opt_num "$(conf_get ready_delay 8)" 8 0 600)
+	sleep "$delay"
+	daemon_wait_apply ready ready
+
+	while :; do
+		sleep 60
+		night_check
+		if [ -n "${SR7420_LED_TEST_ITERS:-}" ]; then
+			iters=$((iters + 1))
+			[ "$iters" -ge "$SR7420_LED_TEST_ITERS" ] && break
+		fi
+	done
+}
+
+# ---------------------------------------------------------------------------
+# misc commands
+# ---------------------------------------------------------------------------
+
+gpio_cmd() {
+	local name="$1" action="$2"
+	case "$action" in
+	'') err "gpio: missing action"; return 2 ;;
+	blink)
+		local count on off dev prev_b prev_t i=0
+		count=$(opt_num "$3" 2 1 50)
+		on=$(opt_num "$4" 200 10 5000)
+		off=$(opt_num "$5" 250 10 5000)
+		dev=$(gpio_dev "$name") || { err "no $name status LED"; return 1; }
+		prev_t=$(gpio_trigger "$dev")
+		prev_b=$(cat "$dev/brightness" 2>/dev/null)
+		echo none > "$dev/trigger" 2>/dev/null
+		while [ "$i" -lt "$count" ]; do
+			echo 1 > "$dev/brightness" 2>/dev/null
+			sleep_ms "$on"
+			echo 0 > "$dev/brightness" 2>/dev/null
+			sleep_ms "$off"
+			i=$((i + 1))
+		done
+		case "$prev_t" in
+		''|none) echo "${prev_b:-0}" > "$dev/brightness" 2>/dev/null ;;
+		*) echo "$prev_t" > "$dev/trigger" 2>/dev/null ;;
+		esac
+		return 0
+		;;
+	*)
+		gpio_set "$name" "$action" "${3:-500}" "${4:-500}"
+		;;
+	esac
+}
+
+blink_cmd() {
+	local count on off dev pmod pr pg pb pbr psp pscene i=0
+	count=$(opt_num "$1" 2 1 50)
+	on=$(opt_num "$2" 200 20 5000)
+	off=$(opt_num "$3" 250 20 5000)
+
+	[ "$(conf_get enabled 1)" = 1 ] || { err "LED boards are disabled"; return 1; }
+	set -- $(last_params)
+	pmod=$1 pr=$2 pg=$3 pb=$4 pbr=$5 psp=$6
+	pscene=$(state_get scene)
+
+	# If the boards are currently dark, flash the ready scene colour instead.
+	if [ "$pmod" = 254 ] || [ "$pbr" = 0 ]; then
+		local params
+		params=$(scene_params "$(conf_get ready_scene startup)") || params="0 255 255 255 100 5"
+		set -- $params
+		pmod=$1 pr=$2 pg=$3 pb=$4 pbr=$5 psp=$6
+		[ "$pbr" = 0 ] && pbr=100
+	fi
+
+	while [ "$i" -lt "$count" ]; do
+		frame_write "$(frame_hex "$pmod" "$pr" "$pg" "$pb" "$pbr" "$psp")" || return 1
+		sleep_ms "$on"
+		frame_write "$OFF_FRAME" || return 1
+		sleep_ms "$off"
+		i=$((i + 1))
+	done
+
+	if [ "$pscene" = off ]; then
+		off_frame
+	else
+		frame_apply "$pmod" "$pr" "$pg" "$pb" "$pbr" "$psp"
+	fi
+	return 0
+}
+
+mode_cmd() {
+	local mode="$1" params
+	valid_mode "$mode" || { err "invalid mode: $mode (0-8 or 254)"; return 2; }
+	set -- $(last_params)
+	frame_apply "$mode" "$2" "$3" "$4" "$5" "$6" || return 1
+	state_set scene custom
+}
+
+bright_cmd() {
+	local bright="$1"
+	valid_num "$bright" 0 100 || { err "invalid brightness: $bright (0-100)"; return 2; }
+	set -- $(last_params)
+	frame_apply "$1" "$2" "$3" "$4" "$bright" "$6" || return 1
+	state_set scene custom
+}
+
+speed_cmd() {
+	local speed="$1"
+	valid_num "$speed" 1 5 || { err "invalid speed: $speed (1-5)"; return 2; }
+	set -- $(last_params)
+	frame_apply "$1" "$2" "$3" "$4" "$5" "$speed" || return 1
+	state_set scene custom
+}
+
+color_cmd() {
+	local r="$1" g="$2" b="$3" br sp
+	valid_num "$r" 0 255 || { err "invalid red: $r"; return 2; }
+	valid_num "$g" 0 255 || { err "invalid green: $g"; return 2; }
+	valid_num "$b" 0 255 || { err "invalid blue: $b"; return 2; }
+	br=$(opt_num "$4" 100 0 100)
+	sp=$(opt_num "$5" 5 1 5)
+	frame_apply 0 "$r" "$g" "$b" "$br" "$sp" || return 1
+	state_set scene color
+}
+
+preview_cmd() {
+	local mode="$1" r="$2" g="$3" b="$4" br="$5" sp="$6"
+	valid_mode "$mode" || { err "invalid mode: $mode (0-8 or 254)"; return 2; }
+	valid_num "$r" 0 255 || { err "invalid red: $r"; return 2; }
+	valid_num "$g" 0 255 || { err "invalid green: $g"; return 2; }
+	valid_num "$b" 0 255 || { err "invalid blue: $b"; return 2; }
+	valid_num "$br" 0 100 || { err "invalid brightness: $br"; return 2; }
+	valid_num "$sp" 1 5 || { err "invalid speed: $sp"; return 2; }
+	frame_apply "$mode" "$r" "$g" "$b" "$br" "$sp" || return 1
+	state_set scene custom
+}
+
+legacy_cmd() {
+	case "$1" in
+	''|status) status_text | sed -n '/^legacy/p' ;;
+	takeover) legacy_takeover ;;
+	*) err "legacy: unknown action '$1' (status|takeover)"; return 2 ;;
+	esac
+}
+
+main() {
+	local cmd="$1"
+	[ $# -gt 0 ] && shift
+
+	case "$cmd" in
+	''|help|-h|--help) usage ;;
+	status)
+		if [ "$1" = json ]; then status_json; else status_text; fi
+		;;
+	config) config_json ;;
+	scene) scene_apply "$1" ;;
+	event|apply) event_cmd "$1" ;;
+	preview) preview_cmd "$@" ;;
+	color) color_cmd "$@" ;;
+	mode) mode_cmd "$@" ;;
+	bright) bright_cmd "$@" ;;
+	speed) speed_cmd "$@" ;;
+	off) off_frame ;;
+	frame) frame_write "$1" ;;
+	blink) blink_cmd "$@" ;;
+	gpio) gpio_cmd "$@" ;;
+	gpio-preset) gpio_apply_preset "$1" ;;
+	set-scene) scene_save "$@" ;;
+	set-global) global_save "$@" ;;
+	restart) /etc/init.d/sr7420-led restart ;;
+	legacy) legacy_cmd "$@" ;;
+	daemon) daemon ;;
+	*)
+		err "unknown command: $cmd"
+		usage >&2
+		exit 2
+		;;
+	esac
+}
+
+[ "${SR7420_LED_LIB:-0}" = 1 ] || main "$@"
