@@ -267,9 +267,9 @@ function is_physical_lan_candidate(p) {
 		return false;
 	if (!match(p, /^[a-zA-Z0-9_-]+$/))
 		return false;
-	if (p == 'lo' || p == 'pon' || p == 'wan')
+	if (p == 'lo' || p == 'pon' || p == 'wan' || p == 'mini-olt')
 		return false;
-	if (match(p, /^(pon[0-9]|br-|wan[0-9]|pppoe-|phy|wlan|ra[0-9]|rai[0-9]|rax[0-9]|apcli|wl[0-9]|tun|tap|wg|veth|docker|ifb|gre|sit|teql)/))
+	if (match(p, /^(pon[0-9]|fttr[0-9]|br-|wan[0-9]|pppoe-|phy|wlan|ra[0-9]|rai[0-9]|rax[0-9]|apcli|wl[0-9]|tun|tap|wg|veth|docker|ifb|gre|sit|teql)/))
 		return false;
 	const wst = stat(`/sys/class/net/${p}/wireless`);
 	if (wst && wst.type == 'directory')
