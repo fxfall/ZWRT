@@ -1,0 +1,292 @@
+Subject: [PATCH] net: phy: motorcomm: add YT8821 PHY LED support (offload + DT defaults)
+
+YT8821 shares the LED configuration block of YT8521/YT8531 (EXT 0xA00B
+force bits, 0xA00C..0xA00E per-LED rules) but its phy_driver entry does
+not expose the LED callbacks, and the LED registers are not initialized.
+
+On ZTE boards with a YT8821/YT8821C 2.5G RJ45 port (CMCC FXM6000,
+Star SG651H, DCMG150) the socket lamp is wired to the PHY LED0 pin, so
+without this the LAN1 lamp stays in its power-on default (10/100M +
+activity only, dark on a 2500M link). ZTE's own yt8821_phy.ko writes
+0xA00C = 0x1E00 (link-up on either duplex + TX/RX activity blink).
+
+Changes:
+ - accept TRIGGER_NETDEV_LINK_2500 in the shared LED rules, but only
+   for YT8821 (the other Motorcomm PHYs reject it as before);
+ - detect YT8821 through the bound phy_driver ID: it is a C45 device, so
+   phydev->phy_id is 0 and phydev_id_compare() is always false;
+ - on YT8821 map every link rule (LINK, LINK_10/100/1000/2500) to the
+   FDX/HDX "link on" bits because LEDn_CFG has no documented 2500M bit,
+   so "link_10 link_100 link_1000 link_2500 tx rx" from board.d ends up
+   as 0x1E00; other Motorcomm PHYs keep their original bit mapping;
+ - clear the LED force bits in led_hw_control_set (under the MDIO bus
+   lock) before writing the rules;
+ - program the link+activity default for every LED declared in a PHY
+   node's "leds" child after yt8821_soft_reset() in yt8821_config_init();
+ - wire the LED callbacks into the YT8821 PHY driver so the netdev
+   trigger can offload to the PHY (phy-attached LED classdev).
+
+---
+--- a/drivers/net/phy/motorcomm.c
++++ b/drivers/net/phy/motorcomm.c
+@@ -10,6 +10,7 @@
+ #include <linux/etherdevice.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/phy.h>
+ #include <linux/property.h>
+ 
+@@ -228,6 +229,18 @@
+ #define YT8521_LED_1000_ON_EN			BIT(6)
+ #define YT8521_LED_100_ON_EN			BIT(5)
+ #define YT8521_LED_10_ON_EN			BIT(4)
++#define YTPHY_LED_GENERAL_CFG_REG		0xA00B
++#define YTPHY_LED_FORCE_MASK(idx)		GENMASK((idx) * 3 + 2, (idx) * 3)
++/* YT8821 has no documented 2500M speed bit in LEDn_CFG (0xA00C..0xA00E),
++ * so link-up at 2.5G (and at 10/100/1000M) is signalled by the duplex
++ * "link on" bits.  ZTE's yt8821_phy.ko programs 0x1E00 = this plus TX/RX
++ * activity blink on its boards.
++ */
++#define YT8821_LED_LINK_ON		(YT8521_LED_FDX_ON_EN | \
++					 YT8521_LED_HDX_ON_EN)
++#define YT8821_LED_LINK_ACT_CFG		(YT8821_LED_LINK_ON | \
++					 YT8521_LED_TXACT_BLK_EN | \
++					 YT8521_LED_RXACT_BLK_EN)
+ 
+ #define YT8522_EXTREG_SLEEP_CONTROL		0x2027
+ #define YT8522_EN_SLEEP_SW			BIT(15)
+@@ -1733,17 +1746,29 @@
+ 					     BIT(TRIGGER_NETDEV_LINK_10)     |
+ 					     BIT(TRIGGER_NETDEV_LINK_100)    |
+ 					     BIT(TRIGGER_NETDEV_LINK_1000)   |
++					     BIT(TRIGGER_NETDEV_LINK_2500)   |
+ 					     BIT(TRIGGER_NETDEV_RX)          |
+ 					     BIT(TRIGGER_NETDEV_TX));
+ 
++static bool ytphy_is_yt8821(struct phy_device *phydev)
++{
++	const struct phy_driver *drv = phydev->drv;
++
++	/* YT8821 is a C45 PHY, so phydev->phy_id is 0 and
++	 * phydev_id_compare() cannot be used; match the bound driver ID.
++	 */
++	return drv && drv->phy_id == PHY_ID_YT8821;
++}
++
+ static int yt8521_led_hw_is_supported(struct phy_device *phydev, u8 index,
+ 				      unsigned long rules)
+ {
+ 	if (index >= YT8521_MAX_LEDS)
+ 		return -EINVAL;
+ 
+-	/* All combinations of the supported triggers are allowed */
+-	if (rules & ~supported_trgs)
++	if ((rules & ~supported_trgs) ||
++	    ((rules & BIT(TRIGGER_NETDEV_LINK_2500)) &&
++	     !ytphy_is_yt8821(phydev)))
+ 		return -EOPNOTSUPP;
+ 
+ 	return 0;
+@@ -1753,42 +1778,87 @@
+ 				     unsigned long rules)
+ {
+ 	u16 val = 0;
++	bool yt8821 = ytphy_is_yt8821(phydev);
++	int ret;
+ 
+ 	if (index >= YT8521_MAX_LEDS)
+ 		return -EINVAL;
+ 
+-	if (test_bit(TRIGGER_NETDEV_LINK, &rules)) {
+-		val |= YT8521_LED_10_ON_EN;
+-		val |= YT8521_LED_100_ON_EN;
+-		val |= YT8521_LED_1000_ON_EN;
+-	}
++	if (yt8821) {
++		/*
++		 * YT8821 LEDn_CFG (EXT 0xA00C + index):
++		 *  bit13 ACT_BLK_IND (left clear like OEM yt8821_phy.ko so TX/RX
++		 *        blink only while the link-on condition holds),
++		 *  bit12 FDX_ON_EN, bit11 HDX_ON_EN, bit10 TXACT_BLK_EN,
++		 *  bit9 RXACT_BLK_EN, bits 6/5/4 1000M/100M/10M link on.
++		 * There is no 2500M speed bit: use the duplex bits as the
++		 * generic "link up" condition (covers 10M..2.5G), matching the
++		 * 0x1E00 the OEM driver writes.
++		 */
++		if (test_bit(TRIGGER_NETDEV_LINK, &rules) ||
++		    test_bit(TRIGGER_NETDEV_LINK_10, &rules) ||
++		    test_bit(TRIGGER_NETDEV_LINK_100, &rules) ||
++		    test_bit(TRIGGER_NETDEV_LINK_1000, &rules) ||
++		    test_bit(TRIGGER_NETDEV_LINK_2500, &rules))
++			val |= YT8821_LED_LINK_ON;
++
++		if (test_bit(TRIGGER_NETDEV_FULL_DUPLEX, &rules))
++			val |= YT8521_LED_FDX_ON_EN;
++
++		if (test_bit(TRIGGER_NETDEV_HALF_DUPLEX, &rules))
++			val |= YT8521_LED_HDX_ON_EN;
++
++		if (test_bit(TRIGGER_NETDEV_TX, &rules))
++			val |= YT8521_LED_TXACT_BLK_EN;
++
++		if (test_bit(TRIGGER_NETDEV_RX, &rules))
++			val |= YT8521_LED_RXACT_BLK_EN;
++	} else {
++		if (test_bit(TRIGGER_NETDEV_LINK, &rules)) {
++			val |= YT8521_LED_10_ON_EN;
++			val |= YT8521_LED_100_ON_EN;
++			val |= YT8521_LED_1000_ON_EN;
++		}
++
++		if (test_bit(TRIGGER_NETDEV_LINK_10, &rules))
++			val |= YT8521_LED_10_ON_EN;
+ 
+-	if (test_bit(TRIGGER_NETDEV_LINK_10, &rules))
+-		val |= YT8521_LED_10_ON_EN;
++		if (test_bit(TRIGGER_NETDEV_LINK_100, &rules))
++			val |= YT8521_LED_100_ON_EN;
+ 
+-	if (test_bit(TRIGGER_NETDEV_LINK_100, &rules))
+-		val |= YT8521_LED_100_ON_EN;
++		if (test_bit(TRIGGER_NETDEV_LINK_1000, &rules))
++			val |= YT8521_LED_1000_ON_EN;
+ 
+-	if (test_bit(TRIGGER_NETDEV_LINK_1000, &rules))
+-		val |= YT8521_LED_1000_ON_EN;
++		if (test_bit(TRIGGER_NETDEV_FULL_DUPLEX, &rules))
++			val |= YT8521_LED_FDX_ON_EN;
+ 
+-	if (test_bit(TRIGGER_NETDEV_FULL_DUPLEX, &rules))
+-		val |= YT8521_LED_FDX_ON_EN;
++		if (test_bit(TRIGGER_NETDEV_HALF_DUPLEX, &rules))
++			val |= YT8521_LED_HDX_ON_EN;
+ 
+-	if (test_bit(TRIGGER_NETDEV_HALF_DUPLEX, &rules))
+-		val |= YT8521_LED_HDX_ON_EN;
++		if (test_bit(TRIGGER_NETDEV_TX, &rules) ||
++		    test_bit(TRIGGER_NETDEV_RX, &rules))
++			val |= YT8521_LED_ACT_BLK_IND;
+ 
+-	if (test_bit(TRIGGER_NETDEV_TX, &rules) ||
+-	    test_bit(TRIGGER_NETDEV_RX, &rules))
+-		val |= YT8521_LED_ACT_BLK_IND;
++		if (test_bit(TRIGGER_NETDEV_TX, &rules))
++			val |= YT8521_LED_TXACT_BLK_EN;
+ 
+-	if (test_bit(TRIGGER_NETDEV_TX, &rules))
+-		val |= YT8521_LED_TXACT_BLK_EN;
++		if (test_bit(TRIGGER_NETDEV_RX, &rules))
++			val |= YT8521_LED_RXACT_BLK_EN;
++	}
++
++	phy_lock_mdio_bus(phydev);
+ 
+-	if (test_bit(TRIGGER_NETDEV_RX, &rules))
+-		val |= YT8521_LED_RXACT_BLK_EN;
++	/* Drop any forced state (e.g. left by the bootloader or OEM driver)
++	 * so the rules programmed below take effect.
++	 */
++	ret = ytphy_modify_ext(phydev, YTPHY_LED_GENERAL_CFG_REG,
++			       YTPHY_LED_FORCE_MASK(index), 0);
++	if (!ret)
++		ret = ytphy_write_ext(phydev, YT8521_LED0_CFG_REG + index, val);
+ 
+-	return ytphy_write_ext(phydev, YT8521_LED0_CFG_REG + index, val);
++	phy_unlock_mdio_bus(phydev);
++
++	return ret;
+ }
+ 
+ static int yt8521_led_hw_control_get(struct phy_device *phydev, u8 index,
+@@ -2825,6 +2895,65 @@
+ }
+ 
+ /**
++ * yt8821_leds_init() - apply hardware LED defaults for DT-declared LEDs
++ * @phydev: a pointer to a &struct phy_device
++ *
++ * Each child of the PHY node's "leds" node is programmed to light on link-up
++ * (either duplex) and blink on traffic. Userspace (netdev trigger offload)
++ * can refine this later through the led_hw_control_set() callback; doing it
++ * here as well means the lamps 2.5G RJ45 socket already behave like stock
++ * before /etc/init.d/led runs.
++ */
++static void yt8821_leds_init(struct phy_device *phydev)
++{
++	struct device_node *leds, *led;
++	u32 index = 0;
++	int old_page;
++	int ret;
++
++	if (!phydev->mdio.dev.of_node)
++		return;
++
++	leds = of_get_child_by_name(phydev->mdio.dev.of_node, "leds");
++	if (!leds)
++		return;
++
++	old_page = phy_select_page(phydev, YT8521_RSSR_UTP_SPACE);
++	if (old_page < 0) {
++		of_node_put(leds);
++		return;
++	}
++
++	for_each_available_child_of_node(leds, led) {
++		if (of_property_read_u32(led, "reg", &index) ||
++		    index >= YT8521_MAX_LEDS)
++			continue;
++
++		ret = ytphy_modify_ext(phydev, YTPHY_LED_GENERAL_CFG_REG,
++				       YTPHY_LED_FORCE_MASK(index), 0);
++		if (ret < 0)
++			goto err_led;
++
++		ret = ytphy_write_ext(phydev, YT8521_LED0_CFG_REG + index,
++				      YT8821_LED_LINK_ACT_CFG);
++		if (ret < 0)
++			goto err_led;
++	}
++
++	ret = phy_restore_page(phydev, old_page, 0);
++	if (ret < 0)
++		phydev_warn(phydev, "failed to restore PHY page: %d\n", ret);
++	of_node_put(leds);
++	return;
++
++err_led:
++	phydev_warn(phydev, "failed to configure PHY LED%u: %d\n", index, ret);
++	phy_restore_page(phydev, old_page, 0);
++	of_node_put(led);
++	of_node_put(leds);
++}
++
++/**
+  * yt8821_config_init() - phy initializatioin
+  * @phydev: a pointer to a &struct phy_device
+  *
+@@ -2873,7 +3002,13 @@
+ 		return ret;
+ 
+ 	/* soft reset */
+-	return yt8821_soft_reset(phydev);
++	ret = yt8821_soft_reset(phydev);
++	if (ret < 0)
++		return ret;
++
++	yt8821_leds_init(phydev);
++
++	return 0;
+ }
+ 
+ /**
+@@ -3157,6 +3292,9 @@
+ 		.soft_reset		= yt8821_soft_reset,
+ 		.suspend		= yt8821_suspend,
+ 		.resume			= yt8821_resume,
++		.led_hw_is_supported = yt8521_led_hw_is_supported,
++		.led_hw_control_set = yt8521_led_hw_control_set,
++		.led_hw_control_get = yt8521_led_hw_control_get,
+ 	},
+ };
+ 

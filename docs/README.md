@@ -35,6 +35,7 @@
 | **ZTE ZXHN G7615V2** *(联通 FTTR 主网关)* | `zte_g7615v2` | 测试 / 未实机验证 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 216M ubi`） | [ttl-flash-g7615v2.md](ttl-flash-g7615v2.md) |
 | **ZTE ZXHN F7015UV3b** *(联通无 Wi-Fi)* | `zte_f7015uv3b` | 测试 / 未实机验证 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 216M ubi`） | [ttl-flash-f7015uv3b.md](ttl-flash-f7015uv3b.md) |
 | **ZTE ZXHN G7715V5** *(移动 FTTR Wi-Fi 7 主网关)* | `zte_g7715v5` | 已实测 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 217M ubi`） | [ttl-flash-g7715v5.md](ttl-flash-g7715v5.md) |
+| **CMCC FXM6000** *(移动繁星 FTTR Wi-Fi 6 主网关，并行 Denali NAND)* | `cmcc_fxm6000` | 测试 / 未实机验证 | `zxboot-ubi`（**免改 env**，`32M kernel1 pure-FIT + 185.375M 双段拼接 UBI`） | [ttl-flash-fxm6000.md](ttl-flash-fxm6000.md) |
 
 ---
 

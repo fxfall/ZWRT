@@ -1,0 +1,99 @@
+name: Build CMCC FXM6000 (initramfs + sysupgrade)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'fxm6000-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-cmcc-fxm6000-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ZX279133 / cmcc_fxm6000 - initramfs + sysupgrade
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure with the repository standard 3-line .config
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_cmcc_fxm6000=y
+          EOF
+          make defconfig
+
+          echo "=== verify defconfig expansion ==="
+          grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_cmcc_fxm6000=y$' .config
+          grep -q '^CONFIG_PACKAGE_kmod-mt7915e=y$' .config
+          grep -q '^CONFIG_PACKAGE_kmod-mt7916-firmware=y$' .config
+          grep -q '^CONFIG_PACKAGE_wpad-openssl=y$' .config
+          grep -q '^CONFIG_PACKAGE_zte-wlan-caldata=y$' .config
+          grep -q '^CONFIG_PACKAGE_kmod-zte-zx279201=y$' .config
+          grep -q '^CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y$' .config
+          echo "configuration OK"
+
+      - name: Download source packages
+        run: make download -j$(nproc)
+
+      - name: Build firmware
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Verify initramfs + sysupgrade artifacts
+        run: |
+          echo "=== build artifacts ==="
+          ls -lh bin/targets/zte/zx279133/
+          itb=$(ls bin/targets/zte/zx279133/*cmcc_fxm6000*initramfs.itb)
+          sysup=$(ls bin/targets/zte/zx279133/*cmcc_fxm6000*squashfs-sysupgrade.bin)
+          echo "INITRAMFS_IMAGE=$itb"
+          echo "SYSUPGRADE_IMAGE=$sysup"
+          test -s "$itb"
+          test -s "$sysup"
+          # The sysupgrade tar must carry a kernel slot and a rootfs payload.
+          if [ "$(dd if="$sysup" bs=2 count=1 2>/dev/null | xxd -p)" = "1f8b" ]; then
+            tar_listing=$(gzip -dc "$sysup" | tar tf - 2>/dev/null || true)
+          else
+            tar_listing=$(tar tf "$sysup" 2>/dev/null || true)
+          fi
+          echo "$tar_listing" | grep -E '^sysupgrade-[^/]+/$' >/dev/null
+          echo "$tar_listing" | grep -E '^sysupgrade-[^/]+/kernel$' >/dev/null
+          echo "$tar_listing" | grep -E '^sysupgrade-[^/]+/root$' >/dev/null
+          echo "initramfs + sysupgrade check OK"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cmcc-fxm6000-artifacts
+          path: bin/targets/zte/zx279133/
+          if-no-files-found: error
+          retention-days: 90
