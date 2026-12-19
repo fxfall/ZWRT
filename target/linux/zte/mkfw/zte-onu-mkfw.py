@@ -25,6 +25,7 @@ Header layout (480 bytes = 0x1e0):
   0x0aa  Reserved / zero (98 bytes)
   0x10c  Flag (uint32_le: 1)
   0x110  Header CRC32 (uint32_le: crc32(hdr[0x14:0x110]))
+  0x118  Optional SG659HZ U-Boot header CRC32 (crc32(hdr[0x14:0x118]))
   0x114  Timestamp string (e.g. "20261118000000\0")
   0x128  Padding & tags (0x128-0x177)
   0x178  0xff fill to 0x1e0 (104 bytes)
@@ -59,6 +60,8 @@ def build_onu_header(
     product: str = "ZXIC 133G_STAR UNI V1.3.1",
     timestamp: str = None,
     erasesize: int = NAND_ERASESIZE,
+    slot_bounds: bytes = SLOT_PART_BOUNDS,
+    extra_header_crc: bool = False,
 ) -> tuple[bytes, int]:
     hdr = bytearray(HEADER_SIZE)
 
@@ -91,7 +94,7 @@ def build_onu_header(
     struct.pack_into("<I", hdr, 0x68, image_total_size)
     struct.pack_into("<I", hdr, 0x6C, rootfs_size)
 
-    hdr[0x70:0x90] = SLOT_PART_BOUNDS
+    hdr[0x70:0x90] = slot_bounds
 
     prod_b = product.encode("ascii", errors="replace")[:52]
     hdr[0x90 : 0x90 + len(prod_b)] = prod_b
@@ -108,6 +111,13 @@ def build_onu_header(
 
     hdr[0x128 : 0x128 + len(TAG_SECTION)] = TAG_SECTION
     hdr[0x178:HEADER_SIZE] = b"\xff" * (HEADER_SIZE - 0x178)
+
+    if extra_header_crc:
+        # SG659HZ U-Boot 2021.01 checks this additional CRC at 0x118
+        # over header bytes 0x14..0x117.  It overwrites bytes 4..7 of the
+        # legacy timestamp field.
+        crc2 = crc32(hdr[0x14:0x118])
+        struct.pack_into("<I", hdr, 0x118, crc2)
 
     return bytes(hdr), rootfs_offset
 
@@ -145,11 +155,25 @@ def main():
         default=4,
         help="NAND bad-block spare eraseblocks reserved within --slot-size (default: 4 = 512KiB)",
     )
+    parser.add_argument(
+        "--slot-bounds",
+        type=lambda x: bytes.fromhex(x),
+        default=SLOT_PART_BOUNDS,
+        help="Optional 32-byte slot bounds table (64 hex chars) written at 0x70",
+    )
+    parser.add_argument(
+        "--extra-header-crc",
+        action="store_true",
+        help="Emit the SG659HZ U-Boot header CRC2 at 0x118 (crc32 of 0x14..0x118)",
+    )
     parser.add_argument("-t", "--timestamp", help="Build timestamp (YYYYMMDDHHMMSS)")
     args = parser.parse_args()
 
     if args.rootfs and args.dummy_rootfs:
         sys.exit("--rootfs and --dummy-rootfs are mutually exclusive")
+
+    if len(args.slot_bounds) != 32:
+        sys.exit("--slot-bounds must be exactly 32 bytes (64 hex characters)")
 
     input_path = Path(args.input)
     if not input_path.is_file():
@@ -175,6 +199,8 @@ def main():
         product=args.product,
         timestamp=args.timestamp,
         erasesize=args.erasesize,
+        slot_bounds=args.slot_bounds,
+        extra_header_crc=args.extra_header_crc,
     )
 
     if rootfs_data:
@@ -209,6 +235,8 @@ def main():
     assert out_bytes[:16] == OUTER_MAGIC
     assert struct.unpack_from("<I", out_bytes, 0x5C)[0] == HEADER_SIZE
     assert struct.unpack_from("<I", out_bytes, 0x110)[0] == crc32(out_bytes[0x14:0x110])
+    if args.extra_header_crc:
+        assert struct.unpack_from("<I", out_bytes, 0x118)[0] == crc32(out_bytes[0x14:0x118])
     assert crc32(out_bytes[HEADER_SIZE : HEADER_SIZE + len(fit_data)]) == crc32(fit_data)
 
     print(

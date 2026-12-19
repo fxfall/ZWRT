@@ -1,0 +1,95 @@
+--- a/drivers/net/phy/motorcomm.c
++++ b/drivers/net/phy/motorcomm.c
+@@ -228,6 +228,9 @@
+ #define YT8521_LED_1000_ON_EN			BIT(6)
+ #define YT8521_LED_100_ON_EN			BIT(5)
+ #define YT8521_LED_10_ON_EN			BIT(4)
++#define YTPHY_LED_GENERAL_CFG_REG		0xA00B
++#define YTPHY_LED_FORCE_MODE(x)			GENMASK((x) * 3 + 1, (x) * 3)
++#define YTPHY_LED_FORCE_EN(x)			BIT((x) * 3 + 2)
+ 
+ #define YT8522_EXTREG_SLEEP_CONTROL		0x2027
+ #define YT8522_EN_SLEEP_SW			BIT(15)
+@@ -1827,6 +1830,23 @@
+ 	return 0;
+ }
+ 
++static int yt8821_led_brightness_set(struct phy_device *phydev, u8 index,
++				     enum led_brightness value)
++{
++	u16 mask, set;
++
++	if (index >= YT8521_MAX_LEDS)
++		return -EINVAL;
++
++	mask = YTPHY_LED_FORCE_MODE(index) | YTPHY_LED_FORCE_EN(index);
++	set = YTPHY_LED_FORCE_EN(index);
++	if (value != LED_OFF)
++		set |= BIT(index * 3);
++
++	return ytphy_modify_ext_with_lock(phydev, YTPHY_LED_GENERAL_CFG_REG,
++					  mask, set);
++}
++
+ static int yt8531_config_init(struct phy_device *phydev)
+ {
+ 	struct device *dev = &phydev->mdio.dev;
+@@ -2998,6 +3018,44 @@
+ }
+ 
+ /**
++ * yt8821_inband_caps - report SerDes in-band capabilities
++ * @phydev: target phy_device struct
++ * @interface: PHY/host interface mode
++ *
++ * The YT8821 fiber page runs with in-band auto-negotiation disabled
++ * (see yt8821_serdes_init()).  Report out-of-band only so a host MAC
++ * does not enable SGMII/2500BASE-X in-band auto-negotiation.
++ */
++static unsigned int yt8821_inband_caps(struct phy_device *phydev,
++				       phy_interface_t interface)
++{
++	switch (interface) {
++	case PHY_INTERFACE_MODE_SGMII:
++	case PHY_INTERFACE_MODE_2500BASEX:
++		return LINK_INBAND_DISABLE;
++	default:
++		return 0;
++	}
++}
++
++static int yt8821_config_inband(struct phy_device *phydev, unsigned int modes)
++{
++	int old_page;
++	int ret;
++
++	if (modes != LINK_INBAND_DISABLE)
++		return -EOPNOTSUPP;
++
++	old_page = phy_select_page(phydev, YT8521_RSSR_FIBER_SPACE);
++	if (old_page < 0)
++		return old_page;
++
++	ret = __phy_modify(phydev, MII_BMCR, BMCR_ANENABLE, 0);
++
++	return phy_restore_page(phydev, old_page, ret);
++}
++
++/**
+  * yt8821_modify_utp_fiber_bmcr - bits modify a PHY's BMCR register
+  * @phydev: the phy_device struct
+  * @mask: bit mask of bits to clear
+@@ -3153,10 +3211,13 @@
+ 		.aneg_done		= yt8821_aneg_done,
+ 		.config_init		= yt8821_config_init,
+ 		.get_rate_matching	= yt8821_get_rate_matching,
++		.inband_caps		= yt8821_inband_caps,
++		.config_inband		= yt8821_config_inband,
+ 		.read_status		= yt8821_read_status,
+ 		.soft_reset		= yt8821_soft_reset,
+ 		.suspend		= yt8821_suspend,
+ 		.resume			= yt8821_resume,
++		.led_brightness_set	= yt8821_led_brightness_set,
+ 	},
+ };
+ 

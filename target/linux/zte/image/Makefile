@@ -45,7 +45,9 @@ define Build/zte-onu-kernel-slot
 	$(STAGING_DIR_HOST)/bin/python3 \
 		$(TOPDIR)/target/linux/zte/mkfw/zte-onu-mkfw.py \
 		"$@" "$@.new" \
-		$(if $(1),--slot-size $(1)) \
+		$(if $(word 1,$(1)),--slot-size $(word 1,$(1))) \
+		$(if $(word 2,$(1)),--slot-bounds $(word 2,$(1))) \
+		$(if $(word 3,$(1)),--extra-header-crc) \
 		-v "$(VERSION_DIST) $(VERSION_NUMBER)" -p "$(DEVICE_MODEL)" && \
 	mv "$@.new" "$@"
 endef

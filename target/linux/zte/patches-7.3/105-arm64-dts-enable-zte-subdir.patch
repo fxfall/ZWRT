@@ -12,10 +12,12 @@ Subject: [PATCH] arm64: dts: wire up ZTE ZX279133 device-tree subdirectory and b
  
  properties:
    $nodename:
-@@ -20,6 +20,13 @@
+@@ -20,6 +20,15 @@
      oneOf:
        - items:
            - enum:
++              - star,sg659
++              - star,sg659hz
 +              - star,sg350h
 +              - zte,zx279133-sr1010
 +              - zte,zx279133-sr1010-max

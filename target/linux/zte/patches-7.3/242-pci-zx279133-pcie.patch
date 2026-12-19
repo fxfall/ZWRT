@@ -1403,3 +1403,56 @@ Wi-Fi-populated board device trees.
 +	return 0;
 +}
 +device_initcall(zx279133_pcie_init);
+--- a/drivers/pci/quirks.c
++++ b/drivers/pci/quirks.c
+@@ -1360,6 +1360,50 @@
+ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x2e21, quirk_p45_bw_notifications);
+ 
+ /*
++ * The MT7916 can assert the root port's legacy INTx while its driver is
++ * initializing, even with PCI_COMMAND_INTX_DISABLE set.  On ZX279133 that
++ * INTx is shared with the root port's native PME/AER/bw notification
++ * services; those services do not handle a downstream endpoint INTx, so
++ * the kernel reports "nobody cared" and eventually disables the shared
++ * root-port IRQ.
++ *
++ * The WiFi function uses MSI.  Disable INTx on the endpoint and suppress
++ * the native port services for this internal link, so the stray INTx cannot
++ * take out a root-port interrupt that Linux has enabled.
++ *
++ * The sibling 14c3:790a (HIF2) function is on a separate root port whose
++ * IRQ stays quiet and whose native services remain enabled.  Leave it
++ * alone; both functions keep using MSI.
++ */
++static void quirk_mt7916_disable_intx(struct pci_dev *dev)
++{
++	struct pci_dev *root = dev->bus->self;
++	struct pci_host_bridge *host;
++	u16 command;
++
++	if (!root || root->vendor != 0x1cf2 || root->device != 0x2205)
++		return;
++
++	root->no_bw_notif = 1;
++
++	host = pci_find_host_bridge(root->bus);
++	if (host) {
++		host->native_aer = 0;
++		host->native_pme = 0;
++	}
++
++	if (pci_read_config_word(dev, PCI_COMMAND, &command) != PCIBIOS_SUCCESSFUL)
++		return;
++	if (command & PCI_COMMAND_INTX_DISABLE)
++		return;
++
++	pci_write_config_word(dev, PCI_COMMAND,
++			      command | PCI_COMMAND_INTX_DISABLE);
++}
++DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_MEDIATEK, 0x7906,
++			 quirk_mt7916_disable_intx);
++
++/*
+  * Common misconfiguration of the MediaGX/Geode PCI master that will reduce
+  * PCI bandwidth from 70MB/s to 25MB/s.  See the GXM/GXLV/GX1 datasheets
+  * found at http://www.national.com/analog for info on what these bits do.
