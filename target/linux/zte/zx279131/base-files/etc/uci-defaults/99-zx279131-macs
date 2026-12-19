@@ -1,0 +1,35 @@
+#!/bin/sh
+# Allocate per-port LAN MACs from the stock parameter-tags table and use the
+# nameplate PON MAC (tag 0180) for pon0.
+. /lib/functions/system.sh
+. /lib/functions/zte-paramtag.sh
+
+case "$(board_name)" in
+zte,f4610u|zte,f7610u) ;;
+*) exit 0 ;;
+esac
+
+base=$(zte_paramtag_read_tag 0001) || exit 0
+
+i=0
+for port in lan1 lan2 lan3 lan4; do
+	tag=$(printf '%02x01' "$i")
+	mac=$(zte_paramtag_read_tag "$tag")
+	[ -n "$mac" ] || mac=$(macaddr_add "$base" "$i")
+
+	uci -q get "network.$port" >/dev/null 2>&1 || {
+		uci -q set "network.$port=device"
+		uci -q set "network.$port.name=$port"
+	}
+	uci -q set "network.$port.macaddr=$mac"
+	i=$((i + 1))
+done
+
+pon=$(zte_paramtag_read_tag 0180)
+[ -n "$pon" ] || pon=$(macaddr_add "$base" 8)
+if uci -q get network.pon0 >/dev/null 2>&1; then
+	uci -q set "network.pon0.macaddr=$pon"
+fi
+
+uci -q commit network
+exit 0

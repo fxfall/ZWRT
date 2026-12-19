@@ -12,7 +12,7 @@ define Package/zte-fwslot
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZTE SR1010/SR7420 firmware slot flasher & board helpers
-  DEPENDS:=@TARGET_zte
+  DEPENDS:=@TARGET_zte_zx279133
 endef
 
 define Package/zte-fwslot/description
