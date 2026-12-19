@@ -1,0 +1,21 @@
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -84,3 +84,12 @@
+ 	  The NPPT parent supplies the shared Ethernet DMA datapath.
+ 
++config ZX279131_ETH
++	bool "ZTE ZX279131 PP/Switch/MDIO Ethernet support"
++	depends on ARM64 || COMPILE_TEST
++	select PHYLIB
++	default y
++	help
++	  Enables wired Ethernet support via the PP, Switch, SMAC, and MDIO
++	  blocks on the ZTE ZX279131 SoC.
++
+ endif # NET_VENDOR_ZTE
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -27,2 +27,4 @@
+ npu-pon-y := zx279133-pon.o
++
++obj-$(CONFIG_ZX279131_ETH) += zx279131_eth.o zx279131_pp_offload.o

@@ -90,8 +90,14 @@ define Device/Default
   IMAGES :=
 endef
 
+ifneq ($(filter zx279133,$(SUBTARGET)),)
 include routers.mk
 include pon-onus.mk
 -include $(sort $(wildcard $(TOPDIR)/target/linux/zte/image/boards/*.mk $(TOPDIR)/target/linux/zte/image/boards/community/*.mk))
+endif
+
+ifneq ($(filter zx279131,$(SUBTARGET)),)
+include zx279131.mk
+endif
 
 $(eval $(call BuildImage))
