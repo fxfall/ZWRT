@@ -1,0 +1,41 @@
+Subject: [PATCH] spi: zx279133-sfc: assert wifi-3v3 rail enable shared with the SIO0 pad
+--- a/drivers/spi/spi-zx279133-sfc.c
++++ b/drivers/spi/spi-zx279133-sfc.c
+@@ -4,6 +4,7 @@
+ #include <linux/bitops.h>
+ #include <linux/clk.h>
+ #include <linux/completion.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/io.h>
+ #include <linux/interrupt.h>
+ #include <linux/iopoll.h>
+@@ -409,6 +410,7 @@
+ 	unsigned int chipselect_args[2];
+ 	unsigned long actual_rate;
+ 	u32 max_freq;
++	struct gpio_desc *desc;
+ 	int irq;
+ 	int ret;
+ 
+@@ -417,6 +419,21 @@
+ 		return ret;
+ 
+ 	/*
++	 * Some boards wire the WiFi 3v3 rail enable onto the SPIFC SIO0 pad
++	 * (p3-11). Claim it as a GPIO and assert it before claiming the
++	 * spifc pins: the rail holds once powered, and the pinctrl select
++	 * below hands the pad back to SPIFC.
++	 */
++	desc = gpiod_get_optional(dev, "wifi-3v3", GPIOD_OUT_HIGH);
++	if (IS_ERR(desc))
++		return dev_err_probe(dev, PTR_ERR(desc),
++				     "failed to get wifi-3v3 gpio\n");
++	if (desc) {
++		msleep(50);
++		gpiod_put(desc);
++	}
++
++	/*
+ 	 * Dual-flash boards defer SPIFC pin muxing to an "active" pinctrl
+ 	 * state because spifc_pins share pins with parallel NAND. Select it
+ 	 * only after the boot-mode strap confirms SPI-NAND.

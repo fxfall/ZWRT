@@ -146,8 +146,8 @@
 		 * per the snapshot DTS; an earlier reading of the U-Boot
 		 * vid=155 table took them for WiFi rail enables and hogged
 		 * them high, which kept the LEDs lit. They stay disabled until
-		 * confirmed; the WiFi rails are driven by the pcie driver via
-		 * pads 54/35/48 (hogged below; see the gpio hog comment).
+		 * confirmed; the WiFi 1v8/1v0 rails and PERST# are hogged
+		 * below (pads 35/48/25; see the gpio hog comment).
 		 */
 		/* Candidate pads (per snapshot r38708 DTS): not yet individually
 		 * lit/verified on hardware -- kept disabled until confirmed.
@@ -273,7 +273,22 @@
 	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;
 };
 
+/*
+ * The wifi-3v3 rail enable is wired to pad 54 (gpio3.6 / p3-11), which is
+ * also SPIFC's SIO0. The SPIFC driver pulses it as a GPIO (wifi-3v3-gpios
+ * on &spifc) before claiming its pins: the rail holds once asserted, and
+ * the pinctrl select hands the pad back to SPIFC. It must not carry a
+ * gpio-hog (that steals the pad and SPI-NAND ID reads time out with -110).
+ *
+ * The SFC driver only selects a state named "active" (dual-flash boards),
+ * so the pinctrl state is renamed from the dtsi's "default"; without this
+ * it never claims/muxes its pins, which is also what re-muxes p3-11 back
+ * to SIO0 after the wifi-3v3 pulse.
+ */
 &spifc {
+	pinctrl-names = "active";
+	pinctrl-0 = <&spifc_pins>;
+	wifi-3v3-gpios = <&gpio3 6 GPIO_ACTIVE_HIGH>;
 	spi-max-frequency = <104000000>;
 	status = "okay";
 
@@ -401,12 +416,12 @@
  * (well before the PCIe driver probes). Verified pads per the snapshot
  * r38708 HX5 DTS and live pinctrl readback (an earlier vid=155 U-Boot-table
  * reading of 69/70/71 was wrong -- those are the lan2/3/4 LEDs):
- *   wifi-3v3 = pad 54 (gpio3.6 / p3-11)
  *   wifi-1v8 = pad 35 (gpio2.3)
  *   wifi-1v0 = pad 48 (gpio3.0)   <-- without it both MT endpoints stay dead
  *   PERST#   = pad 25 (gpio1.9, active low; hog output-high = released)
- * spifc_pins is narrowed below (p3-11 dropped) so pad 54 stays a GPIO; the
- * SPI-NAND runs single-lane and does not use D2.
+ * The snapshot DTS also lists wifi-3v3 on pad 54 (gpio3.6 / p3-11); that
+ * pad is SPIFC SIO0, so the rail is pulsed by the SPIFC driver instead of
+ * a hog -- see the &spifc node above.
  */
 &gpio1 {
 	wifi-perst-hog {
@@ -427,20 +442,10 @@
 };
 
 &gpio3 {
-	wifi-3v3-hog {
-		gpio-hog;
-		gpios = <6 0>;
-		output-high;
-		line-name = "wifi-3v3-enable";
-	};
 	wifi-1v0-hog {
 		gpio-hog;
 		gpios = <0 0>;
 		output-high;
 		line-name = "wifi-1v0-enable";
 	};
-};
-
-&{/soc/pinctrl@10e20000/spifc-pins} {
-	pins = "p3-9", "p3-10", "p3-12", "p4-0", "p4-1";
 };
