@@ -14,9 +14,12 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+#define ZTE_PEERS_SYNC_MS	60000ULL
 
 static volatile sig_atomic_t g_stop_flag = 0;
 static volatile sig_atomic_t g_reload_flag = 0;
@@ -337,6 +340,55 @@ static void push_auth_state_to_kernel(struct zte_pond_ctx *ctx)
 	(void)ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_AUTH_STATE, &st);
 }
 
+/*
+ * Non-blocking zero-polling hotplug notification (/sbin/hotplug-call zte-pon)
+ * emitted on OMCI OLT-G identity / service_ready transitions so zte-meshd
+ * can react immediately without polling or linking libubus into zte-pond.
+ */
+static void emit_pon_hotplug_event(const struct zte_pond_ctx *ctx,
+				   const char *action, const char *olt_id)
+{
+	pid_t pid;
+
+	if (!ctx || !action || access("/sbin/hotplug-call", X_OK) != 0)
+		return;
+	pid = fork();
+	if (pid < 0)
+		return;
+	if (pid == 0) {
+		pid_t gpid = fork();
+		if (gpid != 0)
+			_exit(0);
+		setenv("ACTION", action, 1);
+		setenv("IFNAME", ctx->cfg.netdev[0] ? ctx->cfg.netdev : "pon", 1);
+		setenv("PON_MODE", ctx->cfg.mode_str[0] ? ctx->cfg.mode_str : "gpon", 1);
+		setenv("OLT_EQUIPMENT_ID", olt_id ? olt_id : "", 1);
+		execl("/sbin/hotplug-call", "hotplug-call", "zte-pon", (char *)NULL);
+		_exit(127);
+	}
+	(void)waitpid(pid, NULL, 0);
+}
+
+static void sync_pon_fttr_event(struct zte_pond_ctx *ctx, bool ready)
+{
+	if (ready && ctx->olt_equipment_id[0]) {
+		if (!ctx->fttr_event_ready ||
+		    strcmp(ctx->last_event_olt_id, ctx->olt_equipment_id) != 0) {
+			ctx->fttr_event_ready = true;
+			snprintf(ctx->last_event_olt_id, sizeof(ctx->last_event_olt_id),
+				 "%s", ctx->olt_equipment_id);
+			emit_pon_hotplug_event(ctx, "fttr_ready", ctx->last_event_olt_id);
+		}
+	} else if (ctx->fttr_event_ready) {
+		char prev[24];
+
+		snprintf(prev, sizeof(prev), "%s", ctx->last_event_olt_id);
+		ctx->fttr_event_ready = false;
+		ctx->last_event_olt_id[0] = '\0';
+		emit_pon_hotplug_event(ctx, "fttr_down", prev);
+	}
+}
+
 static void push_datapath_to_kernel(struct zte_pond_ctx *ctx)
 {
 	struct zte_pon_datapath dp;
@@ -379,6 +431,7 @@ static void push_datapath_to_kernel(struct zte_pond_ctx *ctx)
 				   "Applied %u flow(s), service_ready=%u",
 				   (unsigned int)dp.count,
 				   (unsigned int)dp.service_ready);
+		sync_pon_fttr_event(ctx, ctx->channel_available && dp.service_ready != 0U);
 	} else {
 		zte_pond_log_event_prio(ctx, LOG_ERR, "datapath",
 					"Failed to apply %u flow(s): %s",
@@ -1536,6 +1589,7 @@ int main(int argc, char **argv)
 					"IPC socket %s failed: %s",
 					sock_path, strerror(-ctx->sock_fd));
 	ctx->next_sock_check_ms = zte_mono_ms() + 2000ULL;
+	ctx->next_peers_sync_ms = zte_mono_ms() + ZTE_PEERS_SYNC_MS;
 
 	zte_pond_log_event_prio(ctx, LOG_NOTICE, "init",
 				"zte-pond v%s started (mode=%s, dev=%s)",
@@ -1594,6 +1648,11 @@ int main(int argc, char **argv)
 		if (ctx->pon_fd >= 0 && now_ms >= ctx->next_led_poll_ms) {
 			ctx->next_led_poll_ms = now_ms + 1000ULL;
 			sync_kernel_state(ctx);
+		}
+		if (ctx->pon_fd >= 0 && now_ms >= ctx->next_peers_sync_ms) {
+			ctx->next_peers_sync_ms = now_ms + ZTE_PEERS_SYNC_MS;
+			if (!zte_mode_is_epon(ctx->cfg.pon_mode))
+				(void)zte_peers_sync(ctx->pon_fd, false);
 		}
 		if (ctx->datapath_dirty) {
 			if (now_ms >= ctx->datapath_due_ms) {
@@ -1762,8 +1821,11 @@ int main(int argc, char **argv)
 		     (st.st_dev == ctx->sock_dev && st.st_ino == ctx->sock_ino)))
 			unlink(sock_path);
 	}
-	if (ctx->pon_fd >= 0)
+	if (ctx->pon_fd >= 0) {
+		if (!zte_mode_is_epon(ctx->cfg.pon_mode))
+			(void)zte_peers_sync(ctx->pon_fd, true);
 		close(ctx->pon_fd);
+	}
 
 	zte_secure_zero(&ctx->cfg, sizeof(ctx->cfg));
 	zte_secure_zero(&ctx->fac, sizeof(ctx->fac));

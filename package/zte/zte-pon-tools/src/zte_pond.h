@@ -169,8 +169,11 @@ struct zte_pon_epon_info {
 #define ZTE_POND_VERSION		"2.0.0"
 #define ZTE_PON_SOCK_PATH		"/var/run/zte-pond.sock"
 #define ZTE_PON_FACTORY_CACHE		"/tmp/zte-pon-factory"
+#define ZTE_MESH_PON_LISTEN_FLAG	"/var/run/zte-mesh-pon-listen"
 #define ZTE_PON_CALIB_LOCK		"/var/lock/zte-pon-calib.lock"
 #define ZTE_PON_CALIB_STATE		"/var/run/zte-pon-calib.state"
+#define ZTE_PON_PEERS_FILE		"/etc/zte-pon-peers"
+#define ZTE_PON_PEERS_LOCK		"/var/lock/zte-pon-peers.lock"
 
 #define ZTE_MAX_MIBS			512U
 #define ZTE_MAX_ATTRS			16U
@@ -324,6 +327,7 @@ struct zte_uci_cfg {
 	uint8_t ctc_oui[3];
 	uint8_t ge_ports;
 	uint8_t mcast_gem; /* enum zte_mcast_gem */
+	bool olt_time; /* set the clock from the OLT */
 };
 
 const char *zte_get_net_cfg_path(void);
@@ -500,6 +504,8 @@ struct zte_pond_ctx {
 	char olt_vendor_id[8];
 	char olt_equipment_id[24];
 	char olt_version[18];
+	bool fttr_event_ready;
+	char last_event_olt_id[24];
 	int auth_status; /* -1=unreported, 0=init, 1=ok, 2=loid_err, 3=pwd_err, 4=conflict */
 	bool auth_status_dirty;
 
@@ -584,6 +590,7 @@ struct zte_pond_ctx {
 	bool led_net_uci_owned;
 	uint64_t next_led_poll_ms;
 	uint64_t next_led_own_check_ms;
+	uint64_t next_peers_sync_ms;
 
 	/* Event ring */
 	struct zte_pond_event events[ZTE_MAX_EVENTS];
@@ -606,6 +613,14 @@ void zte_aes128_cmac(const uint8_t key[16], const uint8_t *msg, size_t len,
 void zte_sha256(const uint8_t *msg, size_t len, uint8_t digest[32]);
 void zte_hmac_sha256(const uint8_t *key, size_t key_len,
 		     const uint8_t *msg, size_t len, uint8_t mac[32]);
+
+/*
+ * ONUs seen on this PON port (pon_peers.c). All return 0 or a negative errno,
+ * -ENOTTY when the kernel driver does not keep the list.
+ */
+int zte_peers_sync(int pon_fd, bool flush);
+int zte_peers_show(int pon_fd, bool as_json);
+int zte_peers_clear(int pon_fd);
 
 /* OMCI MIB engine (omci_mib.c) */
 void zte_omci_mib_reset(struct zte_pond_ctx *ctx);
