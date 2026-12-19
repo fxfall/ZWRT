@@ -37,7 +37,7 @@ Wi-Fi-populated board device trees.
  # pci_root.c driver but don't support standard ECAM config access.
 --- /dev/null
 +++ b/drivers/pci/controller/dwc/pcie-zx279133.c
-@@ -0,0 +1,1403 @@
+@@ -0,0 +1,1448 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PCIe Root Complex and MSI controller driver for ZTE ZX279133 / ZX279132 SoCs
@@ -58,6 +58,7 @@ Wi-Fi-populated board device trees.
 +#include <linux/bitfield.h>
 +#include <linux/bitops.h>
 +#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
 +#include <linux/init.h>
 +#include <linux/interrupt.h>
 +#include <linux/io.h>
@@ -169,6 +170,7 @@ Wi-Fi-populated board device trees.
 +};
 +
 +struct zx279133_pcie {
++	struct gpio_desc	*wifi_reset;
 +	struct dw_pcie		pci;
 +	void __iomem		*csr_base;
 +	void __iomem		*phy_base;
@@ -193,6 +195,7 @@ Wi-Fi-populated board device trees.
 +
 +static DEFINE_MUTEX(zx279133_phy_mutex);
 +static LIST_HEAD(zx279133_pcie_ports);
++static bool hx5_primary_ready;
 +static bool zx279133_phy_initialized;
 +static bool zx279133_phy_cold_boot;
 +
@@ -1072,6 +1075,24 @@ Wi-Fi-populated board device trees.
 +	.stop_link	= zx279133_pcie_stop_link,
 +};
 +
++static int hx5_wifi_prepare(struct zx279133_pcie *p)
++{
++	struct device *dev = p->pci.dev;
++	struct gpio_desc *rst;
++	int ret;
++
++	rst = devm_gpiod_get(dev, "wifi-reset", GPIOD_ASIS);
++	if (IS_ERR(rst))
++		return PTR_ERR(rst);
++
++	ret = gpiod_direction_output(rst, 1);
++	if (ret)
++		return ret;
++
++	p->wifi_reset = rst;
++	return 0;
++}
++
 +static int zx279133_pcie_host_init(struct dw_pcie_rp *pp)
 +{
 +	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
@@ -1086,6 +1107,16 @@ Wi-Fi-populated board device trees.
 +	ret = zx279133_pcie_serdes_init_once(pcie);
 +	if (ret)
 +		return ret;
++
++	if (pcie->wifi_reset) {
++		/* Keep the shared endpoint in PERST# until the shared clock settles. */
++		msleep(460);
++		ret = gpiod_set_value_cansleep(pcie->wifi_reset, 0);
++		if (ret)
++			return ret;
++		msleep(100);
++		dev_info(pci->dev, "WLAN PERST# released\n");
++	}
 +
 +	if (pcie->is_zx279132) {
 +		/*
@@ -1377,6 +1408,18 @@ Wi-Fi-populated board device trees.
 +			pci->num_lanes = 1;
 +	}
 +
++	if (pcie->is_zx279132) {
++		if (of_property_read_bool(dev->of_node, "zte,wait-for-wifi") &&
++		    !smp_load_acquire(&hx5_primary_ready))
++			return dev_err_probe(dev, -EPROBE_DEFER, "waiting for WLAN RC0\n");
++		if (pcie->perst_off == ZX_SYS_PCIE0_PERST &&
++		    of_property_present(dev->of_node, "wifi-reset-gpios")) {
++			ret = hx5_wifi_prepare(pcie);
++			if (ret)
++				return dev_err_probe(dev, ret, "WLAN reset setup failed\n");
++		}
++	}
++
 +	/* Power up clocks & release PHY reset BEFORE dw_pcie_host_init() touches DBI */
 +	ret = zx279133_pcie_enable_clks_and_release_reset(pcie);
 +	if (ret)
@@ -1395,6 +1438,8 @@ Wi-Fi-populated board device trees.
 +		return ret;
 +
 +	zx279133_pcie_rescan_pending_ports(pcie);
++	if (pcie->wifi_reset)
++		smp_store_release(&hx5_primary_ready, true);
 +
 +	return 0;
 +}
