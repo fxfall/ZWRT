@@ -145,17 +145,141 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	    interface != PHY_INTERFACE_MODE_SGMII)
  		return ERR_PTR(-EOPNOTSUPP);
  
-@@ -377,7 +378,8 @@
+@@ -366,6 +367,92 @@
+ 				     ZX279133_XPCS_BYPASS_REG, value);
+ }
  
- 	if (!eth->hardware_prepared || eth->serdes_interface == interface)
++/*
++ * Program the XPCS for 10GBASE-R before phylink samples MMD3 3.1.
++ * mac_link_up() runs only after link-up, so the vendor sequence
++ * (exit SGMII residue, PCS type 0, ~214 ms LPOWER pulse, bypass) has
++ * to run here too; it is idempotent and also called from mac_link_up.
++ */
++static int zx279133_xpcs_10gbaser_setup(struct zx279133_eth *eth)
++{
++	int control;
++	int ret;
++
++	ret = zx279133_xpcs_init(eth);
++	if (ret)
++		return ret;
++
++	/* xpcs_exit_sgmii_mode(): clear any previous 2.5G/SGMII state. */
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2, MII_BMCR,
++				   BMCR_ANENABLE, 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
++				   ZX279133_XPCS_VR_MII_AN_CTRL,
++				   ZX279133_XPCS_AN_INTR_EN |
++				   ZX279133_XPCS_SGMII_LINK_STS |
++				   ZX279133_XPCS_PCS_MODE_MASK, 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
++				   ZX279133_XPCS_VR_MII_DIG_CTRL1,
++				   ZX279133_XPCS_MAC_AUTO_SW |
++				   ZX279133_XPCS_2G5_EN, 0);
++	if (ret)
++		return ret;
++	/*
++	 * Clear USXGMII enable/reset/CL37 bypass as well as 2.5G.  A
++	 * bootloader that left XPCS in USXGMII (bit10=USXGMII_RST or
++	 * bit9=USXGMII_EN) keeps the PCS out of 10GBASE-R even after 3.7
++	 * is written, so clear them explicitly.
++	 */
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS,
++				   ZX279133_XPCS_VR_XS_PCS_DIG_CTRL1,
++				   BIT(10) | BIT(9) | BIT(12) |
++				   ZX279133_XPCS_2G5_EN, 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS,
++				   ZX279133_XPCS_VR_XS_PCS_DIG_CTRL1, 0, BIT(13));
++	if (ret)
++		return ret;
++	/* Clear KR/USXG mode select (bits 12:10), vendor 10G leaves them 0. */
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS, 0x8007, GENMASK(12, 10), 0);
++	if (ret)
++		return ret;
++	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS,
++				   ZX279133_XPCS_VR_XS_PCS_XAUI_CTRL, BIT(0), 0);
++	if (ret)
++		return ret;
++	/* vendor xpcs_set_sr_xs_pcs_ctrl2_pcs_type(dev, 0): 10GBASE-R. */
++	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL2, 0);
++	if (ret)
++		return ret;
++	/* vendor LPOWER pulse, ~214 ms. */
++	control = zx279133_xpcs_read(eth, MDIO_MMD_PCS, MDIO_CTRL1);
++	if (control < 0)
++		return control;
++	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
++				   control | MDIO_CTRL1_LPOWER);
++	if (ret)
++		return ret;
++	/*
++	 * Vendor xpcs_10gbase_r_conf() keeps the PCS in low power for
++	 * __const_udelay(0xd1b78) (~214 ms) before releasing it; the 10G
++	 * PLL does not lock with a 2 ms pulse and XMAC1 then carries no
++	 * TX.  Match the vendor delay.
++	 */
++	usleep_range(214000, 216000);
++	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
++				   control & ~MDIO_CTRL1_LPOWER);
++	if (ret)
++		return ret;
++	return zx279133_xpcs_set_bypass(eth, true);
++}
++
++static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
++				    phy_interface_t interface);
++
+ static int zx279133_mac_prepare(struct phylink_config *config,
+ 				unsigned int mode, phy_interface_t interface)
+ {
+@@ -375,9 +462,24 @@
+ 	int restore_ret;
+ 	int ret;
+ 
+-	if (!eth->hardware_prepared || eth->serdes_interface == interface)
++	if (!eth->hardware_prepared)
  		return 0;
 -	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
++	if (eth->serdes_interface == interface) {
++		if (interface == PHY_INTERFACE_MODE_10GBASER) {
++			/*
++			 * phylink samples MMD3 3.1 before mac_link_up(), so the
++			 * vendor xmac_init_by_work_mode() programming of XMAC1
++			 * (reset, speed code 0, SOPC send, TX/RX enable) has to
++			 * happen here.  Waiting for mac_link_up() deadlocks on
++			 * 10GBASE-R because link status itself comes from the
++			 * serial side.
++			 */
++			return zx279133_xmac_baser_init(eth, interface);
++		}
++		return 0;
++	}
 +	if (interface != PHY_INTERFACE_MODE_10GBASER &&
 +	    interface != PHY_INTERFACE_MODE_2500BASEX &&
  	    interface != PHY_INTERFACE_MODE_SGMII)
  		return -EOPNOTSUPP;
  
-@@ -425,7 +427,8 @@
+@@ -399,6 +501,13 @@
+ 		eth->serdes_interface = interface;
+ 		eth->host_interface = interface;
+ 		usleep_range(2000, 2500);
++		/*
++		 * Program the XPCS for 10GBASE-R right after the SerDes is up:
++		 * mac_link_up() runs only after link-up, so XMAC1 and the XPCS
++		 * must both be initialized here, before phylink polls 3.1.
++		 */
++		if (interface == PHY_INTERFACE_MODE_10GBASER)
++			return zx279133_xmac_baser_init(eth, interface);
+ 		return 0;
+ 	}
+ 
+@@ -425,7 +534,8 @@
  			       const struct phylink_link_state *state)
  {
  	/* XMAC1 is programmed by mac_link_up() once link parameters resolve. */
@@ -165,32 +289,12 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	    state->interface != PHY_INTERFACE_MODE_SGMII)
  		return;
  }
-@@ -528,27 +531,67 @@
+@@ -528,27 +638,54 @@
  		zx279133_xmac_stats_start(eth);
  }
  
 -static int zx279133_xmac_2500basex_init(struct zx279133_eth *eth)
 -{
-+static int zx279133_xpcs_10gbaser_quirk(struct zx279133_eth *eth)
-+{
-+	int control;
-+	int ret;
-+
-+	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL2, 0);
-+	if (ret)
-+		return ret;
-+	control = zx279133_xpcs_read(eth, MDIO_MMD_PCS, MDIO_CTRL1);
-+	if (control < 0)
-+		return control;
-+	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
-+				   control | MDIO_CTRL1_LPOWER);
-+	if (ret)
-+		return ret;
-+	usleep_range(1000, 1100);
-+	return zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
-+				   control & ~MDIO_CTRL1_LPOWER);
-+}
-+
 +static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
 +				    phy_interface_t interface)
 +{
@@ -215,6 +319,13 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
 +	}
  	zx279133_xmac_reset(eth);
 -	ret = zx279133_xpcs_2500basex_quirk(eth);
++	/*
++	 * The XMAC1 soft reset pulses the shared SYS_SOFT_RESET word and
++	 * makes the PON SerDes drop CDR lock for a few ms (0x160000e4
++	 * bit1).  Give the SerDes time to re-lock before writing the XPCS
++	 * mode image, otherwise MMD3 3.1 never reports link.
++	 */
++	usleep_range(10000, 12000);
 +	if (restart_uni) {
 +		ret = phy_power_on(eth->serdes);
 +		if (ret)
@@ -223,7 +334,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
 +		usleep_range(2000, 2500);
 +	}
 +	if (interface == PHY_INTERFACE_MODE_10GBASER)
-+		ret = zx279133_xpcs_10gbaser_quirk(eth);
++		ret = zx279133_xpcs_10gbaser_setup(eth);
 +	else
 +		ret = zx279133_xpcs_2500basex_quirk(eth);
  	if (ret)
@@ -238,7 +349,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	gate = readl(eth->base + 0x00b8);
  	if (gate & BIT(4))
  		writel(gate & ~BIT(4), eth->base + 0x00b8);
-@@ -627,7 +670,8 @@
+@@ -627,11 +764,21 @@
  	struct zx279133_eth *eth = container_of(config, struct zx279133_eth,
  					       phylink_config);
  
@@ -248,23 +359,58 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	    interface != PHY_INTERFACE_MODE_SGMII)
  		return -EOPNOTSUPP;
  
-@@ -647,6 +691,7 @@
- 	if (eth->hardware_prepared)
+ 	/* The mode-specific image is applied in mac_link_up(), after PCS link-up. */
++	if (interface == PHY_INTERFACE_MODE_10GBASER) {
++		/*
++		 * phylink runs xpcs_pre_config() (a DW XPCS soft reset on
++		 * MMD3 3.0) *after* mac_prepare(), and the 10GBASE-R
++		 * pcs_config() is a no-op.  Re-apply the mode image here so
++		 * the PCS is already in 10GBASE-R when polling starts.
++		 */
++		return zx279133_xpcs_10gbaser_setup(eth);
++	}
+ 	return zx279133_xpcs_set_bypass(eth, true);
+ }
+ 
+@@ -644,9 +791,17 @@
+ 
+ 	mutex_lock(&eth->xmac_lock);
+ 	WRITE_ONCE(eth->primary_link_up, false);
+-	if (eth->hardware_prepared)
++	/*
++	 * Keep XMAC1 enabled on 10GBASE-R: phylink samples MMD3 3.1 and the
++	 * NPPT link (0x19000084 BIT(1)) while the MAC is enabled, and
++	 * re-enabling it would require another xmac_baser_init()/SerDes
++	 * power cycle.  Other modes keep the existing disable-on-down.
++	 */
++	if (eth->hardware_prepared &&
++	    interface != PHY_INTERFACE_MODE_10GBASER)
  		zx279133_xmac_set_enabled(eth, false);
  	mutex_unlock(&eth->xmac_lock);
 +	zx279133_miniolt_update_carrier(eth);
  	zx279133_wan_port_schedule_sync(eth);
  }
  
-@@ -688,17 +733,21 @@
+@@ -687,18 +842,33 @@
+ 				"SGMII XMAC initialization failed: %d\n", ret);
  			goto out_unlock;
  		}
++	} else if (interface == PHY_INTERFACE_MODE_10GBASER) {
++		if (speed != SPEED_10000) {
++			dev_info(eth->dev,
++				 "unsupported %s link speed %d, XMAC not enabled\n",
++				 phy_modes(interface), speed);
++			goto out_unlock;
++		}
++		/*
++		 * XMAC1 was fully initialized in mac_prepare() before phylink
++		 * started polling MMD3 3.1.  Re-running xmac_baser_init() here
++		 * would pulse SYS_SOFT_RESET BIT(11) again and drop PON SerDes
++		 * CDR lock (the exact failure this patch avoids), so only the
++		 * resolved pause/link state is applied for 10GBASE-R.
++		 */
  	} else {
--		if (speed != SPEED_2500) {
-+		int expected = (interface == PHY_INTERFACE_MODE_10GBASER) ?
-+			       SPEED_10000 : SPEED_2500;
-+
-+		if (speed != expected) {
+ 		if (speed != SPEED_2500) {
  			dev_info(eth->dev,
 -				 "unsupported 2500BASE-X link speed %d, XMAC not enabled\n",
 -				 speed);
@@ -283,7 +429,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			goto out_unlock;
  		}
  	}
-@@ -711,6 +760,7 @@
+@@ -711,6 +881,7 @@
  
  out_unlock:
  	mutex_unlock(&eth->xmac_lock);

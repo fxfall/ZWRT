@@ -37,7 +37,7 @@ Wi-Fi-populated board device trees.
  # pci_root.c driver but don't support standard ECAM config access.
 --- /dev/null
 +++ b/drivers/pci/controller/dwc/pcie-zx279133.c
-@@ -0,0 +1,1403 @@
+@@ -0,0 +1,1435 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PCIe Root Complex and MSI controller driver for ZTE ZX279133 / ZX279132 SoCs
@@ -1024,6 +1024,16 @@ Wi-Fi-populated board device trees.
 +	if (!zx279133_pcie_link_up(pci)) {
 +		zx279133_pcie_config_dbi_lanes(pcie);
 +
++		/*
++		 * The shared PHY init released BOTH PERST# lines before this
++		 * RC enabled LTSSM. Re-assert this RC's PERST# so the
++		 * endpoint sees a clean 0->1 reset edge with LTSSM running.
++		 */
++		val = readl(pcie->sys_base + pcie->perst_off);
++		writel(val & ~ZX_SYS_PERST_RELEASE,
++		       pcie->sys_base + pcie->perst_off);
++		udelay(1000);
++
 +		/* Toggle then enable hardware LTSSM (CSR + 0x1008 BIT(11)) */
 +		val = readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
 +		if (val & ZX_PCIE_CSR_LTSSM_EN) {
@@ -1189,6 +1199,28 @@ Wi-Fi-populated board device trees.
 +		return;
 +
 +	root_bus = port->pci.pp.bridge->bus;
++
++	/*
++	 * A lane can still be in Polling when the first scan runs (the -EIO
++	 * from dw_pcie_wait_for_link() is deliberately not fatal).  Restart
++	 * LTSSM a few times on the port being probed, then rescan once if
++	 * the link finally came up.
++	 */
++	if (!wait_companion && !zx279133_pcie_link_up(&port->pci)) {
++		unsigned int attempt;
++
++		for (attempt = 0; attempt < 3; attempt++) {
++			dev_info(port->pci.dev,
++				 "link down, retrain %u/3 (LTSSM %d)\n",
++				 attempt + 1,
++				 dw_pcie_get_ltssm(&port->pci));
++			zx279133_pcie_stop_link(&port->pci);
++			usleep_range(1000, 2000);
++			zx279133_pcie_start_link(&port->pci);
++			if (!dw_pcie_wait_for_link(&port->pci))
++				break;
++		}
++	}
 +
 +	pci_lock_rescan_remove();
 +	rp = pci_get_slot(root_bus, PCI_DEVFN(0, 0));

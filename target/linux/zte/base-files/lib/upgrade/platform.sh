@@ -3,6 +3,13 @@
 # ZTE ZX279133 / ZX279132 unified sysupgrade:
 #   - SR1010 (zte,zx279133-sr1010): vendor-format package flashed to the
 #     inactive slot via zte-fwslot, shared overlay in Plugin/.owrt.
+#   - SR7420 (zte,zx279133-sr7420): vendor-format package (the same file the
+#     vendor `fw_flashing` installs) written to the *running* 80 MiB slot via
+#     `zte-fwslot flash-current`.  The 512-byte version header lives at the
+#     fixed offset slot+0x43E0000; zte-fwslot erases it first, writes the
+#     encrypted body, then rewrites the header, so an interrupted upgrade
+#     boots the other slot.  Falling back to `-s 1` keeps sysupgrade usable
+#     when the running slot cannot be reported.
 #   - SR1010 Max (zte,zx279133-sr1010-max): 16 MiB SR1010 kernel slot
 #     (`kernel` @ 0x600000 via `zte-fwslot flash-single`) + 106 MiB shared
 #     dynamic UBI (`ubi` @ 0x1600000 via `nand_do_upgrade` with CI_KERNPART=none).
@@ -1077,6 +1084,12 @@ platform_check_image() {
 		zte,zx279133-sr1010)
 			zte-fwslot check "$1"
 			;;
+		zte,zx279133-sr7420)
+			zte-fwslot check "$1" || return 1
+			if ! zte-fwslot slot >/dev/null 2>&1; then
+				v "warning: the running firmware slot cannot be determined; sysupgrade will assume slot 1 when flashing"
+			fi
+			;;
 		zte,zx279133-sr1010-max)
 			zte_sr1010_max_check_image "$1"
 			;;
@@ -1139,6 +1152,32 @@ platform_do_upgrade() {
 				return 1
 			}
 			zte_plugin_reset_overlay
+			;;
+		zte,zx279133-sr7420)
+			# One vendor-format file, consumed by both the vendor
+			# fw_flashing (from slot A) and sysupgrade (here).  The
+			# running slot is rewritten in place; zte-fwslot erases
+			# the version header block first, so a failure or power
+			# cut leaves slot B invalid and cspboot boots A.
+			zte-fwslot check "$1" || {
+				v "SR7420 image verification failed; flash untouched"
+				return 1
+			}
+			v "Flashing the SR7420 running firmware slot..."
+			if zte-fwslot slot >/dev/null 2>&1; then
+				zte-fwslot flash-current "$1" || {
+					v "SR7420 slot write failed; if the write had started, the slot header was invalidated and the other firmware slot boots instead"
+					return 1
+				}
+			else
+				v "Running slot unknown; assuming slot 1 (B), the slot our firmware is installed in"
+				zte-fwslot -s 1 flash-current "$1" || {
+					v "SR7420 slot write failed; if the write had started, the slot header was invalidated and the other firmware slot boots instead"
+					return 1
+				}
+			fi
+			v "The new image is on trial: the preinit guard falls back to the other slot on the next reset unless the boot is confirmed after the system is up."
+			sync
 			;;
 		zte,zx279133-sr1010-max)
 			zte_sr1010_max_do_upgrade "$1"

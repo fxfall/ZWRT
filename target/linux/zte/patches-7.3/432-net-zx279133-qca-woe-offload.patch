@@ -1191,7 +1191,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	lease->tx_invalid++;
 +	WRITE_ONCE(lease->tx_pool_fault, true);
 +	if (READ_ONCE(lease->tx_started))
-+		schedule_work(&lease->tx_fault_work);
++		queue_work(system_percpu_wq, &lease->tx_fault_work);
 +	spin_unlock_irqrestore(&lease->reclaim_lock, flags);
 +}
 +
@@ -1521,7 +1521,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +fault:
 +	WRITE_ONCE(lease->tx_pool_fault, true);
 +	if (READ_ONCE(lease->tx_started))
-+		schedule_work(&lease->tx_fault_work);
++		queue_work(system_percpu_wq, &lease->tx_fault_work);
 +unlock:
 +	spin_unlock_irqrestore(&lease->reclaim_lock, flags);
 +	return ret;

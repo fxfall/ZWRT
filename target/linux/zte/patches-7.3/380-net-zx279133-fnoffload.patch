@@ -3038,7 +3038,7 @@ Subject: [PATCH] net: zte: add ZX279133 flowtable offload frontend (VLAN, PPPoE,
 +		mod_delayed_work(system_dfl_wq, &offload->addr_work, 0);
 +	}
 +	mutex_unlock(&zx279133_offload_instances_lock);
-+	schedule_work(&zx279133_ft_resync_work);
++	queue_work(system_percpu_wq, &zx279133_ft_resync_work);
 +	return NOTIFY_DONE;
 +}
 +
@@ -3121,7 +3121,7 @@ Subject: [PATCH] net: zte: add ZX279133 flowtable offload frontend (VLAN, PPPoE,
 +{
 +	int ret = zx279133_flow_entries_clear(priv, true, true);
 +
-+	schedule_work(&zx279133_ft_resync_work);
++	queue_work(system_percpu_wq, &zx279133_ft_resync_work);
 +	return ret;
 +}
 +

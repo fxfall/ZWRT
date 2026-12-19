@@ -617,7 +617,7 @@
 +	if (!offload->detached)
 +		zx279133_offload_recalc_queues_locked(offload, true);
  	mutex_unlock(&offload->lock);
- 	schedule_work(&zx279133_ft_resync_work);
+ 	queue_work(system_percpu_wq, &zx279133_ft_resync_work);
  }
 @@ -3166,6 +3217,7 @@
  

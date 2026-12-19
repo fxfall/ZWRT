@@ -209,8 +209,8 @@ no dedicated PHY reset GPIO, Issue #105):
  		.read_mmd	= rtl822xb_read_mmd,
 --- a/drivers/net/ethernet/zte/zx279133-mac.c
 +++ b/drivers/net/ethernet/zte/zx279133-mac.c
-@@ -588,26 +588,31 @@
- 	bool restart_uni = !eth->is_zx279132 && eth->zx201_tagging &&
+@@ -687,19 +687,33 @@
+ 	bool restart_uni = !eth->is_zx279132 &&
  			   interface == PHY_INTERFACE_MODE_10GBASER;
  	u32 gate, value;
 -	int ret;
@@ -224,8 +224,18 @@ no dedicated PHY reset GPIO, Issue #105):
 +	 * XMAC, then publish SOPC enable and restore auto-gating.
 +	 */
  	zx279133_xmac_set_enabled(eth, false);
+-	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
 +	gate = zx279133_nppt_gate_get(eth, BIT(4));
- 	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
++	/*
++	 * The vendor xmac_init_by_work_mode() never writes 0 to
++	 * SOPC_SEND before xmac_reset(); it only publishes 1 after the
++	 * mode-specific configuration.  Keep the SOPC send path untouched
++	 * on 10GBASE-R so the PON SerDes keeps its clock/ready state while
++	 * the XMAC is reset and the SerDes is re-initialized.  The 2.5G and
++	 * SGMII paths retain the existing quiesce behaviour.
++	 */
++	if (interface != PHY_INTERFACE_MODE_10GBASER)
++		writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
  
  	ret = zx279133_xpcs_init(eth);
  	if (ret)
@@ -239,6 +249,7 @@ no dedicated PHY reset GPIO, Issue #105):
  		eth->serdes_powered = false;
  	}
  	zx279133_xmac_reset(eth);
+@@ -713,7 +727,7 @@
  	if (restart_uni) {
  		ret = phy_power_on(eth->serdes);
  		if (ret)
@@ -247,7 +258,7 @@ no dedicated PHY reset GPIO, Issue #105):
  		eth->serdes_powered = true;
  		usleep_range(2000, 2500);
  	}
-@@ -616,31 +621,34 @@
+@@ -722,31 +736,60 @@
  	else
  		ret = zx279133_xpcs_2500basex_quirk(eth);
  	if (ret)
@@ -272,13 +283,39 @@ no dedicated PHY reset GPIO, Issue #105):
  	       eth->base + 0x343f0);
 -	readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
 -			   value, value & BIT(0), 100, 10000);
-+	poll_ret = readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
-+				      value, value & BIT(0), 100, 10000);
-+	if (poll_ret)
-+		dev_warn(eth->dev,
-+			 "%s: XMAC%u SOPC clear-ready timeout (0x%x=0x%08x)\n",
-+			 phy_modes(interface), eth->primary_xmac_index,
-+			 zx279133_xmac_sopc_ready_reg(eth), value);
++	/*
++	 * Vendor xamc_init_conf_by_speed(): the XMAC GTX block needs the
++	 * 10GBASE-R data-path programming before TX/RX are enabled:
++	 * TX_CTRL |= 0x10000 (10G mode), 0x180004 PLL/rate word,
++	 * 0x180020 = 0x80000001, 0x183400 |= 0x200.
++	 */
++	if (interface == PHY_INTERFACE_MODE_10GBASER) {
++		void __iomem *xmac = eth->base + zx279133_xmac_base(eth);
++
++		writel(readl(xmac + ZX279133_XMAC_TX_CTRL) | 0x10000,
++		       xmac + ZX279133_XMAC_TX_CTRL);
++		writel(0x3e800086, xmac + 0x4);
++		writel(0x80000001, xmac + 0x20);
++		writel(readl(xmac + 0x3400) | 0x200, xmac + 0x3400);
++
++	}
++
++	/*
++	 * 10GBASE-R: XMAC1's SOPC_READY never asserts (the SOPC is
++	 * driven from the switch/XMAC0 side) and the vendor
++	 * xmac_init_by_work_mode() does not wait for it either.  Polling
++	 * it wastes a full second per link-up and leaves TX gated, so
++	 * skip the poll on 10GBASE-R.
++	 */
++	if (interface != PHY_INTERFACE_MODE_10GBASER) {
++		poll_ret = readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
++					      value, value & BIT(0), 100, 10000);
++		if (poll_ret)
++			dev_warn(eth->dev,
++				 "%s: XMAC%u SOPC clear-ready timeout (0x%x=0x%08x)\n",
++				 phy_modes(interface), eth->primary_xmac_index,
++				 zx279133_xmac_sopc_ready_reg(eth), value);
++	}
  	usleep_range(4295, 4395);
  	writel(1, eth->base + zx279133_xmac_sopc_send_reg(eth));
 -	if (gate & BIT(4))
@@ -294,7 +331,7 @@ no dedicated PHY reset GPIO, Issue #105):
  }
  
  static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
-@@ -648,33 +656,35 @@
+@@ -754,33 +797,35 @@
  {
  	u32 gate, value;
  	u32 speed_code;
@@ -338,7 +375,7 @@ no dedicated PHY reset GPIO, Issue #105):
  	value = readl(eth->base + 0x343f0);
  	if (duplex == DUPLEX_HALF)
  		writel(value | zx279133_xmac_sopc_duplex_mask(eth),
-@@ -682,23 +692,30 @@
+@@ -788,23 +833,30 @@
  	else
  		writel(value & ~zx279133_xmac_sopc_duplex_mask(eth),
  		       eth->base + 0x343f0);
@@ -377,7 +414,7 @@ no dedicated PHY reset GPIO, Issue #105):
  }
  
  static int zx279133_mac_finish(struct phylink_config *config,
-@@ -840,33 +857,33 @@
+@@ -973,33 +1025,33 @@
  	writel(val & ~BIT(18), runt_reg);
  
  	/* Disable SOPC auto gate (0x00b8 BIT(4) = 0) */
@@ -438,7 +475,7 @@ no dedicated PHY reset GPIO, Issue #105):
  }
  
  void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
-@@ -874,13 +891,12 @@
+@@ -1007,13 +1059,12 @@
  {
  	void __iomem *smac = eth->base + ZX279133_SMAC_BASE(smac_idx);
  	u32 conf = 0x00fa2203; /* Includes RX_EN (BIT 0) | TX_EN (BIT 1) */
@@ -454,7 +491,7 @@ no dedicated PHY reset GPIO, Issue #105):
  
  	/*
  	 * Vendor nppt_smac_config_speed_duplex(0xd330):
-@@ -923,8 +939,7 @@
+@@ -1056,8 +1107,7 @@
  	writel(1, eth->base + ZX279133_SMAC_SOPC_SEND_ENABLE(smac_idx));
  
  	/* Re-enable SOPC auto gate */

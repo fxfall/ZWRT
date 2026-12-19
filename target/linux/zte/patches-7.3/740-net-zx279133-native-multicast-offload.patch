@@ -1139,7 +1139,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
 +	 * pon.<vid> directly triggers immediate graceful fallback to CPU.
 +	 */
 +	if (mcast->active_groups > 0 && !READ_ONCE(mcast->stopping))
-+		mod_delayed_work(system_wq, &mcast->sync_work,
++		mod_delayed_work(system_percpu_wq, &mcast->sync_work,
 +				 msecs_to_jiffies(ZX279133_MCAST_AUDIT_DELAY_MS));
 +
 +	mutex_unlock(&mcast->lock);
@@ -1154,7 +1154,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
 +{
 +	if (!mcast || READ_ONCE(mcast->stopping))
 +		return;
-+	mod_delayed_work(system_wq, &mcast->sync_work,
++	mod_delayed_work(system_percpu_wq, &mcast->sync_work,
 +			 msecs_to_jiffies(ZX279133_MCAST_SYNC_DELAY_MS));
 +}
 +

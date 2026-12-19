@@ -5428,7 +5428,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +{
 +	struct zx279133_eth *eth = netdev_priv(ndev);
 +
-+	schedule_work(&eth->rx_mode_work);
++	queue_work(system_percpu_wq, &eth->rx_mode_work);
 +}
 +
 +static int zx279133_setup_tc(struct net_device *ndev,
@@ -6014,7 +6014,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +{
 +	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
 +
-+	schedule_work(&eth->rx_mode_work);
++	queue_work(system_percpu_wq, &eth->rx_mode_work);
 +}
 +
 +/* The SG351 PON child shares the IDM rings with the four Ethernet ports. */

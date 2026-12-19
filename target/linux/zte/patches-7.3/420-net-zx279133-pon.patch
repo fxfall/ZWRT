@@ -7056,7 +7056,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	struct zx279133_pon *pon = *(struct zx279133_pon **)netdev_priv(ndev);
 +
 +	if (pon && pon->eth)
-+		schedule_work(&pon->eth->rx_mode_work);
++		queue_work(system_percpu_wq, &pon->eth->rx_mode_work);
 +}
 +
 +static const struct net_device_ops zx279133_pon_netdev_ops = {

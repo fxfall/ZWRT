@@ -5450,7 +5450,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		}
 +		if (init_mac_pol == NF_SQM_MAC_POL_BLOCK) {
 +			flow_offload_teardown(flow);
-+			schedule_work(&sqm->gc_kick_work);
++			queue_work(system_percpu_wq, &sqm->gc_kick_work);
 +		} else if (READ_ONCE(sqm->enabled) &&
 +			   (init_mac_pol == NF_SQM_MAC_POL_VIP ||
 +			    init_mac_pol == NF_SQM_MAC_POL_QUEUE ||
@@ -5665,7 +5665,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		if (sqm->mac_policy_mask_hash != mask_h) {
 +			sqm->mac_policy_mask_hash = mask_h;
 +			nf_sqm_bump_policy_locked(sqm);
-+			schedule_work(&sqm->gc_kick_work);
++			queue_work(system_percpu_wq, &sqm->gc_kick_work);
 +		}
 +	}
 +}

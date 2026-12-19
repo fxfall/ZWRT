@@ -932,7 +932,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +void zx279133_wan_port_schedule_sync(struct zx279133_eth *eth)
 +{
 +	if (eth && eth->multi_port_mode)
-+		schedule_work(&eth->wan_port_work);
++		queue_work(system_percpu_wq, &eth->wan_port_work);
 +}
 +EXPORT_SYMBOL_GPL(zx279133_wan_port_schedule_sync);
 +
@@ -1661,7 +1661,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +void zx279133_tun_schedule_refresh(struct zx279133_eth *eth)
 +{
 +	if (eth && !eth->is_zx279132 && READ_ONCE(eth->tun_cfg.enabled))
-+		schedule_work(&eth->tun_refresh_work);
++		queue_work(system_percpu_wq, &eth->tun_refresh_work);
 +}
 +EXPORT_SYMBOL_GPL(zx279133_tun_schedule_refresh);
 +
@@ -2723,7 +2723,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  
  static netdev_tx_t zx279133_sg351_ge_xmit(struct zx279133_lan_service *service,
 @@ -2434,12 +2672,21 @@
- 	schedule_work(&eth->rx_mode_work);
+ 	queue_work(system_percpu_wq, &eth->rx_mode_work);
  }
  
 +static int zx279133_sg351_ge_vlan_update(struct zx279133_lan_service *service,
@@ -9775,7 +9775,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +				 index);
 +	}
 +	mutex_unlock(&offload->lock);
-+	schedule_work(&zx279133_ft_resync_work);
++	queue_work(system_percpu_wq, &zx279133_ft_resync_work);
 +}
 +
  static void zx279133_offload_resync(void *priv)
@@ -9791,7 +9791,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	}
  	mutex_unlock(&offload->lock);
 +	if (active)
-+		schedule_work(&zx279133_ft_resync_work);
++		queue_work(system_percpu_wq, &zx279133_ft_resync_work);
  }
  
  static const struct zte_nppt_client_ops zx279133_offload_ops = {
