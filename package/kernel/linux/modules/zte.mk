@@ -10,7 +10,7 @@ PKG_CONFIG_DEPENDS += CONFIG_ZTE_NPU_VLAN_OFFLOAD
 define KernelPackage/zte-npu
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279133 NPPT NPU and Ethernet driver
-  DEPENDS:=@TARGET_zte +kmod-phylink +kmod-ptp
+  DEPENDS:=@TARGET_zte_zx279133 +kmod-phylink +kmod-ptp
   KCONFIG:=CONFIG_ZTE_ZX279133_ETH=m
   FILES:=$(LINUX_DIR)/drivers/net/ethernet/zte/npu.ko
   AUTOLOAD:=$(call AutoLoad,30,npu,1)
@@ -37,7 +37,7 @@ $(eval $(call KernelPackage,zte-npu))
 define KernelPackage/zte-zx279201
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279201 companion switch management interface
-  DEPENDS:=@TARGET_zte @GPIO_SUPPORT
+  DEPENDS:=@TARGET_zte_zx279133 @GPIO_SUPPORT
   KCONFIG:=CONFIG_SPI_ZX279133_SSP=m CONFIG_MFD_ZX279201=m
   FILES:= \
 	$(LINUX_DIR)/drivers/spi/spi-zx279133-ssp.ko \
@@ -55,7 +55,7 @@ $(eval $(call KernelPackage,zte-zx279201))
 define KernelPackage/leds-zx279133-sr
   SUBMENU:=$(LEDS_MENU)
   TITLE:=ZTE ZX279133 front-panel shift-register LEDs
-  DEPENDS:=@TARGET_zte @GPIO_SUPPORT
+  DEPENDS:=@TARGET_zte_zx279133 @GPIO_SUPPORT
   KCONFIG:=CONFIG_LEDS_ZX279133_SR=m
   FILES:=$(LINUX_DIR)/drivers/leds/leds-zx279133-sr.ko
   AUTOLOAD:=$(call AutoLoad,45,leds-zx279133-sr,1)
@@ -71,7 +71,7 @@ $(eval $(call KernelPackage,leds-zx279133-sr))
 define KernelPackage/zte-fnoffload
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279133 NPPT flowtable hardware offload
-  DEPENDS:=@TARGET_zte +kmod-zte-npu +kmod-nf-flow +kmod-nft-offload \
+  DEPENDS:=@TARGET_zte_zx279133 +kmod-zte-npu +kmod-nf-flow +kmod-nft-offload \
 	+IPV6:kmod-nf-nat6 +kmod-ipip +IPV6:kmod-ip6-tunnel +IPV6:kmod-sit \
 	+kmod-gre +IPV6:kmod-gre6 +kmod-vxlan +kmod-wireguard \
 	+kmod-ipsec +kmod-ipsec4 +IPV6:kmod-ipsec6 +IPV6:kmod-xfrm-interface \
@@ -92,7 +92,7 @@ $(eval $(call KernelPackage,zte-fnoffload))
 define KernelPackage/zte-rtl8372n
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279133 RTL8372N DSA switch driver
-  DEPENDS:=@TARGET_zte +kmod-zte-npu +kmod-dsa
+  DEPENDS:=@TARGET_zte_zx279133 +kmod-zte-npu +kmod-dsa
   KCONFIG:= \
 	CONFIG_ZTE_ZX279133_LAN_CONDUIT=m \
 	CONFIG_ZTE_ZX279133_RTL8372N=m
@@ -112,7 +112,7 @@ $(eval $(call KernelPackage,zte-rtl8372n))
 define KernelPackage/zte-direct-ge
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279133 direct SMAC Gigabit Ethernet port netdevs
-  DEPENDS:=@TARGET_zte +kmod-zte-npu
+  DEPENDS:=@TARGET_zte_zx279133 +kmod-zte-npu
   KCONFIG:=CONFIG_ZTE_ZX279133_DIRECT_GE=m
   FILES:=$(LINUX_DIR)/drivers/net/ethernet/zte/zx279133-ge.ko
   AUTOLOAD:=$(call AutoLoad,31,zx279133-ge,1)
@@ -129,7 +129,7 @@ $(eval $(call KernelPackage,zte-direct-ge))
 define KernelPackage/zte-npu-pon
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279133 XG-PON/XGS-PON/GPON/EPON native optical interface
-  DEPENDS:=@TARGET_zte +kmod-zte-npu
+  DEPENDS:=@TARGET_zte_zx279133 +kmod-zte-npu
   KCONFIG:=CONFIG_ZTE_ZX279133_PON=m
   FILES:=$(LINUX_DIR)/drivers/net/ethernet/zte/npu-pon.ko
   AUTOLOAD:=$(call AutoLoad,32,npu-pon)

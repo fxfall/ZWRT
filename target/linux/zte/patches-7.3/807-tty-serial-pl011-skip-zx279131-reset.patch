@@ -1,0 +1,12 @@
+--- a/drivers/tty/serial/amba-pl011.c
++++ b/drivers/tty/serial/amba-pl011.c
+@@ -3107,7 +3107,8 @@
+ 	 * ZX279133 supplies arm,primecell-periphid, bypassing
+ 	 * amba_read_periphid() and its shared-reset deassertion.
+ 	 */
+-	if (vendor == &vendor_zte) {
++	if (vendor == &vendor_zte &&
++	    !of_device_is_compatible(dev->dev.of_node, "zte,zx279131-uart")) {
+ 		rst = devm_reset_control_get_shared_deasserted(&dev->dev, NULL);
+ 		if (IS_ERR(rst))
+ 			return dev_err_probe(&dev->dev, PTR_ERR(rst),

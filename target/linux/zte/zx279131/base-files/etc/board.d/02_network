@@ -1,0 +1,28 @@
+#!/bin/sh
+
+. /lib/functions.sh
+. /lib/functions/uci-defaults.sh
+. /lib/functions/system.sh
+. /lib/functions/zte-paramtag.sh
+
+board_config_update
+
+case "$(board_name)" in
+zte,f4610u|\
+zte,f7610u)
+	# lan1..lan4 keep the per-port MACs assigned by the zx279131_eth
+	# driver (parameter-tags 0001/0101/0201/0301, i.e. base+0..+3).
+	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "pon0"
+
+	base_mac=$(zte_paramtag_read_tag 0001)
+	if [ -n "$base_mac" ]; then
+		# Nameplate: PON MAC = base + 8 (tag 0180)
+		pon_mac=$(zte_paramtag_read_tag 0180)
+		[ -n "$pon_mac" ] || pon_mac=$(macaddr_add "$base_mac" 8)
+		ucidef_set_interface_macaddr "wan" "$pon_mac"
+	fi
+	;;
+esac
+
+board_config_flush
+exit 0

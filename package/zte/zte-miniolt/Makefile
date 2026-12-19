@@ -11,7 +11,7 @@ define Package/zte-miniolt
   SECTION:=net
   CATEGORY:=Network
   TITLE:=ZTE ZX279201 companion mini-OLT service and CLI
-  DEPENDS:=@TARGET_zte +kmod-zte-zx279201
+  DEPENDS:=@TARGET_zte_zx279133 +kmod-zte-zx279201
 endef
 
 define Package/zte-miniolt/description
