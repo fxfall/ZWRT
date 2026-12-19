@@ -1,0 +1,30 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# CMDC HX5-FM1Pro (vid=155): assert GN28L95 optical RX/APD power enable
+# (gpio0.3, labeled SLIC_RST in generic OEM GpioInfoTbl) AFTER PON/NPU/Wi-Fi
+# bring-up completes, avoiding early-boot IRQ/power-rail races when fiber is
+# connected during cold boot.
+
+START=96
+
+is_hx5_fm1pro() {
+	[ -r /proc/device-tree/compatible ] || return 1
+	tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -qx 'cmdc,hx5-fm1pro'
+}
+
+start() {
+	is_hx5_fm1pro || return 0
+	local chip base pin
+	for chip in /sys/class/gpio/gpiochip*; do
+		[ -r "$chip/label" ] || continue
+		if [ "$(cat "$chip/label" 2>/dev/null)" = "10d10000.gpio" ]; then
+			base="$(cat "$chip/base" 2>/dev/null)"
+			break
+		fi
+	done
+	[ -n "$base" ] || return 0
+	pin=$((base + 3))
+	[ -d "/sys/class/gpio/gpio${pin}" ] || echo "$pin" > /sys/class/gpio/export 2>/dev/null || return 0
+	echo high > "/sys/class/gpio/gpio${pin}/direction" 2>/dev/null || true
+}
