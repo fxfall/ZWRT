@@ -1869,7 +1869,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	int pri_bus = (!zc_root_prefix()[0] && !g_mock_i2c_write) ?
 		      zte_find_pon_i2c_bus() : 0;
 	bool dual_bob_auto = (bus_arg < 0 && gpon_bus >= 0);
-	bool want_aux_gpon = (dual_bob_auto && pon_mode == ZTE_PON_MODE_GPON);
+	bool want_aux_gpon = (dual_bob_auto && zte_mode_uses_aux_bob((int)pon_mode));
 	enum bin_chip_filter bin_filt = !dual_bob_auto ? BIN_CHIP_ANY :
 		(want_aux_gpon ? BIN_CHIP_ONLY_GN25L95 : BIN_CHIP_EXCLUDE_GN25L95);
 
@@ -2015,7 +2015,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 		 * GN25L95-H95 bin path -- never the UX3326 ini. */
 		if (!g_mock_i2c_write) {
 			if (!find_zx279511_ini_in_mounts(mounts, nmnts, &tgt))
-				(void)find_bin_in_mounts(mounts, nmnts, false,
+				(void)find_bin_in_mounts(mounts, nmnts, want_epon,
 							 bin_filt, &tgt);
 		}
 	} else {
