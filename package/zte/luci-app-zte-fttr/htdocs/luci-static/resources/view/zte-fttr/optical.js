@@ -25,7 +25,7 @@ return view.extend({
 				E('td', {}, o.alias || o.sn),
 				E('td', {}, o.online ? (o.distance_m.toFixed(1) + ' m') : '-'),
 				E('td', {}, api.fmtDbm(olt.tx_dbm)),
-				E('td', {}, api.fmtDbm(o.onu_rx_dbm)),
+				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_rx_dbm)), api.opticalFixMark(o) ]),
 				E('td', {}, loss),
 				E('td', {}, api.fmtDbm(o.olt_rx_dbm)),
 				E('td', {}, o.onu_id >= 0 ? E('button', {
