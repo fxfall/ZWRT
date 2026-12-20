@@ -133,8 +133,9 @@ jobs:
           CONFIG_PACKAGE_luci-theme-bootstrap=y
           # CONFIG_PACKAGE_luci-theme-design is not set
 
-          # Disabled on ZX279133: manual cpufreq overrides can trigger bootloops
-          # CONFIG_PACKAGE_cpufreq is not set
+          # Safe ZX279133 cpufreq (500-1000 MHz schedutil + 60s boot guard);
+          # keep LuCI cpufreq UI disabled to prevent manual overclocking bootloops
+          CONFIG_PACKAGE_cpufreq=y
           # CONFIG_PACKAGE_luci-app-cpufreq is not set
           # CONFIG_PACKAGE_luci-i18n-cpufreq-zh-cn is not set
 
@@ -213,8 +214,8 @@ jobs:
 
           - Target: \`zte_g7615av5\` (ZTE-BootWeb 185 MiB unified UBI compatible + \`zte-boot\` built-in)
           - Theme: Native OpenWrt \`bootstrap\` only
-          - Pre-installed: \`adguardhome\`, \`kmod-tcp-bbr\`, \`bind-dig\`, \`zram-swap\`, \`curl\`, \`htop\`, \`iperf3\`, \`openssh-sftp-server\`, \`luci-app-fwupdate\`
-          - Excluded: \`cpufreq\`, \`luci-theme-design\`, \`ttyd\`, \`usteer\`
+          - Pre-installed: \`cpufreq\` (500-1000 MHz \`schedutil\` + 60s boot guard), \`adguardhome\`, \`kmod-tcp-bbr\`, \`bind-dig\`, \`zram-swap\`, \`curl\`, \`htop\`, \`iperf3\`, \`openssh-sftp-server\`, \`luci-app-fwupdate\`
+          - Excluded: \`luci-app-cpufreq\`, \`luci-theme-design\`, \`ttyd\`, \`usteer\`
           EOF
           )
           gh release delete "$TAG" --repo "${GITHUB_REPOSITORY}" --yes 2>/dev/null || true
