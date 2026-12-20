@@ -2332,6 +2332,11 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 		}
 	} else if (!strcmp(key, "olt_time_utc") && *val && !only_if_empty) {
 		cfg->olt_time_utc = strcmp(val, "0") != 0;
+	} else if (!strcmp(key, "fttr_loid") && *val && !only_if_empty) {
+		snprintf(cfg->fttr_loid, sizeof(cfg->fttr_loid), "%.24s", val);
+	} else if ((!strcmp(key, "fttr_loid_password") || !strcmp(key, "fttr_loid_passwd")) &&
+		   *val && !only_if_empty) {
+		snprintf(cfg->fttr_loid_passwd, sizeof(cfg->fttr_loid_passwd), "%.12s", val);
 	} else if (!strcmp(key, "mcast_gem") && *val && !only_if_empty) {
 		if (!strcasecmp(val, "on") || !strcmp(val, "1") ||
 		    !strcasecmp(val, "true") || !strcasecmp(val, "yes"))
@@ -2666,6 +2671,9 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	out->mcast_gem = ZTE_MCAST_GEM_AUTO;
 	out->olt_time = true;
 	out->olt_time_utc = false;
+	/* What a CT FTTR master expects of its slaves (ZWRT ct_fttr profile) */
+	snprintf(out->fttr_loid, sizeof(out->fttr_loid), "subGateway");
+	snprintf(out->fttr_loid_passwd, sizeof(out->fttr_loid_passwd), "0000000000");
 	if (detect_pon_netdev(detected_dev, sizeof(detected_dev)))
 		snprintf(out->netdev, sizeof(out->netdev), "%s", detected_dev);
 	else
