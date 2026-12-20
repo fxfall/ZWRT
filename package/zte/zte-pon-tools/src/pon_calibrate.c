@@ -1744,6 +1744,30 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 				mtd_dev, matched_name);
 			continue;
 		}
+		if (!zte_mtd_jffs2_is_clean(matched_name)) {
+			/* Dirty JFFS2 (e.g. OEM usercfg with non-JFFS2 tail): a kernel
+			 * mount floods dmesg with "Magic bitmask not found"; stage the
+			 * calibration files from userspace instead. */
+			char stage_dir[128];
+
+			snprintf(stage_dir, sizeof(stage_dir),
+				 "/tmp/.zte-pon-calib-mnt-%zu", nmnts);
+			if (zte_stage_jffs2_calib(matched_name, stage_dir) > 0) {
+				snprintf(mounts[nmnts].dir, sizeof(mounts[nmnts].dir),
+					 "%s", stage_dir);
+				snprintf(mounts[nmnts].part_idx, sizeof(mounts[nmnts].part_idx),
+					 "%s", pidx);
+				snprintf(mounts[nmnts].part_name, sizeof(mounts[nmnts].part_name),
+					 "%s", matched_name);
+				mounts[nmnts].staged_tmp = true;
+				nmnts++;
+			} else {
+				fprintf(stderr,
+					"zte-pon-calibrate: skipping %s (\"%s\"): dirty JFFS2, no staged calibration files\n",
+					mtd_dev, matched_name);
+			}
+			continue;
+		}
 		char mnt_dir[128], mtd_source[64], blk_dev[64];
 		const char *idx_num = strncmp(pidx, "mtd", 3) == 0 ? (pidx + 3) : pidx;
 		snprintf(mnt_dir, sizeof(mnt_dir), "/tmp/.zte-pon-calib-mnt-%zu", nmnts);
