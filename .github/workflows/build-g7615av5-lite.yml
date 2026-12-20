@@ -1,0 +1,223 @@
+name: Build ZWRT G7615AV5 Lite
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish GitHub Release with built firmware'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-g7615av5-lite
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build zte_g7615av5 Lite (BootWeb UBI)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout ZWRT fork
+        uses: actions/checkout@v4
+        with:
+          path: zwrt
+          fetch-depth: 1
+
+      - name: Checkout ZTE-BootWeb toolkit
+        uses: actions/checkout@v4
+        with:
+          repository: vhu231/ZWRT-G7615AV5
+          path: toolkit
+          fetch-depth: 1
+
+      - name: Record source revision
+        run: |
+          cd zwrt
+          SHORT_SHA=$(git rev-parse --short=10 HEAD)
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          BUILD_DATE=$(TZ=Asia/Shanghai date +%Y.%m.%d)
+          echo "UPSTREAM_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "UPSTREAM_MSG=${COMMIT_MSG}" >> "$GITHUB_ENV"
+          echo "BUILD_DATE=${BUILD_DATE}" >> "$GITHUB_ENV"
+          echo "Building ZWRT@${SHORT_SHA}: ${COMMIT_MSG}"
+
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          PKGS=(
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential
+            bzip2 ccache clang cmake cpio curl device-tree-compiler fastjar flex gawk gettext
+            git gnutls-dev gperf haveged help2man intltool libelf-dev libglib2.0-dev
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools
+            subversion swig texinfo unzip vim wget xmlto xxd zlib1g-dev zstd file
+            gcc-multilib g++-multilib lib32gcc-s1 libc6-dev-i386
+          )
+          AVAIL=()
+          for p in "${PKGS[@]}"; do
+            if apt-cache show "$p" >/dev/null 2>&1; then
+              AVAIL+=("$p")
+            fi
+          done
+          sudo apt-get install -y "${AVAIL[@]}"
+
+      - name: Restore dl/ cache
+        uses: actions/cache/restore@v4
+        with:
+          path: zwrt/dl
+          key: zwrt-dl-g7615av5-${{ hashFiles('zwrt/feeds.conf.default') }}
+          restore-keys: |
+            zwrt-dl-g7615av5-
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: zwrt/.ccache
+          key: zwrt-ccache-g7615av5-${{ env.UPSTREAM_SHA }}
+          restore-keys: |
+            zwrt-ccache-g7615av5-
+
+      - name: Restore toolchain cache
+        id: cache-toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            zwrt/staging_dir/host
+            zwrt/staging_dir/hostpkg
+            zwrt/staging_dir/toolchain-*
+          key: zwrt-toolchain-g7615av5-${{ hashFiles('zwrt/tools/**', 'zwrt/toolchain/**', 'zwrt/include/toolchain-build.mk') }}
+
+      - name: Configure ccache & refresh toolchain stamps
+        run: |
+          mkdir -p zwrt/.ccache
+          CCACHE_DIR="$PWD/zwrt/.ccache" ccache -M 2G
+          CCACHE_DIR="$PWD/zwrt/.ccache" ccache -z
+          if [ "${{ steps.cache-toolchain.outputs.cache-hit }}" = "true" ]; then
+            find zwrt/staging_dir/host/stamp zwrt/staging_dir/toolchain-*/stamp -type f -exec touch {} + 2>/dev/null || true
+          fi
+
+      - name: Update & install feeds
+        run: |
+          cd zwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure G7615AV5 Lite & apply ZTE-BootWeb support
+        run: |
+          cd zwrt
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615av5=y
+          # CONFIG_TARGET_ROOTFS_INITRAMFS is not set
+          CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+
+          # Native OpenWrt Bootstrap theme only (no design/argon/winbox)
+          CONFIG_PACKAGE_luci-theme-bootstrap=y
+          # CONFIG_PACKAGE_luci-theme-design is not set
+
+          # Disabled on ZX279133: manual cpufreq overrides can trigger bootloops
+          # CONFIG_PACKAGE_cpufreq is not set
+          # CONFIG_PACKAGE_luci-app-cpufreq is not set
+          # CONFIG_PACKAGE_luci-i18n-cpufreq-zh-cn is not set
+
+          # Essential packages for secondary router + AdGuardHome + sslocal stack
+          CONFIG_PACKAGE_adguardhome=y
+          CONFIG_PACKAGE_kmod-tcp-bbr=y
+          CONFIG_PACKAGE_bind-dig=y
+          CONFIG_PACKAGE_zram-swap=y
+          CONFIG_PACKAGE_kmod-zram=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_iperf3=y
+          CONFIG_PACKAGE_openssh-sftp-server=y
+          CONFIG_PACKAGE_luci-app-fwupdate=y
+          EOF
+          make defconfig
+          make download -j"$(nproc)"
+          bash ../toolkit/scripts/apply_bootweb_support.sh --with-userland .
+
+      - name: Compile ZWRT G7615AV5 Lite
+        run: |
+          cd zwrt
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: Collect build artifacts
+        run: |
+          mkdir -p release_assets
+          BIN_DIR="zwrt/bin/targets/zte/zx279133"
+          SYSUPG=$(ls "$BIN_DIR"/*g7615av5*squashfs-sysupgrade.bin | head -n1)
+          MANIFEST=$(ls "$BIN_DIR"/*g7615av5*.manifest | head -n1)
+          cp -v "$SYSUPG" release_assets/zwrt-zte-zx279133-zte_g7615av5-lite-squashfs-sysupgrade.bin
+          cp -v "$MANIFEST" release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest
+          (cd release_assets && sha256sum zwrt-zte-zx279133-zte_g7615av5-lite-squashfs-sysupgrade.bin > sha256sums)
+          ls -lh release_assets/
+          cat release_assets/sha256sums
+
+      - name: Save dl/ cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: zwrt/dl
+          key: zwrt-dl-g7615av5-${{ hashFiles('zwrt/feeds.conf.default') }}
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: zwrt/.ccache
+          key: zwrt-ccache-g7615av5-${{ env.UPSTREAM_SHA }}
+
+      - name: Save toolchain cache
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            zwrt/staging_dir/host
+            zwrt/staging_dir/hostpkg
+            zwrt/staging_dir/toolchain-*
+          key: zwrt-toolchain-g7615av5-${{ hashFiles('zwrt/tools/**', 'zwrt/toolchain/**', 'zwrt/include/toolchain-build.mk') }}
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-g7615av5-lite-${{ env.UPSTREAM_SHA }}
+          path: release_assets/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: inputs.publish_release != false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="g7615av5-lite-${BUILD_DATE}-${UPSTREAM_SHA}"
+          NOTES=$(cat <<EOF
+          ZWRT G7615AV5 Lite build from \`${UPSTREAM_SHA}\` (${UPSTREAM_MSG}).
+
+          - Target: \`zte_g7615av5\` (ZTE-BootWeb 185 MiB unified UBI compatible + \`zte-boot\` built-in)
+          - Theme: Native OpenWrt \`bootstrap\` only
+          - Pre-installed: \`adguardhome\`, \`kmod-tcp-bbr\`, \`bind-dig\`, \`zram-swap\`, \`curl\`, \`htop\`, \`iperf3\`, \`openssh-sftp-server\`, \`luci-app-fwupdate\`
+          - Excluded: \`cpufreq\`, \`luci-theme-design\`, \`ttyd\`, \`usteer\`
+          EOF
+          )
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG" release_assets/* \
+            --title "ZWRT G7615AV5 Lite (${BUILD_DATE} / ${UPSTREAM_SHA})" \
+            --notes "$NOTES"
