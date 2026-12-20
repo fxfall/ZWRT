@@ -755,10 +755,10 @@ span[data-indicator="uci-changes"] {
 	padding: 1rem;
 	border: 0;
 	border-radius: 3px !important;
-	color: #ffffff;
+	color: var(--alert_color);
 	background-color: #5c5c5c;
 	box-shadow: 0 2px 2px 0 rgba(0, 0, 0, .16), 0 0 2px 0 rgba(0, 0, 0, .12);
-	text-shadow: 1px 1px rgba(0, 0, 0, .1);
+	text-shadow: none;
 	background-color: var(--alert_background);
 }
 

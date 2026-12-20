@@ -473,8 +473,41 @@
         schedule();
     }
 
+    function initNotificationFixes() {
+        document.addEventListener('click', function (ev) {
+            var btn = ev.target && ev.target.closest('.alert-message .btn, .alert-message button');
+            if (!btn) {
+                return;
+            }
+            var alertBox = btn.closest('.alert-message');
+            if (alertBox && !btn.getAttribute('href')) {
+                alertBox.remove();
+            }
+        }, true);
+
+        var mc = document.getElementById('maincontent');
+        if (mc && window.MutationObserver) {
+            new MutationObserver(function () {
+                var alerts = mc.querySelectorAll('.alert-message');
+                var seen = {};
+                for (var i = alerts.length - 1; i >= 0; i--) {
+                    var key = alerts[i].textContent.trim();
+                    if (seen[key]) {
+                        alerts[i].remove();
+                    } else {
+                        seen[key] = true;
+                    }
+                }
+            }).observe(mc, {
+                childList: true,
+                subtree: true
+            });
+        }
+    }
+
     function init() {
         applySafeAreaFix();
+        initNotificationFixes();
         initIndicators();
         initOverviewPortStatus();
         initNetworkInterfaceIcons();
