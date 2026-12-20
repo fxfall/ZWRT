@@ -217,7 +217,8 @@ jobs:
           - Excluded: \`cpufreq\`, \`luci-theme-design\`, \`ttyd\`, \`usteer\`
           EOF
           )
-          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release delete "$TAG" --repo "${GITHUB_REPOSITORY}" --yes 2>/dev/null || true
           gh release create "$TAG" release_assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "ZWRT G7615AV5 Lite (${BUILD_DATE} / ${UPSTREAM_SHA})" \
             --notes "$NOTES"
