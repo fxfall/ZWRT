@@ -62,11 +62,18 @@ return view.extend({
 			]);
 		});
 
+		var bobChip = olt.bob_chip || 'UX3326';
+		var calName = olt.cal_file || bobChip;
+		var calPill = olt.calibrated ? api.pill('ok', calName + ' 校准已加载 (' + olt.cal_crc32 + ')') :
+			(olt.hw_ready && olt.bob_id_ok === false) ? api.pill('warn', '未识别到 ' + bobChip + ' 芯片，下行激光保持关闭') :
+			(olt.cal_loaded === false) ? api.pill('warn', '未找到可用的 ' + bobChip + ' 校准文件，下行激光保持关闭') :
+			api.pill('warn', '未加载 ' + bobChip + ' 校准表');
+
 		return E('div', { 'class': 'zfttr-root' }, [
 			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [
-					E('h3', { 'class': 'zfttr-title' }, '主网关 UX3326 OLT 光模块 DDM 实时遥测'),
-					olt.calibrated ? api.pill('ok', 'UX3326 校准已加载 (' + olt.cal_crc32 + ')') : api.pill('warn', '未加载 UX3326 校准表')
+					E('h3', { 'class': 'zfttr-title' }, '主网关 ' + bobChip + ' OLT 光模块 DDM 实时遥测'),
+					calPill
 				]),
 				E('div', { 'class': 'zfttr-stats' }, [
 					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '1490nm 连续发光功率'), E('div', { 'class': 'zfttr-stat-v' }, api.fmtDbm(olt.tx_dbm)) ]),

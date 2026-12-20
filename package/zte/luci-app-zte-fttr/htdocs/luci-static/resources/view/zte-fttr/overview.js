@@ -116,7 +116,7 @@ return view.extend({
 		if (!data || !data.supported) {
 			return E('div', { 'class': 'zfttr-card' }, [
 				E('h3', { 'class': 'zfttr-title' }, '当前机型未检测到 FTTR 下行伴随光模块'),
-				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与 UX3326 BOSA 的 FTTR 主网关硬件（如 ZTE ZXHN G7615AV5）。')
+				E('p', { 'class': 'zfttr-sub' }, '本功能需要搭载 ZX279201 伴随 mini-OLT 与 UX3326/UX3326S 下行 BOSA 的 FTTR 主网关硬件（如 ZTE ZXHN G7615AV5、G100P-17N3）。')
 			]);
 		}
 
@@ -152,7 +152,7 @@ return view.extend({
 		return E('div', { 'class': 'zfttr-root' }, [
 			!fttrEnabled ? E('div', { 'class': 'zfttr-card', 'style': 'border-left:4px solid #64748b;' }, [
 				E('h3', { 'class': 'zfttr-title' }, 'FTTR 下行光口默认已关闭（低功耗待机）'),
-				E('div', { 'class': 'zfttr-sub' }, 'ZX279201 下行 GPON OLT SerDes 与 UX3326 激光器已关断，fttr0 处于无载波隔离态，完全不影响 2.5G 网口 (lan1) 正常工作。如需启用，请前往「配置与准入」勾选“启用 FTTR 下行服务”并保存。')
+				E('div', { 'class': 'zfttr-sub' }, 'ZX279201 下行 GPON OLT SerDes 与下行 BOSA 激光器已关断，fttr0 处于无载波隔离态，完全不影响 2.5G 网口 (lan1) 正常工作。如需启用，请前往「配置与准入」勾选“启用 FTTR 下行服务”并保存。')
 			]) : '',
 			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [
