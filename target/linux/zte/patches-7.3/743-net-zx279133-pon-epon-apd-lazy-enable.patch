@@ -1,0 +1,63 @@
+From: HX5-FM1Pro 10G-EPON bring-up
+Subject: net: zx279133 PON: run the lazy APD boost probe on EPON modes
+
+The lazy APD boost probe (check_xgpon_apd) is only reachable from
+poll_xgmac (XG-PON/XGS-PON modes; it early-returns otherwise) and the
+GPON branch of poll_gpon_epon. 10G-EPON/EPON modes therefore never
+drive xgpon-apd-gpios, and the ONU stays dark on cold boot until the
+APD is forced high out-of-band (verified on ZTE HX5-FM1Pro: boot log
+shows the boost firing during the initial XG-PON mode probe at 17s,
+then the configured 10gepon_asym re-init at 28s leaves RX dark with
+LOS=1 forever).
+
+Run the probe from the EPON branch of poll_gpon_epon as well, hold
+the boost for 15s per probe on EPON modes (2s never completes EPON
+MPCP discovery) and report "EPON" in the log tag when an EPON mode
+is active.
+
+Signed-off-by: sy1989 <sy1989@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ b/drivers/net/ethernet/zte/zx279133-pon.c
+@@ -825,7 +825,9 @@
+ {
+ 	bool use_aux_gpon = pon->pon_mode == ZTE_PON_MODE_GPON &&
+ 			    !!pon->gpon_i2c_np;
+-	const char *mode_tag = use_aux_gpon ? "GPON" : "XG-PON";
++	const char *mode_tag = use_aux_gpon ? "GPON" :
++			       zx279133_pon_mode_is_epon(pon->pon_mode) ?
++			       "EPON" : "XG-PON";
+ 	unsigned long now, wait_ms;
+ 	u8 reg6e = 0;
+ 
+@@ -850,6 +852,13 @@
+ 		return;
+ 	}
+ 	wait_ms = pon->xgpon_apd ? 2000 : 3000;
++	/*
++	 * EPON MPCP discovery needs far longer than 2s of boosted RX; a
++	 * 2s-high/12s-dark duty cycle never completes registration, so
++	 * hold the APD boost for 15s per probe on EPON modes.
++	 */
++	if (pon->xgpon_apd && zx279133_pon_mode_is_epon(pon->pon_mode))
++		wait_ms = 15000;
+ 	if (time_before(now, pon->xgpon_apd_los_since + msecs_to_jiffies(wait_ms)))
+ 		return;
+ 	pon->xgpon_apd_los_since = now;
+@@ -5703,6 +5712,16 @@
+ 	rx_stat = readl(pon->pon_serdes_base + 0xe4);
+ 	opt_ok = (rx_stat & (BIT(1) | BIT(0))) == BIT(1);
+ 
++	/*
++	 * EPON modes never reach the XGMAC poll's APD probe (it
++	 * early-returns for non-XG modes) and the GPON branch below is
++	 * skipped too, so run the lazy APD boost probe here, once per
++	 * poll tick. Without this, a 10G-EPON ONU stays dark forever on
++	 * cold boot unless the APD is forced high out-of-band.
++	 */
++	if (zx279133_pon_mode_is_epon(pon->pon_mode))
++		zx279133_pon_check_xgpon_apd(pon, rx_stat);
++
+ 	if (zx279133_pon_mode_is_epon(pon->pon_mode)) {
+ 		u8 mode = pon->pon_mode;
+ 		u32 llid_reg_off = (mode == ZTE_PON_MODE_10GEPON_SYM) ?
