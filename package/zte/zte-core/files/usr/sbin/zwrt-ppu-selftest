@@ -387,6 +387,20 @@ test_6_zfp_l2b_x2g5_mesh() {
 				return
 			fi
 			_ge_tag="${_ge_tag}+zfp-fttr(11127/11316,fttr0)"
+			# FTTR GEM CPU tail (PC 11328, JMP from 8891/8903): hooked
+			# exactly while upstream is on the hardware path
+			if [ -r "$DBG/zx279133-fttr" ]; then
+				_fl=$(head -n 1 "$DBG/zx279133-fttr" 2>/dev/null)
+				_uh=$(printf '%s\n' "$_fl" | sed -n 's/.* up_hw=\([01]\)\/\([01]\) .*/\2/p')
+				_gt=$(printf '%s\n' "$_fl" | sed -n 's/.* gem_tail=\([01]\)\/\([01]\) .*/\2/p')
+				if [ -n "$_uh" ] && [ -n "$_gt" ]; then
+					if [ "$_uh" != "$_gt" ]; then
+						record_result "6.zfp-l2b-x2g5-mesh" "FAIL" "FTTR GEM tail hooked=$_gt but up_hw_active=$_uh (orphan trampoline at PC 8891/8903)"
+						return
+					fi
+					_ge_tag="${_ge_tag}+gem-tail(11328,hooked=$_gt)"
+				fi
+			fi
 		fi
 	fi
 	if [ -r "$DBG/zx279133-l2br" ]; then
