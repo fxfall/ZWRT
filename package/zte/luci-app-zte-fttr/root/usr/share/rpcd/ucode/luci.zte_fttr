@@ -316,6 +316,9 @@ const methods = {
 					rogue_alarm: !!daemon?.rogue_alarm,
 					rogue_slot: daemon?.rogue_slot ?? -1,
 					onu_optical_fix: (daemon?.onu_optical_fix != null) ? !!daemon.onu_optical_fix : null,
+					/* null: zte-fttrd is not running, nothing is known */
+					hw_upstream_active: (daemon?.hw_upstream_active != null) ? !!daemon.hw_upstream_active : null,
+					hw_upstream_error: daemon?.hw_upstream_error ? clean_ascii(daemon.hw_upstream_error, 48) : null,
 					online_count: daemon?.online_count || 0
 				},
 				onus: onus

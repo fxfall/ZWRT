@@ -177,6 +177,32 @@ function opticalStroke(dbm, online, blocked) {
 	return 'var(--zfttr-err)';
 }
 
+/* Which path upstream from the slaves takes now, not which one was asked for */
+var upstreamErrors = {
+	'unsupported': '当前 RX hash 布局不支持',
+	'fttr0_down': 'fttr0 未启用或未 UP',
+	'client_isolate': '客户端隔离已开启',
+	'no_driver': '驱动不支持',
+	'inactive': '驱动已停用'
+};
+
+function upstreamPath(data) {
+	var cfg = (data && data.config) || {};
+	var olt = (data && data.olt) || {};
+
+	if (olt.hw_upstream_active == null)
+		return { tone: 'muted', text: '未知（服务未运行）' };
+	if (olt.hw_upstream_active)
+		return { tone: 'ok', text: 'NPU 硬件转发' };
+	if (cfg.hw_upstream === true)
+		return {
+			tone: 'warn',
+			text: '已开启但未生效，仍走 CPU（' +
+				(upstreamErrors[olt.hw_upstream_error] || olt.hw_upstream_error || '原因未知') + '）'
+		};
+	return { tone: 'muted', text: 'CPU 转发' };
+}
+
 function pill(tone, text) {
 	return E('span', { 'class': 'zfttr-pill zfttr-pill-' + tone }, [ String(text == null ? '' : text) ]);
 }
@@ -389,6 +415,7 @@ return baseclass.extend({
 	fmtDbm: fmtDbm,
 	fmtBytes: fmtBytes,
 	pill: pill,
+	upstreamPath: upstreamPath,
 	opticalFixMark: opticalFixMark,
 	confirmModal: confirmModal,
 	renderTopologySvg: renderTopologySvg

@@ -303,6 +303,8 @@ struct fttr_ctx {
 	uint32_t last_onu_mask;
 	bool last_hairpin;
 	bool last_hw_upstream;
+	int hw_upstream_err;	/* errno of the last fttr_up_hw write, 0: active then */
+	int64_t hw_upstream_next;	/* next check while hw_upstream is on */
 	uint32_t idle_ticks;
 	uint32_t poll_tick;
 	bool dba_active;

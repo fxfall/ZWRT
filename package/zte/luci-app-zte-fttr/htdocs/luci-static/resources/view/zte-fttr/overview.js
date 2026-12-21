@@ -125,6 +125,7 @@ return view.extend({
 		var olt = data.olt || {};
 		var up = data.upstream_pon || {};
 		var dp = data.datapath || {};
+		var upPath = api.upstreamPath(data);
 		var onus = data.onus || [];
 
 		var rows = onus.map(function(o) {
@@ -215,6 +216,10 @@ return view.extend({
 					E('div', { 'class': 'zfttr-stat' }, [
 						E('div', { 'class': 'zfttr-stat-k' }, 'fttr0 (UNI 56) 累计流量'),
 						E('div', { 'class': 'zfttr-stat-v' }, '↓' + api.fmtBytes(dp.tx_bytes) + ' ↑' + api.fmtBytes(dp.rx_bytes))
+					]),
+					E('div', { 'class': 'zfttr-stat' }, [
+						E('div', { 'class': 'zfttr-stat-k' }, '从光猫上行路径'),
+						E('div', { 'class': 'zfttr-stat-v' }, api.pill(upPath.tone, upPath.text))
 					])
 				])
 			]),
