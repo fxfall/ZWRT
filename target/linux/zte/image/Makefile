@@ -6,9 +6,6 @@ include $(TOPDIR)/target/linux/zte/sr1010.mk
 # Linux 7.3's dtc no longer implements this legacy graph check.
 DTC_FLAGS := $(filter-out -Wno-graph_child_address,$(DTC_FLAGS))
 
-KERNEL_LOADADDR := 0x80200000
-KERNEL_ENTRY := 0x80200000
-
 ZTE_WIFI_MESH_PACKAGES := \
 	prplmesh \
 	prplmesh-helper
@@ -101,8 +98,21 @@ define Device/Default
   IMAGES :=
 endef
 
+# Board definitions are subtarget-scoped: the ZX279133 (aarch64) devices must
+# not leak into other subtargets, otherwise their DTS get built with the wrong
+# ARCH and the image step fails.
+ifeq ($(SUBTARGET),zx279133)
+# ZX279133 boards are aarch64 and enter the kernel at 0x80200000.
+KERNEL_LOADADDR := 0x80200000
+KERNEL_ENTRY := 0x80200000
+
 include routers.mk
 include pon-onus.mk
 -include $(sort $(wildcard $(TOPDIR)/target/linux/zte/image/boards/*.mk $(TOPDIR)/target/linux/zte/image/boards/community/*.mk))
+endif
+
+ifeq ($(SUBTARGET),zx279128s)
+-include $(sort $(wildcard $(TOPDIR)/target/linux/zte/image/boards/zx279128s/*.mk))
+endif
 
 $(eval $(call BuildImage))

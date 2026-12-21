@@ -1,6 +1,6 @@
 # ZWRT 文档导航与各机型 TTL 刷机教程总览
 
-本目录汇总 ZWRT（面向 ZTE `ZX279133` / `ZX279132` 的开源统一适配项目）的 **开发者适配与 PR 提交标准规范**，以及全部受支持机型的 **TTL 串口刷机办法、分区保护红线与避坑说明**。
+本目录汇总 ZWRT（面向 ZTE `ZX279133` / `ZX279132` / `ZX279128S` 的开源统一适配项目）的 **开发者适配与 PR 提交标准规范**，以及全部受支持机型的 **TTL 串口刷机办法、分区保护红线与避坑说明**。
 
 > [!TIP]
 > **开发者与社区贡献者必读**：
@@ -10,7 +10,7 @@
 > **刷机前必读安全红线**
 > 1. **必须使用 3.3V USB-TTL**（严禁使用 5V 电平），**仅接 `TX` / `RX` / `GND` 三线，严禁接 `VCC`**，避免烧毁 SoC UART 引脚或倒灌主板。
 > 2. **串口参数全机型统一**：波特率 `115200`、数据位 `8`、停止位 `1`、无校验（`8N1`）、硬件与软件流控全部关闭（`None`）。
-> 3. **严禁擦写原厂只读与光校准分区**：如 `boot` / `u-boot`、`others`、`parameter tags`、`GN25L95_datas`、`wlan`、`usercfg`、`bbt_reserved` 等（各机型偏移各不相同，**严禁跨机型套用 U-Boot `mtdparts` 或 `nand` 擦写命令**）。
+> 3. **严禁擦写原厂只读与光校准分区**：如 `boot` / `u-boot`、`others`、`parameter tags`、`GN25L95_datas`、`wlan`、`usercfg`、`bbt_reserved` 等（各机型偏移各不相同，**严禁跨机型套用 U-Boot `mtdparts` 或 `nand` 擦写命令**）；ZXHN Z500 还须保留 `mtd1 Bootloader`、`mtd6 kernel1`、`mtd11 slot_c`、`mtd12 slot_b`。
 > 4. **先备份再刷写**：进入内存版 `initramfs.itb` 后，请务必先用 `cat /proc/mtd` 核对分区并备份全部只读/校准分区，留存原厂恢复手段。
 > 5. **U-Boot 环境变量（`mtdparts` / `bootcmd`）一律放在内存版刷完正式包之后修改**：所有需改 `env` 的 `nand-ubi` 机型，首次上机请先在**不修改、不保存（不执行 `saveenv`）**原厂 `env` 的前提下 TFTP 引导 `initramfs.itb`；待内存版验证正常、完成备份并执行 `sysupgrade -n` 刷入正式固件触发重启时，再中断进入 U-Boot 修改并 `saveenv` 保存环境变量（避免内存版异常时因提前改掉 `zxboot` 导致无法回原厂）。
 
@@ -39,6 +39,7 @@
 | **ZTE ZXHN F7015UV3b** *(联通无 Wi-Fi)* | `zte_f7015uv3b` | 测试 / 未实机验证 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 216M ubi`） | [ttl-flash-f7015uv3b.md](ttl-flash-f7015uv3b.md) |
 | **ZTE ZXHN G7715V5** *(移动 FTTR Wi-Fi 7 主网关)* | `zte_g7715v5` | 已实测 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 217M ubi`） | [ttl-flash-g7715v5.md](ttl-flash-g7715v5.md) |
 | **CMCC FXM6000** *(移动繁星 FTTR Wi-Fi 6 主网关，并行 Denali NAND)* | `cmcc_fxm6000` | 测试 / 未实机验证 | `zxboot-ubi`（**免改 env**，`32M kernel1 pure-FIT + 185.375M 双段拼接 UBI`） | [ttl-flash-fxm6000.md](ttl-flash-fxm6000.md) |
+| **ZTE ZXHN Z500** *(电信三口中兴路由，ZX279128S ARMv7)* | `zte_zxhn-z500` | 基础路由/NAND 手动写入已实测（Wi-Fi 未验证） | 原厂 U-Boot TFTP 引导 RAM `initramfs.uImage`；NAND 使用 `mtd8 kernel2 + mtd9 openwrt + mtd13 vendor_header`，**保留 `mtd1 Bootloader` / `mtd6 kernel1` / `slot_b` / `slot_c`**，不改 U-Boot 环境变量 | [ttl-flash-zxhn-z500.md](ttl-flash-zxhn-z500.md) |
 
 ---
 
@@ -51,10 +52,11 @@
    - 串口终端：PuTTY、MobaXterm、SecureCRT、minicom 或 `screen`。
    - TFTP 服务端：Windows 推荐 **Tftpd64**；macOS / Linux 可使用系统 `tftpd` 或 `dnsmasq --enable-tftp`。
    - **防火墙**：请临时放行 **UDP 69** 端口或关闭本机防火墙，否则 U-Boot `tftpboot` 会持续超时打印 `T T T`。
-3. **固件产物说明**（位于编译输出 `bin/targets/zte/zx279133/`）
-   - `*-initramfs.itb`：内存运行版（RAM 引导），用于 TTL + TFTP 首次引导、备份原厂分区与救砖，重启后不写入闪存。
+3. **固件产物说明**（位于编译输出 `bin/targets/zte/zx279133/`；ZX279128S / ZXHN Z500 位于 `bin/targets/zte/zx279128s/`）
+   - `*-initramfs.itb`（ZX279128S 当前为 `*-initramfs.uImage`）：内存运行版（RAM 引导），用于 TTL + TFTP 首次引导、备份原厂分区与救砖，重启后不写入闪存。
    - `*-squashfs-sysupgrade.bin`：正式持久化固件包，在内存版或已有 ZWRT 系统内通过 LuCI 或 `sysupgrade -n` 刷写至闪存。
    - *(注：自 2026-12-02 起，仓库已统一取消 `initramfs-factory.bin` 过渡包，请直接使用 `initramfs.itb` + `squashfs-sysupgrade.bin`。)*
+   - *(**ZXHN Z500 例外**：当前板级配置只自动生成 `*-initramfs.uImage`；持久化 NAND 安装采用手工写入 `kernel2 / openwrt / vendor_header` 三段载荷，尚未接入 `sysupgrade`，请以 [ttl-flash-zxhn-z500.md](ttl-flash-zxhn-z500.md) 为准。)*
    - *(**SR7420 例外**：首次安装不使用 TTL + TFTP，而是从原厂 A 槽命令行执行 `/bin/fw_flashing -f` 写入 `squashfs-sysupgrade.bin`；原厂 Web 上传自制包会报“完整性校验失败”，不可用。ZWRT 内升级用 `sysupgrade`（建议不带 `-n` 以保留配置）或 LuCI，写入当前 B 槽。详见 [ttl-flash-sr7420.md](ttl-flash-sr7420.md)。)*
 
 ---

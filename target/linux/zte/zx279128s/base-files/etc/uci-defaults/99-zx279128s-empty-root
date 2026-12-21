@@ -1,0 +1,6 @@
+#!/bin/sh
+# Ensure the default root password is empty even if flashing over an old overlay.
+if [ -f /etc/shadow ]; then
+	sed -i 's/^root:[^:]*:/root::/' /etc/shadow
+fi
+exit 0

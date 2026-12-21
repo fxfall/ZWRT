@@ -1,0 +1,11 @@
+--- a/drivers/tty/serial/amba-pl011.c
++++ b/drivers/tty/serial/amba-pl011.c
+@@ -3106,7 +3106,7 @@ static int pl011_probe(struct amba_device *dev, const struct amba_id *id)
+ 	 * amba_read_periphid() and its shared-reset deassertion.
+ 	 */
+ 	if (vendor == &vendor_zte) {
+-		rst = devm_reset_control_get_shared_deasserted(&dev->dev, NULL);
++		rst = devm_reset_control_get_optional_shared_deasserted(&dev->dev, NULL);
+ 		if (IS_ERR(rst))
+ 			return dev_err_probe(&dev->dev, PTR_ERR(rst),
+ 					     "failed to deassert reset\n");

@@ -1,0 +1,201 @@
+Subject: [PATCH] zte: wire ZX279128S drivers into Kconfig and Makefile
+
+--- a/arch/arm/mach-zte/Kconfig
++++ b/arch/arm/mach-zte/Kconfig
+@@ -26,4 +26,17 @@
+ 	  Please read Documentation/arch/arm/zte/zx297520v3.rst on how to boot
+ 	  the kernel.
+ 
++config SOC_ZX279128S
++	bool "ZTE ZX279128S SoC"
++	select ARM_AMBA
++	select ARM_GIC
++	select CACHE_L2X0
++	select HAVE_ARM_SCU if SMP
++	select HAVE_ARM_TWD if SMP
++	help
++	  Support for the ZTE / Sanechips ZX279128S SoC, a dual core ARMv7
++	  Cortex-A9 gateway chip with an integrated PPE NPU and a three port
++	  GE switch.  The bootloader passes a DTB whose root node carries the
++	  "zte,zx279128s" machine compatible.
++
+ endif
+
+--- a/arch/arm/mach-zte/Makefile
++++ b/arch/arm/mach-zte/Makefile
+@@ -1,2 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_SOC_ZX297520V3) += zx297520v3.o
++obj-$(CONFIG_SOC_ZX279128S) += zx279128s.o platsmp-zx279128s.o
+
+--- a/drivers/clk/Kconfig
++++ b/drivers/clk/Kconfig
+@@ -608,4 +608,12 @@
+ 	help
+ 	  Kunit test for the clk-divider type.
+ 
++config CLK_ZX279128S
++	bool "ZTE ZX279128S clock and reset controllers"
++	depends on ARCH_ZTE || COMPILE_TEST
++	help
++	  Support for the TOPCRM, CRM2 and the two LSP CRPM clock trees of the
++	  ZX279128S SoC.  TOPCRM is registered through CLK_OF_DECLARE_DRIVER
++	  because the UART and the timers depend on it.
++
+ endif
+
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -184,3 +184,4 @@
+ obj-y					+= xilinx/
+ obj-$(CONFIG_ARCH_ZYNQ)			+= zynq/
+ obj-$(CONFIG_COMMON_CLK_ZYNQMP)         += zynqmp/
++obj-$(CONFIG_CLK_ZX279128S)		+= clk-zx279128s.o
+
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -2167,4 +2167,12 @@
+ 
+ endmenu
+ 
++config GPIO_ZX279128S
++	tristate "ZTE ZX279128S GPIO support"
++	depends on OF_GPIO
++	depends on ARCH_ZTE || COMPILE_TEST
++	select GPIO_GENERIC
++	help
++	  Say yes here to support the six 32-bit GPIO banks of the ZX279128S.
++
+ endif
+
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -226,3 +226,4 @@
+ obj-$(CONFIG_GPIO_ZEVIO)		+= gpio-zevio.o
+ obj-$(CONFIG_GPIO_ZYNQ)			+= gpio-zynq.o
+ obj-$(CONFIG_GPIO_ZYNQMP_MODEPIN)	+= gpio-zynqmp-modepin.o
++obj-$(CONFIG_GPIO_ZX279128S)		+= gpio-zx279128s.o
+
+--- a/drivers/thermal/Kconfig
++++ b/drivers/thermal/Kconfig
+@@ -530,4 +530,12 @@
+ 	  is higher than the high temperature threshold or lower than the low
+ 	  temperature threshold, the interrupt will occur.
+ 
++config ZX279128S_THERMAL
++	tristate "ZTE ZX279128S thermal sensor"
++	depends on OF
++	depends on ARCH_ZTE || COMPILE_TEST
++	help
++	  Support for the on-die thermal sensor of the ZX279128S, reached
++	  through the CRM2 syscon (the "zte,crm2" phandle).
++
+ endif
+
+--- a/drivers/thermal/Makefile
++++ b/drivers/thermal/Makefile
+@@ -70,3 +70,4 @@
+ obj-$(CONFIG_KHADAS_MCU_FAN_THERMAL)	+= khadas_mcu_fan.o
+ obj-$(CONFIG_LOONGSON2_THERMAL)	+= loongson2_thermal.o
+ obj-$(CONFIG_THERMAL_CORE_TESTING)	+= testing/
++obj-$(CONFIG_ZX279128S_THERMAL)	+= zx279128s_thermal.o
+
+--- a/drivers/phy/zte/Kconfig
++++ b/drivers/phy/zte/Kconfig
+@@ -24,3 +24,12 @@
+ 	  used by the SR1010 WAN path. It controls the SerDes clock, local
+ 	  resets, PLL mode words, and lock polling through the Generic PHY
+ 	  framework.
++
++config PHY_ZX279128S_PCIE
++	tristate "ZTE ZX279128S PCIe PHY support"
++	depends on OF
++	depends on ARCH_ZTE || COMPILE_TEST
++	select GENERIC_PHY
++	help
++	  Enable the two PCIe PHYs that live in the TOPCRM syscon block of the
++	  ZX279128S SoC.
+
+--- a/drivers/phy/zte/Makefile
++++ b/drivers/phy/zte/Makefile
+@@ -2,3 +2,4 @@
+ 
+ obj-$(CONFIG_PHY_ZX279133_UNI_SERDES) += phy-zx279133-uni-serdes.o
+ obj-$(CONFIG_PHY_ZX279133_PON_SERDES) += phy-zx279133-pon-serdes.o
++obj-$(CONFIG_PHY_ZX279128S_PCIE)	+= phy-zx279128s-pcie.o
+
+--- a/drivers/pci/controller/dwc/Kconfig
++++ b/drivers/pci/controller/dwc/Kconfig
+@@ -588,4 +588,15 @@
+ 	  Say Y here to enable DesignWare PCIe Root Complex and MSI controller
+ 	  support on ZTE ZX279133 and ZX279132 SoCs.
+ 
++config PCIE_ZX279128S
++	bool "ZTE ZX279128S PCIe controller"
++	depends on PCI
++	depends on PCI_MSI
++	depends on ARCH_ZTE || COMPILE_TEST
++	select PCIE_DW_HOST
++	help
++	  Say Y here to enable the two DesignWare based PCIe root complexes of
++	  the ZX279128S.  Domain 0 hosts the MT7613BE (5 GHz) and domain 1 the
++	  MT7603E (2.4 GHz) of the reference board.
++
+ endmenu
+
+--- a/drivers/pci/controller/dwc/Makefile
++++ b/drivers/pci/controller/dwc/Makefile
+@@ -62,3 +62,4 @@
+ obj-$(CONFIG_ARM64) += pcie-tegra194-acpi.o
+ endif
+ endif
++obj-$(CONFIG_PCIE_ZX279128S)		+= pcie-zx279128s.o
+
+--- a/drivers/net/mdio/Kconfig
++++ b/drivers/net/mdio/Kconfig
+@@ -299,4 +299,11 @@
+ 	  Currently, only 8/16/32 bits registers are supported.
+ 
+ endmenu
++config MDIO_ZX279128S
++	tristate "ZTE ZX279128S MDIO bus"
++	depends on ARCH_ZTE || COMPILE_TEST
++	help
++	  MDIO bus of the ZX279128S, used to reach the three integrated GE PHYs
++	  and the optional external PHY behind the switch.
++
+ endmenu
+
+--- a/drivers/net/mdio/Makefile
++++ b/drivers/net/mdio/Makefile
+@@ -36,3 +36,4 @@
+ obj-$(CONFIG_MDIO_BUS_MUX_MESON_GXL)	+= mdio-mux-meson-gxl.o
+ obj-$(CONFIG_MDIO_BUS_MUX_MMIOREG) 	+= mdio-mux-mmioreg.o
+ obj-$(CONFIG_MDIO_BUS_MUX_MULTIPLEXER) 	+= mdio-mux-multiplexer.o
++obj-$(CONFIG_MDIO_ZX279128S)		+= mdio-zx279128s.o
+
+--- a/drivers/net/ethernet/zte/Kconfig
++++ b/drivers/net/ethernet/zte/Kconfig
+@@ -83,4 +83,14 @@
+ 	  engine, and /dev/zte-pon UAPI character device.
+ 	  The NPPT parent supplies the shared Ethernet DMA datapath.
+ 
++config ZX279128S_ETH
++	tristate "ZTE ZX279128S PPE Ethernet support"
++	depends on OF
++	depends on ARCH_ZTE || COMPILE_TEST
++	select PHYLINK
++	help
++	  Ethernet driver for the ZX279128S PPE NPU and its integrated three
++	  port GE switch.  It is phylink based and does not use DSA: the three
++	  ports share one MDIO bus and one PPE datapath.
++
+ endif # NET_VENDOR_ZTE
+
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -26,3 +26,4 @@
+ 
+ obj-$(CONFIG_ZTE_ZX279133_PON) += npu-pon.o
+ npu-pon-y := zx279133-pon.o zx279133-pon-serdes.o
++obj-$(CONFIG_ZX279128S_ETH)		+= zx279128s-main.o zx279128s-ppe.o zx279128s-switch.o

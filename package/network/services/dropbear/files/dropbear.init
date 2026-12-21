@@ -163,6 +163,7 @@ validate_section_dropbear()
 {
 	uci_load_validate dropbear dropbear "$1" "$2" \
 		'PasswordAuth:bool:1' \
+		'BlankPasswordAuth:bool:1' \
 		'enable:bool:1' \
 		'DirectInterface:string' \
 		'Interface:string' \
@@ -318,6 +319,7 @@ dropbear_instance()
 		fi
 	fi
 	[ "${PasswordAuth}" -eq 0 ] && procd_append_param command -s
+	[ "${BlankPasswordAuth}" -eq 1 ] && procd_append_param command -B
 	[ "${GatewayPorts}" -eq 1 ] && procd_append_param command -a
 	[ "${LocalPortForward}" -eq 0 ] && procd_append_param command -j
 	[ "${RemotePortForward}" -eq 0 ] && procd_append_param command -k

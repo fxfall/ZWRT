@@ -1,0 +1,12 @@
+--- a/include/linux/mtd/spinand.h
++++ b/include/linux/mtd/spinand.h
+@@ -353,7 +353,8 @@
+  * and poll delay.
+  */
+ #define SPINAND_READ_INITIAL_DELAY_US	6
+-#define SPINAND_READ_POLL_DELAY_US	5
++/* zwrt: tight-poll; usleep_range(2,5) sleeps 10ms per page on HZ=100 without high-res timers */
++#define SPINAND_READ_POLL_DELAY_US	0
+ #define SPINAND_RESET_INITIAL_DELAY_US	5
+ #define SPINAND_RESET_POLL_DELAY_US	5
+ #define SPINAND_WRITE_INITIAL_DELAY_US	75

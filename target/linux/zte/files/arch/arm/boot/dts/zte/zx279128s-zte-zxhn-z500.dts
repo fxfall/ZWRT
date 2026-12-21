@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * ZTE ZXHN Z500 — ZX279128S dual Cortex-A9 gateway
+ *
+ * 128 MiB DDR3 @0x40000000, 128 MiB SPI-NAND (C9A1 die), 3x GbE
+ * (WAN + LAN1 + LAN2 on the on-die PPE switch), MT7613BE on PCIe0
+ * (5 GHz) and MT7603E on PCIe1 (2.4 GHz), 3 status LEDs, reset + WPS keys.
+ *
+ * Flash layout: 128 MiB SPI-NAND partitioned as mtd0 Whole flash, mtd1
+ * Bootloader, mtd2 tag, mtd3 wifi, mtd4 usercfg, mtd5 defcfg, mtd6 kernel1,
+ * mtd7 rootfs, mtd8 kernel2, mtd9 openwrt, mtd10 rootfs_data, mtd11 slot_c,
+ * mtd12 slot_b and mtd13 vendor_header. The mainline zx-qspi SPI-NAND driver
+ * (`sanechips,spi-zx`) binds this controller; kernel1 and the tail slots are
+ * left untouched as recovery anchors. See docs/ttl-flash-zxhn-z500.md.
+ *
+ * "zte,zx279128-smp" is the machine compatible the stock DTB actually
+ * reports -- kept as the second entry so quirks verified on the running
+ * stock machine can be keyed off it.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "zx279128s.dtsi"
+
+/ {
+	model = "ZTE ZXHN Z500";
+	compatible = "zte,zxhn-z500", "zte,zx279128-smp", "zte,zx279128s";
+
+	aliases {
+		serial0 = &uart0;
+		led-boot = &led_green;
+		led-failsafe = &led_red;
+		led-running = &led_green;
+		led-upgrade = &led_blue;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		/*
+		 * This board is brought up by a manual `bootm` typed at the stock
+		 * U-Boot prompt. That path never runs the vendor bootcmd, and the
+		 * vendor bootcmd is what does `setenv bootargs console=$(console)
+		 * ...` -- so without this line the kernel receives no cmdline at
+		 * all and stays silent, which is indistinguishable from a hang.
+		 * Putting it in the appended DTB makes the console independent of
+		 * whatever cmdline U-Boot does or does not pass.
+		 *
+		 * earlycon is for the first-boot window only: it prints before the
+		 * real console driver is up. Once the port is proven, drop it.
+		 */
+		bootargs = "console=ttyAMA0,115200n8 earlycon=pl011,0x94404000";
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x40000000 0x08000000>;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_red: led-0 {
+			function = LED_FUNCTION_STATUS;
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&gpio2 8 GPIO_ACTIVE_LOW>;
+		};
+
+		led_green: led-1 {
+			function = LED_FUNCTION_STATUS;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led_blue: led-2 {
+			function = LED_FUNCTION_STATUS;
+			color = <LED_COLOR_ID_BLUE>;
+			gpios = <&gpio0 12 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <50>;
+
+		key-restart {
+			label = "reset";
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		key-wps {
+			label = "wps";
+			gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&pcie1 {
+	status = "okay";
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&eth0 {
+	status = "okay";
+
+	ethernet-ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			label = "wan";
+			mac-address = [02 5a 00 00 0a 01]; /* dbg43 */
+			phy-mode = "internal";
+			phy-handle = <&phy_wan>;
+		};
+
+		port@1 {
+			reg = <1>;
+			label = "lan1";
+			mac-address = [02 5a 00 00 0b 01]; /* dbg43 */
+			phy-mode = "internal";
+			phy-handle = <&phy_lan1>;
+		};
+
+		port@3 {
+			reg = <3>;
+			label = "lan2";
+			mac-address = [02 5a 00 00 0d 01]; /* dbg43 */
+			phy-mode = "internal";
+			phy-handle = <&phy_lan2>;
+		};
+	};
+};
+
+&mdio0 {
+	status = "okay";
+
+	phy_wan: ethernet-phy@a {
+		reg = <0x0a>;
+	};
+
+	phy_lan1: ethernet-phy@b {
+		reg = <0x0b>;
+	};
+
+	phy_lan2: ethernet-phy@d {
+		reg = <0x0d>;
+	};
+};
+
+/* No physical USB port on this board: usb0 stays disabled (SoC default). */

@@ -1,0 +1,79 @@
+diff --git a/modules/luci-base/root/usr/share/rpcd/ucode/luci b/modules/luci-base/root/usr/share/rpcd/ucode/luci
+index 4e89bd0..c965aed 100644
+--- a/modules/luci-base/root/usr/share/rpcd/ucode/luci
++++ b/modules/luci-base/root/usr/share/rpcd/ucode/luci
+@@ -84,7 +84,7 @@ function callPackageVersionCheck(pkg) {
+ let zx_cpu_static = null;
+ const zx_dt_compat = readfile('/proc/device-tree/compatible') || '';
+ const zx_is_279132 = index(zx_dt_compat, 'zte,zx279132') >= 0;
+-const zx_cpu_board = zx_is_279132 || index(zx_dt_compat, 'zte,zx279133') >= 0;
++const zx_cpu_board = zx_is_279132 || index(zx_dt_compat, 'zte,zx279133') >= 0 || index(zx_dt_compat, 'zte,zx279128s') >= 0;
+ let zx_temp_path = null;
+ function zx_read_soc_temp() {
+  if (zx_temp_path) {
+@@ -117,11 +117,11 @@ function zx_cpu_info() {
+   const arch=match(text,/CPU architecture[ \t]*:[ \t]*([^\n]+)/);
+   const part=match(text,/CPU part[ \t]*:[ \t]*([^\n]+)/);
+   let cores=0;for(let line in split(text,'\n')) if(match(line,/^processor[ \t]*:/))cores++;
+-  const label=(part && trim(part[1])=='0xd03' ? 'ARMv'+trim(arch?.[1] || '8')+' Cortex-A53' : uname().machine);
++  const label=(part && trim(part[1])=='0xd03' ? 'ARMv'+trim(arch?.[1] || '8')+' Cortex-A53' : (part && trim(part[1])=='0xc09' ? 'ARMv'+trim(arch?.[1] || '7')+' Cortex-A9' : uname().machine));
+   zx_cpu_static=label+' x '+cores;
+  }
+  let details=[];
+- const freq=trim(readfile('/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_cur_freq') || '');
++ let freq=trim(readfile('/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_cur_freq') || '');if(!match(freq,/^[0-9]+$/)){const hz=trim(readfile('/sys/kernel/debug/clk/cpu/clk_rate') || '');if(match(hz,/^[0-9]+$/))freq=sprintf('%.0f',+hz/1000);}
+  const temp=zx_read_soc_temp();
+  if(match(freq,/^[0-9]+$/))push(details,sprintf('%.0fMHz',+freq/1000));
+  if(match(temp,/^-?[0-9]+$/))push(details,sprintf('%.1f°C',+temp/1000));
+@@ -313,7 +313,7 @@ const methods = {
+ 				opkg:       access('/bin/opkg') == true,
+ 				bonding:    access('/sys/module/bonding'),
+ 				mii_tool:   access('/usr/sbin/mii-tool'),
+-				offloading: access('/sys/module/xt_FLOWOFFLOAD/refcnt') == true || access('/sys/module/nft_flow_offload/refcnt') == true,
++				offloading: access('/sys/module/xt_FLOWOFFLOAD') == true || access('/sys/module/nft_flow_offload') == true,
+ 				fullcone:   access('/sys/module/xt_FULLCONENAT/refcnt') == true || access('/sys/module/nft_fullcone/refcnt') == true,
+ 				br2684ctl:  access('/usr/sbin/br2684ctl') == true,
+ 				swconfig:   access('/sbin/swconfig') == true,
+diff --git a/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js b/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
+index 88df191..2673359 100644
+--- a/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
++++ b/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js
+@@ -46,7 +46,7 @@ var readZXFlows = rpc.declare({
+ });
+ 
+ function zxFlowSummary(counts) {
+-	return ', NPU: ' + (counts?.hw || 0) + ', Flow: ' + (counts?.sw || 0);
++	return ', PPE: ' + (counts?.hw || 0) + ', Flow: ' + (counts?.sw || 0);
+ }
+ 
+ return baseclass.extend({
+diff --git a/modules/luci-mod-status/root/usr/share/rpcd/acl.d/luci-mod-status-index.json b/modules/luci-mod-status/root/usr/share/rpcd/acl.d/luci-mod-status-index.json
+index 4cb7dd3..323f70c 100644
+--- a/modules/luci-mod-status/root/usr/share/rpcd/acl.d/luci-mod-status-index.json
++++ b/modules/luci-mod-status/root/usr/share/rpcd/acl.d/luci-mod-status-index.json
+@@ -27,7 +27,11 @@
+ 					"getVersion",
+ 					"getUnixtime",
+ 					"getOdhcp6cStats",
+-					"getBuiltinEthernetPorts"
++					"getBuiltinEthernetPorts",
++					"getCPUInfo",
++					"getTempInfo",
++					"getCPUUsage",
++					"getCPUBench"
+ 				],
+ 				"luci.client-traffic": [
+ 					"snapshot",
+diff --git a/modules/luci-mod-status/root/usr/share/rpcd/acl.d/luci-mod-status.json b/modules/luci-mod-status/root/usr/share/rpcd/acl.d/luci-mod-status.json
+index 0fc42e2..802be18 100644
+--- a/modules/luci-mod-status/root/usr/share/rpcd/acl.d/luci-mod-status.json
++++ b/modules/luci-mod-status/root/usr/share/rpcd/acl.d/luci-mod-status.json
+@@ -6,7 +6,7 @@
+ 				"/etc/services": [ "read" ]
+ 			},
+ 			"ubus": {
+-				"luci": [ "getConntrackList", "getRealtimeStats", "getCPUBench", "getCPUUsage", "getOnlineUsers" ],
++				"luci": [ "getConntrackList", "getRealtimeStats", "getCPUBench", "getCPUUsage", "getOnlineUsers", "getCPUInfo", "getTempInfo" ],
+ 				"luci-rpc": [ "getHostHints", "getNetworkDevices", "getDHCPLeases" ],
+ 				"network.rrdns": [ "lookup" ]
+ 			}

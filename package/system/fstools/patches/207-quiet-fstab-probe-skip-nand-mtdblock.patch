@@ -1,0 +1,62 @@
+--- a/block.c
++++ b/block.c
+@@ -428,7 +428,10 @@
+ 	struct uci_package *pkg;
+ 
+ 	uci_set_confdir(ctx, dir);
+-	ULOG_INFO("attempting to load %s/%s\n", dir, file);
++	if (access(path, R_OK) != 0)
++		return NULL;
++
++	ulog(LOG_DEBUG, "attempting to load %s/%s\n", dir, file);
+ 
+ 	if (uci_load(ctx, file, &pkg)) {
+ 		uci_get_errorstr(ctx, &err, file);
+@@ -499,44 +502,14 @@
+ 	fp = fopen(tmppath, "r");
+ 	if (!fp)
+ 		return false;
+-
+ 	if (!fgets(buf, sizeof(buf), fp)) {
+ 		fclose(fp);
+ 		return false;
+ 	}
+ 	fclose(fp);
+-	buf[sizeof(buf) - 1] = '\0'; /* make sure buf is 0-terminated */
+-	buf[strlen(buf) - 1] = '\0'; /* strip final char (newline) */
+-
+-	if (strcmp(buf, "nand"))
+-		return false;
+-
+-	/*
+-	 * --- CUT HERE ---
+-	 * Keep probing rootfs and rootfs_data in the meantime to not break
+-	 * devices using JFFS2 on NAND but only trigger the kernel warnings.
+-	 * Remove this once all devices using JFFS2 and squashfs directly on
+-	 * NAND have been converted to UBI.
+-	 */
+-	snprintf(tmppath, sizeof(tmppath) - 1, "/sys/class/mtd/mtd%s/name", mtdnum);
+-	fp = fopen(tmppath, "r");
+-	if (!fp)
+-		return false;
+-
+-	if (!fgets(buf, sizeof(buf), fp)) {
+-		fclose(fp);
+-		return false;
+-	}
+-	fclose(fp);
+-	buf[sizeof(buf) - 1] = '\0'; /* make sure buf is 0-terminated */
+-	buf[strlen(buf) - 1] = '\0'; /* strip final char (newline) */
+-
+-	/* only return true if name differs from 'rootfs' and 'rootfs_data' */
+-	if (strcmp(buf, "rootfs") && strcmp(buf, "rootfs_data"))
+-		return true;
+-
+-	/* --- CUT HERE --- */
+-	return false;
++	buf[sizeof(buf) - 1] = 0;
++	buf[strlen(buf) - 1] = 0;
++	return !strcmp(buf, "nand");
+ }
+ 
+ static struct probe_info* _probe_path(char *path)

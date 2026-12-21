@@ -4,14 +4,15 @@ include $(TOPDIR)/rules.mk
 
 BOARD:=zte
 BOARDNAME:=ZTE SoCs
-SUBTARGETS:=zx279133
+SUBTARGETS:=zx279133 zx279128s
 FEATURES:=dt gpio ramdisk cpiogz squashfs usb nand pci pcie
 KERNEL_PATCHVER:=7.3
 
 DEVICE_TYPE:=basic
 
 define Target/Description
-	Build images for the ZTE ZX279133 SoC family (routers and XGPON/10G-EPON ONUs).
+	Build images for the ZTE ZX279133 (aarch64) and ZX279128S (armv7
+	Cortex-A9) SoC families, covering routers, PON ONUs and the ZXHN Z500.
 endef
 
 include $(INCLUDE_DIR)/target.mk
@@ -23,6 +24,7 @@ ifneq ($(DUMP),1)
   endif
 endif
 
+ifeq ($(SUBTARGET),zx279133)
 KERNEL_FILE_DEPENDS += $(SR1010_FIRMWARE_DIR)/zx279133-npu.bin
 
 define Kernel/Prepare
@@ -31,5 +33,6 @@ define Kernel/Prepare
 	$(CP) $(SR1010_FIRMWARE_DIR)/zx279133-npu.bin \
 		$(LINUX_DIR)/firmware/zte/zx279133/mcode_intel.bin
 endef
+endif
 
 $(eval $(call BuildTarget))

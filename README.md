@@ -1,8 +1,8 @@
 <img src="https://avatars.githubusercontent.com/u/53193414?s=200&v=4" alt="ImmortalWrt logo" width="140" height="140" align="right">
 
-# ZWRT — ImmortalWrt for ZTE ZX279133 / ZX279132
+# ZWRT — ImmortalWrt for ZTE ZX279133 / ZX279132 / ZX279128S
 
-基于 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) `openwrt-25.12` 与 **Linux 7.3.9** 内核，面向中兴 **ZX279133 / ZX279132 (ARM64 Cortex-A53)** 路由与光猫家族的开源统一适配项目。
+基于 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) `openwrt-25.12` 与 **Linux 7.3.9** 内核，面向中兴 **ZX279133 / ZX279132 (ARM64 Cortex-A53)** 以及 **ZX279128S (ARMv7 Cortex-A9)** 路由与光猫家族的开源统一适配项目。
 
 所有机型均遵循标准 ImmortalWrt 目录与构建规范，无需额外脚本或自定义 `defconfig`，直接通过 `make menuconfig` 选择机型即可编译产出可刷写固件。
 
@@ -97,7 +97,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 
 > 📘 **各机型 TTL 刷机教程、分区红线与新机型适配规范**：请参阅 [`docs/README.md`](docs/README.md)
 
-在 `make menuconfig` 中依次选择：`Target System (ZTE SoCs)` → `Subtarget (ZX279133 based boards)` → `Target Profile`。
+在 `make menuconfig` 中依次选择：`Target System (ZTE SoCs)` → `Subtarget`（ZX279133 / ZX279132 机型选 `ZX279133 based boards`，ZX279128S 机型选 `ZX279128S based boards`）→ `Target Profile`。
 
 | 机型名称 | Target Profile | SoC / 内存 | 网口与光口硬件 | 闪存与分区方案 | 生成固件产物 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -123,6 +123,7 @@ ZWRT v4.0（`ZFP V4.0`）围绕 L1 `nf_flow_table`、L2 `fnoffload.ko`、L3 `npu
 | **ZTE ZXHN F7015MV3**<br>*([测试 / 待实机反馈]，中国移动无 Wi-Fi 光猫，vid=2)* | `zte_f7015mv3` | ZX279133 (双核 A53)<br>512 MiB | 10G XG-PON/GPON/10G-EPON 自适应光口（`GN28L97` 等多 BOSA 自适应，I2C1 自动读取 `parameter tags` / `usercfg` 校准）+ 1× 2.5G (`RTL8226B` @ MDIO0 PHY1) + 3× 1G + 1× USB 2.0 + 1× USB 3.0 | 256 MiB SPI-NAND：`16 MiB` `kernel`（`@ 0x1700000`）+ `216 MiB` 共享动态 UBI（前 23 MiB 含 `middle` 原厂分区与尾部 1 MiB BBT 只读保留） | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
 | **ZTE ZXHN G7715V5**<br>*([持久化已实机验证]，中国移动 FTTR Wi-Fi 7 主网关)* | `zte_g7715v5` | ZX279133 (双核 A53)<br>512 MiB（含 96 MiB CMA + 32 MiB WOE 预留） | 10G XG-PON/GPON/10G-EPON 自适应光口（`GN28L97` BOSA @ I2C0）+ `ZX279201` 伴随桥（10GBASE-R 承载 1× 2.5G `RTL8221B` `lan1` 及可选 FTTR `mini-olt`）+ 3× 1G + 双 USB（xHCI `&usb2`/`&usb3`）+ `QCN9224` Wi-Fi 7（默认 `kmod-ath12k` + `zfp-woe-qca`） | 256 MiB SPI-NAND：`16 MiB` `kernel`（`@ 0x1700000`）+ `217 MiB` 共享动态 UBI（`@ 0x2700000`；前 23 MiB 原厂分区只读，原厂双系统槽已并入 UBI） | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
 | **CMCC FXM6000**<br>*([测试 / 未实机验证]，中国移动繁星 FTTR Wi-Fi 6 主网关)* | `cmcc_fxm6000` | ZX279133 (双核 A53)<br>512 MiB（含 32 MiB WOE 预留） | 1× 2.5G `Motorcomm YT8821C`（C45 @ MDIO1 PHY5，复位 `gpio1.6`，`ZX279201` 伴随桥）+ 3× 1G + 1× USB 3.0（双 xHCI）+ `MT7916` Wi-Fi 6（默认原生 `mt76` + `zte-wlan-caldata`）+ 上行 XG-PON BOSA @ I2C0 + FTTR 下行 `ZX279201`+`UX3326` BoB（`fttr0`）+ 12 路 GPIO LED + `YT8821C` `LED0`（2.5G `lan1` 口灯）/ 3 路 GPIO 按键 | 256 MiB **并行 Denali NAND**：`zxboot-ubi` 双段拼接 UBI（`ubiconcat0` 32 MiB 回收原 `kernel0` + `ubiconcat1` 153.375 MiB 合并 `phoneapp0/1`/`osgi0/1`/`plugin_data`，共 185.375 MiB）+ `kernel1` 32 MiB pure-FIT 槽；`boot`/`others`/`parameter tags`/`usercfg`/`middleware`/`wlan`/`GN25L95_datas` 只读，尾部 10 MiB 未分配 | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
+| **ZTE ZXHN Z500**<br>*([基础路由已实测，Wi-Fi 未验证]，ZX279128S ARMv7；[TTL 刷机教程](docs/ttl-flash-zxhn-z500.md))* | `zte_zxhn-z500` | ZX279128S (双核 Cortex-A9 1000 MHz)<br>128 MiB | 1× GE WAN + 2× GE LAN（三端口均为 SoC 集成 GE PHY：WAN `mdio 0x0a`、LAN1 `0x0b`、LAN2 `0x0d`；PPE 硬件流卸载已实测）+ MT7613BE 5 GHz / MT7603E 2.4 GHz（驱动已编入，Wi-Fi 未验证）+ 无物理 USB | 128 MiB Winbond W25N01GV SPI-NAND：保留原厂 `mtd1 Bootloader` 与 `mtd6 kernel1`；`mtd8 kernel2 @0x2000000` + `mtd9 openwrt @0x3400000`（8 MiB squashfs）+ `mtd10 rootfs_data @0x3c00000`（66 MiB UBI）+ `mtd11/12 slot_c/slot_b` 只读保留；`mtd13 vendor_header @0x33e0000` 用于内核版本 CRC | `initramfs.uImage`（U-Boot TFTP 内存引导）<br>NAND 持久化：手动写入 `kernel2 / openwrt / vendor_header`（暂未接入 `sysupgrade`） |
 
 ---
 
@@ -191,8 +192,8 @@ sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint binutils bis
 ```bash
 make menuconfig
 # Target System -> ZTE SoCs
-# Subtarget     -> ZX279133 based boards
-# Target Profile -> 选择 SR1010 / SR1010 Max / SR7420 / SG350H / HX5-9saLite / F7005MV3 / F7005TV3 / G7615 / G7615A / G7615AV5 / SK-D849N CU / SK-D840N / SK-D847N / F7615UV3b / F7615MV3 / F7615MV30 / G7615V2 / F7015UV3b / F7015MV3 / G7715V5
+# Subtarget     -> ZX279133 based boards（ARM64）/ ZX279128S based boards（ARMv7，ZTE ZXHN Z500）
+# Target Profile -> 选择 SR1010 / SR1010 Max / SR7420 / SG350H / HX5-9saLite / F7005MV3 / F7005TV3 / G7615 / G7615A / G7615AV5 / SK-D849N CU / SK-D840N / SK-D847N / F7615UV3b / F7615MV3 / F7615MV30 / G7615V2 / F7015UV3b / F7015MV3 / G7715V5 / ZTE ZXHN Z500
 # （可选）Target Images -> ramdisk 以同时生成 initramfs.itb
 
 make download -j$(nproc)
@@ -207,13 +208,22 @@ CONFIG_TARGET_zte=y
 CONFIG_TARGET_zte_zx279133=y
 CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
 EOF
-# 可替换为: zte_zxslc-sr1010 | zte_zxslc-sr1010-max | zte_zxslc-sr7420 | star_sg350h | cmdc_hx5-9salite | cmdc_dcmg150 | zte_f7005mv3 | zte_f7005tv3 | zte_g7615 | zte_g7615a | zte_g7615av5 | skyworth_sk-d849n-cu | skyworth_sk-d840n | skyworth_sk-d847n | zte_f7615uv3b | zte_f7615mv3 | zte_f7615mv30 | zte_g7615v2 | zte_f7015uv3b | zte_f7015mv3 | zte_g7715v5
+# 以上为 ARM64 zx279133 子目标示例，可替换为:
+# zte_zxslc-sr1010 | zte_zxslc-sr1010-max | zte_zxslc-sr7420 | star_sg350h | cmdc_hx5-9salite | cmdc_dcmg150 | zte_f7005mv3 | zte_f7005tv3 | zte_g7615 | zte_g7615a | zte_g7615av5 | skyworth_sk-d849n-cu | skyworth_sk-d840n | skyworth_sk-d847n | zte_f7615uv3b | zte_f7615mv3 | zte_f7615mv30 | zte_g7615v2 | zte_f7015uv3b | zte_f7015mv3 | zte_g7715v5
+
+# 或 ZX279128S（ARMv7，ZTE ZXHN Z500）：
+# 勾选 LuCI 前先应用 docs/patches/luci-zx279128s.patch（见刷机教程）
+cat > .config <<'EOF'
+CONFIG_TARGET_zte=y
+CONFIG_TARGET_zte_zx279128s=y
+CONFIG_TARGET_zte_zx279128s_DEVICE_zte_zxhn-z500=y
+EOF
 
 make defconfig
 make -j$(nproc)
 ```
 
-编译完成后，固件镜像位于 `bin/targets/zte/zx279133/`。
+编译完成后，ARM64 固件镜像位于 `bin/targets/zte/zx279133/`，ZX279128S（ZXHN Z500）位于 `bin/targets/zte/zx279128s/`。
 
 > **SR7420 不是开箱即用构建**：仓库不包含 `sr7420-uboot.bin` 与 `sr7420-header.bin`；构建前请按 [docs/sr7420.md](docs/sr7420.md) 的“一·补”节从外部获取两个文件并校验 SHA256，然后以 `SR7420_UBOOT_BIN=/path/sr7420-uboot.bin SR7420_HEADER_BIN=/path/sr7420-header.bin make` 构建；未提供环境变量时自动跳过生成 `sysupgrade.bin`（不影响多机型/CI 构建）。
 

@@ -1,0 +1,22 @@
+#!/bin/sh
+# ZX279128S / Z500 default service policy
+
+# zte-iptv-omcproxy: enable multicast proxy on WAN -> LAN in standalone mode
+if uci -q get zte_omcproxy.main >/dev/null 2>&1; then
+	uci set zte_omcproxy.main.enabled='1'
+	uci set zte_omcproxy.main.uplink='wan'
+	uci set zte_omcproxy.main.downlink='lan'
+	uci commit zte_omcproxy
+fi
+[ -x /etc/init.d/zte-iptv-omcproxy ] && /etc/init.d/zte-iptv-omcproxy enable
+
+# SmartDNS: keep installed but disabled by default
+if uci -q get smartdns.@smartdns[0] >/dev/null 2>&1; then
+	uci set smartdns.@smartdns[0].enabled='0'
+	uci commit smartdns
+fi
+[ -x /etc/init.d/smartdns ] && /etc/init.d/smartdns disable
+
+[ -x /etc/init.d/led-wan-status ] && /etc/init.d/led-wan-status enable
+
+exit 0
