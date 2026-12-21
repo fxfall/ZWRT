@@ -11,9 +11,12 @@
 #   slots are left untouched as recovery anchors.
 # - RAM bring-up image is a legacy uImage carrying an appended DTB and a
 #   built-in initramfs (CONFIG_ARM_APPENDED_DTB=y), loaded over U-Boot TFTP.
-# - Persistent NAND install is documented in docs/ttl-flash-zxhn-z500.md; the
-#   board currently builds only initramfs.uImage (`IMAGES :=` is intentional
-#   until the manual NAND payload flow is converted to sysupgrade images).
+# - Persistent NAND install and sysupgrade are documented in
+#   docs/ttl-flash-zxhn-z500.md.  The single sysupgrade file carries the full
+#   mtd8 kernel2 payload, the mtd9 openwrt squashfs and the matching mtd13
+#   vendor_header; platform_do_upgrade writes only those three MTD partitions
+#   and leaves Bootloader/kernel1/slot_b/slot_c (and the rootfs_data overlay)
+#   untouched.
 
 # --- RAM bring-up loader ---------------------------------------------------
 # zxboot keeps its ethernet DMA buffers at 0x41000000 (packet buffers) and
@@ -44,8 +47,8 @@ define Device/zte_zxhn-z500
   KERNEL_NAME := zImage
   KERNEL_LOADADDR := 0x40008000
   KERNEL_ENTRY := 0x40008000
-  # Kernel used in the kernel2/openwrt persistent layout (wrapped with the
-  # 32-byte ZTE slot marker when building the manual kernel2 payload).
+  # Kernel used in the kernel2/openwrt persistent layout; the mkfw script
+  # wraps this uImage in the 32-byte ZTE slot marker and builds kernel2.
   KERNEL = kernel-bin | append-dtb | uImage none
   # RAM boot image loaded through stock U-Boot TFTP + bootm.
   KERNEL_INITRAMFS = kernel-bin | append-dtb | uImage-ramboot-zx128
@@ -54,7 +57,9 @@ define Device/zte_zxhn-z500
 	kmod-mt7603 \
 	kmod-mt7615e \
 	kmod-mt7615-firmware \
-	wpad-basic-mbedtls
-  IMAGES :=
+	wpad-basic-mbedtls \
+	nand-utils
+  IMAGES := sysupgrade.bin
+  IMAGE/sysupgrade.bin := zx279128s-sysupgrade | append-metadata
 endef
 TARGET_DEVICES += zte_zxhn-z500

@@ -19,7 +19,7 @@
 | NAND 持久化（`kernel2 + openwrt + vendor_header`） | 已手工写入并冷启动验证 |
 | SSH / LuCI / 空密码 root | 已实测（需使用包含 LuCI 或 overlay payload 的 rootfs） |
 | MT7613BE 5 GHz / MT7603E 2.4 GHz Wi-Fi | 驱动已编入，**尚未验证** |
-| 自动 `squashfs-sysupgrade.bin` | **尚未接入**；当前板级配置只自动生成 `initramfs.uImage`，NAND 载荷需按下文手工准备与写入 |
+| 单文件 `squashfs-sysupgrade.bin` | **已接入**：自动打包 `kernel2` + squashfs + `vendor_header`，`platform.sh` 拆分写入 `mtd9/mtd8/mtd13`；构建与平台校验已测试，**待真机 sysupgrade 实测** |
 
 ## 二、硬件与分区
 
@@ -73,10 +73,11 @@ make -j$(nproc)
 
 > 仓库当前默认的 ZXHN Z500 profile 只编入基础路由和 Wi-Fi 驱动，不默认勾选 LuCI；请按需在 `.config` 或 `menuconfig` 中启用 LuCI 与插件。LuCI 补丁按 `feeds.conf.default` 当前固定的 `fxfall/luci` 提交生成，若之后 feed 更新导致补丁上下文变化，请手工合入相同修改。
 
-产物位于 `bin/targets/zte/zx279128s/`，当前包含：
+产物位于 `bin/targets/zte/zx279128s/`，包含：
 
+- `zwrt-zte-zx279128s-zte_zxhn-z500-squashfs-sysupgrade.bin`：单文件升级镜像（标准 OpenWrt sysupgrade tar + 追加的 fwtool metadata），内含完整 `kernel2`（32 字节 slot marker + legacy uImage，长度固定 `0x380000`）、`openwrt` squashfs rootfs 以及按内核 CRC 生成的 512 字节 `vendor_header`；
 - `*-initramfs.uImage`：U-Boot TFTP 使用的内存固件，legacy uImage，`Load/Entry = 0x42800040`；
-- `*-kernel.bin` 或内核镜像：`Load/Entry = 0x40008000` 的 legacy uImage，用于制作 `kernel2` 载荷。
+- 编译中间目录中的内核 legacy uImage 也可用于 6.1 / 6.2 的手工恢复流程。
 
 > 如需 Web 管理页，请在 `.config` 中勾选 LuCI / `luci-theme-design` 等包。注意 `mtd9 openwrt` 只有 8 MiB，`mtd9` 中的 squashfs rootfs 必须保持精简，大插件安装到 `/overlay`（`mtd10`，约 66 MiB）。
 
@@ -122,7 +123,8 @@ bootm 0x44000000
 ## 六、持久化写入 NAND
 
 > [!IMPORTANT]
-> 当前仓库尚未自动生成 `squashfs-sysupgrade.bin`，以下三段载荷必须由构建者按当前源码准备并核对哈希：
+> 仓库现在已经自动生成单文件 `zwrt-zte-zx279128s-zte_zxhn-z500-squashfs-sysupgrade.bin`，日常升级请看 6.3 节（串口 `sysupgrade` 或 LuCI）。
+> 6.1 / 6.2 仍保留用于**首次刷写**或**救砖恢复**；此时载荷必须由构建者按当前源码准备并核对哈希：
 >
 > | 载荷 | 约束 |
 > | :--- | :--- |
@@ -229,6 +231,44 @@ sha256sum /dev/mtd9
 - `nandwrite -p` 会把剩余擦除块填充为 `0xff`；`mtd13` 只写前 `0x200` 字节，分区大小为 128 KiB 属于正常。
 - 写入完成后从串口执行 `reboot`（或 `reboot -f`），设备应从 `kernel2` 启动新系统；无需外部断电上电。
 
+### 6.3 单文件 `squashfs-sysupgrade.bin`（串口 `sysupgrade` / LuCI）
+
+板级配置已接入单文件升级，产物为 `bin/targets/zte/zx279128s/zwrt-zte-zx279128s-zte_zxhn-z500-squashfs-sysupgrade.bin`，本质是标准 OpenWrt sysupgrade tar（尾部另由 `append-metadata` 追加 fwtool 元数据），目录 `sysupgrade-zte_zxhn-z500/` 内包含：
+
+| 文件 | 内容 / 写入目标 |
+| :--- | :--- |
+| `CONTROL` | `BOARD=zte_zxhn-z500` |
+| `kernel` | 完整 `kernel2` 载荷（`0x380000` 字节：32 字节 slot marker + legacy uImage + `0xff` 填充），写入 `mtd8 kernel2` |
+| `root` | squashfs 根文件系统（不超过 `0x800000`），写入 `mtd9 openwrt` |
+| `vendor_header` | 512 字节版本头，写入 `mtd13 vendor_header`（仅前 `0x200` 字节有效） |
+
+打包与校验规则（`target/linux/zte/mkfw/zx279128s-mkfw.py`）：
+
+- `kernel` 开头的 uImage 必须为 `Load/Entry = 0x40008000` 的 legacy uImage，长度不超过 `0x37fdcc`。
+- `vendor_header` 以原机 stock 头部为模板，动态写入 `crc32(kernel2[0x20 : 0x20 + 0x37fdcc])` 到 `+0x3c`，并重算 `+0xa4`（头部前 `0xa4` 字节 CRC）与 `+0x1fc`（头部前 `0x1fc` 字节 CRC）。
+- `platform.sh` 刷写前会检查 14 个 MTD 的布局、三个目标分区的偏移/大小/可写标志、tar 完整性、`CONTROL`、kernel2 长度与两处 magic、rootfs 类型/大小、vendor_header 大小/magic/CRC 长度字段。
+
+刷写顺序与保护：
+
+1. 先擦写 `mtd9 openwrt`，再擦写 `mtd8 kernel2`，最后擦写 `mtd13 vendor_header`；
+2. 每一段都执行 `flash_erase` → `nandwrite -p` → `nanddump` 读取并比对 SHA256，失败最多重试 3 次；
+3. **绝不写** `mtd1 Bootloader`、`mtd6 kernel1`、`mtd11 slot_c`、`mtd12 slot_b`，也不触碰 `mtd10 rootfs_data`；
+4. 如果在写入中途失败，脚本会停留在串口 shell 而不会自动重启，避免半写状态被误判为启动失败；此时不要直接断电，按串口提示处理。
+
+升级方法：
+
+- **LuCI**：进入“系统 → 备份/升级 → 刷写新固件”，上传 `zwrt-zte-zx279128s-zte_zxhn-z500-squashfs-sysupgrade.bin`，按页面提示执行即可。
+- **串口 / SSH**：先将镜像传到设备 `/tmp`（如 `scp`），再执行：
+
+  ```sh
+  sysupgrade -T /tmp/zwrt-zte-zx279128s-zte_zxhn-z500-squashfs-sysupgrade.bin
+  sysupgrade /tmp/zwrt-zte-zx279128s-zte_zxhn-z500-squashfs-sysupgrade.bin
+  ```
+
+  `-T` 只做镜像与平台合法性检查，不写 flash；确认通过后再执行第二条。升级成功后 `sysupgrade` 会自动卸载并重启，无需手动断电上电。
+
+> 说明：单文件升级不擦除 `mtd10 rootfs_data`，因此 `/overlay` 中已安装的插件与配置会继续保留。如需恢复默认配置，升级后执行 `firstboot` 或按需清理 overlay。
+
 ## 七、首次启动与验收
 
 启动后串口进入 root shell，检查：
@@ -255,11 +295,12 @@ dmesg | grep -E 'spi-nand|zx279128s|zx-qspi|flow' | tail -n 40
 2. **恢复旧 ZWRT / 原厂数据**：将刷写前备份的 `mtd8`、`mtd9`、`mtd13` 原样写回对应分区（U-Boot 方式或 RAM 固件流式方式均可），再 `reset`。
 3. **不要混用载荷**：`kernel2` 与 `vendor_header` 必须成对匹配；只恢复其中一个可能导致 U-Boot 拒绝引导或启动失败。
 4. **`rootfs_data` 是可清空边界**：清除 `mtd10` 会丢失 overlay 中安装的插件和配置，基础 `openwrt` 镜像仍在 `mtd9`。
+5. **单文件升级中途断电**：写入顺序为 `openwrt → kernel2 → vendor_header`。在 `vendor_header` 写入前断电时，旧头部与新 `kernel2` 的 CRC 不匹配，U-Boot 通常拒绝新槽并回退；重新按 6.3 刷写或恢复备份即可，不要反复盲写。
 
 ## 九、已知限制
 
 - MT7613BE / MT7603E 无线驱动已编入内核与镜像，但尚未完成真机无线验证。
 - 无物理 USB；`slot_b` / `slot_c` 暂未启用，不作恢复路径依赖。
-- 自动 `sysupgrade` 与 NAND 载荷自动打包尚未实现；当前刷写属于开发者手工流程。
+- 单文件 `sysupgrade` 只写 `mtd8 kernel2` / `mtd9 openwrt` / `mtd13 vendor_header`，不擦除 `mtd10 rootfs_data`；因此不能通过升级勾选“不保留配置”来清空 overlay，需要重置时请在升级后执行 `firstboot`。
 - 8 MiB `mtd9` 空间有限；LuCI、`prplmesh` 等较大组件建议安装或放到 `mtd10` overlay。
-- 修改内核配置或 DTB 后需要重新生成并核对三段载荷，不要沿用旧 `vendor_header`。
+- 修改内核配置或 DTB 后需要重新编译单文件镜像；不要沿用旧 `vendor_header`（打包脚本会自动生成匹配的新头部）。

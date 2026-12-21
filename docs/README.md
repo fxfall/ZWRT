@@ -39,7 +39,7 @@
 | **ZTE ZXHN F7015UV3b** *(联通无 Wi-Fi)* | `zte_f7015uv3b` | 测试 / 未实机验证 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 216M ubi`） | [ttl-flash-f7015uv3b.md](ttl-flash-f7015uv3b.md) |
 | **ZTE ZXHN G7715V5** *(移动 FTTR Wi-Fi 7 主网关)* | `zte_g7715v5` | 已实测 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 217M ubi`） | [ttl-flash-g7715v5.md](ttl-flash-g7715v5.md) |
 | **CMCC FXM6000** *(移动繁星 FTTR Wi-Fi 6 主网关，并行 Denali NAND)* | `cmcc_fxm6000` | 测试 / 未实机验证 | `zxboot-ubi`（**免改 env**，`32M kernel1 pure-FIT + 185.375M 双段拼接 UBI`） | [ttl-flash-fxm6000.md](ttl-flash-fxm6000.md) |
-| **ZTE ZXHN Z500** *(电信三口中兴路由，ZX279128S ARMv7)* | `zte_zxhn-z500` | 基础路由/NAND 手动写入已实测（Wi-Fi 未验证） | 原厂 U-Boot TFTP 引导 RAM `initramfs.uImage`；NAND 使用 `mtd8 kernel2 + mtd9 openwrt + mtd13 vendor_header`，**保留 `mtd1 Bootloader` / `mtd6 kernel1` / `slot_b` / `slot_c`**，不改 U-Boot 环境变量 | [ttl-flash-zxhn-z500.md](ttl-flash-zxhn-z500.md) |
+| **ZTE ZXHN Z500** *(电信三口中兴路由，ZX279128S ARMv7)* | `zte_zxhn-z500` | 基础路由/NAND 手动写入已实测（Wi-Fi 未验证；单文件 `sysupgrade` 已接入，待真机实测） | 原厂 U-Boot TFTP 引导 RAM `initramfs.uImage`；单文件 `squashfs-sysupgrade.bin` 自动打包 `mtd8 kernel2` + `mtd9 openwrt` + `mtd13 vendor_header`，升级只写这三个分区，**保留 `mtd1 Bootloader` / `mtd6 kernel1` / `slot_b` / `slot_c` / `rootfs_data`**，不改 U-Boot 环境变量 | [ttl-flash-zxhn-z500.md](ttl-flash-zxhn-z500.md) |
 
 ---
 
@@ -56,7 +56,7 @@
    - `*-initramfs.itb`（ZX279128S 当前为 `*-initramfs.uImage`）：内存运行版（RAM 引导），用于 TTL + TFTP 首次引导、备份原厂分区与救砖，重启后不写入闪存。
    - `*-squashfs-sysupgrade.bin`：正式持久化固件包，在内存版或已有 ZWRT 系统内通过 LuCI 或 `sysupgrade -n` 刷写至闪存。
    - *(注：自 2026-12-02 起，仓库已统一取消 `initramfs-factory.bin` 过渡包，请直接使用 `initramfs.itb` + `squashfs-sysupgrade.bin`。)*
-   - *(**ZXHN Z500 例外**：当前板级配置只自动生成 `*-initramfs.uImage`；持久化 NAND 安装采用手工写入 `kernel2 / openwrt / vendor_header` 三段载荷，尚未接入 `sysupgrade`，请以 [ttl-flash-zxhn-z500.md](ttl-flash-zxhn-z500.md) 为准。)*
+   - *(**ZXHN Z500** 产出 `*-squashfs-sysupgrade.bin`（单文件内含 `kernel2` + squashfs + `vendor_header`，`platform.sh` 拆分写 `mtd8/mtd9/mtd13`）与 `*-initramfs.uImage`；首次刷写/救砖仍可按 [ttl-flash-zxhn-z500.md](ttl-flash-zxhn-z500.md) 使用 U-Boot/TFTP 手工流程。)*
    - *(**SR7420 例外**：首次安装不使用 TTL + TFTP，而是从原厂 A 槽命令行执行 `/bin/fw_flashing -f` 写入 `squashfs-sysupgrade.bin`；原厂 Web 上传自制包会报“完整性校验失败”，不可用。ZWRT 内升级用 `sysupgrade`（建议不带 `-n` 以保留配置）或 LuCI，写入当前 B 槽。详见 [ttl-flash-sr7420.md](ttl-flash-sr7420.md)。)*
 
 ---

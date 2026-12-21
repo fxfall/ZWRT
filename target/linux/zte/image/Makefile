@@ -85,6 +85,12 @@ define Build/ubinize-rootfs-tar
 	rm -f "$@.rootfs.ubi"
 endef
 
+define Build/zx279128s-sysupgrade
+	$(STAGING_DIR_HOST)/bin/python3 \
+		$(TOPDIR)/target/linux/zte/mkfw/zx279128s-mkfw.py \
+		"$(IMAGE_KERNEL)" "$(IMAGE_ROOTFS)" "$@"
+endef
+
 define Device/Default
   PROFILES := Default
   FILESYSTEMS := squashfs
