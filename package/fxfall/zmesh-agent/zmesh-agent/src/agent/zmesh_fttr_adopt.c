@@ -1204,7 +1204,9 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 				fprintf(stderr, "zmesh-agent[fttr]: %s\n", fc->last_reason);
 			return;
 		}
-		if (ag->controller_pinned && has_valid_bridge_ipv4(fc)) {
+		/* A stale pin is from before this adoption: not proof of a path */
+		if (ag->controller_pinned && !ag->controller_pin_stale &&
+		    has_valid_bridge_ipv4(fc)) {
 			(void)unlink(pend);
 			fc->state = ZMESH_FTTR_ST_ADOPTED;
 			(void)snprintf(fc->last_reason, sizeof(fc->last_reason),
