@@ -545,7 +545,7 @@ static void test_t5_fttr_hardening_and_slave_yield_fix(const char *root)
 	assert(!zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
 	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
 
-	/* 2d. ... but user_disabled=1 on it MUST yield */
+	/* 2d. ... but user_disabled=1 on it (Mesh switched off in LuCI) MUST yield */
 	write_text(p,
 		   "config zmesh 'global'\n"
 		   "\toption enabled '0'\n"
