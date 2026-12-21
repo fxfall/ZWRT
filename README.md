@@ -100,3 +100,10 @@ gh workflow run build-g7615av5-lite.yml \
 ### 5.3 路由器在线升级
 - 在 LuCI（`系统 → 备份与升级` 或 `luci-app-fwupdate`）上传 `sysupgrade.bin`，勾选 **保留当前配置**。
 - 配置文件与 `/usr/local/bin/` 等持久化文件会保留；升级后仅需用 `apk add` 补装未包含在 Lite 预装列表中的手动安装软件（如 `shadowsocks-rust`）。
+
+---
+
+## 6. License
+
+- 本仓库独立新增内容（文档、构建工作流、配置与脚本）采用 **MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)**，完整条款见 [LICENSE](LICENSE)。
+- 上游 OpenWrt / ImmortalWrt / ZWRT 及 Linux 内核原有组件仍遵循其原始许可证（见 [COPYING](COPYING) 与 `LICENSES/`）。
