@@ -361,6 +361,48 @@ static void test_config(const char *conf_path)
 	printf("[PASS] zmeshd.json fronthaul: per-band, Guest/IoT, ACL count, reload clears\n");
 }
 
+/*
+ * A valid ACD query of a known stock agent through the whole receive path:
+ * zte_acd off sends nothing at all, on sends the one reply.
+ */
+static void test_acd_gate(const char *conf_path)
+{
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	const uint8_t al[6] = { 0x02, 0x00, 0x00, 0x00, 0x16, 0x45 };
+	/* 1905 vendor CMDU: band config, SSID 0 and ACL query for 2.4G and 5G */
+	uint8_t q[] = { 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x80,
+			0x0B, 0x00, 0x06, 0x00, 0x19, 0xC6, 0x01, 0x00, 0x00,
+			0x00, 0x00, 0x00 };
+	unsigned int on, i;
+
+	assert(st != NULL);
+	zmeshd_ir_register_builtins(&st->ir);
+	memcpy(st->nodes[0].al_mac, al, 6U);
+	(void)snprintf(st->nodes[0].vendor, sizeof(st->nodes[0].vendor), "ZTE");
+	st->node_count = 1U;
+	for (on = 0U; on < 2U; ++on) {
+		write_file_str(conf_path, on ?
+			       "{ \"ssid\": \"Home\", \"wps_gate_1905\": 0, \"zte_acd\": 1 }" :
+			       "{ \"ssid\": \"Home\", \"wps_gate_1905\": 0, \"zte_acd\": 0 }");
+		assert(load_json_config(st, conf_path));
+		assert(!st->wps_gate);
+		for (i = 0U; i < 6U; ++i) {
+			struct zmesh_ir_event ev;
+			uint64_t tx = st->net.tx_frames;
+
+			memset(&ev, 0, sizeof(ev));
+			q[5] = (uint8_t)(1U + i + 6U * on);	/* MID */
+			q[15] = (uint8_t)(i & 1U);		/* band */
+			q[16] = (uint8_t)(i >> 1);		/* msgtype */
+			(void)process_rx_cmdu(st, al, st->net.local_mac, ZMESH_ETH_P_1905,
+					      q, sizeof(q), &ev);
+			assert(st->net.tx_frames == tx + on);
+		}
+	}
+	zmeshd_state_free(st);
+	printf("[PASS] ACD queries: ignored with zte_acd off, one reply each with it on\n");
+}
+
 static void test_m2_multi(void)
 {
 	struct zmesh_wsc_session *enr = calloc(1U, sizeof(*enr));
@@ -428,6 +470,7 @@ int main(void)
 	(void)snprintf(conf_path, sizeof(conf_path), "%s/zmeshd.json", root);
 	assert(setenv("ZMESH_STATE_DIR", root, 1) == 0);
 	test_config(conf_path);
+	test_acd_gate(conf_path);
 	test_m2_multi();
 	(void)unlink(conf_path);
 	(void)snprintf(conf_path, sizeof(conf_path), "%s/enrolled", root);
