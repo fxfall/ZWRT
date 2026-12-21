@@ -89,6 +89,13 @@
 			linux,code = <KEY_RESTART>;
 			debounce-interval = <60>;
 		};
+
+		button-wlan {
+			label = "wlan";
+			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WLAN>;
+			debounce-interval = <60>;
+		};
 	};
 
 	/*
