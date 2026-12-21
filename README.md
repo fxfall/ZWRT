@@ -30,6 +30,7 @@
   - **预装包**：`luci-theme-bootstrap`、`cpufreq`、`adguardhome`、`kmod-tcp-bbr`、`bind-dig`、`zram-swap`、`kmod-zram`、`curl`、`htop`、`iperf3`、`openssh-sftp-server`、`luci-app-fwupdate`。
   - **显式排除**：`luci-theme-design`、`luci-app-cpufreq`、`luci-i18n-cpufreq-zh-cn`、`ttyd`、`usteer`。
 - **默认 APK 软件源**（PR #2 / `2705b4bd`）：默认使用官方 `downloads.immortalwrt.org` 镜像。
+- **NTP 服务器兜底默认**（PR #6）：新增 `target/linux/zte/zx279133/base-files/etc/uci-defaults/97-zte-ntp-defaults`。当备份恢复或 sysupgrade 保留的旧 `/etc/config/system` 中 `system.ntp.server` 为空时，自动补入 `ntp.ntsc.ac.cn`、`ntp.aliyun.com`、`time.apple.com`、`pool.ntp.org`、`time.cloudflare.com`。**原因**：`config_generate` 仅在 `/etc/config/system` 缺失时写入默认 NTP 列表，旧配置会跳过该逻辑导致无上游可对时，系统时钟停留在固件构建时间；**时间不同步会使 Shadowsocks（AEAD-2022）因时间戳超出服务端容差窗口而拒绝握手，表现为代理无法访问**。因此优先保留走国内直连 DNS 的节点（`.cn` 与 `aliyun.com`）用于开机自举对时。
 - **ZX279051 纯千兆降速修复 + 受保护 cpufreq**（PR #1 / `1e02ff2a`）：
   - 修复 `lan1`（ZX279051 批次）对接纯千兆上级设备 10 秒后重协商降速至 100M 的问题（已同步回上游 `fxfall/ZWRT#376`）。
   - 为 `ethernet-phy@1` 添加 `timing-role = "preferred-slave"`。
