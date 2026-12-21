@@ -531,6 +531,29 @@ static void test_t5_fttr_hardening_and_slave_yield_fix(const char *root)
 	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
 	assert(strstr(reason, "enabled=0") != NULL);
 
+	/* 2b. No role set means the controller default: yields as well */
+	write_text(p, "config zmesh 'global'\n\toption enabled '0'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(strcmp(reason, "local zmesh enabled=0") == 0);
+
+	/* 2c. Agent waiting for a controller (zmeshd off, not adopted yet) MUST NOT yield */
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '0'\n"
+		   "\toption role 'agent'\n"
+		   "\toption onboard_state 'unconfigured'\n");
+	assert(!zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* 2d. ... but user_disabled=1 on it MUST yield */
+	write_text(p,
+		   "config zmesh 'global'\n"
+		   "\toption enabled '0'\n"
+		   "\toption role 'agent'\n"
+		   "\toption user_disabled '1'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(strstr(reason, "user_disabled=1") != NULL);
+
 	/* 3. user_disabled=1 MUST ALWAYS yield, even when fttr_slave=1 */
 	write_text(p,
 		   "config zmesh 'global'\n"
