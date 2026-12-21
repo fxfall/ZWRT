@@ -390,6 +390,28 @@ static void push_datapath_to_kernel(struct zte_pond_ctx *ctx)
 	ctx->datapath_dirty = false;
 }
 
+/*
+ * FTTR link event (state file + "zte-pon" hotplug) for consumers such as
+ * zmesh-agent; only runs the scripts when the reported state changes.
+ */
+static void sync_fttr_event(struct zte_pond_ctx *ctx)
+{
+	enum zte_fttr_event ev;
+
+	/* OLT-G (ME 131) is GPON only; EPON never reports fttr_ready */
+	ev = zte_fttr_event_sync(&ctx->fttr_evt,
+				 ctx->channel_available && ctx->service_ready &&
+				 !zte_mode_is_epon(ctx->cfg.pon_mode),
+				 ctx->olt_equipment_id, ctx->auth_status,
+				 ctx->cfg.netdev, ctx->cfg.mode_str);
+	if (ev == ZTE_FTTR_EV_READY)
+		zte_pond_log_event(ctx, "fttr", "fttr_ready: OLT %s, auth %s",
+				   ctx->fttr_evt.olt_id,
+				   ctx->fttr_evt.auth_ok ? "ok" : "failed");
+	else if (ev == ZTE_FTTR_EV_DOWN)
+		zte_pond_log_event(ctx, "fttr", "fttr_down");
+}
+
 static void pon_leds_update_net(struct zte_pond_ctx *ctx);
 
 static bool write_sysfs_str(const char *dir, const char *attr, const char *val)
@@ -1671,6 +1693,10 @@ int main(int argc, char **argv)
 					sock_path, strerror(-ctx->sock_fd));
 	ctx->next_sock_check_ms = zte_mono_ms() + 2000ULL;
 	ctx->next_peers_sync_ms = zte_mono_ms() + ZTE_PEERS_SYNC_MS;
+	/* A state file of an earlier instance cannot still be true */
+	if (zte_fttr_event_start(&ctx->fttr_evt, ctx->cfg.netdev,
+				 ctx->cfg.mode_str) == ZTE_FTTR_EV_DOWN)
+		zte_pond_log_event(ctx, "fttr", "fttr_down (left by a previous instance)");
 
 	zte_pond_log_event_prio(ctx, LOG_NOTICE, "init",
 				"zte-pond v%s started (mode=%s, dev=%s)",
@@ -1885,7 +1911,13 @@ int main(int argc, char **argv)
 
 		if (zte_mode_is_epon(ctx->cfg.pon_mode))
 			zte_oam_periodic(ctx, zte_mono_ms());
+
+		sync_fttr_event(ctx);
 	}
+
+	if (zte_fttr_event_stop(&ctx->fttr_evt, ctx->cfg.netdev,
+				ctx->cfg.mode_str) == ZTE_FTTR_EV_DOWN)
+		zte_pond_log_event(ctx, "fttr", "fttr_down (daemon stop)");
 
 	for (i = 0; i < ZTE_IPC_MAX_CLIENTS; i++)
 		ipc_client_close(&ipc_clients[i]);

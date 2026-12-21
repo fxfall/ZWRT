@@ -9,6 +9,8 @@
 #include <sys/types.h>
 #include <linux/zte_pon.h>
 
+#include "fttr_event.h"
+
 #ifndef ZTE_PON_IOC_GET_DIAG_SNAP
 #define ZTE_PON_DIAG_SNAP_VERSION	1U
 #define ZTE_PON_DIAG_SCALAR_COUNT	176U
@@ -513,6 +515,8 @@ struct zte_pond_ctx {
 	char olt_version[18];
 	int auth_status; /* -1=unreported, 0=init, 1=ok, 2=loid_err, 3=pwd_err, 4=conflict */
 	bool auth_status_dirty;
+	/* Last FTTR link event reported (fttr_event.c) */
+	struct zte_fttr_event_state fttr_evt;
 
 	/* ME 332 Enhanced Security Control */
 	enum zte_enh_row_mode esc_active_mode;
