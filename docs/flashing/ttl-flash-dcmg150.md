@@ -2,7 +2,7 @@
 
 - **适用机型**：CMDC DCMG150（Combo PON + FTTR 下行 + MT7916 Wi-Fi 6 网关）
 - **Target Profile**：`cmdc_dcmg150`
-- **硬件规格**：`ZX279133`（双核 A53 @ 1 GHz）、512 MiB DDR、256 MiB 并行 Denali NAND（Toshiba `TC58BVG1S3HTA00`，128 KiB 擦除块 / 2 KiB 页 / 64 B OOB，ECC step 512 / 4 bit）、Combo PON（GPON / XG-PON，双 BOSA）+ 1× 2.5G (`Motorcomm YT8821` @ MDIO1 PHY5，挂 `ZX279201A` 伴随桥) + 3× 1G + FTTR 下行 mini-OLT (`UX3326C`) + 16-bit 面板移位 LED + MT7916 Wi-Fi 6
+- **硬件规格**：`ZX279133`（双核 A53 @ 1 GHz）、512 MiB DDR、256 MiB 并行 Denali NAND（Toshiba `TC58BVG1S3HTA00`，128 KiB 擦除块 / 2 KiB 页 / 64 B OOB，ECC step 512 / 4 bit）、Combo PON（GPON / XG-PON，双 BOSA）+ 1× 2.5G (`Motorcomm YT8821` @ MDIO1 PHY5，挂 `ZX279201A` 伴随桥) + 3× 1G + FTTR 下行 mini-OLT (`UX3326C`) + 独立 GPIO 面板灯（见第九节） + MT7916 Wi-Fi 6
 - **引导特点**：**`zxboot-ubi` 零环境变量修改方案**。原厂 `zxboot` 读取 `others+0x400000` 的 `ZXICVID`（SOFT VID）拼出 `#conf@<id>` 选中纯 FIT 配置节点。本机实测 `ZXIC SOFT VID: 0x02080002`（U-Boot 同时打印 `the phy_id is 0x2080002`），FIT 内已生成 `conf@02080002` / `conf@2080002` 及 `conf@133` 回退节点。
 
 > [!IMPORTANT]
@@ -156,11 +156,8 @@ DCMG150 配备与 G7615AV5 同构的 FTTR 下行光：`ZX279201A` 伴随桥的 m
 
    若 PWM 驱动占用这些引脚，strict pinmux 会拒绝 PON 的 MUX/I2C GPIO 请求（`-EINVAL`，曾导致"驱动未就绪"、`/dev/zte-pon` 不存在）。因此本 DTS 直接 `&pwm { status = "disabled"; }`，与已验证的原厂 combo-PON 板 G7715V5 一致。**影响**：CPU 无 DVFS/动态调压，固定在 1 GHz（功能正常、无性能问题），`pwm` 相关 sysfs 节点不可用。这是保留 GPON 光路的必要取舍。
 
-2. **面板指示灯熄灭（wlan / pon / los / net / fttr）**：原厂 DCMG150 使用移位寄存器面板灯（`zte,zx279133-led-sr`，data/clock/latch = gpio1.7/10/11）。但 `gpio1.7`（LED data）与 ZWRT 的 GPON 发射使能 `gpon-txp-gpios`（TX-ENABLE）物理复用同一引脚，两者无法同时拥有：
-   - 启用 `panel_leds` 会让 LED 驱动占用 gpio1.7，`gpon-txp` 申请失败（`-EBUSY`），GPON 激光熄灭（在 505c296 之后每一版固件上复现）；
-   - 优先保证发光，故本 DTS 将 `panel_leds` 设为 `status="disabled"`，把 gpio1.7 交还 `gpon-txp-gpios`——这正是 505c296 上实测出光（O5、TX +2.49 dBm）的配置。
+2. **面板灯与按键**。DCMG150 V1 样机逐灯测试确认电源、注册、上网、电话、无线、USB、LAN2 至 LAN4 和下行共十盏灯可由独立 GPIO 控制。GPIO1.7 仍用于 GPON 发射使能。灯位验证只确认控制关系，实际业务状态请另查接口或光口统计。
 
-   **影响**：面板 PON/LOS/WLAN/NET/FTTR 指示灯全程熄灭；**电源灯与网口 LED 不受影响**（由硬件 / PHY 直接驱动，不走移位寄存器）。实时状态请以 LuCI / `zte-ponctl status` 为准。要同时点亮面板灯并保留发光，需要硬件层把 TX-EN 与 LED data 分离到不同 GPIO（或加隔离电路），无法通过软件解决。
+   红色光信号灯对应的 GPIO2.2 在当前 DTS 中用于上行发射控制，暂不分配给 LED。LAN1 插线后会亮，但未观察到它跟随 GPIO4.2 的亮度写入变化，控制方式待确认。
 
-> [!NOTE]
-> 上述两项均为"优先保证 GPON 发光"的已知取舍，不影响 PON 注册、2.5G / FTTR / Wi-Fi 等核心功能。若后续有硬件改版或需要牺牲发光换取面板灯，可在 DTS 中分别恢复 `&pwm`/`panel_leds`（并相应移除冲突的 GPIO 占用），但需重新实机验证光路。
+   WLAN 键使用 GPIO2.3 和 KEY_WLAN。短按 WLAN、RESET 均已在隔离默认动作的内存版中观察到按下和释放事件。默认动作及长按行为尚未验证。
