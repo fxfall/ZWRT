@@ -16,10 +16,10 @@
 | :--- | :--- |
 | RAM initramfs（U-Boot TFTP 引导） | 已实测；可从仓库 `zx279128s` 子目标编译出 `*-initramfs.uImage` |
 | 以太网 / 基础路由 / NAT / 硬件流卸载 | 已实测；1× WAN + 2× LAN 均为 SoC 集成 GE PHY |
-| NAND 持久化（`kernel2 + openwrt + vendor_header`） | 已手工写入并冷启动验证 |
+| NAND 持久化（`kernel2 + openwrt + vendor_header`） | 已真机验证：`kernel2` 内嵌启动 initramfs，挂载 `mtd9 openwrt` squashfs 与 `mtd10 rootfs_data` UBI overlay 后 `switch_root`，可冷启动进入持久化 ZWRT |
 | SSH / LuCI / 空密码 root | 已实测（需使用包含 LuCI 或 overlay payload 的 rootfs） |
 | MT7613BE 5 GHz / MT7603E 2.4 GHz Wi-Fi | 驱动已编入，**尚未验证** |
-| 单文件 `squashfs-sysupgrade.bin` | **已接入**：自动打包 `kernel2` + squashfs + `vendor_header`，`platform.sh` 拆分写入 `mtd9/mtd8/mtd13`；构建与平台校验已测试，**待真机 sysupgrade 实测** |
+| 单文件 `squashfs-sysupgrade.bin` | **已真机实测**：自动打包 `kernel2` + squashfs + `vendor_header`，`platform.sh` 拆分写入 `mtd9/mtd8/mtd13`；已走通“RAM initramfs 首次 sysupgrade → 重启进入持久化 ZWRT → 持久化系统内再次 sysupgrade”，overlay 配置保留 |
 
 ## 二、硬件与分区
 
@@ -78,6 +78,8 @@ make -j$(nproc)
 - `zwrt-zte-zx279128s-zte_zxhn-z500-squashfs-sysupgrade.bin`：单文件升级镜像（标准 OpenWrt sysupgrade tar + 追加的 fwtool metadata），内含完整 `kernel2`（32 字节 slot marker + legacy uImage，长度固定 `0x380000`）、`openwrt` squashfs rootfs 以及按内核 CRC 生成的 512 字节 `vendor_header`；
 - `*-initramfs.uImage`：U-Boot TFTP 使用的内存固件，legacy uImage，`Load/Entry = 0x42800040`；
 - 编译中间目录中的内核 legacy uImage 也可用于 6.1 / 6.2 的手工恢复流程。
+
+> **持久化启动依赖内嵌 boot initramfs**：U-Boot 默认传入 `root=/dev/mtdblock8 ro rootfstype=jffs2`，而 ZWRT 的 rootfs 实际在 `mtd9 openwrt`，因此 `kernel2` 内必须嵌入一个最小 `/init`。本仓库在 `include/kernel-defaults.mk` 中为 `zx279128s` 设置 `CONFIG_INITRAMFS_SOURCE=$(LINUX_DIR)/zx279128s-initramfs`，源目录为 `target/linux/zte/files/zx279128s-initramfs/`。该 `/init` 会挂载 `mtd9` squashfs、附加并挂载 `mtd10 rootfs_data` UBI overlay，然后 `switch_root` 到持久化系统。若缺少这段内嵌 initramfs，U-Boot 虽能校验并 `bootm` 新内核，但会停在 `VFS: Unable to mount root fs on unknown-block(31,8)` panic。
 
 > 如需 Web 管理页，请在 `.config` 中勾选 LuCI / `luci-theme-design` 等包。注意 `mtd9 openwrt` 只有 8 MiB，`mtd9` 中的 squashfs rootfs 必须保持精简，大插件安装到 `/overlay`（`mtd10`，约 66 MiB）。
 
@@ -268,6 +270,12 @@ sha256sum /dev/mtd9
   `-T` 只做镜像与平台合法性检查，不写 flash；确认通过后再执行第二条。升级成功后 `sysupgrade` 会自动卸载并重启，无需手动断电上电。
 
 > 说明：单文件升级不擦除 `mtd10 rootfs_data`，因此 `/overlay` 中已安装的插件与配置会继续保留。如需恢复默认配置，升级后执行 `firstboot` 或按需清理 overlay。
+
+**真机验证记录（2026-12-21，验证镜像 SHA-256 `ae47473832b431427f7e3b041f4a86ab775f4cb5bf3581f20cc105d654676551`）：**
+
+1. U-Boot 通过 TFTP 引导 RAM initramfs，在 RAM 固件中执行 `sysupgrade -T` 通过（RC=0）后用 `sysupgrade` 刷入单文件镜像；
+2. `platform.sh` 依次完成 `mtd9 openwrt`（7,118,478 B）、`mtd8 kernel2`（3,670,016 B）与 `mtd13 vendor_header` 的擦写及回读 SHA256 校验，重启后 `kernel2` 内嵌 `/init` 自动挂载持久化系统，串口可见 `zwrt-init: attach mtd10 OK`、`overlay on tmpfs`、`switching root` 以及 `procd` 启动；
+3. 在持久化 ZWRT 中再次下载同一单文件镜像并执行 `sysupgrade`，二次升级后仍从 `mtd8 kernel2` 启动，挂载 `/dev/mtdblock9` squashfs 与 `/dev/ubi0_0` UBIFS overlay，测试文件 `/etc/z500-persist-marker` 和 `/etc/config/network` 的 SHA256 均保持不变。
 
 ## 七、首次启动与验收
 

@@ -39,7 +39,7 @@
 | **ZTE ZXHN F7015UV3b** *(联通无 Wi-Fi)* | `zte_f7015uv3b` | 测试 / 未实机验证 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 216M ubi`） | [ttl-flash-f7015uv3b.md](ttl-flash-f7015uv3b.md) |
 | **ZTE ZXHN G7715V5** *(移动 FTTR Wi-Fi 7 主网关)* | `zte_g7715v5` | 已实测 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 217M ubi`） | [ttl-flash-g7715v5.md](ttl-flash-g7715v5.md) |
 | **CMCC FXM6000** *(移动繁星 FTTR Wi-Fi 6 主网关，并行 Denali NAND)* | `cmcc_fxm6000` | 测试 / 未实机验证 | `zxboot-ubi`（**免改 env**，`32M kernel1 pure-FIT + 185.375M 双段拼接 UBI`） | [ttl-flash-fxm6000.md](ttl-flash-fxm6000.md) |
-| **ZTE ZXHN Z500** *(电信三口中兴路由，ZX279128S ARMv7)* | `zte_zxhn-z500` | 基础路由/NAND 手动写入已实测（Wi-Fi 未验证；单文件 `sysupgrade` 已接入，待真机实测） | 原厂 U-Boot TFTP 引导 RAM `initramfs.uImage`；单文件 `squashfs-sysupgrade.bin` 自动打包 `mtd8 kernel2` + `mtd9 openwrt` + `mtd13 vendor_header`，升级只写这三个分区，**保留 `mtd1 Bootloader` / `mtd6 kernel1` / `slot_b` / `slot_c` / `rootfs_data`**，不改 U-Boot 环境变量 | [ttl-flash-zxhn-z500.md](ttl-flash-zxhn-z500.md) |
+| **ZTE ZXHN Z500** *(电信三口中兴路由，ZX279128S ARMv7)* | `zte_zxhn-z500` | 基础路由/NAND 持久化/单文件 `sysupgrade`（含持久化内二次升级）已真机实测（Wi-Fi 未验证） | 原厂 U-Boot TFTP 引导 RAM `initramfs.uImage`；单文件 `squashfs-sysupgrade.bin` 自动打包 `mtd8 kernel2` + `mtd9 openwrt` + `mtd13 vendor_header`，升级只写这三个分区，**保留 `mtd1 Bootloader` / `mtd6 kernel1` / `slot_b` / `slot_c` / `rootfs_data`**，不改 U-Boot 环境变量 | [ttl-flash-zxhn-z500.md](ttl-flash-zxhn-z500.md) |
 
 ---
 
