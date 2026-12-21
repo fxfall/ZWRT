@@ -208,6 +208,9 @@ struct fttr_onu {
 	double olt_rx_dbm;	/* OLT burst RX power via 0x03022d + UX3326 */
 	double onu_rx_dbm;	/* ONU remote RX power via OMCI ME 263 */
 	double onu_tx_dbm;	/* ONU remote TX power via OMCI ME 263 */
+	double onu_rx_raw_dbm;	/* ME 263 levels as the ONU sent them */
+	double onu_tx_raw_dbm;
+	bool onu_optical_fixed;	/* onu_rx/tx_dbm corrected from dBuW (onu_optical_fix) */
 	uint16_t omci_gem;
 	uint16_t data_gem;
 	uint16_t alloc_id;
@@ -262,6 +265,7 @@ struct fttr_cfg {
 	uint32_t guaranteed_mbps;
 	uint32_t max_mbps;
 	uint16_t iptv_vlan;
+	bool onu_optical_fix;	/* correct ANI-G levels of vendors known to send dBuW (default on) */
 };
 
 struct fttr_ctx {
@@ -335,6 +339,7 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx);
 int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu);
 bool omci_olt_provision_tick(struct fttr_ctx *ctx);
 int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu);
+void omci_olt_optical_apply(const struct fttr_ctx *ctx, struct fttr_onu *onu);
 void omci_olt_close(struct fttr_ctx *ctx);
 
 /* zte_fttrd.c */
