@@ -38,21 +38,13 @@
  *   0x0f600000-0x10000000  (unlisted)        10 MiB
  * The OEM "whole" entry is the full-chip alias, not a usable MTD partition.
  *
- * ZWRT layout (stock zxboot-compatible, same family as SG350H/HX5-9saLite):
- *  - kernel1 @ 0x02200000 (32 MiB): zxboot 0x99999999 pure-FIT slot,
- *    rootfs_size=0, written by zte-onu-kernel-slot;
- *  - ubiconcat0 @ 0x00200000 (32 MiB, reclaimed OEM kernel0);
- *  - ubiconcat1 @ 0x04c00000 (153 MiB, usercfg..plugin_data);
- *  - concatenated "ubi" = 185 MiB (0xb900000), linux,ubi hosting
- *    ubi0:rootfs + ubi0:rootfs_data via sysupgrade-tar;
- *  - boot/others/parameter tags/security_plugin/GN25L95_datas kept
- *    read-only and at their stock sizes/offsets (others keeps its full
- *    6 MiB, including the stock PerformanceTest profile string);
- *  - caldata @ 0x0f600000 (256 KiB, writable) stores the MT7916 EEPROM in
- *    the stock-unlisted trailing region, outside UBI/kernel and outside
- *    every OEM partition, so sysupgrade -n cannot destroy it and an OEM
- *    firmware reflash sees all of its own partitions unchanged;
- *  - the remaining trailing ~9.75 MiB above caldata is left untouched.
+ * RAM-only profile. Keep the prospective zxboot layout read-only until
+ * upgrade and recovery have been validated. Do not mix this layout with
+ * older builds using a second segment at 0x04c00000.
+ *  - kernel1 @ 0x02200000 (32 MiB) remains the pure-FIT slot.
+ *  - kernel0 (32 MiB) + phoneapp0..security_plugin (153 MiB) form ubi.
+ *  - Keep usercfg, middleware and wlan at the original offsets.
+ *  - Leave the unlisted 10 MiB above GN25L95_datas unmapped.
  */
 
 /dts-v1/;
@@ -234,7 +226,7 @@
 
 	/*
 	 * Concatenate reclaimed OEM kernel0 (32 MiB) and the contiguous
-	 * usercfg..plugin_data span (153 MiB) into one 185 MiB shared UBI.
+	 * phoneapp0..security_plugin span (153 MiB) into one 185 MiB shared UBI.
 	 * Boot-mode gating: 1 = parallel Denali NAND (&nand), 3 = SPI-NAND.
 	 */
 	ubi-concat {
@@ -252,6 +244,7 @@
 				compatible = "linux,ubi";
 				label = "ubi";
 				reg = <0x00000000 0x0b900000>;
+				read-only;
 			};
 		};
 	};
@@ -510,11 +503,13 @@
 			ubiconcat0: partition@200000 {
 				label = "ubiconcat0";
 				reg = <0x00200000 0x02000000>;
+				read-only;
 			};
 
 			partition@2200000 {
 				label = "kernel1";
 				reg = <0x02200000 0x02000000>;
+				read-only;
 			};
 
 			partition@4200000 {
@@ -529,35 +524,35 @@
 				read-only;
 			};
 
-			/* usercfg + middleware + wlan + phoneapp0/1 + osgi0/1
-			 * + plugin_data = 153 MiB of reclaimable vendor data. */
-			ubiconcat1: partition@4c00000 {
-				label = "ubiconcat1";
-				reg = <0x04c00000 0x09900000>;
-			};
-
-			partition@e500000 {
-				label = "security_plugin";
-				reg = <0x0e500000 0x01000000>;
+			partition@4c00000 {
+				label = "usercfg";
+				reg = <0x04c00000 0x00800000>;
 				read-only;
 			};
 
-			/* JFFS2 BOSA calibration batch: GN25L95_datas/ZX279511.ini
-			 * (686 entries) and GN28L95_datas/UX3326.ini (40 used by
-			 * the stock GPON path) live here; keep read-only. */
+			partition@5400000 {
+				label = "middleware";
+				reg = <0x05400000 0x00400000>;
+				read-only;
+			};
+
+			partition@5800000 {
+				label = "wlan";
+				reg = <0x05800000 0x00400000>;
+				read-only;
+			};
+
+			/* Includes the OEM security_plugin area (16 MiB). */
+			ubiconcat1: partition@5c00000 {
+				label = "ubiconcat1";
+				reg = <0x05c00000 0x09900000>;
+				read-only;
+			};
+
 			partition@f500000 {
 				label = "GN25L95_datas";
 				reg = <0x0f500000 0x00100000>;
 				read-only;
-			};
-
-			/* Stock-unlisted trailing region.  Holds the MT7916 EEPROM
-			 * outside UBI/kernel and outside every OEM partition, so
-			 * sysupgrade -n cannot destroy it and an OEM reflash sees
-			 * all stock partitions unchanged. */
-			partition@f600000 {
-				label = "caldata";
-				reg = <0x0f600000 0x00040000>;
 			};
 		};
 	};

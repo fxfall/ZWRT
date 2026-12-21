@@ -6,7 +6,7 @@
 - **引导特点**：**`zxboot-ubi` 零环境变量修改方案**。原厂 `zxboot` 读取 `others+0x400000` 的 `ZXICVID`（SOFT VID）拼出 `#conf@<id>` 选中纯 FIT 配置节点。本机实测 `ZXIC SOFT VID: 0x02080002`（U-Boot 同时打印 `the phy_id is 0x2080002`），FIT 内已生成 `conf@02080002` / `conf@2080002` 及 `conf@133` 回退节点。
 
 > [!IMPORTANT]
-> **当前主线构建状态（`IMAGES :=`）**：为保障刷机安全，`cmdc_dcmg150.mk` 当前默认**仅编译产出 `initramfs.itb` 内存引导包**，暂缓默认产出 `squashfs-sysupgrade.bin`，待真机完整持久化升级、回退与 `zwrt-ppu-selftest` 报告确认后放开。下述持久化步骤供本地取消 `IMAGES :=` 验证时参考。
+> **当前主线构建状态（`IMAGES :=`）**：为保障刷机安全，`cmdc_dcmg150.mk` 当前默认**仅编译产出 `initramfs.itb` 内存引导包**，暂缓默认产出 `squashfs-sysupgrade.bin`，待真机完整持久化升级、回退与 `zwrt-ppu-selftest` 报告确认后放开。本版 DTS 同时将内核槽和 UBI 标为只读。旧布局用户请先阅读第四节，不要跨布局升级。
 
 > [!NOTE]
 > DCMG150 的 2.5G 与 FTTR 硬件按 **ZTE G7615AV5** 同构：`Motorcomm YT8821`（C45，PHY ID `0x4f51ea19`）位于 MDIO1 PHY5，挂在 `ZX279201A` 伴随桥的 RJ45 XMAC3（2500BASE-X），伴随桥经 SSP0 接入 SoC、innerport XMAC0 走 10GBASE-R；下行 FTTR 由 `UX3326C`（gpio0.9/0.10，`zte-fttrd`）驱动。早期"直连 XMAC0/XPCS0、无伴随桥"的假设已被原厂 U-Boot 日志（`zx279201 outerphy_name:[phy_YT8821] ... outerphy_address:[5]`）推翻，本 profile 已按伴随桥方案修正。GPON 上行 BOSA 为 `ZX279511`（主 `i2c-pon` 总线 0x51），`UX3326C` 只负责 FTTR 下行。
@@ -18,9 +18,8 @@
 | 用途 | 文件名 |
 | :--- | :--- |
 | **1. 内存引导包**（放进 TFTP 目录） | `zwrt-zte-zx279133-cmdc_dcmg150-initramfs.itb` |
-| **2. 正式持久化包**（在内存版中刷入） | `zwrt-zte-zx279133-cmdc_dcmg150-squashfs-sysupgrade.bin` |
 
-> 早期分支的产物前缀为 `immortalwrt-`，与 `zwrt-` 内容等价，按实际文件名替换即可。
+> 请核对构建来源、目标机型和校验和。不能仅凭文件名前缀判断不同分支的镜像或分区布局是否兼容。
 
 ---
 
@@ -50,36 +49,38 @@ bootm 0x88000000
 
 *(注：`bootm 0x88000000` 命中 FIT 默认配置节点，各节点内核/设备树完全相同，任意 SOFT VID 的机器均可引导；若需显式指定，可按开机日志中的 `ZXIC SOFT VID` 拼 `#conf@%08x`，本机为 `bootm 0x88000000#conf@02080002`。)*
 
-### 第 2 步：备份原厂只读与校准分区
+### 第 2 步　核对分区并保存备份
 
-进入内存版（`http://192.168.1.1`，`root` 无密码）后，先用 `cat /proc/mtd` 核对分区，并备份 `boot`、`others`、`parameter tags`、`security_plugin`、`GN25L95_datas`。
+进入内存版后用 `cat /proc/mtd` 核对分区。核对物理偏移时还需查看对应的 DTS 和 `/sys/class/mtd/mtd*/offset`（如有）。确认 `kernel1`、`ubiconcat0`、`ubiconcat1` 和 `ubi` 的 MTD 标志没有写权限。若实际结果不同，请停止操作并记录内核日志。
 
-> [!WARNING]
-> 本批 NAND 已发现坏块 `1536` / `1537`（落在原厂 `plugin_data` 内，已被回收进 UBI）。UBI 会自动标记并跳过坏块，但刷机前仍建议完整备份，且**不要**手工擦除这两个块。
+一台样机的 NAND 坏块 1536 和 1537 位于原厂 `plugin_data` 范围。坏块位置因设备而异。请保留坏块标记，在任何持久化实验前按原厂物理范围完整备份，核对备份和恢复入口。不要将 `initramfs.itb` 用作升级包。
 
-### 第 3 步：刷入正式持久化固件
+## 四、185 MiB 分区布局和兼容性
 
-通过 LuCI（**系统 → 备份与升级**，取消勾选"保留配置"）或命令行刷写：
+两种布局都使用原厂 `kernel0` 所在的 32 MiB 作为第一段，`kernel1` 仍位于 `0x02200000`。第二段均为 153 MiB，物理范围相差 16 MiB。下表的结束地址不包含在区间中。
 
-```bash
-sysupgrade -n /tmp/zwrt-zte-zx279133-cmdc_dcmg150-squashfs-sysupgrade.bin
-```
+| 布局 | 第二段开始 | 第二段结束 | 涉及的原厂数据 |
+| --- | --- | --- | --- |
+| 旧版 | `0x04c00000` | `0x0e500000` | 包含 usercfg、middleware、wlan，保留 security_plugin |
+| 本版 | `0x05c00000` | `0x0f500000` | 包含 phoneapp0/1、osgi0/1、plugin_data、security_plugin，保留 usercfg、middleware、wlan |
 
-升级脚本自动写入 `kernel1`（`32 MiB @ 0x02200000`，DCMG150 专属 zxboot 头布局）并建立 `185 MiB` 跨段拼接 UBI（`ubiconcat0` `32M @ 0x00200000` + `ubiconcat1` `153M @ 0x04c00000`）。重启后串口出现 `search kernel0 image failed` 属正常现象，原厂 `zxboot` 会自动从 `kernel1` 启动正式系统。
+**不支持跨布局直接升级。** 本版将 `security_plugin` 纳入第二段，今后若写入会破坏该区原厂数据。曾在旧布局写入 UBI 的设备也不会因切换 DTS 而恢复原厂 `wlan`。板名、总容量和镜像检查结果都不足以证明物理布局匹配。旧版系统无法识别本版新增的只读约束。请勿强制刷入或混用两版的内核及 UBI。
 
----
-
-## 四、防变砖红线（严禁擦除的只读分区）
+当前仅提供 RAM 版。`IMAGES :=` 控制产物，DTS 的 `read-only` 约束相应 MTD 分区。两者均不能替代备份。开放持久化前还需验证布局识别、旧版拒绝或迁移、再次升级和写入后的原厂恢复。
 
 | 分区名 | 起始偏移 | 大小 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `boot` | `0x00000000` | `2 MiB` | 原厂 U-Boot（RO） |
+| `ubiconcat0` | `0x00200000` | 32 MiB | 第一段，原厂 kernel0（RO） |
+| `kernel1` | `0x02200000` | 32 MiB | 内核槽（RO） |
 | `others` | `0x04200000` | `6 MiB` | 原样保留，含 `ZXICVID` SOFT VID `0x02080002`（决定 `zxboot` 配置节点）与尾部 `PerformanceTest` profile 字符串（RO） |
 | `parameter tags` | `0x04800000` | `4 MiB` | MAC / SN / 出厂参数、原厂 MT7916 EEPROM 备份 `MT7916_EEPROM_bak.bin`（RO） |
-| `security_plugin` | `0x0e500000` | `16 MiB` | 原厂安全插件（RO） |
-| `GN25L95_datas` | `0x0f500000` | `1 MiB` | 光模块校准数据 `GN25L95_datas/ZX279511.ini`（GPON）+ `GN28L95_datas/UX3361.ini`（XG-PON）（RO） |
-| `caldata` | `0x0f600000` | `256 KiB` | 原厂分区表未列出的尾部空白区，存放 MT7916 EEPROM，`sysupgrade` 写入（RW） |
-| *(未描述)* | `0x0f640000` | `9.75 MiB` | 尾部剩余空间，保持原样，不要写入 |
+| `usercfg` | `0x04c00000` | 8 MiB | 原厂配置（RO） |
+| `middleware` | `0x05400000` | 4 MiB | 原厂中间件（RO） |
+| `wlan` | `0x05800000` | 4 MiB | 原厂无线校准（RO） |
+| `ubiconcat1` | `0x05c00000` | 153 MiB | 第二段，包含原厂安全插件（RO） |
+| `GN25L95_datas` | `0x0f500000` | 1 MiB | 光模块校准数据（RO） |
+| 未映射 | `0x0f600000` | 10 MiB | 保持原样，不创建可写 caldata |
 
 原厂 `whole` 分区是全片别名，不是可用 MTD 描述；U-Boot `mtdparts` 中的名字与 Linux DTS 并不一一对应，**严禁跨机型套用擦写命令**。
 
@@ -124,20 +125,19 @@ DCMG150 是双 BOSA Combo PON：GPON 上行 BOSA 只有 `ZX279511`（GN25L95 类
 
 ## 七、Wi-Fi 6（mt76）校准数据说明
 
-本 profile 默认使用开源 `mt76`（`kmod-mt7915e` + `kmod-mt7916-firmware` + `wpad-openssl`）。DCMG150 没有独立的 `wlan` MTD：原厂 `wlan` 分区（`0x05800000`，4 MiB）被折叠进 `ubiconcat1`，原厂 EEPROM 另有一份 `MT7916_EEPROM_bak.bin` 备份在只读的 `parameter tags` 分区。`zte-wlan-caldata` 由 firmware hotplug（`11-mt7916-caldata`）在 mt76 请求 EEPROM 时**只读触发**：先查 `wlan` MTD，找不到则全 MTD 扫描，按 MT7916 EEPROM magic / JFFS2 节点校验并从 `caldata`/`parameter tags` 提取本机校准数据，生成：
+本 profile 使用开源 `mt76`。原厂 `wlan` 位于 `0x05800000`，大小 4 MiB。本版为该范围单独保留只读分区。请在改动分区前保存原厂无线校准及 `parameter tags` 中的本机备份。
 
-- `/lib/firmware/mt7916_eeprom.bin`（4 KiB，mt76 使用）
-- `/lib/firmware/mediatek/mt7916_eeprom.bin`
-- `/lib/firmware/MT7916_EEPROM.bin`（完整 EEPROM）
+启动时，`86_zte_wlan_caldata` 检测到 MT7916 后，尝试将 4 KiB EEPROM 准备到 `/tmp/zte-wlan/mt7916_eeprom.bin`，并通过 `/lib/firmware/mediatek/mt7916_eeprom.bin` 提供给驱动。未指定输入文件时，`zte-wlan-caldata` 按以下 MTD 名称顺序查找可用数据。
 
-为彻底摆脱 `-n` 与 UBI 覆盖问题，固件使用原厂分区表未列出的尾部区域作为 `caldata`（`256 KiB @ 0x0f600000`）：
+1. `wlan`
+2. `wlan_ext`
+3. `usercfg`
+4. `caldata`
+5. `parameter tags`
 
-- 该区域在所有原厂分区之外，U-Boot 与 sysupgrade 都不会读取或擦写；`others` 保持原厂完整 6 MiB，**回刷原厂固件时所有原厂分区不变**；
-- `sysupgrade` 前把当前可用的 4 KiB EEPROM 写入 `/dev/mtd` 的 `caldata` 分区；
-- 提取时优先从 `wlan` MTD 读取，缺失时全 MTD 扫描命中 `caldata` 或 `parameter tags` 的 `MT7916_EEPROM_bak.bin`；
-- 由于 `caldata` 不属于 UBI/kernel/boot，`sysupgrade -n` 不会擦除它。
+提取器支持 JFFS2 中的 `MT7916_EEPROM_bak.bin`。分区存在不代表其中有有效 EEPROM。当前 `platform.sh` 没有在升级前将 EEPROM 自动保存到 `caldata` 的步骤，`sysupgrade -n` 也不提供此保证。
 
-若 `iw dev` 为空且内核日志出现 `eeprom load fail`，检查 `dmesg | grep zte-wlan-caldata` 与 `/tmp/zte-wlan/` 下的提取文件。
+可用 `dmesg | grep zte-wlan-caldata` 核对实际来源，用 `wc -c /tmp/zte-wlan/mt7916_eeprom.bin` 检查长度。若 debugfs 可用，再逐个比较两个 PHY 的 `mt76/eeprom` 与上述文件。不要仅凭一条 `eeprom load fail` 日志判定最终使用了哪份校准。反馈时请脱敏 MAC，不要附上原始 EEPROM。
 
 ---
 
