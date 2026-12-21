@@ -9,7 +9,7 @@
 > **当前主线构建状态（`IMAGES :=`）**：为保障刷机安全，`cmdc_dcmg150.mk` 当前默认**仅编译产出 `initramfs.itb` 内存引导包**，暂缓默认产出 `squashfs-sysupgrade.bin`，待真机完整持久化升级、回退与 `zwrt-ppu-selftest` 报告确认后放开。本版 DTS 同时将内核槽和 UBI 标为只读。旧布局用户请先阅读第四节，不要跨布局升级。
 
 > [!NOTE]
-> DCMG150 的 2.5G 与 FTTR 硬件按 **ZTE G7615AV5** 同构：`Motorcomm YT8821`（C45，PHY ID `0x4f51ea19`）位于 MDIO1 PHY5，挂在 `ZX279201A` 伴随桥的 RJ45 XMAC3（2500BASE-X），伴随桥经 SSP0 接入 SoC、innerport XMAC0 走 10GBASE-R；下行 FTTR 由 `UX3326C`（gpio0.9/0.10，`zte-fttrd`）驱动。早期"直连 XMAC0/XPCS0、无伴随桥"的假设已被原厂 U-Boot 日志（`zx279201 outerphy_name:[phy_YT8821] ... outerphy_address:[5]`）推翻，本 profile 已按伴随桥方案修正。GPON 上行 BOSA 为 `ZX279511`（主 `i2c-pon` 总线 0x51），`UX3326C` 只负责 FTTR 下行。
+> 本版 DTS 参考 **ZTE G7615AV5** 描述 2.5G 和 FTTR 硬件：`Motorcomm YT8821`（C45，PHY ID `0x4f51ea19`）位于 MDIO1 PHY5，挂在 `ZX279201A` 伴随桥的 RJ45 XMAC3（2500BASE-X），伴随桥经 SSP0 接入 SoC、innerport XMAC0 走 10GBASE-R；下行 FTTR 由 `UX3326C`（gpio0.9/0.10，`zte-fttrd`）驱动。早期"直连 XMAC0/XPCS0、无伴随桥"的假设已被原厂 U-Boot 日志（`zx279201 outerphy_name:[phy_YT8821] ... outerphy_address:[5]`）推翻，本 profile 已按伴随桥方案修正。GPON 上行 BOSA 为 `ZX279511`（主 `i2c-pon` 总线 0x51），`UX3326C` 只负责 FTTR 下行。
 
 ---
 
@@ -86,7 +86,12 @@ bootm 0x88000000
 
 ---
 
-## 五、GPON 光模块校准数据说明
+## 五、GPON 序列号与光模块校准数据
+
+样机的工厂 tag 512 为条码，tag 2176 为四字符厂商标识。DTS 通过 `/soc/bdinfo@0/zte,vssn-pad-trailing-zero` 声明短 VSSN 格式。只有 tag 2177 恰好是七个十六进制字符时，工具才在右侧补一个 0。例如合成值 `aB12ef3` 补为 `aB12ef30`。合法的十二字符 tag 512 仍优先。已有工厂缓存不会自动改写，验证时请区分首次解析和缓存命中。不要公开实际 SN 或原始工厂参数。
+
+> [!NOTE]
+> 一台 V1 样机上，GPIO0.7/0.8 接 GPON ZX279511，GPIO0.9/0.10 接 XG-PON UX3361 及下行 UX3326。两条总线上均有地址 `0x51`。请按引脚及芯片特征核对目标，不能只看总线序号或地址。本次未更改 PON 路由或校准写入流程。下文中的注册状态和校准回显来自既有记录，不能证明新批次的光路已通过验收。
 
 DCMG150 是双 BOSA Combo PON：GPON 上行 BOSA 只有 `ZX279511`（GN25L95 类，1310 nm TX / 1490 nm RX），位于主 `i2c-pon` 总线 `0x51`；`UX3326C` 只负责 FTTR 下行，由 `zte-fttrd` 用 `bob_ux3326.bin` 校准，与 GPON 上行无关。原厂 GPON 注册成功路径（`UpModeInfo=0x10008`、`up_mode=0x8`）在 U-Boot 阶段就把 `ZX279511` 判为 MCU 模式、写整表校准。
 
@@ -112,6 +117,8 @@ DCMG150 是双 BOSA Combo PON：GPON 上行 BOSA 只有 `ZX279511`（GN25L95 类
 ---
 
 ## 六、2.5G 口排障要点
+
+本版用主 SoC GPIO1.6 复位 ZX279201 伴随芯片，低有效，保持一秒，释放后再等一秒。该时序在样机实验版中可用，尚未测得最短等待时间。请分别检查 SPI 读通路、伴随芯片内部链路和外部网线协商。内部 2500BASE-X 锁定不能证明铜口已经协商到 2.5 Gbit/s。
 
 若刷机后 2.5G 口不亮 / 无链路，按以下顺序核对：
 
@@ -143,7 +150,9 @@ DCMG150 是双 BOSA Combo PON：GPON 上行 BOSA 只有 `ZX279511`（GN25L95 类
 
 ## 八、FTTR 下行（mini-OLT）说明
 
-DCMG150 配备与 G7615AV5 同构的 FTTR 下行光：`ZX279201A` 伴随桥的 mini-OLT（`zte,miniolt-enable`），`UX3326C` BOSA 位于 gpio0.9/0.10 的 `i2c-gpon-bob` 总线、由 ZX279201 GPIO6 复位。固件默认装入 `zte-fttrd` + `luci-app-zte-fttr`，由 `zte-fttrd` 用 `bob_ux3326.bin` 完成 `UX3326C` 校准并接管 FTTR 通道（DTS 中 `port@2` 设为 `disabled`，由 fttrd 按需启用）。注意 `UX3326C` 是 FTTR 下行激光，**不是**第二颗 GPON 上行 BOSA；GPON 校准路径不会写入它。
+本版 DTS 将 UX3326C 下行光模块接到 GPIO0.9/0.10 总线，指定 ZX279201 GPIO6 复位，`port@2` 默认禁用。软件包包含 `zte-fttrd` 和 `luci-app-zte-fttr`。一台 V1 样机的原厂资料另指向主 SoC GPIO1.10，复位接线仍需确认。两者都不同于复位 ZX279201 本身的主 SoC GPIO1.6。
+
+该样机的原厂 `GN28L95_datas/UX3326.ini` 与 `parameter tags` 内的备份一致。实验版关闭 FTTR 时，热启动读回的 40 项均与原厂表相同，断电重启后只有 14 项相同。这里只比较静态值，无法据此判断复位是否正确或校准是否完成。本次未更换运行时校准源，也未验证下行终端转发。
 
 ---
 
