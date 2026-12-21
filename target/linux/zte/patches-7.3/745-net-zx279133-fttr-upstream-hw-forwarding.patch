@@ -71,10 +71,11 @@ it sends a broadcast. So while upstream is in hardware:
  - fttr_flush_onu for one slave (offline, quarantined, rebooted) keeps the
    VID 0 entries and marks them gone. While the slave is not in
    fttr_onu_mask their rows have GEM port 0x00ff, which no ONU has: nothing
-   goes to a quarantined slave, a frame from the client on any slave is a
-   mismatch and is learned, and the real GEM port comes back when the slave
-   is in service again. Traffic to a gone client does not refresh it, so it
-   ages out. "all", fttr0 down and fttr_enable=0 delete as before.
+   goes to a quarantined slave, a frame from the client on another slave is
+   a mismatch and is learned, and the real GEM port comes back when the
+   slave is in service again, not with what the slave still sends before it
+   stops. Traffic to a gone client does not refresh it, so it ages out.
+   "all", fttr0 down and fttr_enable=0 delete as before.
  - a mesh roam flush of one client keeps the row if the client is still
    behind fttr0.
  - the 30 s ageing pass retries rows that did not fit into the ZCAM.
@@ -104,7 +105,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	u8 onu_id;
  	bool hw_dirty;
  	bool hw_failed;		/* SDT 0x0c row not programmed, retry after hw_retry */
-+	bool gone;		/* kept when its slave was flushed, not heard since */
++	bool gone;		/* its slave was flushed, not heard on another since */
  	unsigned long updated;
  	unsigned long hw_retry;
  	struct zx279133_fttr_zcam_row zrow;
@@ -213,23 +214,29 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  						e->hw_dirty = false;
  						WRITE_ONCE(e->hw_retry, jiffies +
  							   ZX279133_FTTR_ZCAM_RETRY);
-@@ -510,6 +554,7 @@ static void zx279133_fttr_learn_one(struct zx279133_eth *eth, const u8 *sa,
- 	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
+@@ -541,6 +585,12 @@ static void zx279133_fttr_learn_one(struct zx279133_eth *eth, const u8 *sa,
  		if (e->vid == vid && ether_addr_equal(e->addr, sa)) {
- 			if (READ_ONCE(e->gemport) == gemport &&
-+			    likely(!READ_ONCE(e->gone)) &&
- 			    likely(!READ_ONCE(e->hw_failed) ||
- 				   time_before(jiffies,
- 					       READ_ONCE(e->hw_retry)))) {
-@@ -543,6 +588,7 @@ static void zx279133_fttr_learn_one(struct zx279133_eth *eth, const u8 *sa,
+ 			u8 old_onu = e->onu_id;
  
++			/*
++			 * A slave that is quarantined or rebooted still sends for
++			 * a moment: only another GEM port takes the mark away.
++			 */
++			if (e->gemport != gemport)
++				WRITE_ONCE(e->gone, false);
  			e->gemport = gemport;
  			e->onu_id = (u8)((gemport - 0x0100U) & 0x1fU);
-+			WRITE_ONCE(e->gone, false);
  			WRITE_ONCE(e->updated, jiffies);
- 			/* one retry per interval while the ZCAM is full */
- 			WRITE_ONCE(e->hw_retry, jiffies + ZX279133_FTTR_ZCAM_RETRY);
-@@ -604,6 +650,53 @@ void zx279133_fttr_learn_rx(struct zx279133_eth *eth, const u8 *sa,
+@@ -549,7 +599,7 @@ static void zx279133_fttr_learn_one(struct zx279133_eth *eth, const u8 *sa,
+ 			e->hw_dirty = true;
+ 			if (old_onu != e->onu_id) {
+ 				zx279133_fttr_refresh_onu_mask_locked(eth);
+-			} else {
++			} else if (!e->gone) {
+ 				WRITE_ONCE(eth->fttr_onu_fdb_mask,
+ 					   eth->fttr_onu_fdb_mask |
+ 					   BIT(e->onu_id));
+@@ -604,6 +654,53 @@ void zx279133_fttr_learn_rx(struct zx279133_eth *eth, const u8 *sa,
  		zx279133_fttr_learn_one(eth, sa, 0, gemport);
  }
  
@@ -283,7 +290,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
  {
  	struct zx279133_fttr_fdb_entry *e;
-@@ -619,7 +712,10 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
+@@ -619,7 +716,10 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
  	rcu_read_lock();
  	hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
  		if (e->vid == vid && ether_addr_equal(e->addr, da)) {
@@ -294,7 +301,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			rcu_read_unlock();
  			return gem;
  		}
-@@ -628,7 +724,10 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
+@@ -628,7 +728,10 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
  		h = zx279133_fttr_fdb_hash(da, 0);
  		hlist_for_each_entry_rcu(e, &eth->fttr_fdb_ht[h], hnode) {
  			if (e->vid == 0 && ether_addr_equal(e->addr, da)) {
@@ -305,7 +312,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				break;
  			}
  		}
-@@ -637,6 +736,43 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
+@@ -637,6 +740,43 @@ u16 zx279133_fttr_lookup_gem(struct zx279133_eth *eth, const u8 *da, u16 vid)
  	return gem;
  }
  
@@ -349,7 +356,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  static bool zx279133_fttr_fdb_has_mac_rcu(struct zx279133_eth *eth,
  					  const u8 *mac, u16 vid)
  {
-@@ -763,7 +899,6 @@ static int zx279133_fttr_scrub_local_macs(struct zx279133_eth *eth)
+@@ -763,7 +903,6 @@ static int zx279133_fttr_scrub_local_macs(struct zx279133_eth *eth)
  	return ret;
  }
  
@@ -357,7 +364,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  static bool zx279133_fttr_is_fttr_dev(const struct net_device *dev,
  				      const struct net_device *fndev)
  {
-@@ -783,9 +918,127 @@ static bool zx279133_fttr_is_fttr_dev(const struct net_device *dev,
+@@ -783,9 +922,127 @@ static bool zx279133_fttr_is_fttr_dev(const struct net_device *dev,
  	return false;
  }
  
@@ -486,7 +493,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
   * blackhole and stops an isolated slave ONU from poisoning fttr_fdb_ht with
   * a LAN/Wi-Fi peer MAC to DoS traffic under fttr_client_isolate=1.
   */
-@@ -835,6 +1088,33 @@ static void zx279133_fttr_evict_mac_async(struct zx279133_eth *eth,
+@@ -835,6 +1092,33 @@ static void zx279133_fttr_evict_mac_async(struct zx279133_eth *eth,
  		schedule_work(&eth->fttr_zcam_work);
  }
  
@@ -520,7 +527,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  static int zx279133_fttr_switchdev_event(struct notifier_block *nb,
  					 unsigned long event, void *ptr)
  {
-@@ -870,11 +1150,18 @@ static int zx279133_fttr_switchdev_event(struct notifier_block *nb,
+@@ -870,11 +1154,19 @@ static int zx279133_fttr_switchdev_event(struct notifier_block *nb,
   * Targeted slave-ONU / downlink LOS eviction (#136): removes ONLY the target
   * slave ONU's FTTR MAC->GEM entries and schedules SDT 0x0c ZCAM GC. NEVER
   * invokes global zx279133_flow_offload_flush() on WAN/LAN/Wi-Fi flows.
@@ -528,8 +535,9 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 + * With zx279133_fttr_flush_keeps_rows() the VID 0 entries, the ones with a
 + * row, stay and are marked gone instead: once the slave is out of
 + * fttr_onu_mask their rows point at a GEM port that no ONU has, so the
-+ * client is learned from its first frame on whichever slave it comes back,
-+ * and they age out if it does not.
++ * client is learned from its first frame on another slave, and they age out
++ * if it does not come back. What the flushed slave itself still sends does
++ * not bring its GEM port back, fttr_onu_mask does.
   */
  void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id)
  {
@@ -539,7 +547,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	bool need_gc = false;
  	unsigned int bkt;
  
-@@ -882,6 +1169,12 @@ void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id)
+@@ -882,6 +1174,12 @@ void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id)
  	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
  		hlist_for_each_entry_safe(e, tmp, &eth->fttr_fdb_ht[bkt], hnode) {
  			if (onu_id == 0xffU || e->onu_id == onu_id) {
@@ -552,7 +560,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				if (e->zrow.words) {
  					struct zx279133_fttr_zcam_row *old;
  
-@@ -911,20 +1204,41 @@ void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id)
+@@ -911,20 +1209,41 @@ void zx279133_fttr_flush_onu(struct zx279133_eth *eth, u8 onu_id)
  /*
   * Synchronous <1ms roaming flush called from zte_nppt_mesh_roam_flush() with
   * np->access ALREADY HELD (#183: np->access -> eth->datapath_lock).
@@ -595,7 +603,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	spin_lock_bh(&eth->fttr_fdb_lock);
  	for (bkt = 0; bkt < ARRAY_SIZE(eth->fttr_fdb_ht); bkt++) {
  		hlist_for_each_entry_safe(e, tmp, &eth->fttr_fdb_ht[bkt], hnode) {
-@@ -933,6 +1247,8 @@ u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+@@ -933,6 +1252,8 @@ u32 zx279133_fttr_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
  					continue;
  				if (vid && e->vid && e->vid != vid)
  					continue;
@@ -604,7 +612,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			}
  			if (e->zrow.words) {
  				struct zx279133_fttr_zcam_row *old;
-@@ -996,6 +1312,7 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
+@@ -996,6 +1317,7 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
  {
  	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
  	u16 vid = 0, dst_gem, in_gem;
@@ -612,7 +620,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (!READ_ONCE(eth->fttr_enabled) || !netif_running(eth->ndev) ||
  	    skb->len < ETH_HLEN) {
-@@ -1011,6 +1328,25 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
+@@ -1011,6 +1333,25 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
  		      VLAN_VID_MASK;
  
  	in_gem = zx279133_fttr_skb_take_ingress(skb, ndev);
@@ -638,7 +646,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	if (unlikely(READ_ONCE(eth->fttr_client_isolate))) {
  		const u8 *sa = skb->data + ETH_ALEN;
  
-@@ -1019,7 +1355,7 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
+@@ -1019,7 +1360,7 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
  		 * same-GEM reflection, broadcast, multicast, and unknown UC.
  		 */
  		if (unlikely(!is_valid_ether_addr(sa) || in_gem ||
@@ -647,7 +655,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			atomic64_inc(&eth->fttr_isolate_tx_drops);
  			dev_core_stats_tx_dropped_inc(ndev);
  			dev_kfree_skb_any(skb);
-@@ -1028,7 +1364,8 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
+@@ -1028,7 +1369,8 @@ static netdev_tx_t zx279133_companion_fttr_xmit(struct sk_buff *skb,
  	}
  	dst_gem = zx279133_fttr_lookup_gem(eth, skb->data, vid);
  	if (unlikely(in_gem)) {
@@ -657,7 +665,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			dev_kfree_skb_any(skb);
  			return NETDEV_TX_OK;
  		}
-@@ -1094,8 +1431,12 @@ static int zx279133_companion_fttr_open(struct net_device *ndev)
+@@ -1094,8 +1436,12 @@ static int zx279133_companion_fttr_open(struct net_device *ndev)
  
  	if (!netif_running(eth->ndev))
  		return -ENETDOWN;
@@ -670,7 +678,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	return 0;
  }
  
-@@ -1104,6 +1445,10 @@ static int zx279133_companion_fttr_stop(struct net_device *ndev)
+@@ -1104,6 +1450,10 @@ static int zx279133_companion_fttr_stop(struct net_device *ndev)
  	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
  	unsigned int queue, slot;
  
@@ -681,7 +689,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	netif_tx_disable(ndev);
  	spin_lock_bh(&eth->tx_lock);
  	for (queue = 0; queue < ZX279133_CPU_TX_QUEUES; queue++) {
-@@ -1200,6 +1545,7 @@ static ssize_t fttr_enable_store(struct device *dev,
+@@ -1200,6 +1550,7 @@ static ssize_t fttr_enable_store(struct device *dev,
  	}
  	zx279133_miniolt_update_carrier(eth);
  	if (en != prev) {
@@ -689,7 +697,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		zx279133_qos_companion_pace(eth);
  		zx279133_nppt_wan_port_sync(eth);
  		if (en && !READ_ONCE(eth->fttr_stopping))
-@@ -1233,10 +1579,65 @@ static ssize_t fttr_hairpin_store(struct device *dev,
+@@ -1233,10 +1584,65 @@ static ssize_t fttr_hairpin_store(struct device *dev,
  	if (ret)
  		return ret;
  	WRITE_ONCE(eth->fttr_hairpin_en, en);
@@ -756,7 +764,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  static ssize_t fttr_client_isolate_show(struct device *dev,
  					struct device_attribute *attr,
  					char *buf)
-@@ -1267,6 +1668,13 @@ static ssize_t fttr_client_isolate_store(struct device *dev,
+@@ -1267,6 +1673,13 @@ static ssize_t fttr_client_isolate_store(struct device *dev,
  	mutex_lock(&eth->fttr_isolate_lock);
  	prev = READ_ONCE(eth->fttr_client_isolate);
  	WRITE_ONCE(eth->fttr_client_isolate, en);
@@ -770,7 +778,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	if (en) {
  		/* Drain in-flight RX readers that saw isolation disabled
  		 * before scrubbing pre-existing local MAC entries.
-@@ -1274,8 +1682,10 @@ static ssize_t fttr_client_isolate_store(struct device *dev,
+@@ -1274,8 +1687,10 @@ static ssize_t fttr_client_isolate_store(struct device *dev,
  		synchronize_rcu();
  		ret = zx279133_fttr_scrub_local_macs(eth);
  		if (ret) {
@@ -782,7 +790,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			mutex_unlock(&eth->fttr_isolate_lock);
  			return ret;
  		}
-@@ -1324,6 +1734,9 @@ static ssize_t fttr_onu_mask_store(struct device *dev,
+@@ -1324,6 +1739,9 @@ static ssize_t fttr_onu_mask_store(struct device *dev,
  				   const char *buf, size_t count)
  {
  	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
@@ -792,7 +800,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	u32 mask = 0;
  
  	if (!eth)
-@@ -1331,6 +1744,17 @@ static ssize_t fttr_onu_mask_store(struct device *dev,
+@@ -1331,6 +1749,17 @@ static ssize_t fttr_onu_mask_store(struct device *dev,
  	if (kstrtou32(buf, 0, &mask))
  		return -EINVAL;
  	WRITE_ONCE(eth->fttr_onu_reg_mask, mask);
@@ -810,7 +818,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	return count;
  }
  static DEVICE_ATTR_RW(fttr_onu_mask);
-@@ -1379,6 +1803,8 @@ static DEVICE_ATTR_RO(fttr_fdb_count);
+@@ -1379,6 +1808,8 @@ static DEVICE_ATTR_RO(fttr_fdb_count);
  static struct attribute *zx279133_fttr_attrs[] = {
  	&dev_attr_fttr_enable.attr,
  	&dev_attr_fttr_hairpin.attr,
@@ -819,7 +827,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	&dev_attr_fttr_client_isolate.attr,
  	&dev_attr_fttr_isolate_stats.attr,
  	&dev_attr_fttr_onu_mask.attr,
-@@ -1409,7 +1835,7 @@ static int zx279133_fttr_debugfs_show(struct seq_file *s, void *unused)
+@@ -1409,7 +1840,7 @@ static int zx279133_fttr_debugfs_show(struct seq_file *s, void *unused)
  	rcu_read_unlock();
  
  	seq_printf(s,
@@ -828,7 +836,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		   READ_ONCE(eth->fttr_enabled) ? 1U : 0U,
  		   READ_ONCE(eth->zfp_fttr_active) ? 1U : 0U,
  		   ZX279133_ZX201_FTTR_UNI_PORT, eth->miniolt_hash_table_id,
-@@ -1419,10 +1845,23 @@ static int zx279133_fttr_debugfs_show(struct seq_file *s, void *unused)
+@@ -1419,10 +1850,23 @@ static int zx279133_fttr_debugfs_show(struct seq_file *s, void *unused)
  		   READ_ONCE(eth->fttr_client_isolate) ? 1U : 0U,
  		   READ_ONCE(eth->fttr_onu_reg_mask) |
  		   READ_ONCE(eth->fttr_onu_fdb_mask),
@@ -853,7 +861,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  #endif
  
  static void zx279133_fttr_cleanup(void *data)
-@@ -1457,6 +1896,8 @@ static void zx279133_fttr_cleanup(void *data)
+@@ -1457,6 +1901,8 @@ static void zx279133_fttr_cleanup(void *data)
  #ifdef CONFIG_DEBUG_FS
  	debugfs_remove(eth->fttr_debugfs);
  	eth->fttr_debugfs = NULL;
@@ -862,7 +870,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  #endif
  }
  
-@@ -1474,6 +1915,9 @@ int zx279133_fttr_init(struct zx279133_eth *eth)
+@@ -1474,6 +1920,9 @@ int zx279133_fttr_init(struct zx279133_eth *eth)
  	eth->fttr_client_isolate = false;
  	atomic64_set(&eth->fttr_isolate_tx_drops, 0);
  	atomic64_set(&eth->fttr_isolate_rx_drops, 0);
@@ -872,7 +880,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	return devm_add_action_or_reset(eth->dev, zx279133_fttr_cleanup, eth);
  }
-@@ -1555,6 +1999,9 @@ int zx279133_companion_fttr_register(struct zx279133_eth *eth)
+@@ -1555,6 +2004,9 @@ int zx279133_companion_fttr_register(struct zx279133_eth *eth)
  	eth->fttr_debugfs = debugfs_create_file("zx279133-fttr", 0400, NULL,
  						eth,
  						&zx279133_fttr_debugfs_fops);
