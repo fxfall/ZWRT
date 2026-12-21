@@ -200,9 +200,16 @@ struct zmeshd_state {
 		struct zmesh_host_bss  iot;      /* ssid[0] == 0: off */
 		bool                   hidden;
 		uint8_t                acl_policy;
-		/* default off: modules get no fronthaul table (host->fronthaul) */
+		/*
+		 * zte_acd (default off): stock ZTE agents get the multi-BSS M2
+		 * with their own M1 Manufacturer, which starts their ACD
+		 * vendor queries, and answers to those. Off: neither, every
+		 * agent gets the single-TLV M2 and ACD queries are ignored.
+		 */
 		bool                   zte_acd;
 	} fh_cfg;
+	uint8_t                    m2_tlv_buf[2560];
+	struct zmesh_intent_ir     m2_intents[ZMESH_HOST_BSS_MAX];
 
 	/* Async roam.d child PID slots (WNOHANG reaped, capped at 4) */
 	pid_t                      hook_pids[ZMESH_MAX_HOOK_PROCS];
@@ -1858,7 +1865,7 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	host->akm_mask_5gh = st->intent.akm_mask_5gh;
 	fronthaul_rebuild(st);
 	host->is_controller = (st->role == ZMESH_ROLE_CONTROLLER);
-	/* No table, no policy answers to OEM agents */
+	/* No table, no ACD answers: with zte_acd off the queries are ignored */
 	host->fronthaul = st->fh_cfg.zte_acd ? &st->fh : NULL;
 #ifndef ZMESH_NO_WSC
 	host->peer_admitted = host_peer_admitted;
@@ -3634,6 +3641,111 @@ static bool wsc_m1_admit(struct zmeshd_state *st, const uint8_t src_mac[6],
 	return false;
 }
 
+/*
+ * Stock ZTE agents (G1615 multiapd) send one M1 per radio band and learn
+ * one fronthaul BSS per WSC TLV of the M2, in TLV order; that order is the
+ * "SSID index" of their ACD vendor queries (proto_zte_oem.c). Answer such
+ * an M1 with every BSS of that band from st->fh, so the M2 and the ACD
+ * replies come from the same table. A peer counts as ZTE by its M1
+ * manufacturer, a ZTE OUI TLV in the M1, or an earlier ZTE OUI frame.
+ * Other agents, and M1s naming several bands (zmesh-agent sends 0x03),
+ * keep the single-TLV M2, and so does everyone with zte_acd off. Returns
+ * true when sent.
+ */
+static bool wsc_peer_is_zte(const struct zmeshd_state *st, const uint8_t src_mac[6],
+			    const struct zmesh_tlv_index *tlvs)
+{
+	static const uint8_t zte_oui[3] = { 0x00, 0x19, 0xC6 };
+	const struct zmesh_tlv_span *vt;
+	int idx;
+
+	if (strncasecmp(st->wsc_sess.peer_vendor, "ZTE", 3U) == 0)
+		return true;
+	/* ZTE OUI vendor TLV in the M1 CMDU (not a ZWRT "ZML2" one) */
+	vt = tlvs ? zmesh_tlv_find_vendor(tlvs, zte_oui) : NULL;
+	if (vt && !(vt->len >= 7U && memcmp(vt->val + 3, "ZML2", 4U) == 0))
+		return true;
+	/* Node already seen through ZTE OUI frames (zte_oem sets vendor "ZTE") */
+	idx = find_node_idx(st, src_mac);
+	return idx >= 0 && strcmp(st->nodes[idx].vendor, "ZTE") == 0;
+}
+
+/*
+ * M2 Manufacturer for a stock ZTE agent. multiapd (acd_client.c) enters
+ * its ACD vendor phase after the M2 only when the M2 Manufacturer equals
+ * (strcmp) an entry of its ZTE manufacturer list, which holds its own
+ * manufacturer; with any other value it skips the vendor phase and
+ * enables its SSIDs by default. So echo the agent's own M1 Manufacturer;
+ * when the M1 carried none, keep "ZWRT" (NULL).
+ */
+static const char *wsc_m2_manufacturer(const struct zmeshd_state *st)
+{
+	return st->wsc_sess.peer_vendor[0] ? st->wsc_sess.peer_vendor : NULL;
+}
+
+/*
+ * One intent per BSS of fronthaul band @band, in table order. Each already
+ * holds that band's credentials, so split_band is cleared: otherwise
+ * wsc_build_m2_attrs() would swap every BSS (Guest, IoT) for the primary
+ * 5G SSID on a 5G M1. Returns the BSS count, 0 when there is none.
+ */
+static unsigned int wsc_band_intents(struct zmeshd_state *st, unsigned int band,
+				     struct zmesh_intent_ir *in)
+{
+	const struct zmesh_host_band *hb;
+	unsigned int i;
+
+	fronthaul_rebuild(st);
+	hb = &st->fh.band[band];
+	if (hb->bss_count == 0U || hb->bss_count > ZMESH_HOST_BSS_MAX)
+		return 0U;
+	for (i = 0U; i < hb->bss_count; ++i) {
+		in[i] = st->intent;
+		(void)snprintf(in[i].ssid, sizeof(in[i].ssid), "%s", hb->bss[i].ssid);
+		(void)snprintf(in[i].passphrase, sizeof(in[i].passphrase), "%s",
+			       hb->bss[i].passphrase);
+		in[i].akm_mask = hb->bss[i].akm_mask;
+		in[i].split_band = false;
+	}
+	return hb->bss_count;
+}
+
+static bool wsc_m2_per_band(struct zmeshd_state *st, const uint8_t src_mac[6],
+			    const uint8_t ruid[6], uint16_t mid,
+			    const struct zmesh_tlv_index *tlvs)
+{
+	struct zmesh_intent_ir *in = st->m2_intents;
+	uint8_t rf = st->wsc_sess.peer_rf_bands;
+	unsigned int band, n;
+	size_t len = 0U;
+	int rc;
+
+	if (!st->fh_cfg.zte_acd || !wsc_peer_is_zte(st, src_mac, tlvs))
+		return false;
+	/* WSC RF Bands: 0x01 2.4G, 0x02 5G (stock ACD knows only these two) */
+	if (rf == 0x01U)
+		band = 0U;
+	else if (rf == 0x02U)
+		band = 1U;
+	else
+		return false;
+	n = wsc_band_intents(st, band, in);
+	if (n == 0U)
+		return false;
+	if (zmesh_wsc_build_m2_tlvs(&st->wsc_sess, ruid, in, n, rf, wsc_m2_manufacturer(st),
+				    st->m2_tlv_buf, sizeof(st->m2_tlv_buf), &len) != ZMESH_OK) {
+		zmesh_wipe_secret(in, sizeof(st->m2_intents));
+		return false;
+	}
+	zmesh_wipe_secret(in, sizeof(st->m2_intents));
+	rc = host_send_cmdu_frag(st, src_mac, ZMESH_CMDU_AP_AUTOCFG_WSC, mid, 0U,
+				 st->m2_tlv_buf, len);
+	zmesh_wipe_secret(st->m2_tlv_buf, len);
+	fprintf(stderr, "zmeshd: WSC M2 tx band=%s bss=%u len=%zu acd=%d rc=%d\n",
+		band_name((uint8_t)band), n, len, wsc_m2_manufacturer(st) != NULL, rc);
+	return rc == (int)ZMESH_OK;
+}
+
 ZMESH_NOINLINE
 static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 			     uint16_t mid, const struct zmesh_tlv_index *tlvs)
@@ -3682,7 +3794,13 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 		(unsigned)st->wsc_sess.peer_rf_bands,
 		st->wsc_sess.m1_len);
 
-	if (zmesh_wsc_build_m2_cmdu(&st->wsc_sess, ruid, &st->intent, mid, NULL,
+	if (wsc_m2_per_band(st, src_mac, ruid, mid, tlvs)) {
+		st->wsc_handshakes++;
+		if (zmesh_1905_build_topo_query(txbuf, sizeof(st->tx_frag_buf),
+						&txlen, ++st->mid_seq) == ZMESH_OK)
+			(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
+						 txbuf, txlen);
+	} else if (zmesh_wsc_build_m2_cmdu(&st->wsc_sess, ruid, &st->intent, mid, NULL,
 				    txbuf, sizeof(st->tx_frag_buf), &txlen) == ZMESH_OK) {
 		const char *log_ssid = st->intent.ssid;
 		uint8_t log_akm = st->intent.akm_mask;
