@@ -134,6 +134,7 @@ static int zx201_write_checked(struct fttr_ctx *ctx, uint32_t reg, uint32_t val,
 
 static int zx201_set_tcont_entry(struct fttr_ctx *ctx, uint16_t alloc_id,
 				 uint8_t onu_id, bool enable);
+static int zx201_set_gem_dest(struct fttr_ctx *ctx, uint16_t gem_port, uint8_t dest);
 
 static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id);
 
@@ -466,6 +467,18 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 
 	/* Enable broadcast discovery Alloc-ID 0x00fe in GURX T-CONT table */
 	(void)zx201_set_tcont_entry(ctx, 0x00feU, 0xfeU, true);
+
+	/* With LOID authentication nothing may be left open by an earlier run
+	 * of this daemon: close every data T-CONT and GEM until a slave passes.
+	 */
+	if (ctx->cfg.loid_mode != FTTR_LOID_LEGACY) {
+		for (uint16_t i = 0; i < FTTR_MAX_ONUS; i++) {
+			(void)zx201_set_tcont_entry(ctx, (uint16_t)(0x0100U + i), (uint8_t)i, false);
+			(void)zx201_set_gem_dest(ctx, (uint16_t)(0x0100U + i), 0U);
+		}
+		(void)zx201_set_gem_dest(ctx, 0x0ffdU, 0U);
+		(void)zx201_set_gem_dest(ctx, 0x0ffeU, 0U);
+	}
 
 	/* Enable PUB/URSM reassembly & OMCI CRC (rsmcon_0 @ 0x040009: BIT4=omci_crc_en0, BIT0=rsm_en0) */
 	if (zx201_write_checked(ctx, ZX201_REG_RSMCON_0, 0x00000011U, id, "rsmcon_0") < 0)
@@ -925,11 +938,13 @@ static void zx201_dba_rebuild_steady_map(struct fttr_ctx *ctx)
 {
 	struct zx201_bwm_entry map[FTTR_MAX_ONUS * 2 + 2];
 	int online_slots[FTTR_MAX_ONUS];
-	int n_on = 0;
+	int n_on = 0, n_svc = 0;
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
-		if (ctx->onus[i].present && ctx->onus[i].online && !ctx->onus[i].blocked)
-			online_slots[n_on++] = i;
+		if (!ctx->onus[i].present || !ctx->onus[i].online || ctx->onus[i].blocked)
+			continue;
+		online_slots[n_on++] = i;
+		n_svc += fttr_onu_service_open(ctx, &ctx->onus[i]);
 	}
 
 	if (n_on == 0) {
@@ -946,24 +961,38 @@ static void zx201_dba_rebuild_steady_map(struct fttr_ctx *ctx)
 	 * ONU sends one burst holding two adjacent allocations: OMCI + PLOAM
 	 * (alloc_id = onu_id) and data (alloc_id = 0x100 + onu_id). As separate
 	 * bursts the second one would need its own preamble gap.
+	 * One that has not passed LOID authentication takes room for its OMCC
+	 * burst only and leaves the rest to the others.
 	 */
 	const uint16_t omci_len = 256;
-	const uint16_t share = (uint16_t)((19300U - 64U) / (uint32_t)n_on);
+	const uint16_t omcc_only = omci_len + FTTR_BURST_GAP;
+	const uint16_t share = n_svc ?
+		(uint16_t)((19300U - 64U - (uint32_t)(n_on - n_svc) * omcc_only) /
+			   (uint32_t)n_svc) : omcc_only;
+	uint16_t s1 = 64U;
 	int idx = 0;
 
 	for (int k = 0; k < n_on; k++) {
 		struct fttr_onu *o = &ctx->onus[online_slots[k]];
-		uint16_t s1 = (uint16_t)(64U + (uint32_t)k * share);
 		uint16_t s2 = (uint16_t)(s1 + omci_len);
 		uint16_t e2 = (uint16_t)(s1 + share - FTTR_BURST_GAP - 1U);
 		uint32_t f2 = ZX201_BWM_LAST_OF_BURST;
 
 		if (k == n_on - 1)
 			f2 |= ZX201_BWM_END_OF_FRM | ZX201_BWM_END_OF_MAP;
+		/* Not authenticated (yet): the OMCC grant alone, one burst */
+		if (!fttr_onu_service_open(ctx, o)) {
+			map[idx++] = zx201_make_bwm(o->onu_id, s1, (uint16_t)(s2 - 1U),
+						    ZX201_BWM_FIRST_OF_BURST |
+						    ZX201_BWM_PLOAM_EN | f2);
+			s1 = (uint16_t)(s1 + omcc_only);
+			continue;
+		}
 		map[idx++] = zx201_make_bwm(o->onu_id, s1, (uint16_t)(s2 - 1U),
 					    ZX201_BWM_FIRST_OF_BURST |
 					    ZX201_BWM_PLOAM_EN);
 		map[idx++] = zx201_make_bwm(o->alloc_id, s2, e2, f2);
+		s1 = (uint16_t)(s1 + share);
 	}
 	(void)zx201_dba_commit_bwmap(ctx, map, idx, 0);
 }
@@ -1010,6 +1039,34 @@ static void zx201_send_ploamd_repeat(struct fttr_ctx *ctx, uint8_t onu_id,
 	(void)repeat;
 	(void)zx201_send_ploamd(ctx, onu_id, msg_id, payload);
 	usleep(500);
+}
+
+/* Assign_Alloc-ID (msg_id=0x0a): Data T-CONT = 0x100 + onu_id */
+static void zx201_send_assign_alloc(struct fttr_ctx *ctx, const struct fttr_onu *o)
+{
+	uint8_t aa_pl[10] = { 0 };
+
+	aa_pl[0] = (uint8_t)((o->alloc_id >> 4) & 0xffU);
+	aa_pl[1] = (uint8_t)((o->alloc_id & 0x0fU) << 4);
+	aa_pl[2] = 0x01; /* GPON GEM payload */
+	zx201_send_ploamd_repeat(ctx, o->onu_id, 0x0aU, aa_pl, 3);
+}
+
+/* URSM destinations of the data GEMs. Closed means dropped: the tables outlive
+ * a restart of this daemon, so they are written either way.
+ * The shared GEMs carry downstream only (the slaves get them as ANI-to-UNI) and
+ * this table is about upstream. Legacy mode sets them as it always did; with
+ * LOID authentication they stay closed, or a slave that has not passed could
+ * send on them once any other one has.
+ */
+static void zx201_set_service_gems(struct fttr_ctx *ctx, const struct fttr_onu *o,
+				   bool svc)
+{
+	const uint8_t shared = svc && ctx->cfg.loid_mode == FTTR_LOID_LEGACY ? 1U : 0U;
+
+	(void)zx201_set_gem_dest(ctx, o->data_gem, svc ? 1U : 0U); /* 1 = ETH DATA 0x0702 */
+	(void)zx201_set_gem_dest(ctx, 0x0ffdU, shared);     /* Multicast GEM */
+	(void)zx201_set_gem_dest(ctx, 0x0ffeU, shared);     /* Broadcast GEM */
 }
 
 static int zx201_online_count(const struct fttr_ctx *ctx)
@@ -1450,6 +1507,15 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			zx201_send_burst_length(ctx, o->onu_id, o->t3_ranged);
 			zx201_send_ranging_time(ctx, o);
 
+			/* LOID authentication: a fresh start for every ranging.
+			 * In legacy mode the ONU is open and steps 3 and 4 run
+			 * here as they always did; otherwise it gets the OMCC
+			 * only, and zx201_olt_open_service() adds the rest once
+			 * it has passed.
+			 */
+			fttr_onu_auth_reset(ctx, o);
+			bool svc = fttr_onu_service_open(ctx, o);
+
 			/* 2. Configure_Port-ID (msg_id=0x0e): activate OMCC GEM = onu_id */
 			uint8_t cp_pl[10] = { 0 };
 			cp_pl[0] = 0x01; /* activate */
@@ -1458,22 +1524,17 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			zx201_send_ploamd_repeat(ctx, o->onu_id, 0x0eU, cp_pl, 3);
 
 			/* 3. Assign_Alloc-ID (msg_id=0x0a): Data T-CONT = 0x100 + onu_id */
-			uint8_t aa_pl[10] = { 0 };
-			aa_pl[0] = (uint8_t)((o->alloc_id >> 4) & 0xffU);
-			aa_pl[1] = (uint8_t)((o->alloc_id & 0x0fU) << 4);
-			aa_pl[2] = 0x01; /* GPON GEM payload */
-			zx201_send_ploamd_repeat(ctx, o->onu_id, 0x0aU, aa_pl, 3);
+			if (svc)
+				zx201_send_assign_alloc(ctx, o);
 
 			/* 4. Configure ZX279201 GURX Alloc-ID & URSM GEM destinations */
 			(void)zx201_set_tcont_entry(ctx, o->onu_id, o->onu_id, true);
-			(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, true);
+			(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, svc);
 			(void)zx201_set_gem_dest(ctx, o->omci_gem, 2U); /* 2 = CPU OMCI 0x0701 */
-			(void)zx201_set_gem_dest(ctx, o->data_gem, 1U); /* 1 = ETH DATA 0x0702 */
-			(void)zx201_set_gem_dest(ctx, 0x0ffdU, 1U);     /* Multicast GEM */
-			(void)zx201_set_gem_dest(ctx, 0x0ffeU, 1U);     /* Broadcast GEM */
+			zx201_set_service_gems(ctx, o, svc);
 
 			/* 5. Commit steady-state DBA BWmap, tune the receiver and
-			 *    trigger OMCI provisioning
+			 *    trigger OMCI provisioning (or the LOID check)
 			 */
 			zx201_dba_rebuild_steady_map(ctx);
 			usleep(20000);
@@ -1486,7 +1547,10 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			ctx->bip_watch_valid = false;
 			ctx->bip_clean_since_mono = mono_now;
 			o->prov_tries = 0;
-			(void)omci_olt_provision_onu(ctx, o);
+			if (svc)
+				(void)omci_olt_provision_onu(ctx, o);
+			else
+				omci_olt_auth_start(ctx, o);
 			*mask_changed = true;
 			fprintf(stderr, "zte-fttrd: O4->O5 ONLINE onu=%u SN=%s EqD=%u bits (~%.1fm) omci_gem=%u data_gem=0x%x\n",
 				o->onu_id, o->sn, eqd, o->distance_m,
@@ -1512,6 +1576,7 @@ static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->online = false;
 	o->state = ONU_STATE_OFFLINE;
 	o->online_since_mono = 0;
+	fttr_onu_auth_reset(ctx, o);
 	(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, false);
 	(void)zx201_set_gem_dest(ctx, o->omci_gem, 0U);
 	(void)zx201_set_gem_dest(ctx, o->data_gem, 0U);
@@ -1652,14 +1717,24 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 				      0xc100002bU | ((uint32_t)o->onu_id << 8));
 		usleep(1000);
 		o->olt_rx_dbm = ux3326_sample_burst_rssi_dbm(ctx);
-		/* Each attempt starts with a MIB Reset, so back off and give up */
+		/* Each attempt starts with a MIB Reset, so back off and give up.
+		 * Never for a slave that has not passed LOID authentication:
+		 * that one is asked again on its own timer.
+		 */
 		if (o->state == ONU_STATE_O5_OPERATION && !o->prov_phase &&
+		    fttr_onu_service_open(ctx, o) &&
 		    o->prov_tries < FTTR_OMCI_MAX_TRIES &&
 		    mono_now - o->provision_mono >=
 		    (FTTR_OMCI_RETRY_SEC << (o->prov_tries ? o->prov_tries - 1U : 0U))) {
 			(void)omci_olt_provision_onu(ctx, o);
 			fprintf(stderr, "zte-fttrd: onu=%u SN=%s OMCI provisioning retry, attempt %u\n",
 				o->onu_id, o->sn, o->prov_tries);
+		} else if (ctx->cfg.loid_mode != FTTR_LOID_LEGACY &&
+			   o->state == ONU_STATE_O5_OPERATION && !o->prov_phase &&
+			   (o->auth_state == FTTR_AUTH_PENDING ||
+			    o->auth_state == FTTR_AUTH_REJECTED) &&
+			   mono_now >= o->auth_retry_mono) {
+			omci_olt_auth_start(ctx, o);
 		}
 		(void)omci_olt_poll_onu_telemetry(ctx, o);
 	}
@@ -1670,6 +1745,78 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		fttr_sync_datapath_sysfs(ctx, false);
 	zx201_led_update(ctx);
 	return active;
+}
+
+/*
+ * The slave passed LOID authentication: the rest of what legacy mode opens at
+ * O5 (data Alloc-ID, T-CONT, GEMs, data grant, fttr0 mask).
+ */
+void zx201_olt_open_service(struct fttr_ctx *ctx, struct fttr_onu *o)
+{
+	if (!fttr_onu_service_open(ctx, o))
+		return;
+	zx201_send_assign_alloc(ctx, o);
+	(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, true);
+	zx201_set_service_gems(ctx, o, true);
+	zx201_dba_rebuild_steady_map(ctx);
+	fttr_sync_datapath_sysfs(ctx, false);
+}
+
+/*
+ * The admission rules changed: every slave in O5 was let in under the old
+ * ones. Deactivate them all; each ranges again and is checked anew (or, back
+ * in legacy mode, simply opened).
+ */
+void zx201_olt_auth_policy_changed(struct fttr_ctx *ctx)
+{
+	bool any = false;
+
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+
+		if (!o->present || !o->online)
+			continue;
+		fprintf(stderr, "zte-fttrd: onu=%u SN=%s LOID settings changed, registering it again\n",
+			o->onu_id, o->sn);
+		zx201_onu_offline(ctx, o);
+		any = true;
+	}
+	if (any)
+		fttr_sync_datapath_sysfs(ctx, false);
+}
+
+/*
+ * ubus action reauth: ask a refused or waiting slave again now. One that is
+ * admitted already is deactivated and checked from scratch. onu_id < 0: all.
+ */
+int zx201_olt_reauth(struct fttr_ctx *ctx, int onu_id)
+{
+	bool found = false, changed = false;
+
+	if (ctx->cfg.loid_mode == FTTR_LOID_LEGACY)
+		return -EINVAL;
+	if (onu_id >= FTTR_MAX_ONUS)
+		return -ENOENT;
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+
+		if ((onu_id >= 0 && i != onu_id) || !o->present || !o->online || o->blocked)
+			continue;
+		found = true;
+		if (o->auth_state == FTTR_AUTH_OK) {
+			zx201_onu_offline(ctx, o);
+			changed = true;
+			continue;
+		}
+		if (o->state != ONU_STATE_O5_OPERATION || o->prov_phase)
+			continue;	/* being checked right now */
+		o->auth_backoff = ctx->cfg.loid_retry_sec;
+		o->auth_retry_mono = 0;
+		omci_olt_auth_start(ctx, o);
+	}
+	if (changed)
+		fttr_sync_datapath_sysfs(ctx, false);
+	return found ? 0 : -ENOENT;
 }
 
 int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)

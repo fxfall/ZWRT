@@ -58,6 +58,14 @@
 #define FTTR_LASER_LEASE_MS	5000U
 #define FTTR_LASER_LEASE_FEED_MS	1000
 #define FTTR_LASER_LEASE_GAP_MS	500LL
+/* LOID authentication of the slaves (CTC ME 65530 / ITU ONU-G) */
+#define FTTR_LOID_LEN		24U
+#define FTTR_LOID_PW_LEN	12U
+#define FTTR_LOID_RETRY_DEF	30U	/* seconds before a refused slave is asked again */
+#define FTTR_LOID_RETRY_MIN	5U
+#define FTTR_LOID_RETRY_MAX	600U	/* the wait doubles up to this */
+#define FTTR_CT_FTTR_LOID	"subGateway"	/* loid_profile ct_fttr */
+#define FTTR_CT_FTTR_LOID_PW	"0000000000"
 
 enum fttr_lease_state {
 	FTTR_LEASE_IDLE = 0,
@@ -184,6 +192,34 @@ enum fttr_onu_state {
 	ONU_STATE_ROGUE_ISOLATED,
 };
 
+/* zte_fttr.global.loid_auth */
+enum fttr_loid_mode {
+	FTTR_LOID_LEGACY = 0,	/* no LOID check: SN admission only, as before */
+	FTTR_LOID_ONLY,		/* LOID must match */
+	FTTR_LOID_PW,		/* LOID and password must match */
+	FTTR_LOID_ANY,		/* read the LOID, do not compare it */
+};
+
+/* Where the LOID is read; also the ME an ONU answered on (0 = none) */
+enum fttr_loid_me {
+	FTTR_LOID_ME_AUTO = 0,
+	FTTR_LOID_ME_CTC,	/* CTC ME 65530 attributes 2/3/4 */
+	FTTR_LOID_ME_ITU,	/* ITU ONU-G (ME 256) attributes 10/11/12 */
+};
+
+enum fttr_loid_profile {
+	FTTR_LOID_PROFILE_CT_FTTR = 0,	/* subGateway / 0000000000 */
+	FTTR_LOID_PROFILE_CUSTOM,
+};
+
+/* Only OPEN (legacy mode) and OK carry traffic */
+enum fttr_auth_state {
+	FTTR_AUTH_OPEN = 0,
+	FTTR_AUTH_PENDING,
+	FTTR_AUTH_OK,
+	FTTR_AUTH_REJECTED,
+};
+
 struct fttr_uni_port {
 	bool link_up;
 	uint32_t speed_mbps;
@@ -242,6 +278,21 @@ struct fttr_onu {
 	uint16_t omci_usq_tcont;	/* the T-CONT that queue feeds */
 	uint16_t omci_ds_queue;
 	uint8_t prov_tries;	/* attempts since the ONU entered O5 */
+	/* LOID authentication; until it succeeds only the OMCC is open */
+	uint8_t auth_state;	/* enum fttr_auth_state */
+	uint8_t auth_status;	/* status sent to the ONU, 0..4 */
+	uint8_t auth_me;	/* enum fttr_loid_me the ONU answered on */
+	uint8_t auth_try_me;	/* the one being asked */
+	uint8_t auth_unsupp;	/* MEs the ONU says it does not have */
+	uint8_t auth_set_val;	/* status being sent */
+	bool auth_loid_ok;	/* not empty, all printable */
+	bool auth_pw_ok;
+	uint8_t auth_loid[FTTR_LOID_LEN];
+	char loid[FTTR_LOID_LEN + 1];	/* printable part, for display */
+	uint16_t auth_backoff;	/* seconds before the next attempt */
+	uint32_t auth_attempts;
+	uint32_t auth_rejects;
+	int64_t auth_retry_mono;
 };
 
 /* Downstream BOSA on the ZX279201 FTTR port, chosen by DT zte,fttr-bob */
@@ -286,6 +337,18 @@ struct fttr_cfg {
 	uint32_t guaranteed_mbps;
 	uint32_t max_mbps;
 	uint16_t iptv_vlan;
+	/* LOID authentication. An invalid setting in a non-legacy mode keeps
+	 * every new slave on the OMCC only, it never falls back to legacy.
+	 */
+	uint8_t loid_mode;	/* enum fttr_loid_mode */
+	uint8_t loid_me;	/* enum fttr_loid_me */
+	uint8_t loid_profile;	/* enum fttr_loid_profile */
+	bool loid_invalid;
+	bool loid_dup_check;
+	bool loid_pw_set;
+	uint16_t loid_retry_sec;
+	uint8_t loid[FTTR_LOID_LEN];	/* in effect, NUL padded */
+	uint8_t loid_pw[FTTR_LOID_PW_LEN];
 	bool onu_optical_fix;	/* correct ANI-G levels of vendors known to send dBuW (default on) */
 };
 
@@ -331,6 +394,51 @@ struct fttr_ctx {
 	uint16_t omci_tid_seq;
 };
 
+/*
+ * Whether a slave may carry traffic: data T-CONT and GEM, its data grant, the
+ * fttr0 ONU mask and the OMCI service model. Every one of those goes through
+ * here; a slave that has not passed LOID authentication keeps the OMCC only.
+ */
+static inline bool fttr_onu_service_open(const struct fttr_ctx *c,
+					 const struct fttr_onu *o)
+{
+	if (!o->present || !o->online || o->blocked)
+		return false;
+	return o->auth_state == FTTR_AUTH_OK ||
+	       (o->auth_state == FTTR_AUTH_OPEN &&
+		c->cfg.loid_mode == FTTR_LOID_LEGACY);
+}
+
+/* loid_auth.c: no I/O, so it can be tested on its own */
+struct fttr_loid_opts {
+	const char *auth;	/* zte_fttr.global.loid_auth */
+	const char *me;		/* loid_me */
+	const char *profile;	/* loid_profile */
+	const char *loid;
+	const char *password;	/* loid_password */
+	const char *dup_check;	/* loid_dup_check */
+	const char *retry_sec;	/* loid_retry_sec */
+};
+
+const char *fttr_loid_parse_cfg(struct fttr_cfg *cfg, const struct fttr_loid_opts *o);
+bool fttr_loid_policy_equal(const struct fttr_cfg *a, const struct fttr_cfg *b);
+int fttr_loid_parse_get(const uint8_t c[32], uint16_t mask, uint8_t *out, unsigned int n);
+bool fttr_loid_parse_set(const uint8_t c[32]);
+unsigned int fttr_loid_field_norm(const uint8_t *raw, unsigned int n, uint8_t *norm);
+bool fttr_loid_check(const uint8_t raw[FTTR_LOID_LEN], uint8_t norm[FTTR_LOID_LEN],
+		     char out[FTTR_LOID_LEN + 1]);
+bool fttr_loid_pw_equal(const uint8_t a[FTTR_LOID_PW_LEN], const uint8_t b[FTTR_LOID_PW_LEN]);
+uint8_t fttr_loid_decide(const struct fttr_cfg *cfg, const uint8_t loid[FTTR_LOID_LEN],
+			 bool loid_ok, bool pw_ok, bool duplicate);
+uint16_t fttr_loid_me_class(uint8_t me);
+uint16_t fttr_loid_mask(uint8_t me);
+const char *fttr_loid_mode_name(uint8_t mode);
+const char *fttr_loid_me_name(uint8_t me);
+const char *fttr_auth_state_name(uint8_t st);
+const char *fttr_auth_status_name(uint8_t st);
+void fttr_secure_zero(void *p, unsigned int len);
+void fttr_onu_auth_reset(const struct fttr_ctx *ctx, struct fttr_onu *o);
+
 /* ux3326.c */
 int ux3326_init(struct fttr_ctx *ctx);
 int ux3326_diag(void);
@@ -365,11 +473,15 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx);
 int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate);
 int zx201_olt_reboot_onu(struct fttr_ctx *ctx, uint8_t onu_id);
 void zx201_led_update(struct fttr_ctx *ctx);
+void zx201_olt_open_service(struct fttr_ctx *ctx, struct fttr_onu *o);
+void zx201_olt_auth_policy_changed(struct fttr_ctx *ctx);
+int zx201_olt_reauth(struct fttr_ctx *ctx, int onu_id);
 
 /* omci_olt.c */
 int omci_olt_open(struct fttr_ctx *ctx);
 void omci_olt_handle_rx(struct fttr_ctx *ctx);
 int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu);
+void omci_olt_auth_start(struct fttr_ctx *ctx, struct fttr_onu *onu);
 bool omci_olt_provision_tick(struct fttr_ctx *ctx);
 int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu);
 void omci_olt_optical_apply(const struct fttr_ctx *ctx, struct fttr_onu *onu);
