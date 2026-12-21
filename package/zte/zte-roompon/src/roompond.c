@@ -18,8 +18,16 @@
  *  - Management: MF JSON in event 31, answers in event 32, upgrade result in
  *    event 33, alarms in event 30 (mf_mqtt RoomPon_Mqtt_Msg_Action_OneSlave
  *    0x55878, G1615 mf_slave_exec_cmd_req 0x29224).
+ *  - Management, second channel: ZSCP JSON in event 17, answers in event 16
+ *    (G1615 /bin/fttr zscp_slave_recv_cmd_req sub_29D60, op table off_6AE58;
+ *    AV5 mqttd zscp_mqtt_msgrecv 0x64034 / zscp_exec_manage_oper_resp
+ *    0x645c8), handled inside the slave's fttr. ZSCP alarms come in event
+ *    12 (G1615 zscp_notify_slave_event), ZSCP performance data in event 44
+ *    on request (G1615 zxscp_gpb_Pd_Msg_Proc).
  * Own design (marked where used): ubus API, periodic GET_SFU_INFO poll, the
- * one-shot HTTP server for SET_SFU_UPGRADE images, the image header guard.
+ * one-shot HTTP server for SET_SFU_UPGRADE images, the image header guard,
+ * the per-command routing: MF first, ZSCP for what MF lacks and as the
+ * fallback when an MF call fails.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -27,6 +35,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <ifaddrs.h>
+#include <inttypes.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -38,6 +47,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <strings.h>
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
@@ -59,7 +69,9 @@
 #define RP_MAX_CONN		18	/* stock "fttr max socket links" */
 #define RP_MAX_SLAVES		32
 #define RP_CONN_IDLE_MS		15000
-#define RP_MAX_ALARMS		16
+#define RP_MAX_ALARMS		32	/* alarm history per slave */
+#define RP_MAX_UPLINK_PON	4	/* uplink_pon reasons per slave */
+#define RP_MAX_PERF		40	/* perf samples per slave (field ids) */
 #define RP_MAX_RAW_EVENT	4096
 #define RP_MAX_PUSHES		16
 
@@ -77,18 +89,21 @@ static struct rp_cfg {
 	int listen_port;
 	int slave_port;
 	int debug;
-	int mesh_enable;	/* -1 = follow zmesh (or zte_mesh).global.enabled */
+	int mesh_enable;	/* -1 = follow zmesh (or zte_mesh) .global.enabled */
 	bool push_meshcfg;
 	bool push_wanled;
 	bool push_ouisn;
 	bool push_linkinfo;
 	char oui[16];
 	char sn[65];
-	char wan_interface[32];
 	int poll_interval;	/* s, 0 = off (own design) */
+	int offline_timeout;	/* s without any frame from a slave, 0 = off */
 	int mf_timeout;		/* s */
+	int force_channel;	/* debug: FORCE_OFF, FORCE_MF or FORCE_ZSCP */
+	int zscp_timeout;	/* s; stock master gives up after > 7 s */
 	int out_read_ms;
 	bool allow_wifi_set;
+	bool allow_mf_set;
 	bool allow_reset;
 	int upgrade_port;
 	char upgrade_model[32];
@@ -110,10 +125,18 @@ static const char *state_path = "/var/run/zte-roompon.json";
 
 struct rp_slave;
 
+/* Channel of a management request. */
+enum { CH_MF = 1, CH_ZSCP, CH_PERF };
+/* Debug override of the per-command routing (own design). */
+enum { FORCE_OFF, FORCE_MF, FORCE_ZSCP };
+/* What a pending request waits for. */
+enum { K_CALL, K_UPGRADE };
+
 struct rp_out {
 	struct list_head list;
 	struct rp_slave *s;
 	uint32_t event;
+	unsigned int tag;	/* pending request it carries, 0 = none */
 	uint8_t *buf;
 	size_t len, off;
 	struct uloop_fd fd;
@@ -134,13 +157,19 @@ struct rp_slave {
 	json_object *cap_bin;
 	json_object *br0;
 	json_object *sta;	/* station MAC -> last report */
-	json_object *sfu_info;
-	json_object *alarms;
+	json_object *sfu_info;	/* FSUList of MF GET_SFU_INFO or ZSCP GET_FSU_INFO */
+	json_object *alarms;	/* history: event 30 and 12 bodies, newest last */
+	json_object *alarms_active; /* ZSCP alarm name -> raised entry */
+	json_object *uplink_pon; /* event 30 AP_UPLINK_PON_EXCEPTION: reason -> last */
+	json_object *perf;	/* event 44: field id -> last sample */
 	json_object *upgrade;
 	json_object *events;	/* id -> last raw body */
-	time_t first_seen, last_seen, reg_time, last_out_ok, last_push;
+	time_t first_seen, reg_time, last_out_ok, last_push;
+	time_t last_rx;		/* monotonic s of the last frame from it, 0 = none */
+	time_t reg_mono;	/* monotonic s of the registration, 0 = unknown */
 	bool registered;
 	bool online;
+	bool rejoin;		/* REPORT_CAP came: the next BR0 report registers anew */
 	int out_fail;
 	struct list_head outq;
 	struct rp_out *active;
@@ -161,13 +190,32 @@ struct rp_conn {
 	time_t start;
 };
 
+/*
+ * A management request waiting for its answer. An MF call that has a ZSCP
+ * form carries it (zcmd/zkv); when MF fails it goes out again over ZSCP
+ * for the same caller (own design).
+ */
 struct rp_mf {
 	struct list_head list;
 	struct ubus_request_data req;
 	struct uloop_timeout tmo;
 	uint8_t mac[6];
+	int proto;		/* CH_MF, CH_ZSCP or CH_PERF */
+	int kind;		/* K_CALL or K_UPGRADE */
+	bool deferred;		/* a ubus caller waits (else internal) */
+	bool sent;		/* the request reached the slave's 23002 */
+	bool send_failed;	/* it could not be delivered */
+	bool is_set;		/* changes the slave: no retry after a timeout */
+	bool maybe_done;	/* a timeout does not prove it failed (reboot) */
+	unsigned int tag;
+	char id[16];		/* ZSCP top-level "id" */
 	char seq[12];
 	char cmd[48];
+	json_object *mfp;	/* MF fields (object of strings) */
+	char zcmd[48];		/* ZSCP fallback CmdType, "" = none */
+	json_object *zkv;	/* ZSCP fields (object of strings) */
+	json_object *mf_try;	/* the failed MF attempt, once it fell back */
+	bool mf_partial;	/* that MF attempt answered a partial STA list */
 };
 
 static LIST_HEAD(slaves);
@@ -178,9 +226,8 @@ static struct uloop_fd listen_fd = { .fd = -1 };
 static struct ubus_context *ubus;
 static struct blob_buf bb;
 static uint16_t bin_seq;
-static unsigned int mf_seq;
-static int wan_up = -1;
-static struct uloop_timeout wan_timer, poll_timer, ubus_retry;
+static unsigned int mf_seq, zscp_seq, pend_tag;
+static struct uloop_timeout wanled_timer, poll_timer, ubus_retry, health_timer;
 static unsigned long stat_frames_in, stat_frames_bad, stat_out_ok, stat_out_fail;
 
 /* upgrade server (own design) */
@@ -207,18 +254,12 @@ static void rp_log(int prio, const char *fmt, ...)
 	va_end(ap);
 }
 
+/* Frames are logged as they are, keys and passwords included. */
 static void rp_log_json(const char *what, const char *mac, const char *js)
 {
-	char *copy;
-
 	if (!cfg.debug || !js)
 		return;
-	copy = strdup(js);
-	if (!copy)
-		return;
-	rp_mask_secrets(copy);
-	syslog(LOG_DEBUG, "%s %s: %.900s", what, mac ? mac : "-", copy);
-	free(copy);
+	syslog(LOG_DEBUG, "%s %s: %.900s", what, mac ? mac : "-", js);
 }
 
 static void rp_log_hex(const char *what, const uint8_t *p, size_t len)
@@ -239,6 +280,15 @@ static void rp_log_hex(const char *what, const uint8_t *p, size_t len)
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
+
+/* Monotonic seconds: timeouts must not follow wall clock jumps (NTP). */
+static time_t mono(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec + 1;
+}
 
 static int set_nonblock(int fd)
 {
@@ -288,6 +338,26 @@ static bool slave_supports(struct rp_slave *s, unsigned int id)
 	if (!s->cap_slave)
 		return true;
 	return cap_has(s->cap_slave, id);
+}
+
+/* BR0 report CpeRegionCode (a JSON string on the G1615), -1 if absent. */
+static int slave_region(const struct rp_slave *s)
+{
+	json_object *v;
+	const char *str;
+
+	if (!s->br0 || !json_object_object_get_ex(s->br0, "CpeRegionCode", &v))
+		return -1;
+	if (json_object_is_type(v, json_type_int))
+		return json_object_get_int(v);
+	if (!json_object_is_type(v, json_type_string))
+		return -1;
+	str = json_object_get_string(v);
+	while (*str == ' ')
+		str++;
+	if (*str < '0' || *str > '9')
+		return -1;
+	return atoi(str);
 }
 
 static void read_mac_str(const char *mac_in, char *out, size_t outlen)
@@ -387,6 +457,9 @@ static struct rp_slave *slave_get(const char *mac_str)
 	INIT_LIST_HEAD(&s->outq);
 	s->sta = json_object_new_object();
 	s->alarms = json_object_new_array();
+	s->alarms_active = json_object_new_object();
+	s->uplink_pon = json_object_new_object();
+	s->perf = json_object_new_object();
 	s->events = json_object_new_object();
 	s->first_seen = time(NULL);
 	s->reg_timer.cb = slave_reg_cb;
@@ -432,25 +505,56 @@ static void out_free(struct rp_out *o)
 	free(o);
 }
 
+/* Nothing received from the slave for longer than offline_timeout. */
+static bool slave_silent(const struct rp_slave *s)
+{
+	return cfg.offline_timeout > 0 &&
+	       (!s->last_rx || mono() - s->last_rx > cfg.offline_timeout);
+}
+
 static void out_done(struct rp_out *o, bool ok)
 {
 	struct rp_slave *s = o->s;
+	struct rp_mf *m;
 	char mac[18];
 
 	rp_mac_fmt17(s->mac, mac);
+	if (o->tag)
+		list_for_each_entry(m, &mf_pending, list) {
+			if (m->tag != o->tag)
+				continue;
+			if (ok) {
+				m->sent = true;
+			} else {
+				/* Fail it now (from its timer: the caller may still hold it). */
+				m->send_failed = true;
+				uloop_timeout_set(&m->tmo, 1);
+			}
+		}
 	if (ok) {
 		stat_out_ok++;
+		if (s->out_fail)
+			rp_log(LOG_INFO, "sending to %s works again after %d failed sends", mac,
+			       s->out_fail);
 		s->out_fail = 0;
 		s->last_out_ok = time(NULL);
-		if (!s->online) {
+		/*
+		 * A slave that answers nothing is not brought back online by a
+		 * TCP connect alone (the stock 23002 listener accepts even while
+		 * the slave is busy); with offline_timeout off, it is.
+		 */
+		if (!s->online && !slave_silent(s)) {
 			s->online = true;
 			slave_notify(s, "slave.online", NULL);
 		}
 	} else {
 		stat_out_fail++;
-		rp_log(LOG_INFO, "send event %u to %s failed", o->event, mac);
+		/* Logged once per run of failures (the slave is usually off the fibre). */
+		rp_log(s->out_fail ? LOG_DEBUG : LOG_INFO, "send event %u to %s failed", o->event,
+		       mac);
 		if (++s->out_fail >= 3 && s->online) {
 			s->online = false;
+			rp_log(LOG_NOTICE, "slave %s offline: %d sends failed", mac, s->out_fail);
 			slave_notify(s, "slave.offline", NULL);
 		}
 	}
@@ -604,9 +708,9 @@ static uint16_t next_bin_seq(void)
 	return ++bin_seq;
 }
 
-/* Queue a binary event master -> slave. */
-static int send_event(struct rp_slave *s, uint32_t event, const void *body,
-		      size_t blen)
+/* Queue a binary event master -> slave, tagged with a pending request. */
+static int send_event_tag(struct rp_slave *s, uint32_t event, const void *body,
+			  size_t blen, unsigned int tag)
 {
 	struct rp_out *o;
 	uint8_t *payload;
@@ -633,6 +737,7 @@ static int send_event(struct rp_slave *s, uint32_t event, const void *body,
 	o->len = plen + 5;
 	o->s = s;
 	o->event = event;
+	o->tag = tag;
 	o->fd.fd = -1;
 	o->tmo.cb = out_tmo_cb;
 	rp_mac_fmt17(s->mac, mac);
@@ -644,26 +749,28 @@ static int send_event(struct rp_slave *s, uint32_t event, const void *body,
 	return 0;
 }
 
+static int send_event(struct rp_slave *s, uint32_t event, const void *body,
+		      size_t blen)
+{
+	return send_event_tag(s, event, body, blen, 0);
+}
+
 /* ------------------------------------------------------------------ */
 /* registration pushes (stock FTTR_reg_event_deal_with)                */
 
-/* 1/0 when the option exists, -1 when it does not */
-static int uci_get_bool(struct uci_context *u, const char *path)
+/* 1/0 from a UCI option, -1 when the option or its package is absent */
+static int uci_get_bool(struct uci_context *u, const char *opt)
 {
+	char path[64];
 	struct uci_ptr p;
-	char buf[64];
 
-	snprintf(buf, sizeof(buf), "%s", path);
-	if (uci_lookup_ptr(u, &p, buf, true) || !(p.flags & UCI_LOOKUP_COMPLETE) ||
+	snprintf(path, sizeof(path), "%s", opt);
+	if (uci_lookup_ptr(u, &p, path, true) || !(p.flags & UCI_LOOKUP_COMPLETE) ||
 	    !p.o || p.o->type != UCI_TYPE_STRING)
 		return -1;
 	return atoi(p.o->v.string) ? 1 : 0;
 }
 
-/*
- * Mesh state sent to the slave in event 11: zmesh.global.enabled, or
- * zte_mesh.global.enabled on images that still carry the old config.
- */
 static int mesh_enabled(void)
 {
 	struct uci_context *u;
@@ -674,6 +781,7 @@ static int mesh_enabled(void)
 	u = uci_alloc_context();
 	if (!u)
 		return 0;
+	/* zmesh, then the legacy zte-meshd config kept across sysupgrade */
 	on = uci_get_bool(u, "zmesh.global.enabled");
 	if (on < 0)
 		on = uci_get_bool(u, "zte_mesh.global.enabled");
@@ -693,8 +801,15 @@ static void push_registration(struct rp_slave *s)
 		rp_build_meshcfg(mesh, mesh_enabled());
 		send_event(s, RP_EV_WEB_MASTER_SYNCHRONIZE_SLAVE, mesh, sizeof(mesh));
 	}
+	/*
+	 * WAN LED on (user decision): lit whenever the slave can reach the
+	 * master, whatever the master's WAN state; never switched off from
+	 * here. The G1615 cspd clears it itself once both its 0x9A06 (route_mgr
+	 * doKernelRTEntry: route removed) and 0x9A0C (sender not read) flags
+	 * are down; it reports BR0_ADDRESS again when its LAN route is back.
+	 */
 	if (cfg.push_wanled && slave_supports(s, RP_EV_WANLEDSTATUS)) {
-		rp_build_wanled(led, wan_up > 0);
+		rp_build_wanled(led, 1);
 		send_event(s, RP_EV_WANLEDSTATUS, led, sizeof(led));
 	}
 	if (cfg.push_ouisn && slave_supports(s, RP_EV_MASTEROUI_ANDSN)) {
@@ -734,31 +849,339 @@ static void slave_reg_cb(struct uloop_timeout *t)
 }
 
 /* ------------------------------------------------------------------ */
-/* MF commands (event 31 / 32 / 33)                                    */
+/* management requests: MF (event 31 / 32 / 33), ZSCP (17 / 16), perf (44) */
 
-static void mf_finish(struct rp_mf *m, json_object *resp, const char *err)
+static int req_send(struct rp_slave *s, struct rp_mf *m);
+static void upg_stop(void);
+
+/* Device info for list/info: the FSUList of GET_SFU_INFO or GET_FSU_INFO. */
+static void slave_store_sfu(struct rp_slave *s, json_object *res)
 {
-	blob_buf_init(&bb, 0);
-	blobmsg_add_u8(&bb, "ok", !err);
-	blobmsg_add_string(&bb, "cmd", m->cmd);
-	if (err)
-		blobmsg_add_string(&bb, "error", err);
-	if (resp)
-		blobmsg_add_json_element(&bb, "response", resp);
-	if (ubus) {
-		ubus_send_reply(ubus, &m->req, bb.head);
-		ubus_complete_deferred_request(ubus, &m->req, 0);
+	json_object *v;
+
+	if (json_object_object_get_ex(res, "FSUList", &v)) {
+		if (json_object_is_type(v, json_type_array) && json_object_array_length(v))
+			v = json_object_array_get_idx(v, 0);
+		if (json_object_is_type(v, json_type_object)) {
+			jset(&s->sfu_info, json_object_get(v));
+			return;
+		}
 	}
+	jset(&s->sfu_info, json_object_get(res));
+}
+
+static const char *ch_name(int ch)
+{
+	return ch == CH_MF ? "mf" : "zscp";
+}
+
+/* Object of strings to kv pairs (pointers into o); returns the count. */
+static size_t obj_kv(json_object *o, const char **kv, size_t max)
+{
+	size_t n = 0;
+
+	if (!o)
+		return 0;
+	json_object_object_foreach(o, k, v) {
+		if (n >= max)
+			break;
+		kv[2 * n] = k;
+		kv[2 * n + 1] = json_object_get_string(v);
+		n++;
+	}
+	return n;
+}
+
+static const char *jany(json_object *o, const char *key, char *buf, size_t len)
+{
+	json_object *v;
+
+	if (!o || !json_object_object_get_ex(o, key, &v))
+		return NULL;
+	if (json_object_is_type(v, json_type_string))
+		return json_object_get_string(v);
+	if (json_object_is_type(v, json_type_int)) {
+		snprintf(buf, len, "%" PRId64, json_object_get_int64(v));
+		return buf;
+	}
+	return NULL;
+}
+
+/*
+ * Outcome of an MF answer (mf-param-audit section 0.6): Result or errCode
+ * at the top, Status in return_Parameter or result. ok only when neither
+ * says otherwise than "0".
+ */
+static bool mf_status(json_object *root, const char **result, const char **status,
+		      char *rbuf, char *sbuf, size_t blen)
+{
+	static const char *const inner[] = { "return_Parameter", "result" };
+	json_object *v;
+	size_t i;
+
+	*result = jany(root, "Result", rbuf, blen);
+	if (!*result)
+		*result = jany(root, "errCode", rbuf, blen);
+	*status = NULL;
+	for (i = 0; i < ARRAY_SIZE(inner) && !*status; i++)
+		if (json_object_object_get_ex(root, inner[i], &v) &&
+		    json_object_is_type(v, json_type_object))
+			*status = jany(v, "Status", sbuf, blen);
+	if (!*status)
+		*status = jany(root, "Status", sbuf, blen);
+	return (!*result || !strcmp(*result, "0")) && (!*status || !strcmp(*status, "0"));
+}
+
+/* ZSCP: ok only on result.Status "0" (errCode "0" also comes with failures). */
+static bool zscp_status(json_object *root, const char **result, const char **status,
+			char *rbuf, char *sbuf, size_t blen)
+{
+	json_object *res = NULL;
+
+	*result = jany(root, "errCode", rbuf, blen);
+	if (json_object_object_get_ex(root, "result", &res) &&
+	    json_object_is_type(res, json_type_object))
+		*status = jany(res, "Status", sbuf, blen);
+	else
+		*status = NULL;
+	return *status && !strcmp(*status, "0");
+}
+
+/* GET_STA_INFO answers its list even when Status is not 0 (audit #9). */
+static json_object *sta_list_get(json_object *root)
+{
+	static const char *const inner[] = { "return_Parameter", "result" };
+	json_object *v, *l;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(inner); i++)
+		if (json_object_object_get_ex(root, inner[i], &v) &&
+		    json_object_is_type(v, json_type_object) &&
+		    json_object_object_get_ex(v, "STAInfoList", &l))
+			return l;
+	return NULL;
+}
+
+static bool sta_list_present(json_object *root)
+{
+	return sta_list_get(root) != NULL;
+}
+
+/*
+ * Drop the frames of this request still waiting in the slave's queue (not
+ * the one being sent: it may already be on the wire). Returns how many
+ * were dropped: those never reached the slave.
+ */
+static int req_unqueue(struct rp_mf *m)
+{
+	struct rp_slave *s = slave_find(m->mac);
+	struct rp_out *o, *tmp;
+	int n = 0;
+
+	if (!s || !m->tag)
+		return 0;
+	list_for_each_entry_safe(o, tmp, &s->outq, list) {
+		if (o->tag != m->tag)
+			continue;
+		list_del(&o->list);
+		out_free(o);
+		n++;
+	}
+	return n;
+}
+
+static void req_free(struct rp_mf *m)
+{
+	req_unqueue(m);
 	uloop_timeout_cancel(&m->tmo);
 	list_del(&m->list);
+	if (m->mfp)
+		json_object_put(m->mfp);
+	if (m->zkv)
+		json_object_put(m->zkv);
+	if (m->mf_try)
+		json_object_put(m->mf_try);
 	free(m);
 }
 
-static void mf_tmo_cb(struct uloop_timeout *t)
+static void req_reply(struct rp_mf *m, json_object *resp, const char *err, bool ok,
+		      const char *result, const char *status, bool partial)
+{
+	if (!m->deferred || !ubus)
+		return;
+	blob_buf_init(&bb, 0);
+	blobmsg_add_u8(&bb, "ok", ok);
+	blobmsg_add_string(&bb, "cmd", m->cmd);
+	blobmsg_add_string(&bb, "via", ch_name(m->proto));
+	if (result)
+		blobmsg_add_string(&bb, "result", result);
+	if (status)
+		blobmsg_add_u32(&bb, "status", (uint32_t)atoi(status));
+	if (err)
+		blobmsg_add_string(&bb, "error", err);
+	if (partial)
+		blobmsg_add_u8(&bb, "partial", 1);
+	if (m->maybe_done && err && !resp)
+		blobmsg_add_u8(&bb, "maybe_done", 1);
+	/* MF gave part of the STA list, then ZSCP was asked (own design). */
+	if (m->mf_partial) {
+		json_object *mr, *l;
+
+		blobmsg_add_u8(&bb, "mf_partial", 1);
+		if (m->mf_try && json_object_object_get_ex(m->mf_try, "response", &mr) &&
+		    (l = sta_list_get(mr)))
+			blobmsg_add_json_element(&bb, "mf_partial_list", l);
+	}
+	if (resp)
+		blobmsg_add_json_element(&bb, "response", resp);
+	if (m->mf_try)
+		blobmsg_add_json_element(&bb, "mf", m->mf_try);
+	ubus_send_reply(ubus, &m->req, bb.head);
+	ubus_complete_deferred_request(ubus, &m->req, 0);
+}
+
+/*
+ * MF failed for a call that ZSCP can also answer: send it again over ZSCP
+ * for the same caller (own design). A change already delivered over MF
+ * whose answer timed out is not sent again: it may have been applied.
+ */
+static bool req_fallback(struct rp_slave *s, struct rp_mf *m, json_object *resp,
+			 const char *err, const char *result, const char *status)
+{
+	json_object *t;
+
+	if (m->proto != CH_MF || !m->zcmd[0] || cfg.force_channel == FORCE_MF || !s ||
+	    !slave_supports(s, RP_EV_ZSCP_OPEREQ))
+		return false;
+	if (m->is_set && !resp && !m->send_failed)
+		return false;
+	t = json_object_new_object();
+	json_object_object_add(t, "cmd", json_object_new_string(m->cmd));
+	json_object_object_add(t, "error", json_object_new_string(err));
+	if (result)
+		json_object_object_add(t, "result", json_object_new_string(result));
+	if (status)
+		json_object_object_add(t, "status", json_object_new_int(atoi(status)));
+	if (resp)
+		json_object_object_add(t, "response", json_object_get(resp));
+	jset(&m->mf_try, t);
+	/* Quiet for a slave that is offline (the poll keeps trying it). */
+	rp_log(s->online ? LOG_INFO : LOG_DEBUG, "MF %s to %s failed (%s), trying ZSCP %s",
+	       m->cmd, s->mac_str, err, m->zcmd);
+	m->proto = CH_ZSCP;
+	snprintf(m->cmd, sizeof(m->cmd), "%s", m->zcmd);
+	m->zcmd[0] = '\0';
+	/* The MF frame may still be queued behind others: it must not go out too. */
+	req_unqueue(m);
+	m->sent = m->send_failed = false;
+	if (!++pend_tag)
+		++pend_tag;
+	m->tag = pend_tag;
+	if (req_send(s, m)) {
+		req_reply(m, NULL, "ZSCP send failed", false, NULL, NULL, false);
+		req_free(m);
+		return true;
+	}
+	uloop_timeout_set(&m->tmo, m->send_failed ? 1 : cfg.zscp_timeout * 1000);
+	return true;
+}
+
+/* An answer (resp) or a failure (err, resp NULL) for a pending request. */
+static void req_finish(struct rp_mf *m, json_object *resp, const char *err)
+{
+	struct rp_slave *s = slave_find(m->mac);
+	const char *result = NULL, *status = NULL;
+	char rbuf[24], sbuf[24], ebuf[96];
+	bool ok = false, partial = false;
+
+	if (resp) {
+		if (m->proto == CH_MF)
+			ok = mf_status(resp, &result, &status, rbuf, sbuf, sizeof(rbuf));
+		else if (m->proto == CH_ZSCP)
+			ok = zscp_status(resp, &result, &status, rbuf, sbuf, sizeof(rbuf));
+		else
+			ok = true;
+		if (!ok) {
+			snprintf(ebuf, sizeof(ebuf), "slave answered Result %s Status %s",
+				 result ? result : "-", status ? status : "-");
+			err = ebuf;
+			partial = m->proto == CH_MF && !strcmp(m->cmd, "GET_STA_INFO") &&
+				  sta_list_present(resp);
+		}
+	}
+	/*
+	 * A partial GET_STA_INFO list stays in the reply under "mf" and as
+	 * "mf_partial_list", flagged "mf_partial", when ZSCP is asked too
+	 * (set first: req_fallback may already answer and free m).
+	 */
+	if (partial)
+		m->mf_partial = true;
+	if (!ok && req_fallback(s, m, resp, err, result, status))
+		return;
+	if (partial)
+		m->mf_partial = false;
+	req_reply(m, resp, ok ? NULL : err, ok, result, status, partial);
+	req_free(m);
+}
+
+static void upgrade_record(struct rp_slave *s, const char *state, const char *seq,
+			   json_object *resp, const char *err)
+{
+	json_object *u = json_object_new_object();
+	const char *result = NULL, *status = NULL;
+	char rbuf[24], sbuf[24];
+
+	json_object_object_add(u, "state", json_object_new_string(state));
+	if (seq)
+		json_object_object_add(u, "seq", json_object_new_string(seq));
+	if (resp) {
+		json_object *v;
+
+		mf_status(resp, &result, &status, rbuf, sbuf, sizeof(rbuf));
+		if (result)
+			json_object_object_add(u, "result", json_object_new_string(result));
+		if (status)
+			json_object_object_add(u, "status", json_object_new_int(atoi(status)));
+		if (json_object_object_get_ex(resp, "return_Parameter", &v) &&
+		    json_object_is_type(v, json_type_object) && jstr(v, "Message"))
+			json_object_object_add(u, "message",
+					       json_object_new_string(jstr(v, "Message")));
+		json_object_object_add(u, "response", json_object_get(resp));
+	}
+	if (err)
+		json_object_object_add(u, "error", json_object_new_string(err));
+	json_object_object_add(u, "time", json_object_new_int64((int64_t)time(NULL)));
+	jset(&s->upgrade, u);
+}
+
+static void req_tmo_cb(struct uloop_timeout *t)
 {
 	struct rp_mf *m = container_of(t, struct rp_mf, tmo);
+	struct rp_slave *s = slave_find(m->mac);
 
-	mf_finish(m, NULL, "timeout");
+	/*
+	 * Still queued behind other frames: it never reached the slave, so it
+	 * is dropped and counts as not delivered (a SET may then fall back).
+	 */
+	if (!m->sent && !m->send_failed && req_unqueue(m)) {
+		m->send_failed = true;
+		m->maybe_done = false;
+		rp_log(LOG_INFO, "%s to %s not sent in time: dropped from the queue", m->cmd,
+		       s ? s->mac_str : "?");
+	}
+	if (m->kind == K_UPGRADE) {
+		/* No event 33: the slave may not have started (empty UpgURL...). */
+		if (s) {
+			upgrade_record(s, m->send_failed ? "failed" : "no result", m->seq, NULL,
+				       m->send_failed ? "send failed" : "no event 33 in time");
+			slave_notify(s, "slave.report", s->upgrade);
+		}
+		if (m->send_failed)
+			upg_stop();
+		req_free(m);
+		return;
+	}
+	req_finish(m, NULL, m->send_failed ? "send failed" : "timeout");
 }
 
 static json_object *mf_find_seq(json_object *root, const char **seq)
@@ -785,44 +1208,73 @@ static json_object *mf_find_seq(json_object *root, const char **seq)
 static void mf_handle_resp(struct rp_slave *s, json_object *root)
 {
 	struct rp_mf *m, *tmp;
-	const char *seq, *cmd;
+	const char *seq, *cmd, *r, *st;
+	char rb[24], sb[24];
 	json_object *inner = mf_find_seq(root, &seq);
 
 	if (!inner)
 		return;
 	cmd = jstr(inner, "CmdType");
-	if (cmd && !strcmp(cmd, "GET_SFU_INFO"))
-		jset(&s->sfu_info, json_object_get(inner));
+	if (cmd && !strcmp(cmd, "GET_SFU_INFO") && mf_status(root, &r, &st, rb, sb, sizeof(rb)))
+		slave_store_sfu(s, inner);
 	list_for_each_entry_safe(m, tmp, &mf_pending, list) {
-		if (memcmp(m->mac, s->mac, 6) || strcmp(m->seq, seq))
+		if (m->proto != CH_MF || m->kind != K_CALL || memcmp(m->mac, s->mac, 6) ||
+		    strcmp(m->seq, seq))
 			continue;
-		mf_finish(m, root, NULL);
+		req_finish(m, root, NULL);
 		return;
 	}
 }
 
+/* SET_SFU_UPGRADE result (event 33), matched by SequenceId (audit #17). */
+static void mf_handle_report(struct rp_slave *s, json_object *root)
+{
+	struct rp_mf *m, *tmp;
+	const char *seq = NULL, *r, *st;
+	char rb[24], sb[24];
+
+	mf_find_seq(root, &seq);
+	list_for_each_entry_safe(m, tmp, &mf_pending, list) {
+		if (m->kind != K_UPGRADE || memcmp(m->mac, s->mac, 6) || !seq ||
+		    strcmp(m->seq, seq))
+			continue;
+		upgrade_record(s, mf_status(root, &r, &st, rb, sb, sizeof(rb)) ? "done" : "failed",
+			       seq, root, NULL);
+		req_free(m);
+		/* Result in: close the image port (a transfer under way goes on). */
+		upg_stop();
+		return;
+	}
+	upgrade_record(s, "report", seq, root, NULL);
+}
+
 /*
- * Build and queue an MF request. params: optional extra fields.
- * Returns the SequenceId string in seq_out.
+ * Build and queue an MF request: {"Parameter":{CmdType,SequenceId,MAC,..}}
+ * with the capital P that SET_SFU_UPGRADE needs (audit section 0.4) and
+ * string values only (fields: an object of strings, see norm_params).
  */
-static int mf_send(struct rp_slave *s, const char *cmd, json_object *params,
-		   char *seq_out, size_t seq_len)
+static int mf_send(struct rp_slave *s, const char *cmd, json_object *fields,
+		   char *seq_out, size_t seq_len, unsigned int tag)
 {
 	json_object *root, *p;
 	const char *js;
-	char seq[12];
+	char seq[12], mac12[13];
 	int ret;
 
+	if (!cmd || !*cmd)
+		return -1;
 	if (++mf_seq > 99999)
 		mf_seq = 1;
 	snprintf(seq, sizeof(seq), "%u", mf_seq);
+	rp_mac_fmt12(s->mac, mac12);
 	root = json_object_new_object();
 	p = json_object_new_object();
 	json_object_object_add(p, "CmdType", json_object_new_string(cmd));
 	json_object_object_add(p, "SequenceId", json_object_new_string(seq));
-	json_object_object_add(p, "MAC", json_object_new_string(s->mac_str));
-	if (params && json_object_is_type(params, json_type_object)) {
-		json_object_object_foreach(params, k, v) {
+	/* The slave's IGD.LD1 MAC, 12 hex upper (SET_FU_LOCKNET_INFO compares it). */
+	json_object_object_add(p, "MAC", json_object_new_string(mac12));
+	if (fields) {
+		json_object_object_foreach(fields, k, v) {
 			if (!strcmp(k, "CmdType") || !strcmp(k, "SequenceId") ||
 			    !strcmp(k, "MAC"))
 				continue;
@@ -833,11 +1285,146 @@ static int mf_send(struct rp_slave *s, const char *cmd, json_object *params,
 	js = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
 	rp_log_json("mf tx", s->mac_str, js);
 	/* Stock sends strlen() bytes, no NUL (mf_mqtt 0x55064). */
-	ret = send_event(s, RP_EV_MF_CMDREQ, js, strlen(js));
+	ret = send_event_tag(s, RP_EV_MF_CMDREQ, js, strlen(js), tag);
 	json_object_put(root);
 	if (seq_out)
 		snprintf(seq_out, seq_len, "%s", seq);
 	return ret;
+}
+
+/*
+ * Build and queue a ZSCP request (layout: rp_proto.h). The id and
+ * SequenceId go into m; the stock master sends the text without NUL.
+ */
+static int zscp_send(struct rp_slave *s, struct rp_mf *m)
+{
+	const char *kv[2 * 16];
+	size_t n = obj_kv(m->zkv, kv, 16);
+	char *js;
+	int ret;
+
+	if (++zscp_seq > 99999)
+		zscp_seq = 1;
+	snprintf(m->seq, sizeof(m->seq), "%u", zscp_seq);
+	snprintf(m->id, sizeof(m->id), "zwrt%u", zscp_seq);
+	js = rp_zscp_req_build(m->id, m->cmd, m->seq, kv, n);
+	if (!js)
+		return -1;
+	rp_log_json("zscp tx", s->mac_str, js);
+	ret = send_event_tag(s, RP_EV_ZSCP_OPEREQ, js, strlen(js), m->tag);
+	free(js);
+	return ret;
+}
+
+static void zscp_handle_resp(struct rp_slave *s, json_object *root)
+{
+	struct rp_mf *m, *tmp;
+	json_object *res, *v;
+	const char *cmd, *seq, *st, *id;
+	char idbuf[24];
+
+	rp_log_json("zscp rx", s->mac_str,
+		    json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN));
+	if (!json_object_object_get_ex(root, "result", &res) ||
+	    !json_object_is_type(res, json_type_object))
+		return;
+	cmd = jstr(res, "CmdType");
+	seq = jstr(res, "SequenceId");
+	st = jstr(res, "Status");
+	id = jstr(root, "id");
+	if (!id && json_object_object_get_ex(root, "id", &v) &&
+	    json_object_is_type(v, json_type_int)) {
+		snprintf(idbuf, sizeof(idbuf), "%" PRId64, json_object_get_int64(v));
+		id = idbuf;
+	}
+	if (st && !strcmp(st, "0") && cmd && !strcmp(cmd, "GET_FSU_INFO"))
+		slave_store_sfu(s, res);
+	if (!seq)
+		return;
+	list_for_each_entry_safe(m, tmp, &mf_pending, list) {
+		if (m->proto != CH_ZSCP || memcmp(m->mac, s->mac, 6) || strcmp(m->seq, seq))
+			continue;
+		if ((id && strcmp(m->id, id)) || (cmd && strcmp(m->cmd, cmd)))
+			continue;
+		req_finish(m, root, NULL);
+		return;
+	}
+}
+
+static int req_send(struct rp_slave *s, struct rp_mf *m)
+{
+	uint8_t body[4];
+	uint32_t field;
+
+	switch (m->proto) {
+	case CH_MF:
+		return mf_send(s, m->cmd, m->mfp, m->seq, sizeof(m->seq), m->tag);
+	case CH_ZSCP:
+		return zscp_send(s, m);
+	case CH_PERF:
+		/* u32 BE field id (mf_mqtt gpb_pd_get_slave_onu_perf_data: bswap32). */
+		field = (uint32_t)strtoul(m->seq, NULL, 10);
+		body[0] = field >> 24;
+		body[1] = field >> 16;
+		body[2] = field >> 8;
+		body[3] = field;
+		rp_log(LOG_DEBUG, "perf request field %u to %s", field, s->mac_str);
+		return send_event_tag(s, RP_EV_ZSCP_PERF_DATA, body, sizeof(body), m->tag);
+	}
+	return -1;
+}
+
+static struct rp_mf *req_new(struct rp_slave *s, int proto, const char *cmd)
+{
+	struct rp_mf *m = calloc(1, sizeof(*m));
+
+	if (!m)
+		return NULL;
+	memcpy(m->mac, s->mac, 6);
+	m->proto = proto;
+	m->kind = K_CALL;
+	snprintf(m->cmd, sizeof(m->cmd), "%s", cmd);
+	m->tmo.cb = req_tmo_cb;
+	return m;
+}
+
+/*
+ * Send a request and keep it pending until its answer or the timeout.
+ * ctx == NULL: internal request (poll, upgrade), no deferred ubus reply.
+ * Takes m in all cases.
+ */
+static int req_start(struct ubus_context *ctx, struct ubus_request_data *req,
+		     struct rp_slave *s, struct rp_mf *m, int tmo_s)
+{
+	if (!++pend_tag)
+		++pend_tag;
+	m->tag = pend_tag;
+	/* In the list before sending: out_done marks it delivered. */
+	list_add_tail(&m->list, &mf_pending);
+	if (req_send(s, m)) {
+		req_free(m);
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	}
+	if (ctx) {
+		m->deferred = true;
+		ubus_defer_request(ctx, req, &m->req);
+	}
+	if (tmo_s <= 0)
+		tmo_s = m->proto == CH_MF ? cfg.mf_timeout : cfg.zscp_timeout;
+	/* out_done may already have flagged a failed send. */
+	uloop_timeout_set(&m->tmo, m->send_failed ? 1 : tmo_s * 1000);
+	return 0;
+}
+
+/* An internal (poll) request for this slave is still open. */
+static bool poll_pending(const struct rp_slave *s)
+{
+	struct rp_mf *m;
+
+	list_for_each_entry(m, &mf_pending, list)
+		if (!m->deferred && m->kind == K_CALL && !memcmp(m->mac, s->mac, 6))
+			return true;
+	return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -845,16 +1432,10 @@ static int mf_send(struct rp_slave *s, const char *cmd, json_object *params,
 
 static void conn_reply(struct rp_conn *c, json_object *resp);
 
-static void strip_secrets(json_object *o)
-{
-	json_object_object_del(o, "VrDat");
-	json_object_object_del(o, "PWD");
-	json_object_object_del(o, "Password");
-}
-
+/* Any frame received from the slave: it is online. */
 static void touch_slave(struct rp_slave *s, struct in_addr peer, struct in_addr local)
 {
-	s->last_seen = time(NULL);
+	s->last_rx = mono();
 	if (peer.s_addr)
 		s->peer = peer;
 	if (local.s_addr)
@@ -862,6 +1443,7 @@ static void touch_slave(struct rp_slave *s, struct in_addr peer, struct in_addr 
 	if (!s->online) {
 		s->online = true;
 		s->out_fail = 0;
+		rp_log(LOG_NOTICE, "slave %s online", s->mac_str);
 		slave_notify(s, "slave.online", NULL);
 	}
 }
@@ -870,7 +1452,8 @@ static void touch_slave(struct rp_slave *s, struct in_addr peer, struct in_addr 
  * The G1615 reports BR0_ADDRESS only when its LAN route comes up
  * (Roompon_Slave_Handle_UpMsg, fttr sub_2F388), so a restarted daemon
  * would not know its slaves until they reboot. Keep the registration
- * (MAC, addresses, capabilities, report without secrets) in a tmpfs file.
+ * (MAC, addresses, capabilities, the report as received) in a tmpfs file.
+ * The report holds the slave's secrets as sent (VrDat...): mode 0600.
  * Own design: the stock master never restarts its daemon on a save.
  */
 static void state_save(void)
@@ -878,6 +1461,7 @@ static void state_save(void)
 	json_object *arr = json_object_new_array();
 	struct rp_slave *s;
 	char tmp[256], ip[INET_ADDRSTRLEN];
+	int fd;
 
 	list_for_each_entry(s, &slaves, list) {
 		json_object *e;
@@ -891,6 +1475,8 @@ static void state_save(void)
 		json_object_object_add(e, "local", json_object_new_string(
 			inet_ntop(AF_INET, &s->local, ip, sizeof(ip)) ? ip : ""));
 		json_object_object_add(e, "reg_time", json_object_new_int64((int64_t)s->reg_time));
+		/* same boot (tmpfs file): the monotonic clock carries on */
+		json_object_object_add(e, "reg_mono", json_object_new_int64((int64_t)s->reg_mono));
 		if (s->cap_slave)
 			json_object_object_add(e, "cap_slave", json_object_get(s->cap_slave));
 		if (s->cap_bin)
@@ -900,9 +1486,18 @@ static void state_save(void)
 		json_object_array_add(arr, e);
 	}
 	snprintf(tmp, sizeof(tmp), "%s.tmp", state_path);
-	if (json_object_to_file_ext(tmp, arr, JSON_C_TO_STRING_PLAIN) == 0)
-		rename(tmp, state_path);
-	else
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd >= 0) {
+		bool ok = !fchmod(fd, 0600) &&
+			  json_object_to_fd(fd, arr, JSON_C_TO_STRING_PLAIN) == 0;
+
+		/* closed once, whatever close() returns */
+		if (close(fd))
+			ok = false;
+		if (ok && !rename(tmp, state_path))
+			tmp[0] = '\0';
+	}
+	if (tmp[0])
 		unlink(tmp);
 	json_object_put(arr);
 }
@@ -912,6 +1507,8 @@ static void state_load(void)
 	json_object *arr = json_object_from_file(state_path);
 	size_t i, n;
 
+	/* Older versions wrote it 0644; it holds the reports as received. */
+	(void)chmod(state_path, 0600);
 	if (!arr)
 		return;
 	if (!json_object_is_type(arr, json_type_array)) {
@@ -930,8 +1527,18 @@ static void state_load(void)
 			continue;
 		if (lo)
 			(void)inet_pton(AF_INET, lo, &s->local);
-		if (json_object_object_get_ex(e, "reg_time", &v))
+		if (json_object_object_get_ex(e, "reg_time", &v)) {
+			time_t age;
+
 			s->reg_time = (time_t)json_object_get_int64(v);
+			/* the age on the monotonic clock, if the wall clock looks sane */
+			age = time(NULL) - s->reg_time;
+			if (s->reg_time > 0 && age >= 0 && age < mono())
+				s->reg_mono = mono() - age;
+		}
+		if (json_object_object_get_ex(e, "reg_mono", &v) &&
+		    json_object_get_int64(v) > 0 && json_object_get_int64(v) <= (int64_t)mono())
+			s->reg_mono = (time_t)json_object_get_int64(v);
 		if (json_object_object_get_ex(e, "cap_slave", &v))
 			jset(&s->cap_slave, json_object_get(v));
 		if (json_object_object_get_ex(e, "cap_bin", &v))
@@ -1013,6 +1620,8 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 	if (!strcmp(cmd, "ROOMPON_SLAVE_REPORT_CAP")) {
 		s = slave_get(mac);
 		if (s) {
+			/* The slave (re)joins: REPORT_CAP, then BR0_ADDRESS. */
+			s->rejoin = true;
 			touch_slave(s, peer, local);
 			if (json_object_object_get_ex(p, "SlaveApiCapInStr", &v))
 				jset(&s->cap_slave, json_object_get(v));
@@ -1029,6 +1638,15 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 		s = slave_get(mac);
 		if (s) {
 			/*
+			 * The G1615 sends REPORT_CAP and BR0_ADDRESS when it joins
+			 * (boot, fibre back), not periodically: on the bench the
+			 * master got no frame in 30 min besides the poll answers.
+			 * After a CAP, or from a slave that was offline or silent
+			 * past offline_timeout, it is a new registration.
+			 */
+			bool fresh = !s->registered || !s->online || slave_silent(s) || s->rejoin;
+
+			/*
 			 * REPORT_CAP sends colon-separated lowercase MAC while
 			 * BR0_ADDRESS sends the 12-char uppercase MAC used in
 			 * MF Parameter.MAC; prefer the BR0_ADDRESS spelling.
@@ -1043,19 +1661,37 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 			copy = json_object_new_object();
 			json_object_object_foreach(p, k, val)
 				json_object_object_add(copy, k, json_object_get(val));
-			strip_secrets(copy);
 			jset(&s->br0, copy);
-			if (!s->registered) {
+			s->rejoin = false;
+			if (fresh) {
+				rp_log(LOG_NOTICE, "stock slave %s %s at %s", s->mac_str,
+				       s->registered ? "registered again" : "registered",
+				       inet_ntop(AF_INET, &s->ip, ipbuf, sizeof(ipbuf)));
 				s->registered = true;
 				s->reg_time = time(NULL);
+				s->reg_mono = mono();
 				slave_notify(s, "slave.registered", NULL);
-				rp_log(LOG_NOTICE, "stock slave %s registered at %s", s->mac_str,
-				       inet_ntop(AF_INET, &s->ip, ipbuf, sizeof(ipbuf)));
+				if (!s->online) {
+					s->online = true;
+					slave_notify(s, "slave.online", NULL);
+				}
 			}
 			state_save();
-			/* Stock runs the pushes per report; rate-limit to 10 s. */
-			if (time(NULL) - s->last_push >= 10)
-				uloop_timeout_set(&s->reg_timer, 300);
+			/*
+			 * Stock runs the pushes per report; rate-limit to 10 s.
+			 * A report inside the window is pushed when it ends, not
+			 * dropped: the G1615 reports again once its LAN route is
+			 * back, and its WAN LED stays off until it is pushed.
+			 */
+			{
+				time_t el = time(NULL) - s->last_push;
+
+				if (fresh || el < 0 || el >= 10)
+					uloop_timeout_set(&s->reg_timer, 300);
+				else if (!s->reg_timer.pending)
+					uloop_timeout_set(&s->reg_timer,
+							  (int)(10 - el) * 1000 + 300);
+			}
 		}
 		/* Stock answer has no rpcMethod (AV5 0x21dc0). */
 		resp = json_object_new_object();
@@ -1114,8 +1750,14 @@ static void store_raw_event(struct rp_slave *s, uint32_t ev, const uint8_t *b, s
 	json_object *e = json_object_new_object();
 	char key[12];
 	size_t n = len > RP_MAX_RAW_EVENT ? RP_MAX_RAW_EVENT : len, i;
-	char *hex = malloc(n * 2 + 1);
+	char *hex;
 
+	/* event numbers past the table are not kept: the list stays bounded */
+	if (ev >= RP_EV_MAX) {
+		json_object_put(e);
+		return;
+	}
+	hex = malloc(n * 2 + 1);
 	if (hex) {
 		for (i = 0; i < n; i++) {
 			hex[i * 2] = hx[b[i] >> 4];
@@ -1155,13 +1797,218 @@ static json_object *parse_body_json(const uint8_t *b, size_t len)
 	return o;
 }
 
+/*
+ * ZSCP alarm (event 12), G1615 zscp_notify_slave_event / Zscp_Alarm_Proc:
+ * cJSON_Print text {"eventName":<name>,"eventType":"ALARM"|"EVENT",
+ * "timeInterval","parameters":{..},"sn"}, names from table 0x6A3C0
+ * (FSU_UPLINK_PON_EXCEPTION, FSU_WIFI_NAME_CONFLICT, FSU_WIFI_BSSID_CONFLICT,
+ * STA_WLAN_DEV_REFUSED, FSU_TEMP_ABNORMAL...); "<name>_CLEAR" clears
+ * <name>. ALARMs are kept as active until cleared; all go to the history.
+ *
+ * Active alarms are keyed by name + instance field. Stock builds the raise
+ * and its _CLEAR from the same record, so the field is the same in both:
+ * cspd sends FSU_UPLINK_PON_EXCEPTION[_CLEAR] with parameters.reason
+ * TRANSMIT_OPTICAL_POWER or RECEIVE_OPTICAL_POWER (two instances). For the
+ * WiFi conflicts BSSID is inferred, not traced to the FSU sender: the AV5
+ * FMU twin zscp_deal_wifi_{name,bssid}_conflict(rec, raise) fills SSID and
+ * BSSID from one record for raise and clear, and the fttr builders have the
+ * same layout. SSID_NAME is not used: a name conflict is fixed by renaming.
+ * Other names have one instance. A _CLEAR without the field (or with an
+ * all-zero BSSID) clears every instance of the name.
+ */
+static const char *zscp_alarm_inst(const char *name, json_object *o)
+{
+	json_object *p;
+	const char *f = NULL, *v;
+
+	if (strstr(name, "PON_EXCEPTION"))
+		f = "reason";
+	else if (strstr(name, "_WIFI_NAME_CONFLICT") ||
+		 strstr(name, "_WIFI_BSSID_CONFLICT"))
+		f = "BSSID";
+	if (!f || !json_object_object_get_ex(o, "parameters", &p))
+		return "";
+	v = jstr(p, f);
+	if (!v || !strcmp(v, "00:00:00:00:00:00"))
+		return "";
+	return v;
+}
+
+static void zscp_alarm(struct rp_slave *s, json_object *o)
+{
+	const char *name = jstr(o, "eventName"), *type = jstr(o, "eventType");
+	const char *inst;
+	size_t nl;
+	char base[96], key[160], del[RP_MAX_ALARMS][160];
+	int nd = 0, i;
+
+	if (!name || !*name)
+		return;
+	nl = strlen(name);
+	if (nl >= sizeof(base))	/* stock names fit in 64 bytes */
+		return;
+	if (nl > 6 && !strcmp(name + nl - 6, "_CLEAR")) {
+		snprintf(base, sizeof(base), "%.*s", (int)(nl - 6), name);
+		inst = zscp_alarm_inst(base, o);
+		json_object_object_foreach(s->alarms_active, k, v) {
+			const char *vn = jstr(v, "eventName"), *vi;
+
+			if (nd >= RP_MAX_ALARMS || !vn || strcmp(vn, base))
+				continue;
+			vi = zscp_alarm_inst(base, v);
+			if (*inst && *vi && strcasecmp(inst, vi))
+				continue;
+			snprintf(del[nd++], sizeof(del[0]), "%s", k);
+		}
+		for (i = 0; i < nd; i++) {
+			json_object_object_del(s->alarms_active, del[i]);
+			rp_log(LOG_NOTICE, "slave %s alarm %s cleared", s->mac_str, del[i]);
+		}
+		if (!nd)
+			rp_log(LOG_DEBUG, "slave %s alarm %s [%s] clear: not active",
+			       s->mac_str, base, inst);
+		return;
+	}
+	if (type && strcmp(type, "ALARM"))
+		return;
+	inst = zscp_alarm_inst(name, o);
+	if (*inst) {
+		snprintf(key, sizeof(key), "%s|%s", name, inst);
+		for (char *c = key + strlen(name) + 1; *c; c++)
+			if (*c >= 'a' && *c <= 'z')
+				*c -= 'a' - 'A';
+	} else {
+		snprintf(key, sizeof(key), "%s", name);
+	}
+	if (!json_object_object_get_ex(s->alarms_active, key, NULL) &&
+	    json_object_object_length(s->alarms_active) >= RP_MAX_ALARMS)
+		return;
+	rp_log(LOG_NOTICE, "slave %s alarm %s raised", s->mac_str, key);
+	json_object_object_add(s->alarms_active, key, json_object_get(o));
+}
+
+/*
+ * MF alarm (event 30, ID_FTTR_MF_ALARM_S_TO_M). The stock G1615 sends one
+ * name on it: AP_UPLINK_PON_EXCEPTION from cspd's optical power monitor
+ * (OpticalTx/RxpwerControl in sub_2B948), through fttr_trans_mf_alarm and
+ * mf_agent's fttr_alarm_json_create_optical. cJSON_Print text
+ * {"eventName","eventType":"ALARM","timeInterval":"0","parameters":
+ * {"reason":"TRANSMIT_OPTICAL_POWER"|"RECEIVE_OPTICAL_POWER","power":"%.2f",
+ * "threshold":"<low alarm>-<high alarm>"},"sn"}, all values strings, each
+ * from a 64-byte field of cspd's record. One raise per excursion from the
+ * normal state, at most one per hour per slave (cspd's MF window).
+ *
+ * There is no AP_UPLINK_PON_EXCEPTION_CLEAR anywhere in the stock slave, so
+ * this is kept as "last exception seen" per reason, not in alarms_active
+ * (it would never go away). Active and clear stay with the FSU twin that
+ * cspd sends at the same time on event 12 (zscp_alarm). Stock limit: cspd
+ * lets one ZSCP alarm through per 24 h, raise and _CLEAR sharing the same
+ * timestamp, so a FSU _CLEAR within 24 h of the raise is dropped on the
+ * slave and the FSU active entry normally stays.
+ * No clear from polled power either: threshold is always the alarm pair
+ * while a warn threshold may have fired, and resume has hysteresis.
+ * The stock AV5 master only forwards it to the cloud and sends no ack;
+ * neither do we.
+ */
+static void mf_alarm(struct rp_slave *s, json_object *o)
+{
+	const char *name = jstr(o, "eventName"), *v;
+	json_object *p, *e, *old, *c;
+	char reason[64], power[64], thr[64], key[64];
+	int count = 1;
+	char *k;
+
+	if (!name || strcmp(name, "AP_UPLINK_PON_EXCEPTION"))
+		return;
+	if (!json_object_object_get_ex(o, "parameters", &p) ||
+	    !json_object_is_type(p, json_type_object))
+		return;
+	v = jstr(p, "reason");
+	if (!v || !*v)
+		return;
+	snprintf(reason, sizeof(reason), "%s", v);
+	v = jstr(p, "power");
+	snprintf(power, sizeof(power), "%s", v ? v : "");
+	v = jstr(p, "threshold");
+	snprintf(thr, sizeof(thr), "%s", v ? v : "");
+	snprintf(key, sizeof(key), "%s", reason);
+	for (k = key; *k; k++)
+		if (*k >= 'a' && *k <= 'z')
+			*k -= 'a' - 'A';
+	rp_log(LOG_WARNING, "slave %s uplink PON exception: %s power %s dBm (threshold %s)",
+	       s->mac_str, reason, power, thr);
+	if (json_object_object_get_ex(s->uplink_pon, key, &old)) {
+		if (json_object_object_get_ex(old, "count", &c))
+			count = json_object_get_int(c) + 1;
+	} else if (json_object_object_length(s->uplink_pon) >= RP_MAX_UPLINK_PON) {
+		rp_log(LOG_DEBUG, "slave %s uplink PON reason %s not kept: table full",
+		       s->mac_str, key);
+		return;
+	}
+	e = json_object_new_object();
+	json_object_object_add(e, "reason", json_object_new_string(reason));
+	json_object_object_add(e, "power", json_object_new_string(power));
+	json_object_object_add(e, "threshold", json_object_new_string(thr));
+	json_object_object_add(e, "time", json_object_new_int64((int64_t)time(NULL)));
+	json_object_object_add(e, "count", json_object_new_int(count));
+	json_object_object_add(s->uplink_pon, key, e);
+}
+
+/* ZSCP performance data answer (event 44): kept per field id, raw. */
+static void zscp_perf(struct rp_slave *s, const uint8_t *b, size_t len)
+{
+	static const char hx[] = "0123456789abcdef";
+	const uint8_t *msg;
+	size_t mlen, i;
+	uint32_t field;
+	json_object *e;
+	struct rp_mf *m, *tmp;
+	char key[12], *hex;
+
+	if (rp_perf_parse(b, len, &field, &msg, &mlen)) {
+		stat_frames_bad++;
+		return;
+	}
+	snprintf(key, sizeof(key), "%u", field);
+	if (mlen > RP_MAX_RAW_EVENT)
+		mlen = RP_MAX_RAW_EVENT;
+	hex = malloc(mlen * 2 + 1);
+	if (!hex)
+		return;
+	for (i = 0; i < mlen; i++) {
+		hex[i * 2] = hx[msg[i] >> 4];
+		hex[i * 2 + 1] = hx[msg[i] & 15];
+	}
+	hex[mlen * 2] = '\0';
+	e = json_object_new_object();
+	json_object_object_add(e, "field", json_object_new_int64(field));
+	json_object_object_add(e, "len", json_object_new_int((int)(len - 10)));
+	/* packed protobuf-c message; the schema is not known here */
+	json_object_object_add(e, "gpb_hex", json_object_new_string(hex));
+	json_object_object_add(e, "time", json_object_new_int64((int64_t)time(NULL)));
+	free(hex);
+	/* The caller gets its answer even when the store is full. */
+	list_for_each_entry_safe(m, tmp, &mf_pending, list) {
+		if (m->proto != CH_PERF || memcmp(m->mac, s->mac, 6) || strcmp(m->seq, key))
+			continue;
+		req_finish(m, e, NULL);
+		break;
+	}
+	if (json_object_object_get_ex(s->perf, key, NULL) ||
+	    json_object_object_length(s->perf) < RP_MAX_PERF)
+		json_object_object_add(s->perf, key, e);
+	else
+		json_object_put(e);
+}
+
 static void handle_binary(const uint8_t *p, size_t len, struct in_addr peer,
 			  struct in_addr local)
 {
 	struct rp_sevent ev;
 	struct rp_slave *s;
 	json_object *o;
-	char mac[18];
+	char mac[18], *txt;
+	size_t tlen;
 
 	if (rp_sevent_parse(p, len, &ev)) {
 		stat_frames_bad++;
@@ -1180,6 +2027,19 @@ static void handle_binary(const uint8_t *p, size_t len, struct in_addr peer,
 	store_raw_event(s, ev.event, ev.body, ev.len);
 
 	switch (ev.event) {
+	case RP_EV_ZSCP_OPERESP:
+		txt = rp_zscp_body_text(ev.body, ev.len, RP_MAX_INFLATE, &tlen);
+		o = txt ? json_tokener_parse(txt) : NULL;
+		free(txt);
+		if (o && json_object_is_type(o, json_type_object)) {
+			zscp_handle_resp(s, o);
+		} else {
+			stat_frames_bad++;
+			rp_log(LOG_INFO, "bad ZSCP answer from %s (%zu bytes)", mac, ev.len);
+		}
+		if (o)
+			json_object_put(o);
+		break;
 	case RP_EV_MF_CMDRESP:
 		o = parse_body_json(ev.body, ev.len);
 		if (o) {
@@ -1192,19 +2052,26 @@ static void handle_binary(const uint8_t *p, size_t len, struct in_addr peer,
 	case RP_EV_MF_REPORT:
 		o = parse_body_json(ev.body, ev.len);
 		if (o) {
-			const char *seq;
-
-			jset(&s->upgrade, json_object_get(o));
-			slave_notify(s, "slave.report", o);
-			if (mf_find_seq(o, &seq))
-				mf_handle_resp(s, o);
+			rp_log_json("mf report", s->mac_str,
+				    json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN));
+			mf_handle_report(s, o);
+			slave_notify(s, "slave.report", s->upgrade);
 			json_object_put(o);
 		}
+		break;
+	case RP_EV_ZSCP_PERF_DATA:
+		zscp_perf(s, ev.body, ev.len);
 		break;
 	case RP_EV_MF_ALARM:
 	case RP_EV_ZSCP_ALARM:
 		o = parse_body_json(ev.body, ev.len);
 		if (o) {
+			rp_log_json("alarm", s->mac_str,
+				    json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN));
+			if (ev.event == RP_EV_ZSCP_ALARM)
+				zscp_alarm(s, o);
+			else
+				mf_alarm(s, o);
 			json_object_object_add(o, "event", json_object_new_int((int)ev.event));
 			json_object_object_add(o, "time", json_object_new_int64((int64_t)time(NULL)));
 			slave_notify(s, "slave.alarm", o);
@@ -1687,64 +2554,103 @@ static int upg_start(const char *path, struct in_addr allow, const char *model)
 }
 
 /* ------------------------------------------------------------------ */
-/* WAN LED follow + poll (own design for the poll)                     */
+/* WAN LED after a restart, poll, offline check (own design)           */
 
-static void wan_status_cb(struct ubus_request *req, int type, struct blob_attr *msg)
-{
-	static const struct blobmsg_policy pol = { "up", BLOBMSG_TYPE_BOOL };
-	struct blob_attr *up = NULL;
-	int *res = req->priv;
-
-	(void)type;
-	blobmsg_parse(&pol, 1, &up, blob_data(msg), blob_len(msg));
-	*res = up ? blobmsg_get_bool(up) : 0;
-}
-
-static void wan_timer_cb(struct uloop_timeout *t)
+/*
+ * Slaves restored from the state file do not register again while their
+ * link stays up: send them the WAN LED on once at start (a build that
+ * followed the WAN state may have left it off).
+ */
+static void wanled_timer_cb(struct uloop_timeout *t)
 {
 	struct rp_slave *s;
-	char obj[64];
-	uint32_t id;
-	int up = 0;
 	uint8_t led[4];
 
-	uloop_timeout_set(t, 10000);
-	if (!ubus || !cfg.push_wanled)
+	(void)t;
+	if (!cfg.push_wanled)
 		return;
-	snprintf(obj, sizeof(obj), "network.interface.%s", cfg.wan_interface);
-	if (ubus_lookup_id(ubus, obj, &id))
-		return;
-	blob_buf_init(&bb, 0);
-	if (ubus_invoke(ubus, id, "status", bb.head, wan_status_cb, &up, 2000))
-		return;
-	if (up == wan_up)
-		return;
-	wan_up = up;
-	rp_build_wanled(led, up);
+	rp_build_wanled(led, 1);
 	list_for_each_entry(s, &slaves, list)
 		if (s->registered && slave_supports(s, RP_EV_WANLEDSTATUS))
 			send_event(s, RP_EV_WANLEDSTATUS, led, sizeof(led));
 }
 
-static void poll_timer_cb(struct uloop_timeout *t)
+/* Offline when nothing came from the slave for offline_timeout s. */
+static void health_timer_cb(struct uloop_timeout *t)
 {
 	struct rp_slave *s;
+
+	uloop_timeout_set(t, 5000);
+	list_for_each_entry(s, &slaves, list) {
+		if (!s->online || !slave_silent(s))
+			continue;
+		s->online = false;
+		rp_log(LOG_NOTICE, "slave %s offline: nothing received for %d s", s->mac_str,
+		       cfg.offline_timeout);
+		slave_notify(s, "slave.offline", NULL);
+	}
+}
+
+/*
+ * Route of a query (own design, user decision): MF first; ZSCP when MF is
+ * missing on the slave, forced off by force_channel, or as the fallback
+ * for one call when MF fails.
+ */
+struct route {
+	const char *method;
+	const char *mf;		/* MF CmdType, NULL = ZSCP only */
+	const char *zscp;	/* ZSCP CmdType, NULL = MF only */
+};
+
+static bool use_mf(struct rp_slave *s, const struct route *r)
+{
+	if (!r->mf || !slave_supports(s, RP_EV_MF_CMDREQ))
+		return false;
+	return !(r->zscp && cfg.force_channel == FORCE_ZSCP);
+}
+
+static void poll_timer_cb(struct uloop_timeout *t)
+{
+	static const struct route r = { "poll", "GET_SFU_INFO", "GET_FSU_INFO" };
+	struct rp_slave *s;
+	struct rp_mf *m;
+	char mac12[13];
 
 	if (cfg.poll_interval <= 0)
 		return;
 	uloop_timeout_set(t, cfg.poll_interval * 1000);
 	list_for_each_entry(s, &slaves, list) {
-		if (!s->registered)
+		if (!s->registered || poll_pending(s))
 			continue;
-		if (slave_supports(s, RP_EV_MF_CMDREQ))
-			mf_send(s, "GET_SFU_INFO", NULL, NULL, 0);
+		rp_mac_fmt12(s->mac, mac12);
+		if (use_mf(s, &r)) {
+			m = req_new(s, CH_MF, r.mf);
+			if (!m)
+				continue;
+			if (slave_supports(s, RP_EV_ZSCP_OPEREQ)) {
+				snprintf(m->zcmd, sizeof(m->zcmd), "%s", r.zscp);
+				m->zkv = json_object_new_object();
+				json_object_object_add(m->zkv, "MAC", json_object_new_string(mac12));
+			}
+		} else if (slave_supports(s, RP_EV_ZSCP_OPEREQ)) {
+			/* MAC only sets FSUList.Num (G1615 sub_2B7D4). */
+			m = req_new(s, CH_ZSCP, r.zscp);
+			if (!m)
+				continue;
+			m->zkv = json_object_new_object();
+			json_object_object_add(m->zkv, "MAC", json_object_new_string(mac12));
+		} else {
+			continue;
+		}
+		req_start(NULL, NULL, s, m, 0);
 	}
 }
 
 /* ------------------------------------------------------------------ */
 /* ubus                                                                */
 
-static void add_slave_summary(struct rp_slave *s)
+/* counts: list only; info carries alarms_active and uplink_pon in full. */
+static void add_slave_summary(struct rp_slave *s, bool counts)
 {
 	char mac[18], ip[INET_ADDRSTRLEN];
 	time_t now = time(NULL);
@@ -1757,8 +2663,15 @@ static void add_slave_summary(struct rp_slave *s)
 	blobmsg_add_string(&bb, "ip", inet_ntop(AF_INET, &s->ip, ip, sizeof(ip)));
 	blobmsg_add_u8(&bb, "online", s->online);
 	blobmsg_add_u8(&bb, "registered", s->registered);
-	blobmsg_add_u32(&bb, "last_seen", s->last_seen ? (uint32_t)(now - s->last_seen) : 0);
-	blobmsg_add_u32(&bb, "since", s->reg_time ? (uint32_t)(now - s->reg_time) : 0);
+	/* s since the last frame from it (none yet: absent) */
+	if (s->last_rx)
+		blobmsg_add_u32(&bb, "last_seen", (uint32_t)(mono() - s->last_rx));
+	/* registration age in s (monotonic: an NTP step does not change it) */
+	if (s->reg_mono)
+		blobmsg_add_u32(&bb, "since", (uint32_t)(mono() - s->reg_mono));
+	else
+		blobmsg_add_u32(&bb, "since", s->reg_time && now > s->reg_time ?
+				(uint32_t)(now - s->reg_time) : 0);
 	blobmsg_add_u32(&bb, "clients", (uint32_t)json_object_object_length(s->sta));
 	for (i = 0; i < ARRAY_SIZE(keys); i++) {
 		const char *v = jstr(s->br0, keys[i]);
@@ -1767,10 +2680,30 @@ static void add_slave_summary(struct rp_slave *s)
 			blobmsg_add_string(&bb, keys[i], v);
 	}
 	blobmsg_add_u8(&bb, "mf", slave_supports(s, RP_EV_MF_CMDREQ));
+	blobmsg_add_u8(&bb, "zscp", slave_supports(s, RP_EV_ZSCP_OPEREQ));
+	if (!counts)
+		return;
+	blobmsg_add_u32(&bb, "alarms_active", (uint32_t)json_object_object_length(s->alarms_active));
+	blobmsg_add_u32(&bb, "uplink_pon", (uint32_t)json_object_object_length(s->uplink_pon));
+	/* uplink_pon is the last exception seen per reason, never cleared */
+	{
+		int64_t last = 0;
+
+		json_object_object_foreach(s->uplink_pon, k, v) {
+			json_object *t;
+
+			(void)k;
+			if (json_object_object_get_ex(v, "time", &t) &&
+			    json_object_get_int64(t) > last)
+				last = json_object_get_int64(t);
+		}
+		if (last > 0)
+			blobmsg_add_u64(&bb, "uplink_pon_time", (uint64_t)last);
+	}
 }
 
 enum { A_MAC, A_CMD, A_PARAMS, A_PATH, A_AUTOREBOOT, A_EVENT, A_HEX, A_STATE,
-       A_CONFIRM, __A_MAX };
+       A_CONFIRM, A_RADIO, A_FIELD, A_FORCE, __A_MAX };
 static const struct blobmsg_policy arg_pol[__A_MAX] = {
 	[A_MAC] = { "mac", BLOBMSG_TYPE_STRING },
 	[A_CMD] = { "cmd", BLOBMSG_TYPE_STRING },
@@ -1781,6 +2714,9 @@ static const struct blobmsg_policy arg_pol[__A_MAX] = {
 	[A_HEX] = { "hex", BLOBMSG_TYPE_STRING },
 	[A_STATE] = { "state", BLOBMSG_TYPE_BOOL },
 	[A_CONFIRM] = { "confirm", BLOBMSG_TYPE_STRING },
+	[A_RADIO] = { "radio", BLOBMSG_TYPE_STRING },
+	[A_FIELD] = { "field", BLOBMSG_TYPE_INT32 },
+	[A_FORCE] = { "force", BLOBMSG_TYPE_BOOL },
 };
 
 static struct rp_slave *arg_slave(struct blob_attr **tb)
@@ -1790,6 +2726,16 @@ static struct rp_slave *arg_slave(struct blob_attr **tb)
 	if (!tb[A_MAC] || rp_mac_parse(blobmsg_get_string(tb[A_MAC]), mac))
 		return NULL;
 	return slave_find(mac);
+}
+
+static bool arg_confirm(struct blob_attr **tb, const char *word)
+{
+	return tb[A_CONFIRM] && !strcmp(blobmsg_get_string(tb[A_CONFIRM]), word);
+}
+
+static const char *force_name(int f)
+{
+	return f == FORCE_MF ? "mf" : f == FORCE_ZSCP ? "zscp" : "off";
 }
 
 static int u_status(struct ubus_context *ctx, struct ubus_object *obj,
@@ -1807,10 +2753,15 @@ static int u_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&bb, "frames_bad", (uint32_t)stat_frames_bad);
 	blobmsg_add_u32(&bb, "out_ok", (uint32_t)stat_out_ok);
 	blobmsg_add_u32(&bb, "out_fail", (uint32_t)stat_out_fail);
-	blobmsg_add_u8(&bb, "wan_up", wan_up > 0);
+	blobmsg_add_u8(&bb, "push_wanled", cfg.push_wanled);
 	blobmsg_add_u8(&bb, "mesh_enable", mesh_enabled());
 	blobmsg_add_u8(&bb, "allow_wifi_set", cfg.allow_wifi_set);
+	blobmsg_add_u8(&bb, "allow_mf_set", cfg.allow_mf_set);
 	blobmsg_add_u8(&bb, "allow_reset", cfg.allow_reset);
+	blobmsg_add_u32(&bb, "offline_timeout", (uint32_t)cfg.offline_timeout);
+	blobmsg_add_u32(&bb, "mf_timeout", (uint32_t)cfg.mf_timeout);
+	blobmsg_add_u32(&bb, "zscp_timeout", (uint32_t)cfg.zscp_timeout);
+	blobmsg_add_string(&bb, "force_channel", force_name(cfg.force_channel));
 	blobmsg_add_u8(&bb, "upgrade_serving", upg.lfd.fd >= 0);
 	return ubus_send_reply(ctx, req, bb.head);
 }
@@ -1827,7 +2778,7 @@ static int u_list(struct ubus_context *ctx, struct ubus_object *obj,
 	a = blobmsg_open_array(&bb, "slaves");
 	list_for_each_entry(s, &slaves, list) {
 		t = blobmsg_open_table(&bb, NULL);
-		add_slave_summary(s);
+		add_slave_summary(s, true);
 		blobmsg_close_table(&bb, t);
 	}
 	blobmsg_close_array(&bb, a);
@@ -1840,6 +2791,7 @@ static int u_info(struct ubus_context *ctx, struct ubus_object *obj,
 {
 	struct blob_attr *tb[__A_MAX];
 	struct rp_slave *s;
+	json_object *act;
 
 	(void)obj; (void)method;
 	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
@@ -1847,7 +2799,9 @@ static int u_info(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!s)
 		return UBUS_STATUS_NOT_FOUND;
 	blob_buf_init(&bb, 0);
-	add_slave_summary(s);
+	add_slave_summary(s, false);
+	if (slave_region(s) >= 0)
+		blobmsg_add_u32(&bb, "region_code", (uint32_t)slave_region(s));
 	if (s->br0)
 		blobmsg_add_json_element(&bb, "report", s->br0);
 	if (s->cap_slave)
@@ -1858,36 +2812,33 @@ static int u_info(struct ubus_context *ctx, struct ubus_object *obj,
 	if (s->sfu_info)
 		blobmsg_add_json_element(&bb, "sfu_info", s->sfu_info);
 	blobmsg_add_json_element(&bb, "alarms", s->alarms);
+	act = json_object_new_array();
+	json_object_object_foreach(s->alarms_active, k, v) {
+		(void)k;
+		json_object_array_add(act, json_object_get(v));
+	}
+	blobmsg_add_json_element(&bb, "alarms_active", act);
+	json_object_put(act);
+	blobmsg_add_json_element(&bb, "uplink_pon", s->uplink_pon);
+	blobmsg_add_json_element(&bb, "perf", s->perf);
 	if (s->upgrade)
 		blobmsg_add_json_element(&bb, "upgrade", s->upgrade);
 	blobmsg_add_json_element(&bb, "events", s->events);
 	return ubus_send_reply(ctx, req, bb.head);
 }
 
-/* Defer the ubus reply until event 32 or the timeout. */
-static int mf_call(struct ubus_context *ctx, struct ubus_request_data *req,
-		   struct rp_slave *s, const char *cmd, json_object *params, int tmo_s)
+/* Explain a refusal to the caller (ubus CLI prints it), then the status. */
+static int mgmt_refuse(struct ubus_context *ctx, struct ubus_request_data *req,
+		       struct rp_slave *s, const char *method, const char *err,
+		       int status)
 {
-	struct rp_mf *m;
-
-	if (!s->registered)
-		return UBUS_STATUS_NO_DATA;
-	if (!slave_supports(s, RP_EV_MF_CMDREQ))
-		return UBUS_STATUS_NOT_SUPPORTED;
-	m = calloc(1, sizeof(*m));
-	if (!m)
-		return UBUS_STATUS_UNKNOWN_ERROR;
-	memcpy(m->mac, s->mac, 6);
-	snprintf(m->cmd, sizeof(m->cmd), "%s", cmd);
-	if (mf_send(s, cmd, params, m->seq, sizeof(m->seq))) {
-		free(m);
-		return UBUS_STATUS_UNKNOWN_ERROR;
-	}
-	m->tmo.cb = mf_tmo_cb;
-	list_add_tail(&m->list, &mf_pending);
-	ubus_defer_request(ctx, req, &m->req);
-	uloop_timeout_set(&m->tmo, (tmo_s > 0 ? tmo_s : cfg.mf_timeout) * 1000);
-	return 0;
+	blob_buf_init(&bb, 0);
+	blobmsg_add_u8(&bb, "ok", 0);
+	blobmsg_add_string(&bb, "cmd", method);
+	blobmsg_add_string(&bb, "error", err);
+	ubus_send_reply(ctx, req, bb.head);
+	rp_log(LOG_INFO, "%s for %s refused: %s", method, s ? s->mac_str : "-", err);
+	return status;
 }
 
 static json_object *params_from(struct blob_attr *a)
@@ -1905,16 +2856,361 @@ static json_object *params_from(struct blob_attr *a)
 	return o;
 }
 
-/* MF commands a caller may send through "mf" (stock table G1615 0x6a1f0). */
+/* Field names in the spelling the checks use (mf_mqtt cJSON keys ignore case). */
+static const char *const known_keys[] = {
+	"SSIDIndex", "SSID", "ENCRYPT", "PWD", "Enable", "SSIDAdvertisementEnabled",
+	"Standard", "RadioType", "TransmitPower", "FrequencyWidth", "Channel",
+	"StartTime", "EndTime", "ControlCycle", "LockStatus", "LockReason",
+	"Duration", "MAC", "PortIndex", "ScanType", "Type", "AutoChannelEnable",
+};
+
+/*
+ * Caller params to an object of JSON strings (mf-param-audit 2.1): numbers
+ * as decimal text, Enable true/false as "1"/"0", the two *Enable(d) flags
+ * as "true"/"false", null dropped; objects, arrays and other booleans are
+ * refused. Known keys get their canonical spelling.
+ */
+static json_object *norm_params(json_object *in, const char **err)
+{
+	json_object *out = json_object_new_object();
+	char num[32];
+
+	*err = NULL;
+	if (!in)
+		return out;
+	if (!json_object_is_type(in, json_type_object)) {
+		*err = "params must be a table";
+		goto fail;
+	}
+	json_object_object_foreach(in, k, v) {
+		const char *key = k, *val = NULL;
+		size_t i;
+
+		for (i = 0; i < ARRAY_SIZE(known_keys); i++)
+			if (!strcasecmp(k, known_keys[i]))
+				key = known_keys[i];
+		if (!strcasecmp(k, "CmdType") || !strcasecmp(k, "SequenceId")) {
+			*err = "CmdType and SequenceId are set by zte-roompond";
+			goto fail;
+		}
+		switch (json_object_get_type(v)) {
+		case json_type_null:
+			continue;
+		case json_type_string:
+			val = json_object_get_string(v);
+			break;
+		case json_type_int:
+			snprintf(num, sizeof(num), "%" PRId64, json_object_get_int64(v));
+			val = num;
+			break;
+		case json_type_double:
+			snprintf(num, sizeof(num), "%.15g", json_object_get_double(v));
+			val = num;
+			break;
+		case json_type_boolean:
+			if (!strcmp(key, "Enable"))
+				val = json_object_get_boolean(v) ? "1" : "0";
+			else if (!strcmp(key, "SSIDAdvertisementEnabled") ||
+				 !strcmp(key, "AutoChannelEnable"))
+				val = json_object_get_boolean(v) ? "true" : "false";
+			else {
+				*err = "a true/false value is only taken for Enable, SSIDAdvertisementEnabled and AutoChannelEnable";
+				goto fail;
+			}
+			break;
+		default:
+			*err = "values must be strings, numbers or true/false";
+			goto fail;
+		}
+		if (json_object_object_get_ex(out, key, NULL)) {
+			*err = "a field is given twice";
+			goto fail;
+		}
+		/* obj_kv passes 16 fields on; one is left for RadioType or MAC */
+		if (json_object_object_length(out) >= 15) {
+			*err = "at most 15 fields";
+			goto fail;
+		}
+		json_object_object_add(out, key, json_object_new_string(val));
+	}
+	return out;
+fail:
+	json_object_put(out);
+	return NULL;
+}
+
+static const char *pstr(json_object *o, const char *key)
+{
+	return jstr(o, key);
+}
+
+static void pset(json_object *o, const char *key, const char *val)
+{
+	json_object_object_add(o, key, json_object_new_string(val));
+}
+
+/* Highest SSIDIndex: 4 per WLAN band (WiFiBandsCapability), 8 by default. */
+static int slave_ssid_max(struct rp_slave *s)
+{
+	const char *n = jstr(s->sfu_info, "WiFiBandsCapability");
+	int b = n ? atoi(n) : 0;
+
+	return b >= 1 && b <= 4 ? 4 * b : 8;
+}
+
+/*
+ * Start a query or setting along its route. mfp: MF fields (taken), zkv:
+ * ZSCP fields (taken, NULL = the call has no ZSCP form for these fields).
+ * zwhy: why there is no ZSCP form, for a refusal on slaves without MF.
+ */
+static int route_call(struct ubus_context *ctx, struct ubus_request_data *req,
+		      struct rp_slave *s, const struct route *r, json_object *mfp,
+		      json_object *zkv, bool is_set, const char *zwhy)
+{
+	bool zscp_ok = r->zscp && zkv && slave_supports(s, RP_EV_ZSCP_OPEREQ);
+	struct rp_mf *m;
+
+	if (!s->registered) {
+		if (mfp)
+			json_object_put(mfp);
+		if (zkv)
+			json_object_put(zkv);
+		return UBUS_STATUS_NO_DATA;
+	}
+	if (use_mf(s, r) && !(zscp_ok && cfg.force_channel == FORCE_ZSCP)) {
+		m = req_new(s, CH_MF, r->mf);
+		if (m && zscp_ok && cfg.force_channel != FORCE_MF) {
+			snprintf(m->zcmd, sizeof(m->zcmd), "%s", r->zscp);
+			m->zkv = zkv;
+			zkv = NULL;
+		}
+		if (m)
+			m->mfp = mfp;
+		else if (mfp)
+			json_object_put(mfp);
+	} else if (zscp_ok) {
+		if (mfp)
+			json_object_put(mfp);
+		m = req_new(s, CH_ZSCP, r->zscp);
+		if (m)
+			m->zkv = zkv;
+		else
+			json_object_put(zkv);
+		zkv = NULL;
+	} else {
+		bool forced = cfg.force_channel == FORCE_ZSCP && r->zscp && !zkv &&
+			      r->mf && slave_supports(s, RP_EV_MF_CMDREQ);
+
+		if (mfp)
+			json_object_put(mfp);
+		if (zkv)
+			json_object_put(zkv);
+		if (forced)
+			return mgmt_refuse(ctx, req, s, r->method, zwhy ? zwhy :
+					   "force_channel zscp, and ZSCP has no form of this call",
+					   UBUS_STATUS_NOT_SUPPORTED);
+		if (!r->mf || !slave_supports(s, RP_EV_MF_CMDREQ))
+			return mgmt_refuse(ctx, req, s, r->method, r->zscp && zwhy ? zwhy :
+					   r->zscp ? "the slave lists neither MF (event 31) nor ZSCP (event 17)" :
+					   "the slave does not list MF (event 31), and ZSCP has no such operation",
+					   UBUS_STATUS_NOT_SUPPORTED);
+		return mgmt_refuse(ctx, req, s, r->method,
+				   "the slave does not list ZSCP (event 17)",
+				   UBUS_STATUS_NOT_SUPPORTED);
+	}
+	if (zkv)
+		json_object_put(zkv);
+	if (!m)
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	m->is_set = is_set;
+	return req_start(ctx, req, s, m, 0);
+}
+
+/* Read-only queries with an MF and/or a ZSCP form (zscp-spec section 3). */
+static const struct route r_sfu = { "sfu_info", "GET_SFU_INFO", "GET_FSU_INFO" };
+static const struct route r_pon = { "pon_info", "GET_SFU_UPPON_INFO", "GET_FSU_UPPON_INFO" };
+static const struct route r_clients = { "clients", "GET_STA_INFO", "GET_EX_STA_INFO" };
+static const struct route r_wifi = { "wifi", "GET_SFU_WIFI_INFO_ALL", "GET_FSU_WLAN_SSID_INFO" };
+static const struct route r_radio = { "radio", "GET_FU_RADIO_INFO", "GET_FSU_WLAN_RADIO_INFO" };
+static const struct route r_neighbor = { "neighbor", "GET_WIFI_NEIGHBOR", "GET_WIFI_NEIGHBOR" };
+static const struct route r_lan = { "lan_info", NULL, "GET_FSU_LAN_INFO" };
+static const struct route r_ext = { "ext_clients", NULL, "GET_EX_STA_INFO" };
+static const struct route r_set_wifi = { "set_wifi", "SET_FU_WIFI_INFO", "SET_FSU_WLAN_SSID_INFO" };
+static const struct route r_set_radio = { "set_radio", "SET_FU_RADIO_INFO", "SET_FSU_WLAN_RADIO_INFO" };
+static const struct route r_reboot = { "reboot", "SET_SFU_REBOOT", NULL };
+static const struct route r_reset = { "reset", "SET_SFU_RECOVERY", NULL };
+
+static int u_query(struct ubus_context *ctx, struct ubus_request_data *req,
+		   struct blob_attr *msg, const struct route *r)
+{
+	struct blob_attr *tb[__A_MAX];
+	struct rp_slave *s;
+	json_object *zkv = r->zscp ? json_object_new_object() : NULL;
+	char mac12[13];
+
+	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
+	s = arg_slave(tb);
+	if (!s) {
+		if (zkv)
+			json_object_put(zkv);
+		return UBUS_STATUS_NOT_FOUND;
+	}
+	/*
+	 * GET_FSU_INFO: MAC = the slave, only sets FSUList.Num. GET_EX_STA_INFO
+	 * takes no MAC for the full list (there it filters one station).
+	 */
+	if (r == &r_sfu) {
+		rp_mac_fmt12(s->mac, mac12);
+		pset(zkv, "MAC", mac12);
+	}
+	return route_call(ctx, req, s, r, NULL, zkv, false, NULL);
+}
+
+#define U_QUERY(fn, route)							\
+static int fn(struct ubus_context *ctx, struct ubus_object *obj,		\
+	      struct ubus_request_data *req, const char *method,		\
+	      struct blob_attr *msg)						\
+{										\
+	(void)obj; (void)method;						\
+	return u_query(ctx, req, msg, &route);					\
+}
+
+U_QUERY(u_sfu_info, r_sfu)
+U_QUERY(u_pon_info, r_pon)
+U_QUERY(u_clients, r_clients)
+U_QUERY(u_wifi, r_wifi)
+U_QUERY(u_lan_info, r_lan)
+
+/* Optional params.MAC: one station (12 hex), else all (G1615 0x2a528). */
+static int u_ext_clients(struct ubus_context *ctx, struct ubus_object *obj,
+			 struct ubus_request_data *req, const char *method,
+			 struct blob_attr *msg)
+{
+	struct blob_attr *tb[__A_MAX];
+	struct rp_slave *s;
+	json_object *in, *p, *zkv;
+	const char *err, *sta;
+	uint8_t mac[6];
+	char mac12[13];
+
+	(void)obj; (void)method;
+	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
+	s = arg_slave(tb);
+	if (!s)
+		return UBUS_STATUS_NOT_FOUND;
+	in = params_from(tb[A_PARAMS]);
+	p = norm_params(in, &err);
+	if (in)
+		json_object_put(in);
+	if (!p)
+		return mgmt_refuse(ctx, req, s, method, err, UBUS_STATUS_INVALID_ARGUMENT);
+	zkv = json_object_new_object();
+	sta = pstr(p, "MAC");
+	if (sta) {
+		if (rp_mac_parse(sta, mac)) {
+			json_object_put(p);
+			json_object_put(zkv);
+			return mgmt_refuse(ctx, req, s, method, "MAC must be a station MAC",
+					   UBUS_STATUS_INVALID_ARGUMENT);
+		}
+		rp_mac_fmt12(mac, mac12);
+		pset(zkv, "MAC", mac12);
+	}
+	json_object_put(p);
+	return route_call(ctx, req, s, &r_ext, NULL, zkv, false, NULL);
+}
+
+/*
+ * radio (GET_FU_RADIO_INFO) and neighbor (GET_WIFI_NEIGHBOR): MF needs
+ * MAC and RadioType ALL, 2.4G or 5G, else -3 (handlers 0x251d4/0x25c0c).
+ * "radio" arg or params.RadioType, default ALL. The MF neighbour list is
+ * the cached one; ZSCP GET_WIFI_NEIGHBOR takes one band (and ScanType,
+ * passed only when given) and may start a scan.
+ */
+static int radio_query(struct ubus_context *ctx, struct ubus_request_data *req,
+		       const char *method, struct blob_attr *msg, const struct route *r)
+{
+	struct blob_attr *tb[__A_MAX];
+	struct rp_slave *s;
+	json_object *in, *p, *mfp, *zkv = NULL;
+	const char *err, *rt = "ALL", *scan;
+
+	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
+	s = arg_slave(tb);
+	if (!s)
+		return UBUS_STATUS_NOT_FOUND;
+	in = params_from(tb[A_PARAMS]);
+	p = norm_params(in, &err);
+	if (in)
+		json_object_put(in);
+	if (!p)
+		return mgmt_refuse(ctx, req, s, method, err, UBUS_STATUS_INVALID_ARGUMENT);
+	if (tb[A_RADIO])
+		rt = blobmsg_get_string(tb[A_RADIO]);
+	else if (pstr(p, "RadioType"))
+		rt = pstr(p, "RadioType");
+	rt = rp_radio_type_norm(rt);
+	scan = pstr(p, "ScanType");
+	if (!rt || (scan && strcmp(scan, "0") && strcmp(scan, "1") && strcmp(scan, "2"))) {
+		json_object_put(p);
+		return mgmt_refuse(ctx, req, s, method,
+				   !rt ? "RadioType must be ALL, 2.4G or 5G" : "ScanType must be 0, 1 or 2",
+				   UBUS_STATUS_INVALID_ARGUMENT);
+	}
+	mfp = json_object_new_object();
+	pset(mfp, "RadioType", rt);
+	if (r == &r_radio || strcmp(rt, "ALL")) {
+		zkv = json_object_new_object();
+		pset(zkv, "RadioType", rt);
+		if (r == &r_neighbor && scan)
+			pset(zkv, "ScanType", scan);
+	}
+	json_object_put(p);
+	return route_call(ctx, req, s, r, mfp, zkv, false,
+			  "ZSCP GET_WIFI_NEIGHBOR takes one band: give radio 2.4G or 5G");
+}
+
+static int u_radio(struct ubus_context *ctx, struct ubus_object *obj,
+		   struct ubus_request_data *req, const char *method,
+		   struct blob_attr *msg)
+{
+	(void)obj;
+	return radio_query(ctx, req, method, msg, &r_radio);
+}
+
+static int u_neighbor(struct ubus_context *ctx, struct ubus_object *obj,
+		      struct ubus_request_data *req, const char *method,
+		      struct blob_attr *msg)
+{
+	(void)obj;
+	return radio_query(ctx, req, method, msg, &r_neighbor);
+}
+
+/*
+ * MF commands a caller may send through "mf" (G1615 mf_mqtt dispatch table
+ * g_slaveMfCmdMap @0x68a00, 23 entries). SET_SFU_REBOOT, SET_SFU_RECOVERY
+ * and SET_SFU_UPGRADE have their own methods; SET_SFU_IPTV_PORT is left
+ * out (on the slave it rebinds its own IPTV WAN, not what the stock master
+ * means by it). TRIGGER_WHOLE_NET_WIFI_CHANNEL_AUTO_SELECT (0x247ec) calls
+ * CmWLANTriggerAutoChannel, START_SEGMENT_SPEED (0x22180) replaces the
+ * slave's segment list and starts a speed test (ASEND 0x2401 per segment):
+ * both are gated like SET_* (allow_mf_set and confirm "set").
+ */
 static const char *const mf_allowed[] = {
 	"GET_SFU_UPPON_INFO", "GET_SFU_LAN_PORT_LIST_INFO", "GET_SFU_INFO",
 	"GET_SFU_IPTV_PORT_INFO", "GET_SFU_WIFI_INFO_ALL", "GET_FU_RADIO_INFO",
 	"GET_WIFI_NEIGHBOR", "GET_STA_INFO", "GET_FU_LOCKNET_INFO",
 	"GET_SEGMENT_SPEED_RESULT", "START_SEGMENT_SPEED",
 	"TRIGGER_WHOLE_NET_WIFI_CHANNEL_AUTO_SELECT", "SET_FU_RADIO_INFO",
-	"SET_FU_WIFI_TIMER", "SET_SFU_IPTV_PORT", "SET_FU_LOCKNET_INFO",
-	"SET_SFU_REBOOT",
+	"SET_FU_WIFI_TIMER", "SET_FU_LOCKNET_INFO", "SET_FU_GUEST_SSID",
 };
+
+/* Commands that change the slave or start traffic on it. */
+static bool mf_changes(const char *cmd)
+{
+	return !strncmp(cmd, "SET_", 4) || !strcmp(cmd, "START_SEGMENT_SPEED") ||
+	       !strcmp(cmd, "TRIGGER_WHOLE_NET_WIFI_CHANNEL_AUTO_SELECT");
+}
 
 static int u_mf(struct ubus_context *ctx, struct ubus_object *obj,
 		struct ubus_request_data *req, const char *method,
@@ -1922,12 +3218,12 @@ static int u_mf(struct ubus_context *ctx, struct ubus_object *obj,
 {
 	struct blob_attr *tb[__A_MAX];
 	struct rp_slave *s;
-	const char *cmd;
-	json_object *params;
-	size_t i;
-	int ret;
+	const char *cmd, *err, *kv[2 * 16];
+	json_object *in, *p;
+	struct rp_mf *m;
+	size_t i, n;
 
-	(void)obj; (void)method;
+	(void)obj;
 	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
 	s = arg_slave(tb);
 	if (!s)
@@ -1940,155 +3236,402 @@ static int u_mf(struct ubus_context *ctx, struct ubus_object *obj,
 			break;
 	if (i == ARRAY_SIZE(mf_allowed))
 		return UBUS_STATUS_PERMISSION_DENIED;
-	params = params_from(tb[A_PARAMS]);
-	ret = mf_call(ctx, req, s, cmd, params, 0);
-	if (params)
-		json_object_put(params);
-	return ret;
+	if (mf_changes(cmd)) {
+		bool guest = !strcmp(cmd, "SET_FU_GUEST_SSID");
+
+		if (guest ? !cfg.allow_wifi_set : !cfg.allow_mf_set)
+			return mgmt_refuse(ctx, req, s, method, guest ?
+					   "allow_wifi_set is off" : "allow_mf_set is off",
+					   UBUS_STATUS_PERMISSION_DENIED);
+		if (!arg_confirm(tb, "set"))
+			return mgmt_refuse(ctx, req, s, method, "needs confirm \"set\"",
+					   UBUS_STATUS_INVALID_ARGUMENT);
+	}
+	if (!s->registered)
+		return UBUS_STATUS_NO_DATA;
+	if (!slave_supports(s, RP_EV_MF_CMDREQ))
+		return mgmt_refuse(ctx, req, s, method, "the slave does not list MF (event 31)",
+				   UBUS_STATUS_NOT_SUPPORTED);
+	in = params_from(tb[A_PARAMS]);
+	p = norm_params(in, &err);
+	if (in)
+		json_object_put(in);
+	if (!p)
+		return mgmt_refuse(ctx, req, s, method, err, UBUS_STATUS_INVALID_ARGUMENT);
+	json_object_object_del(p, "MAC");	/* set by zte-roompond */
+	if ((!strcmp(cmd, "GET_FU_RADIO_INFO") || !strcmp(cmd, "GET_WIFI_NEIGHBOR")) &&
+	    !pstr(p, "RadioType"))
+		pset(p, "RadioType", "ALL");
+	if (pstr(p, "RadioType") && rp_radio_type_norm(pstr(p, "RadioType")))
+		pset(p, "RadioType", rp_radio_type_norm(pstr(p, "RadioType")));
+	n = obj_kv(p, kv, 16);
+	if (rp_mf_check(cmd, kv, n, slave_ssid_max(s), &err)) {
+		json_object_put(p);
+		return mgmt_refuse(ctx, req, s, method, err, UBUS_STATUS_INVALID_ARGUMENT);
+	}
+	m = req_new(s, CH_MF, cmd);
+	if (!m) {
+		json_object_put(p);
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	}
+	m->mfp = p;
+	m->is_set = mf_changes(cmd);
+	return req_start(ctx, req, s, m, 0);
 }
 
-static int u_simple_mf(struct ubus_context *ctx, struct ubus_request_data *req,
-		       struct blob_attr *msg, const char *cmd)
-{
-	struct blob_attr *tb[__A_MAX];
-	struct rp_slave *s;
-
-	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
-	s = arg_slave(tb);
-	if (!s)
-		return UBUS_STATUS_NOT_FOUND;
-	return mf_call(ctx, req, s, cmd, NULL, 0);
-}
-
+/*
+ * reboot (SET_SFU_REBOOT, MF only: ZSCP has no reboot, zscp-spec section
+ * 3). A timeout does not tell whether the slave went down.
+ */
 static int u_reboot(struct ubus_context *ctx, struct ubus_object *obj,
 		    struct ubus_request_data *req, const char *method,
 		    struct blob_attr *msg)
 {
-	(void)obj; (void)method;
-	return u_simple_mf(ctx, req, msg, "SET_SFU_REBOOT");
+	struct blob_attr *tb[__A_MAX];
+	struct rp_slave *s;
+	struct rp_mf *m;
+
+	(void)obj;
+	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
+	s = arg_slave(tb);
+	if (!s)
+		return UBUS_STATUS_NOT_FOUND;
+	if (!arg_confirm(tb, "reboot"))
+		return mgmt_refuse(ctx, req, s, method, "needs confirm \"reboot\"",
+				   UBUS_STATUS_INVALID_ARGUMENT);
+	if (!s->registered)
+		return UBUS_STATUS_NO_DATA;
+	if (!slave_supports(s, RP_EV_MF_CMDREQ))
+		return mgmt_refuse(ctx, req, s, method,
+				   "the slave does not list MF (event 31); ZSCP has no reboot",
+				   UBUS_STATUS_NOT_SUPPORTED);
+	m = req_new(s, CH_MF, r_reboot.mf);
+	if (!m)
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	m->is_set = m->maybe_done = true;
+	return req_start(ctx, req, s, m, 0);
 }
 
-static int u_clients(struct ubus_context *ctx, struct ubus_object *obj,
-		     struct ubus_request_data *req, const char *method,
-		     struct blob_attr *msg)
-{
-	(void)obj; (void)method;
-	return u_simple_mf(ctx, req, msg, "GET_STA_INFO");
-}
-
-static int u_sfu_info(struct ubus_context *ctx, struct ubus_object *obj,
-		      struct ubus_request_data *req, const char *method,
-		      struct blob_attr *msg)
-{
-	(void)obj; (void)method;
-	return u_simple_mf(ctx, req, msg, "GET_SFU_INFO");
-}
-
-static int u_wifi(struct ubus_context *ctx, struct ubus_object *obj,
-		  struct ubus_request_data *req, const char *method,
-		  struct blob_attr *msg)
-{
-	(void)obj; (void)method;
-	return u_simple_mf(ctx, req, msg, "GET_SFU_WIFI_INFO_ALL");
-}
-
-static int u_radio(struct ubus_context *ctx, struct ubus_object *obj,
-		   struct ubus_request_data *req, const char *method,
-		   struct blob_attr *msg)
-{
-	(void)obj; (void)method;
-	return u_simple_mf(ctx, req, msg, "GET_FU_RADIO_INFO");
-}
-
+/* reset: SET_SFU_RECOVERY without Type (audit #16), MF only. */
 static int u_reset(struct ubus_context *ctx, struct ubus_object *obj,
 		   struct ubus_request_data *req, const char *method,
 		   struct blob_attr *msg)
 {
 	struct blob_attr *tb[__A_MAX];
 	struct rp_slave *s;
+	struct rp_mf *m;
 
-	(void)obj; (void)method;
+	(void)obj;
 	if (!cfg.allow_reset)
 		return UBUS_STATUS_PERMISSION_DENIED;
 	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
-	if (!tb[A_CONFIRM] || strcmp(blobmsg_get_string(tb[A_CONFIRM]), "factory-reset"))
+	if (!arg_confirm(tb, "factory-reset"))
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	s = arg_slave(tb);
 	if (!s)
 		return UBUS_STATUS_NOT_FOUND;
-	return mf_call(ctx, req, s, "SET_SFU_RECOVERY", NULL, 0);
+	if (!s->registered)
+		return UBUS_STATUS_NO_DATA;
+	if (!slave_supports(s, RP_EV_MF_CMDREQ))
+		return mgmt_refuse(ctx, req, s, method,
+				   "the slave does not list MF (event 31); ZSCP has no factory reset",
+				   UBUS_STATUS_NOT_SUPPORTED);
+	m = req_new(s, CH_MF, r_reset.mf);
+	if (!m)
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	m->is_set = m->maybe_done = true;
+	return req_start(ctx, req, s, m, 0);
+}
+
+/* Common part of set_wifi / set_radio: gate, confirm, normalised params. */
+static json_object *set_args(struct ubus_context *ctx, struct ubus_request_data *req,
+			     const char *method, struct blob_attr *msg, bool allowed,
+			     const char *gate, struct rp_slave **sp, int *ret)
+{
+	struct blob_attr *tb[__A_MAX];
+	json_object *in, *p;
+	const char *err;
+
+	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
+	*sp = arg_slave(tb);
+	if (!*sp) {
+		*ret = UBUS_STATUS_NOT_FOUND;
+		return NULL;
+	}
+	if (!allowed) {
+		*ret = mgmt_refuse(ctx, req, *sp, method, gate, UBUS_STATUS_PERMISSION_DENIED);
+		return NULL;
+	}
+	if (!arg_confirm(tb, "set")) {
+		*ret = mgmt_refuse(ctx, req, *sp, method, "needs confirm \"set\"",
+				   UBUS_STATUS_INVALID_ARGUMENT);
+		return NULL;
+	}
+	if (!(*sp)->registered) {
+		*ret = UBUS_STATUS_NO_DATA;
+		return NULL;
+	}
+	in = params_from(tb[A_PARAMS]);
+	if (!in) {
+		*ret = UBUS_STATUS_INVALID_ARGUMENT;
+		return NULL;
+	}
+	p = norm_params(in, &err);
+	json_object_put(in);
+	if (!p) {
+		*ret = mgmt_refuse(ctx, req, *sp, method, err, UBUS_STATUS_INVALID_ARGUMENT);
+		return NULL;
+	}
+	json_object_object_del(p, "MAC");
+	return p;
 }
 
 /*
- * Wi-Fi settings over MF SET_FU_WIFI_INFO. Stock syncs Wi-Fi over EasyMesh
- * (multiapd); this path is a default-off fallback.
+ * set_wifi: MF SET_FU_WIFI_INFO (fields SSIDIndex SSID ENCRYPT Enable
+ * SSIDAdvertisementEnabled Standard PWD, audit #10). ZSCP
+ * SET_FSU_WLAN_SSID_INFO takes the call when MF is missing or fails, but
+ * only for SSID, Enable and SSIDAdvertisementEnabled: its ENCRYPT numbers
+ * differ from MF's (MF 1 = open, ZSCP 0 = open), it has no Standard, and
+ * it ignores PWD without ENCRYPT. The slave saves to flash on success.
+ * Stock syncs Wi-Fi over EasyMesh; this path stays behind allow_wifi_set.
  */
 static int u_set_wifi(struct ubus_context *ctx, struct ubus_object *obj,
 		      struct ubus_request_data *req, const char *method,
 		      struct blob_attr *msg)
 {
-	struct blob_attr *tb[__A_MAX];
+	static const char *const zkeys[] = {
+		"SSIDIndex", "SSID", "Enable", "SSIDAdvertisementEnabled",
+	};
 	struct rp_slave *s;
-	json_object *params;
-	int ret;
+	json_object *p, *zkv = NULL;
+	const char *kv[2 * 16], *err;
+	size_t n, i;
+	int ret = 0;
+	bool zok = true;
 
-	(void)obj; (void)method;
-	if (!cfg.allow_wifi_set)
-		return UBUS_STATUS_PERMISSION_DENIED;
-	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
-	s = arg_slave(tb);
-	if (!s)
-		return UBUS_STATUS_NOT_FOUND;
-	params = params_from(tb[A_PARAMS]);
-	if (!params)
-		return UBUS_STATUS_INVALID_ARGUMENT;
-	ret = mf_call(ctx, req, s, "SET_FU_WIFI_INFO", params, 0);
-	json_object_put(params);
-	return ret;
+	(void)obj;
+	p = set_args(ctx, req, method, msg, cfg.allow_wifi_set, "allow_wifi_set is off",
+		     &s, &ret);
+	if (!p)
+		return ret;
+	n = obj_kv(p, kv, 16);
+	if (rp_mf_check("SET_FU_WIFI_INFO", kv, n, slave_ssid_max(s), &err)) {
+		json_object_put(p);
+		return mgmt_refuse(ctx, req, s, method, err, UBUS_STATUS_INVALID_ARGUMENT);
+	}
+	json_object_object_foreach(p, k, v) {
+		(void)v;
+		for (i = 0; i < ARRAY_SIZE(zkeys); i++)
+			if (!strcmp(k, zkeys[i]))
+				break;
+		if (i == ARRAY_SIZE(zkeys))
+			zok = false;
+	}
+	if (zok) {
+		zkv = json_object_get(p);
+		n = obj_kv(zkv, kv, 16);
+		if (rp_zscp_check_ssid_set(kv, n, &err)) {
+			json_object_put(zkv);
+			zkv = NULL;
+		}
+	}
+	rp_log(LOG_NOTICE, "set_wifi to %s (the slave saves to flash)", s->mac_str);
+	return route_call(ctx, req, s, &r_set_wifi, p, zkv, true,
+			  "over ZSCP only SSIDIndex, SSID, Enable and SSIDAdvertisementEnabled can be set");
 }
 
+/*
+ * set_radio: MF SET_FU_RADIO_INFO (audit #11; RadioType ALL takes only
+ * Enable and TransmitPower). ZSCP SET_FSU_WLAN_RADIO_INFO takes one band
+ * and spells Standard differently (b/g/n): the fallback carries
+ * RadioType 2.4G/5G with Enable, TransmitPower, Channel and FrequencyWidth
+ * when the slave's ZSCP checks would accept them. Behind allow_mf_set.
+ */
+static int u_set_radio(struct ubus_context *ctx, struct ubus_object *obj,
+		       struct ubus_request_data *req, const char *method,
+		       struct blob_attr *msg)
+{
+	struct rp_slave *s;
+	json_object *p, *zkv = NULL;
+	const char *kv[2 * 16], *err, *rt;
+	size_t n;
+	int ret = 0;
+
+	(void)obj;
+	p = set_args(ctx, req, method, msg, cfg.allow_mf_set, "allow_mf_set is off", &s, &ret);
+	if (!p)
+		return ret;
+	rt = rp_radio_type_norm(pstr(p, "RadioType"));
+	if (rt)
+		pset(p, "RadioType", rt);
+	n = obj_kv(p, kv, 16);
+	if (rp_mf_check("SET_FU_RADIO_INFO", kv, n, 8, &err)) {
+		json_object_put(p);
+		return mgmt_refuse(ctx, req, s, method, err, UBUS_STATUS_INVALID_ARGUMENT);
+	}
+	if (!pstr(p, "Standard")) {
+		zkv = json_object_get(p);
+		n = obj_kv(zkv, kv, 16);
+		if (rp_zscp_check_radio_set(kv, n, &err)) {
+			json_object_put(zkv);
+			zkv = NULL;
+		}
+	}
+	rp_log(LOG_NOTICE, "set_radio to %s (the slave saves to flash)", s->mac_str);
+	return route_call(ctx, req, s, &r_set_radio, p, zkv, true,
+			  "over ZSCP only one band (2.4G or 5G), without Standard, can be set");
+}
+
+/* Drop the waiting upgrades (one at most), recorded as state with err. */
+static void upgrade_drop_pending(struct rp_slave *by, const char *state, const char *err)
+{
+	struct rp_mf *m, *n;
+
+	list_for_each_entry_safe(m, n, &mf_pending, list) {
+		struct rp_slave *o;
+
+		if (m->kind != K_UPGRADE)
+			continue;
+		o = slave_find(m->mac);
+		rp_log(LOG_NOTICE, "upgrade of %s (seq %s) %s: %s (forced upgrade of %s)",
+		       o ? o->mac_str : "?", m->seq, state, err, by->mac_str);
+		if (o) {
+			upgrade_record(o, state, m->seq, NULL, err);
+			slave_notify(o, "slave.report", o->upgrade);
+		}
+		req_free(m);
+	}
+}
+
+/*
+ * upgrade: MF SET_SFU_UPGRADE ("Parameter" with capital P, UpgURL,
+ * AutoReboot). The slave never answers it with event 32 (audit #17): the
+ * call returns once the request is queued, the result comes in event 33
+ * matched by SequenceId (info.upgrade, ubus event slave.report). Only one
+ * upgrade waits at a time; "force": true drops the waiting one.
+ */
 static int u_upgrade(struct ubus_context *ctx, struct ubus_object *obj,
 		     struct ubus_request_data *req, const char *method,
 		     struct blob_attr *msg)
 {
 	struct blob_attr *tb[__A_MAX];
 	struct rp_slave *s;
-	json_object *params;
+	struct rp_mf *m;
 	char url[300], ip[INET_ADDRSTRLEN], model[32];
 	struct in_addr local;
+	bool force, serving;
 	int ret;
 
-	(void)obj; (void)method;
+	(void)obj;
 	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
 	s = arg_slave(tb);
 	if (!s)
 		return UBUS_STATUS_NOT_FOUND;
 	if (!tb[A_PATH])
 		return UBUS_STATUS_INVALID_ARGUMENT;
+	if (!arg_confirm(tb, "upgrade"))
+		return mgmt_refuse(ctx, req, s, method, "needs confirm \"upgrade\"",
+				   UBUS_STATUS_INVALID_ARGUMENT);
+	if (!s->registered)
+		return UBUS_STATUS_NO_DATA;
+	if (!slave_supports(s, RP_EV_MF_CMDREQ))
+		return mgmt_refuse(ctx, req, s, method,
+				   "the slave does not list MF (event 31); ZSCP has no upgrade",
+				   UBUS_STATUS_NOT_SUPPORTED);
+	/*
+	 * One image server: a second upgrade would end the first one's. force
+	 * drops the waiting one (its slave's info.upgrade says "superseded").
+	 */
+	force = tb[A_FORCE] && blobmsg_get_bool(tb[A_FORCE]);
+	list_for_each_entry(m, &mf_pending, list)
+		if (m->kind == K_UPGRADE && !force)
+			return mgmt_refuse(ctx, req, s, method,
+					   "an upgrade is still waiting for its result (force overrides)",
+					   UBUS_STATUS_UNKNOWN_ERROR);
+	/* Before upg_start: a failure here leaves a waiting upgrade's server up. */
+	local = s->local;
+	if (!local.s_addr && local_ipv4(cfg.listen_device, &local))
+		return UBUS_STATUS_UNKNOWN_ERROR;
 	slave_model(s, model, sizeof(model));
+	serving = upg.lfd.fd >= 0;
 	ret = upg_start(blobmsg_get_string(tb[A_PATH]), s->ip, model);
+	/*
+	 * upg_start stops the old server before it opens the new one: when
+	 * that fails (urandom, socket, bind), a waiting upgrade has lost its
+	 * image server. Fail it now rather than at its 1800 s timeout.
+	 */
+	if (ret && serving && upg.lfd.fd < 0)
+		upgrade_drop_pending(s, "failed", "image server replaced");
 	if (ret == -EINVAL)
 		return UBUS_STATUS_INVALID_ARGUMENT;
+	if (ret == -ENOENT)
+		return UBUS_STATUS_UNKNOWN_ERROR;
 	if (ret)
-		return UBUS_STATUS_UNKNOWN_ERROR;
-	local = s->local;
-	if (!local.s_addr && local_ipv4(cfg.listen_device, &local)) {
-		upg_stop();
-		return UBUS_STATUS_UNKNOWN_ERROR;
-	}
+		return mgmt_refuse(ctx, req, s, method, "the image server could not start",
+				   UBUS_STATUS_UNKNOWN_ERROR);
+	upgrade_drop_pending(s, "superseded", "replaced by a forced upgrade");
 	/* Stock slave takes http or ftp with a host:port (fttr_get_slave_json_ipv4). */
 	snprintf(url, sizeof(url), "http://%s:%d/fw/%s.bin",
 		 inet_ntop(AF_INET, &local, ip, sizeof(ip)), cfg.upgrade_port, upg.token);
-	params = json_object_new_object();
-	json_object_object_add(params, "UpgURL", json_object_new_string(url));
-	json_object_object_add(params, "AutoReboot",
-			       json_object_new_string(tb[A_AUTOREBOOT] &&
-						      !blobmsg_get_bool(tb[A_AUTOREBOOT]) ? "0" : "1"));
-	ret = mf_call(ctx, req, s, "SET_SFU_UPGRADE", params, 0);
-	json_object_put(params);
-	if (ret)
+	m = req_new(s, CH_MF, "SET_SFU_UPGRADE");
+	if (!m) {
 		upg_stop();
-	return ret;
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	}
+	m->kind = K_UPGRADE;
+	m->is_set = true;
+	m->mfp = json_object_new_object();
+	pset(m->mfp, "UpgURL", url);
+	pset(m->mfp, "AutoReboot", tb[A_AUTOREBOOT] && !blobmsg_get_bool(tb[A_AUTOREBOOT]) ?
+	     "0" : "1");
+	/* Same window as the image server. */
+	if (req_start(NULL, NULL, s, m, 1800)) {
+		upg_stop();
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	}
+	upgrade_record(s, "started", m->seq, NULL, NULL);
+	blob_buf_init(&bb, 0);
+	blobmsg_add_u8(&bb, "ok", 1);
+	blobmsg_add_string(&bb, "cmd", "SET_SFU_UPGRADE");
+	blobmsg_add_string(&bb, "via", "mf");
+	blobmsg_add_string(&bb, "state", "started");
+	blobmsg_add_string(&bb, "seq", m->seq);
+	blobmsg_add_string(&bb, "url", url);
+	return ubus_send_reply(ctx, req, bb.head);
+}
+
+/*
+ * perf: one ZSCP performance data field (event 44, u32 BE field id) from
+ * the slave; the answer is a packed protobuf-c message, returned and kept
+ * as hex. Read-only on the slave (zxscp_gpb_Pd_Msg_Proc only collects).
+ */
+static int u_perf(struct ubus_context *ctx, struct ubus_object *obj,
+		  struct ubus_request_data *req, const char *method,
+		  struct blob_attr *msg)
+{
+	struct blob_attr *tb[__A_MAX];
+	struct rp_slave *s;
+	struct rp_mf *m;
+	uint32_t field;
+
+	(void)obj;
+	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
+	s = arg_slave(tb);
+	if (!s)
+		return UBUS_STATUS_NOT_FOUND;
+	if (!tb[A_FIELD] || (field = blobmsg_get_u32(tb[A_FIELD])) < 1 || field > 255)
+		return UBUS_STATUS_INVALID_ARGUMENT;
+	if (!s->registered)
+		return UBUS_STATUS_NO_DATA;
+	if (!slave_supports(s, RP_EV_ZSCP_PERF_DATA))
+		return mgmt_refuse(ctx, req, s, method,
+				   "the slave does not list ZSCP performance data (event 44)",
+				   UBUS_STATUS_NOT_SUPPORTED);
+	m = req_new(s, CH_PERF, "ZSCP_PERF_DATA");
+	if (!m)
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	snprintf(m->seq, sizeof(m->seq), "%u", field);
+	return req_start(ctx, req, s, m, cfg.zscp_timeout);
 }
 
 static int u_wanled(struct ubus_context *ctx, struct ubus_object *obj,
@@ -2127,7 +3670,10 @@ static int u_resync(struct ubus_context *ctx, struct ubus_object *obj,
 	return 0;
 }
 
-/* Debug: raw binary event (hex body). */
+/*
+ * Debug: raw binary event (hex body). It bypasses every other gate (a raw
+ * event 31 or 17 can carry any SET), so it needs confirm "raw".
+ */
 static int u_push(struct ubus_context *ctx, struct ubus_object *obj,
 		  struct ubus_request_data *req, const char *method,
 		  struct blob_attr *msg)
@@ -2139,11 +3685,14 @@ static int u_push(struct ubus_context *ctx, struct ubus_object *obj,
 	uint32_t ev;
 	int ret;
 
-	(void)ctx; (void)obj; (void)req; (void)method;
+	(void)obj;
 	blobmsg_parse(arg_pol, __A_MAX, tb, blob_data(msg), blob_len(msg));
 	s = arg_slave(tb);
 	if (!s)
 		return UBUS_STATUS_NOT_FOUND;
+	if (!arg_confirm(tb, "raw"))
+		return mgmt_refuse(ctx, req, s, method, "needs confirm \"raw\"",
+				   UBUS_STATUS_INVALID_ARGUMENT);
 	if (!tb[A_EVENT])
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	ev = blobmsg_get_u32(tb[A_EVENT]);
@@ -2169,12 +3718,18 @@ static const struct ubus_method rp_methods[] = {
 	UBUS_METHOD("info", u_info, arg_pol),
 	UBUS_METHOD("mf", u_mf, arg_pol),
 	UBUS_METHOD("sfu_info", u_sfu_info, arg_pol),
+	UBUS_METHOD("pon_info", u_pon_info, arg_pol),
 	UBUS_METHOD("clients", u_clients, arg_pol),
+	UBUS_METHOD("ext_clients", u_ext_clients, arg_pol),
+	UBUS_METHOD("lan_info", u_lan_info, arg_pol),
 	UBUS_METHOD("wifi", u_wifi, arg_pol),
 	UBUS_METHOD("radio", u_radio, arg_pol),
+	UBUS_METHOD("neighbor", u_neighbor, arg_pol),
+	UBUS_METHOD("perf", u_perf, arg_pol),
 	UBUS_METHOD("reboot", u_reboot, arg_pol),
 	UBUS_METHOD("reset", u_reset, arg_pol),
 	UBUS_METHOD("set_wifi", u_set_wifi, arg_pol),
+	UBUS_METHOD("set_radio", u_set_radio, arg_pol),
 	UBUS_METHOD("upgrade", u_upgrade, arg_pol),
 	UBUS_METHOD("wanled", u_wanled, arg_pol),
 	UBUS_METHOD("resync", u_resync, arg_pol),
@@ -2197,8 +3752,11 @@ static void slave_free(struct rp_slave *s)
 	struct rp_mf *m, *mt;
 
 	list_for_each_entry_safe(m, mt, &mf_pending, list)
-		if (!memcmp(m->mac, s->mac, 6))
-			mf_finish(m, NULL, "forgotten");
+		if (!memcmp(m->mac, s->mac, 6)) {
+			m->zcmd[0] = '\0';
+			req_reply(m, NULL, "forgotten", false, NULL, NULL, false);
+			req_free(m);
+		}
 	list_for_each_entry_safe(o, tmp, &s->outq, list) {
 		list_del(&o->list);
 		out_free(o);
@@ -2212,6 +3770,9 @@ static void slave_free(struct rp_slave *s)
 	jset(&s->sta, NULL);
 	jset(&s->sfu_info, NULL);
 	jset(&s->alarms, NULL);
+	jset(&s->alarms_active, NULL);
+	jset(&s->uplink_pon, NULL);
+	jset(&s->perf, NULL);
 	jset(&s->upgrade, NULL);
 	jset(&s->events, NULL);
 	list_del(&s->list);
@@ -2290,10 +3851,17 @@ static void id_list(struct uci_section *s, const char *name, uint8_t *out,
 
 static void load_config(void)
 {
-	/* Stock master: all of 0..46 that exist (fttr_get_current_cap_list). */
+	/*
+	 * Stock master: all ids of its table that exist, by name
+	 * (fttr_get_current_cap_list). Here: those zte-roompond handles and
+	 * the end marker; 38..43 and 45 (uplink type, restart, net lock,
+	 * RSSI, PON distance) are not sent. 44 (ZSCP performance data) is
+	 * handled but not sent by default (request body inferred, never run
+	 * on a slave): add it with list master_cap (zte_roompon.config).
+	 */
 	static const uint8_t def_cap[] = {
 		0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
-		19, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 37,
+		19, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 46,
 	};
 	struct uci_context *u = uci_alloc_context();
 	struct uci_package *pkg = NULL;
@@ -2329,16 +3897,38 @@ static void load_config(void)
 	cfg.push_linkinfo = uint_opt(sec, "push_linkinfo", 1);
 	snprintf(cfg.oui, sizeof(cfg.oui), "%s", uopt(sec, "oui", ""));
 	snprintf(cfg.sn, sizeof(cfg.sn), "%s", uopt(sec, "sn", ""));
-	snprintf(cfg.wan_interface, sizeof(cfg.wan_interface), "%s",
-		 uopt(sec, "wan_interface", "wan"));
 	cfg.poll_interval = uint_opt(sec, "poll_interval", 60);
-	cfg.mf_timeout = uint_opt(sec, "mf_timeout", 10);
+	if (cfg.poll_interval < 0)
+		cfg.poll_interval = 0;
+	/* 6 s: MF then the ZSCP fallback stay well inside LuCI's 30 s rpc wait */
+	cfg.mf_timeout = uint_opt(sec, "mf_timeout", 6);
 	if (cfg.mf_timeout < 2 || cfg.mf_timeout > 120)
-		cfg.mf_timeout = 10;
+		cfg.mf_timeout = 6;
+	/* debug only: "mf" or "zscp" pins the calls both channels can take */
+	v = uopt(sec, "force_channel", "off");
+	cfg.force_channel = !strcmp(v, "mf") ? FORCE_MF :
+			    !strcmp(v, "zscp") ? FORCE_ZSCP : FORCE_OFF;
+	/* Stock master: ZSCP answer timeout > 7 s (mqttd zscp_resp_timeout_proc). */
+	cfg.zscp_timeout = uint_opt(sec, "zscp_timeout", 10);
+	if (cfg.zscp_timeout < 8 || cfg.zscp_timeout > 120)
+		cfg.zscp_timeout = 10;
+	/*
+	 * Default: three poll rounds without any frame, plus the time a poll
+	 * may take (MF, then ZSCP). Off without the poll: an idle slave sends
+	 * nothing on its own.
+	 */
+	v = uopt(sec, "offline_timeout", NULL);
+	cfg.offline_timeout = v ? atoi(v) : cfg.poll_interval > 0 ?
+		3 * cfg.poll_interval + cfg.mf_timeout + cfg.zscp_timeout : 0;
+	if (cfg.offline_timeout < 0)
+		cfg.offline_timeout = 0;
+	if (cfg.offline_timeout > 0 && cfg.offline_timeout < 10)
+		cfg.offline_timeout = 10;
 	cfg.out_read_ms = uint_opt(sec, "out_read_ms", 1500);
 	if (cfg.out_read_ms < 100 || cfg.out_read_ms > 10000)
 		cfg.out_read_ms = 1500;
 	cfg.allow_wifi_set = uint_opt(sec, "allow_wifi_set", 0);
+	cfg.allow_mf_set = uint_opt(sec, "allow_mf_set", 0);
 	cfg.allow_reset = uint_opt(sec, "allow_reset", 0);
 	cfg.upgrade_port = uint_opt(sec, "upgrade_port", 23080);
 	snprintf(cfg.upgrade_model, sizeof(cfg.upgrade_model), "%s",
@@ -2402,11 +3992,14 @@ int main(int argc, char **argv)
 	state_load();
 	ubus_retry.cb = ubus_connect_cb;
 	ubus_connect_cb(&ubus_retry);
-	wan_timer.cb = wan_timer_cb;
-	uloop_timeout_set(&wan_timer, 1000);
+	wanled_timer.cb = wanled_timer_cb;
+	uloop_timeout_set(&wanled_timer, 1000);
 	poll_timer.cb = poll_timer_cb;
+	/* First poll soon: restored slaves show offline until they answer. */
 	if (cfg.poll_interval > 0)
-		uloop_timeout_set(&poll_timer, cfg.poll_interval * 1000);
+		uloop_timeout_set(&poll_timer, 5000);
+	health_timer.cb = health_timer_cb;
+	uloop_timeout_set(&health_timer, 5000);
 	uloop_run();
 	upg_stop();
 	while (!list_empty(&slaves))

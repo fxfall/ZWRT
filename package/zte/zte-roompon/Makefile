@@ -20,7 +20,8 @@ define Package/zte-roompon/description
  Master side of RoomPON, the ZTE FTTR master/slave protocol over IP
  (TCP 23003/23002), so that stock ZTE FTTR slaves such as the G1615
  register behind a ZWRT FTTR master and can be managed from it:
- status, clients, Wi-Fi/radio info, reboot, upgrade, WAN LED.
+ status, clients, Wi-Fi/radio info, reboot, upgrade, WAN LED, over MF
+ (mf_mqtt) or, for slaves without mf_mqtt, over ZSCP.
 endef
 
 define Package/zte-roompon/conffiles
@@ -44,10 +45,11 @@ define Build/Compile
 endef
 
 define Package/zte-roompon/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/init.d
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-roompond $(1)/usr/sbin/zte-roompond
 	$(INSTALL_CONF) ./files/zte_roompon.config $(1)/etc/config/zte_roompon
 	$(INSTALL_BIN) ./files/zte-roompon.init $(1)/etc/init.d/zte-roompon
+	$(INSTALL_BIN) ./files/95_zte-roompon-migrate $(1)/etc/uci-defaults/95_zte-roompon-migrate
 endef
 
 $(eval $(call BuildPackage,zte-roompon))
