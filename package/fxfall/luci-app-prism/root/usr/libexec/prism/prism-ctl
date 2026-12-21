@@ -1649,6 +1649,62 @@ append_yaml_list_item() {
 	YAML_LIST_CNT=$((YAML_LIST_CNT + 1))
 }
 
+# Return only names for which the default local dnsmasq is authoritative.
+collect_mihomo_local_dns_names() {
+	[ "$CFG_DNS_HIJACK" = "1" ] || return 0
+	# The router-side DNS redirect would intercept our loopback query.
+	[ "$CFG_LOCAL_DNS_HIJACK" != "1" ] && [ "$CFG_DNS_PORT" != "53" ] || return 0
+
+	uci -q show dhcp 2>/dev/null | LC_ALL=C awk '
+	function dns_name(s, labels, count, i) {
+		s = tolower(s)
+		sub(/\.$/, "", s)
+		if (length(s) > 253) return ""
+		count = split(s, labels, ".")
+		for (i = 1; i <= count; i++)
+			if (length(labels[i]) > 63 || labels[i] !~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/)
+				return ""
+		return s
+	}
+	{
+		div = index($0, "=")
+		if (!div) next
+		key = substr($0, 1, div - 1)
+		val = substr($0, div + 1)
+		sub(/^\047/, "", val)
+		sub(/\047$/, "", val)
+		if (key ~ /^dhcp\.[^.]+$/) {
+			if (val == "dnsmasq") { resolver = key; instances++ }
+			if (val == "domain") static_record[key] = 1
+			next
+		}
+		if (key !~ /^dhcp\.[^.]+\.[^.]+$/) next
+		options[key] = val
+	}
+	END {
+		if (instances != 1 ||
+		    (options[resolver ".port"] != "" && options[resolver ".port"] != "53") ||
+		    options[resolver ".listen_address"] != "" ||
+		    options[resolver ".notinterface"] != "") exit
+
+		# A dnsmasq local=/suffix/ setting serves this suffix without forwarding.
+		policy = options[resolver ".local"]
+		if (policy ~ /^\/[^\/]+(\/[^\/]+)*\/$/) {
+			count = split(policy, domains, "/")
+			for (i = 2; i < count; i++) {
+				name = dns_name(domains[i])
+				if (name != "") print "+." name
+			}
+		}
+
+		# UCI domain records with an address are local host records, not suffix rules.
+		for (section in static_record) {
+			name = dns_name(options[section ".name"])
+			if (name != "" && options[section ".ip"] != "") print name
+		}
+	}' | LC_ALL=C sort -u
+}
+
 append_yaml_policy_item() {
 	local v="${1:-}" out="${2:-$YAML_OUT_TARGET}"
 	[ -n "$v" ] || return 0
@@ -1871,10 +1927,16 @@ EOF
 		has_geosite=1
 	fi
 
+	local local_dns_names="" local_dns_name
+	local_dns_names="$(collect_mihomo_local_dns_names)"
+
 	printf '  fake-ip-filter:\n' >> "$out"
 	YAML_OUT_TARGET="$out"
 	YAML_LIST_CNT=0
 	config_list_foreach config fakeip_filter append_yaml_list_item "$out"
+	for local_dns_name in $local_dns_names; do
+		append_yaml_list_item "$local_dns_name" "$out"
+	done
 	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
 		printf '    - "+.cn"\n    - "+.china"\n' >> "$out"
 		[ "$has_geosite" -eq 1 ] && printf '    - "geosite:cn"\n' >> "$out"
@@ -1911,6 +1973,10 @@ EOF
 	fi
 
 	printf '  nameserver-policy:\n' >> "$out"
+	for local_dns_name in $local_dns_names; do
+		printf '    "%s":\n' "$(escape_yaml_dq "$local_dns_name")" >> "$out"
+		append_yaml_direct_policy_item '127.0.0.1' "$out"
+	done
 	printf '    "+.msftconnecttest.com,+.msftncsi.com,+.connectivitycheck.gstatic.com,+.captive.apple.com,+.ntp.org,ntp.*.com,time.*.com,time.*.gov,time.*.apple.com,+.stun.l.google.com,stun.*.*,stun.*.*.*":\n' >> "$out"
 	if [ "$has_cndns" -gt 0 ]; then
 		config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
