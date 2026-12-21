@@ -1539,6 +1539,8 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 	uint16_t auth_type, encr_type, auth_flags_m2;
 	uint8_t rf_bands;
 	bool peer_has_sae;
+	const char *bssid, *bpass;
+	uint8_t bakm;
 
 	if (!sess || !sess->active || !ruid || !intent || !buf)
 		return ZMESH_ERR_INVAL;
@@ -1559,17 +1561,29 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 	enc   = sess->scratch + 256U;
 	memset(sess->scratch, 0, sizeof(sess->scratch));
 
-	slen = strnlen(intent->ssid, 32U);
-	plen = strnlen(intent->passphrase, 64U);
+	rf_bands = (sess->peer_rf_bands != 0U) ? sess->peer_rf_bands : 0x03U;
+
+	/* Per-band credentials: when Smart Connect (dual-band single SSID) is
+	 * disabled and the enrollee is a 5 GHz-only radio, answer with ssid_5g. */
+	bssid = intent->ssid;
+	bpass = intent->passphrase;
+	bakm = intent->akm_mask;
+	if (!intent->smart_connect && rf_bands == 0x02U && intent->ssid_5g[0] != '\0') {
+		bssid = intent->ssid_5g;
+		bpass = intent->passphrase_5g[0] != '\0' ? intent->passphrase_5g : intent->passphrase;
+		bakm = intent->akm_mask_5g != 0U ? intent->akm_mask_5g : intent->akm_mask;
+	}
+	slen = strnlen(bssid, 32U);
+	plen = strnlen(bpass, 64U);
 	/* Negotiate SAE against peer M1 AuthTypeFlags (E6-033: OEM R1 agents reject 0x0040/0x0060) */
 	peer_has_sae = (sess->peer_auth_flags == 0U) || ((sess->peer_auth_flags & 0x0040U) != 0U);
-	if (plen == 0U || (intent->akm_mask & ZMESH_AKM_OPEN) != 0U) {
+	if (plen == 0U || (bakm & ZMESH_AKM_OPEN) != 0U) {
 		auth_type = 0x0001U;
 		encr_type = 0x0001U;
-	} else if ((intent->akm_mask & ZMESH_AKM_PSK2_SAE) == ZMESH_AKM_PSK2_SAE) {
+	} else if ((bakm & ZMESH_AKM_PSK2_SAE) == ZMESH_AKM_PSK2_SAE) {
 		auth_type = peer_has_sae ? 0x0060U : 0x0020U;
 		encr_type = 0x0008U;
-	} else if ((intent->akm_mask & ZMESH_AKM_SAE) != 0U) {
+	} else if ((bakm & ZMESH_AKM_SAE) != 0U) {
 		auth_type = peer_has_sae ? 0x0040U : 0x0020U;
 		encr_type = 0x0008U;
 	} else {
@@ -1577,13 +1591,12 @@ zmesh_err_t zmesh_wsc_build_m2_cmdu(struct zmesh_wsc_session *sess,
 		encr_type = 0x0008U;
 	}
 	auth_flags_m2 = peer_has_sae ? 0x0063U : 0x0023U;
-	rf_bands = (sess->peer_rf_bands != 0U) ? sess->peer_rf_bands : 0x03U;
 
 	/* WFA Multi-AP §17.2.2 Table 31: flat ConfigData inside Encrypted Settings + KWA */
-	if (!wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_SSID, intent->ssid, (uint16_t)slen) ||
+	if (!wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_SSID, bssid, (uint16_t)slen) ||
 	    !wsc_put_u16(plain, 240U, &plain_off, WSC_ATTR_AUTH_TYPE, auth_type) ||
 	    !wsc_put_u16(plain, 240U, &plain_off, WSC_ATTR_ENCR_TYPE, encr_type) ||
-	    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_NETWORK_KEY, intent->passphrase, (uint16_t)plen) ||
+	    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_NETWORK_KEY, bpass, (uint16_t)plen) ||
 	    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_MAC_ADDR, sess->enrollee_mac, 6U) ||
 	    !wsc_put_attr(plain, 240U, &plain_off, WSC_ATTR_VENDOR_EXT, wfa_map_ext, sizeof(wfa_map_ext)))
 		return ZMESH_ERR_NOSPC;

@@ -394,8 +394,14 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 		(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "%.32s", s);
 	if (!st->cli_psk_set && json_get_str(buf, "passphrase", s, sizeof(s)))
 		(void)snprintf(st->intent.passphrase, sizeof(st->intent.passphrase), "%.64s", s);
+	if (json_get_str(buf, "ssid_5g", s, sizeof(s)) && s[0])
+		(void)snprintf(st->intent.ssid_5g, sizeof(st->intent.ssid_5g), "%.32s", s);
+	if (json_get_str(buf, "passphrase_5g", s, sizeof(s)) && s[0])
+		(void)snprintf(st->intent.passphrase_5g, sizeof(st->intent.passphrase_5g), "%.64s", s);
 	if (json_get_str(buf, "encryption", s, sizeof(s)) && s[0])
 		st->intent.akm_mask = parse_encryption_akm(s);
+	if (json_get_str(buf, "encryption_5g", s, sizeof(s)) && s[0])
+		st->intent.akm_mask_5g = parse_encryption_akm(s);
 	if (!st->cli_ubus_pass_set && json_get_str(buf, "ubus_pass", s, sizeof(s)))
 		(void)snprintf(st->default_pass, sizeof(st->default_pass), "%.64s", s);
 	if (json_get_str(buf, "mod_dir", s, sizeof(s)) && s[0])
@@ -405,8 +411,10 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 	if (json_get_str(buf, "hook_dir", s, sizeof(s)) && s[0])
 		(void)snprintf(st->hook_dir, sizeof(st->hook_dir), "%.159s", s);
 
-	if (json_get_bool(buf, "smart_connect", &bv))
+	if (json_get_bool(buf, "smart_connect", &bv)) {
 		st->roam_cfg.smart_connect = bv;
+		st->intent.smart_connect = bv;
+	}
 	if (json_get_bool(buf, "mlo_enable", &bv))
 		st->roam_cfg.mlo_enable = bv;
 	if (json_get_bool(buf, "band_steering", &bv)) {
@@ -1598,6 +1606,10 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	(void)snprintf(host->ssid, sizeof(host->ssid), "%s", st->intent.ssid);
 	(void)snprintf(host->passphrase, sizeof(host->passphrase), "%s", st->intent.passphrase);
 	host->akm_mask = st->intent.akm_mask;
+	(void)snprintf(host->ssid_5g, sizeof(host->ssid_5g), "%s", st->intent.ssid_5g);
+	(void)snprintf(host->passphrase_5g, sizeof(host->passphrase_5g), "%s", st->intent.passphrase_5g);
+	host->akm_mask_5g = st->intent.akm_mask_5g;
+	host->smart_connect = st->roam_cfg.smart_connect;
 
 	if (!st->local_ip[0] || now_ms < st->last_ip_refresh_ms ||
 	    now_ms - st->last_ip_refresh_ms >= 2000ULL) {
@@ -3413,8 +3425,15 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 
 	if (zmesh_wsc_build_m2_cmdu(&st->wsc_sess, ruid, &st->intent, mid, NULL,
 				    txbuf, sizeof(st->tx_frag_buf), &txlen) == ZMESH_OK) {
-		fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x\n",
-			txlen, st->intent.ssid, (unsigned)st->intent.akm_mask);
+		if (!st->intent.smart_connect &&
+		    st->wsc_sess.peer_rf_bands == 0x02U && st->intent.ssid_5g[0])
+			fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x\n",
+				txlen, st->intent.ssid_5g,
+				(unsigned)(st->intent.akm_mask_5g ?
+					   st->intent.akm_mask_5g : st->intent.akm_mask));
+		else
+			fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x\n",
+				txlen, st->intent.ssid, (unsigned)st->intent.akm_mask);
 		(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905, txbuf, txlen);
 		st->wsc_handshakes++;
 		if (zmesh_1905_build_topo_query(txbuf, sizeof(st->tx_frag_buf),

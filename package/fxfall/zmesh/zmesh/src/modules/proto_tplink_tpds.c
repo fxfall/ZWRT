@@ -1451,12 +1451,22 @@ static const char *tp_auth_str_from_akm(uint8_t akm_mask, bool compat_psk)
 
 static int tp_fmt_host_band_fields(char *dst, size_t cap,
 				   const struct zmesh_mod_host_api *host,
-				   bool is_bs, bool bs_en, bool compat_psk)
+				   bool is_bs, bool bs_en, bool compat_psk, bool is_5g)
 {
 	char essid[132], ekey[132];
 	const char *ssid = (host && host->ssid[0] != '\0') ? host->ssid : "ZWRT";
 	const char *key = (host && !(host->akm_mask & 0x04U)) ? host->passphrase : "";
-	bool has_key = (key[0] != '\0');
+	uint8_t akm = host ? host->akm_mask : 0x01U;
+	bool has_key;
+
+	if (is_5g && host && !host->smart_connect && host->ssid_5g[0] != '\0') {
+		ssid = host->ssid_5g;
+		key = host->passphrase_5g[0] != '\0' ? host->passphrase_5g : host->passphrase;
+		akm = host->akm_mask_5g != 0U ? host->akm_mask_5g : host->akm_mask;
+		if (akm & 0x04U)
+			key = "";
+	}
+	has_key = (key[0] != '\0');
 	int n;
 
 	zmesh_json_escape(essid, sizeof(essid), ssid);
@@ -1469,7 +1479,7 @@ static int tp_fmt_host_band_fields(char *dst, size_t cap,
 				     "\"ssid\":\"%s\",\"ssidbrd\":\"1\","
 				     "\"encryption\":\"1\",\"key\":\"%s\",\"auth\":\"%s\",\"cipher\":\"1\"",
 				     bs_en ? "1" : "0", essid, ekey,
-				     tp_auth_str_from_akm(host ? host->akm_mask : 0x01U, compat_psk));
+				     tp_auth_str_from_akm(akm, compat_psk));
 		} else {
 			n = snprintf(dst, cap,
 				     "\"bs_enable\":\"%s\",\"wifi_enable\":\"1\","
@@ -1483,7 +1493,7 @@ static int tp_fmt_host_band_fields(char *dst, size_t cap,
 				     "\"enable\":\"1\",\"ssid\":\"%s\",\"ssidbrd\":\"1\","
 				     "\"encryption\":\"1\",\"key\":\"%s\",\"auth\":\"%s\",\"cipher\":\"1\"",
 				     essid, ekey,
-				     tp_auth_str_from_akm(host ? host->akm_mask : 0x01U, compat_psk));
+				     tp_auth_str_from_akm(akm, compat_psk));
 		} else {
 			n = snprintf(dst, cap,
 				     "\"enable\":\"1\",\"ssid\":\"%s\",\"ssidbrd\":\"1\","
@@ -1505,9 +1515,10 @@ static int tp_build_wireless_json(const struct zmesh_mod_host_api *host,
 	if (!host || !out || out_cap == 0U)
 		return -1;
 	if (!bands_only)
-		n_bs = tp_fmt_host_band_fields(f_bs, sizeof(f_bs), host, true, true, compat_psk);
-	n_2g = tp_fmt_host_band_fields(f_2g, sizeof(f_2g), host, false, false, compat_psk);
-	n_5g = tp_fmt_host_band_fields(f_5g, sizeof(f_5g), host, false, false, compat_psk);
+		n_bs = tp_fmt_host_band_fields(f_bs, sizeof(f_bs), host, true,
+						 host->smart_connect, compat_psk, false);
+	n_2g = tp_fmt_host_band_fields(f_2g, sizeof(f_2g), host, false, false, compat_psk, false);
+	n_5g = tp_fmt_host_band_fields(f_5g, sizeof(f_5g), host, false, false, compat_psk, true);
 
 	if ((!bands_only && (n_bs <= 0 || (size_t)n_bs >= sizeof(f_bs))) ||
 	    n_2g <= 0 || (size_t)n_2g >= sizeof(f_2g) ||

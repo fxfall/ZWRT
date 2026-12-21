@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define ZMESH_MOD_ABI_VERSION   1U
+#define ZMESH_MOD_ABI_VERSION   2U
 #define ZMESH_MOD_ENTRY_SYMBOL  "zmesh_mod_get_desc"
 
 typedef enum {
@@ -71,6 +71,10 @@ struct zmesh_mod_host_api {
 	char     ssid[33];
 	char     passphrase[65];
 	uint8_t  akm_mask;          /* bit0=WPA2-PSK, bit1=SAE/WPA3, bit2=OPEN */
+	char     ssid_5g[33];
+	char     passphrase_5g[65];
+	uint8_t  akm_mask_5g;
+	bool     smart_connect;
 	char     local_ip[46];
 	uint64_t now_ms;
 	bool     pairing_open;

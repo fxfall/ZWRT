@@ -230,6 +230,10 @@ struct zmesh_intent_ir {
 	char     ssid[33];
 	char     passphrase[65];
 	uint8_t  akm_mask;
+	char     ssid_5g[33];
+	char     passphrase_5g[65];
+	uint8_t  akm_mask_5g;
+	bool     smart_connect;
 	uint8_t  channel_2g;
 	uint8_t  channel_5g;
 	bool     band_steering;
