@@ -1,0 +1,28 @@
+#!/bin/sh
+# Seed NTP servers when /etc/config/system was restored from an older backup
+# or carried across sysupgrade without any system.ntp.server entries.
+#
+# config_generate only writes the default NTP list when /etc/config/system is
+# missing, so a preserved system config with an empty/missing server list
+# leaves sysntpd with no upstream peers. The clock then stays at the firmware
+# build timestamp, which breaks anything relying on wall-clock time (for
+# example shadowsocks AEAD-2022 rejects handshakes with skewed timestamps).
+#
+# The clock MUST sync or Shadowsocks (and other time-sensitive protocols)
+# cannot connect: AEAD-2022 rejects handshakes whose timestamp is outside the
+# server's tolerance window, which looks like the proxy server is unreachable.
+# ntp.ntsc.ac.cn and ntp.aliyun.com are listed first on purpose: .cn domains
+# and aliyun.com resolve via the domestic DNS path, so NTP can still bootstrap
+# the clock when a proxy-based DNS setup is unusable because the clock is wrong.
+
+[ -z "$(uci -q get system.ntp.server)" ] || exit 0
+
+uci -q get system.ntp >/dev/null || uci -q set system.ntp='timeserver'
+[ -n "$(uci -q get system.ntp.enabled)" ] || uci -q set system.ntp.enabled='1'
+uci -q add_list system.ntp.server='ntp.ntsc.ac.cn'
+uci -q add_list system.ntp.server='ntp.aliyun.com'
+uci -q add_list system.ntp.server='time.apple.com'
+uci -q add_list system.ntp.server='pool.ntp.org'
+uci -q add_list system.ntp.server='time.cloudflare.com'
+uci -q commit system
+exit 0
