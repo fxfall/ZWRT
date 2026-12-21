@@ -371,19 +371,21 @@ test_5_zfp_pon_omci() {
 # Words are compared as strings ("h" prefix): awk would read some of them
 # as numbers (e.g. 0108115e16200520).
 FTTR_IRAM_IN_PLAIN="040000180000059b 010815bd01278520 0000000000000000 0000000000000000"
-FTTR_IRAM_IN_UP="0500f47000000525 0000000000000000 040000180000059b 010815be01278520"
+FTTR_IRAM_IN_UP="0500f47000000525 0000000000000000 040000180000059b 010815be16240520"
 FTTR_IRAM_TX_OFF="0150000000000521 0750200008000525 0018000183000004 050081c7c0008520 0300000038100189 0108161d161e9000 040001cc000001c9 050421c580000522 0508000800000520 030000007ff001c9 0104200008000522 0508000800000520"
 FTTR_IRAM_TX_HP="0150000000000521 0750200008000525 0018000183000004 050081c7c0008520 0300000038100189 0108161d16461000 0108161d96400520 050421c580000522 0508000800000520 030000007ff001c9 0104200008000522 0508000800000520"
-FTTR_IRAM_TAIL_ON="0700800018580523 0000000000000000 0290a01438c6844f 0400001000000799 010816228a1a0520 0018000000000040 0018000000000040 0018000000000040"
+FTTR_IRAM_TAIL_ON="0700800018580523 0000000000000000 0290a016800e8705 0400001000000799 010816228a1a0520 0018000000000040 0018000000000040 0018000000000040"
+FTTR_IRAM_ROAM_ON="050180a400000527 0150000000000521 07502000080c0525 0018000183000004 029013c7c001e020 069012803981e16b 029012480001e402 01081628023c8520"
 FTTR_IRAM_L2HP_OFF="0690aa7024b244a5 02903070000ee705 0108163d831b8520 0018000000000040 0690ae7024b3e4a5 02903070000ee705 0108163f831b8520 0018000000000040"
 FTTR_IRAM_L2HP_ON="0690aa7024b244a5 02903070000ee705 0108163d8aa90520 0018000000000040 0690ae7024b3e4a5 02903070000ee705 0108163f8aef8520 0018000000000040"
-FTTR_IRAM_HP_ON="0700800018580523 0000000000000000 0500a0100000052b 0000000000000000 0500941680000525 0000000000000000 06908412b9540231 040001cc000001c9 050081c7c0008520 0000000000000000 01081645961d8520 0018000000000040 0700800018580523 0000000000000000 02908416800c0305 050081c7c0008520 01081648961e8520 0018000000000040 0018000000000040 0018000000000040"
+FTTR_IRAM_HP_ON="0700800018580523 0000000000000000 05009c1680000525 0000000000000000 0500a8100000052b 0000000000000000 06908413b9540231 040001cc000001c9 050081c7c0008520 0000000000000000 01081645961d8520 0018000000000040 0700800018580523 0000000000000000 02908416800c0305 050081c7c0008520 01081648961e8520 0018000000000040 0018000000000040 0018000000000040"
 FTTR_IRAM_EXIT_JMP="8891:0108115e16200520 8903:0108116416200520 8798:0108112f96200520 8810:0108113596200520 2216:0108045496200520"
 FTTR_IRAM_L2B_HOOK="5457:01080aa9163c0520 5598:01080aef963e0520"
 fttr_iram_check() {
 	${AWK:-awk} -v in_plain="$FTTR_IRAM_IN_PLAIN" -v in_up="$FTTR_IRAM_IN_UP" \
 	    -v tx_off="$FTTR_IRAM_TX_OFF" -v tx_hp="$FTTR_IRAM_TX_HP" \
-	    -v tail_on="$FTTR_IRAM_TAIL_ON" -v l2hp_off="$FTTR_IRAM_L2HP_OFF" \
+	    -v tail_on="$FTTR_IRAM_TAIL_ON" -v roam_on="$FTTR_IRAM_ROAM_ON" \
+	    -v l2hp_off="$FTTR_IRAM_L2HP_OFF" \
 	    -v l2hp_on="$FTTR_IRAM_L2HP_ON" -v hp_on="$FTTR_IRAM_HP_ON" \
 	    -v exit_jmp="$FTTR_IRAM_EXIT_JMP" -v l2b_hook="$FTTR_IRAM_L2B_HOOK" '
 	function idle(n,   s, i) { s = ""; for (i = 0; i < n; i++) s = s (i ? " " : "") "0018000000000040"; return s }
@@ -408,6 +410,11 @@ fttr_iram_check() {
 		for (k in st) if (k != "exits" && st[k] != "0" && st[k] != "1") bad("state " k "=" st[k])
 		if (st["up_hw"] == "0" && (st["active"] != "0" || st["gem_tail"] != "0" || st["hp"] != "0"))
 			bad("fttr_up_hw=0 but active=" st["active"] " gem_tail=" st["gem_tail"] " hp=" st["hp"])
+		# asked for, nothing in the way, and still not in hardware
+		waits = (st["enabled"] != "1") ? "fttr_enable=0" : (st["up"] != "1") ? "fttr0 down" : \
+			(st["isolate"] == "1") ? "client isolation" : ""
+		if (st["up_hw"] == "1" && st["active"] == "0" && waits == "")
+			bad("fttr_up_hw=1 but upstream is not in hardware (gem_ok=" st["gem_ok"] ")")
 		if (st["active"] != st["gem_tail"])
 			bad("active=" st["active"] " but gem_tail=" st["gem_tail"])
 		if (st["hp"] == "1" && st["active"] != "1") bad("hp loaded while upstream is off")
@@ -416,6 +423,7 @@ fttr_iram_check() {
 		expect(11128, st["gem_tail"] == "1" ? in_up : in_plain)
 		expect(11316, st["hp"] == "1" ? tx_hp : tx_off)
 		expect(11328, st["gem_tail"] == "1" ? tail_on : idle(8))
+		expect(11336, st["gem_tail"] == "1" ? roam_on : idle(8))
 		if (st["hp"] == "1")
 			expect(11384, st["l2hp_armed"] == "1" ? l2hp_on : l2hp_off)
 		else
@@ -447,7 +455,8 @@ fttr_iram_check() {
 			}
 		}
 		if (err) { print "BAD " err; exit }
-		printf "OK %s gem_tail=%s hp=%s l2hp=%s exits=%s\n", (st["active"] == "1" ? "armed" : "off"),
+		printf "OK %s gem_tail=%s hp=%s l2hp=%s exits=%s\n",
+			(st["active"] == "1" ? "armed" : (st["up_hw"] == "1" ? "off, requested but " waits : "off")),
 			st["gem_tail"], st["hp"], st["l2hp_armed"], st["exits"]
 	}' "$1"
 }
