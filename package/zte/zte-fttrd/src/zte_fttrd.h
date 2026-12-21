@@ -284,6 +284,10 @@ struct fttr_onu {
 	bool auth_pw_ok;
 	uint8_t auth_loid[FTTR_LOID_LEN];
 	char loid[FTTR_LOID_LEN + 1];	/* printable part, for display */
+	/* LOID password the ONU reported (loid_pw mode), as received */
+	bool auth_pw_got;
+	uint8_t auth_pw[FTTR_LOID_PW_LEN];
+	char loid_pw[FTTR_LOID_PW_LEN + 1];	/* printable part, for display */
 	uint16_t auth_backoff;	/* seconds before the next attempt */
 	uint32_t auth_attempts;
 	uint32_t auth_rejects;
@@ -401,6 +405,8 @@ int fttr_loid_parse_get(const uint8_t c[32], uint16_t mask, uint8_t *out, unsign
 bool fttr_loid_parse_set(const uint8_t c[32]);
 bool fttr_loid_check(const uint8_t raw[FTTR_LOID_LEN], char out[FTTR_LOID_LEN + 1]);
 bool fttr_loid_pw_equal(const uint8_t a[FTTR_LOID_PW_LEN], const uint8_t b[FTTR_LOID_PW_LEN]);
+void fttr_printable_part(const uint8_t *raw, unsigned int n, char *out);
+void fttr_hex(const uint8_t *raw, unsigned int n, char *out);
 uint8_t fttr_loid_decide(const struct fttr_cfg *cfg, const uint8_t loid[FTTR_LOID_LEN],
 			 bool loid_ok, bool pw_ok, bool duplicate);
 uint16_t fttr_loid_me_class(uint8_t me);

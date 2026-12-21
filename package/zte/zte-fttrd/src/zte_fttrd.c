@@ -195,11 +195,13 @@ static void load_uci_config(struct fttr_ctx *ctx)
 			}
 		}
 	}
-	/* The password is never logged */
 	lerr = fttr_loid_parse_cfg(&ctx->cfg, &lo);
 	if (lerr)
-		fprintf(stderr, "zte-fttrd: LOID settings invalid (%s): new slaves keep the OMCC only\n",
-			lerr);
+		fprintf(stderr, "zte-fttrd: LOID settings invalid (%s; loid_auth='%s' loid_me='%s' loid_profile='%s' loid='%s' loid_password='%s' loid_dup_check='%s' loid_retry_sec='%s'): new slaves keep the OMCC only\n",
+			lerr, lo.auth ? lo.auth : "", lo.me ? lo.me : "",
+			lo.profile ? lo.profile : "", lo.loid ? lo.loid : "",
+			lo.password ? lo.password : "", lo.dup_check ? lo.dup_check : "",
+			lo.retry_sec ? lo.retry_sec : "");
 	uci_free_context(u);
 }
 
@@ -235,9 +237,17 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_double(&b, "olt_vcc_v", g_ctx.bosa.vcc_v);
 	blobmsg_add_u8(&b, "rogue_alarm", g_ctx.rogue_alarm);
 	blobmsg_add_u32(&b, "rogue_slot", (uint32_t)g_ctx.rogue_slot);
-	/* LOID settings in effect; never the LOID or the password themselves */
+	/* LOID settings in effect (empty while invalid or legacy) */
 	blobmsg_add_string(&b, "loid_auth", fttr_loid_mode_name(g_ctx.cfg.loid_mode));
 	blobmsg_add_u8(&b, "loid_invalid", g_ctx.cfg.loid_invalid);
+	{
+		char l[FTTR_LOID_LEN + 1], p[FTTR_LOID_PW_LEN + 1];
+
+		fttr_printable_part(g_ctx.cfg.loid, FTTR_LOID_LEN, l);
+		fttr_printable_part(g_ctx.cfg.loid_pw, FTTR_LOID_PW_LEN, p);
+		blobmsg_add_string(&b, "loid", l);
+		blobmsg_add_string(&b, "loid_password", p);
+	}
 
 	void *arr = blobmsg_open_array(&b, "onus");
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -270,6 +280,14 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_u32(&b, "auth_status", o->auth_status);
 		blobmsg_add_string(&b, "auth_me", fttr_loid_me_name(o->auth_me));
 		blobmsg_add_string(&b, "loid", o->loid);	/* printable part only */
+		if (o->auth_pw_got) {
+			/* LOID password the slave reported, as received */
+			char hex[2U * FTTR_LOID_PW_LEN + 1U];
+
+			fttr_hex(o->auth_pw, FTTR_LOID_PW_LEN, hex);
+			blobmsg_add_string(&b, "loid_password", o->loid_pw);
+			blobmsg_add_string(&b, "loid_password_hex", hex);
+		}
 		blobmsg_add_u32(&b, "auth_attempts", o->auth_attempts);
 		blobmsg_add_u32(&b, "auth_rejects", o->auth_rejects);
 		blobmsg_add_u32(&b, "auth_retry_s",
