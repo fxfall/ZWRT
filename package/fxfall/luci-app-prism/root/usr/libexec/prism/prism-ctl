@@ -918,6 +918,7 @@ load_uci_cfg() {
 	config_get CFG_MODE config mode "rule"
 	config_get CFG_LOG_LEVEL config log_level "warning"
 	config_get CFG_IPV6 config ipv6 "1"
+	config_get CFG_DNS_V6 config dns_ipv6 "inherit"
 	config_get CFG_CORE_MODE config core_mode "github"
 	config_get CFG_MIHOMO_CORE_PATH config core_path "/etc/prism/core/mihomo"
 	config_get CFG_SINGBOX_CORE_PATH config singbox_core_path "/etc/prism/core/sing-box"
@@ -1752,8 +1753,14 @@ write_runtime_yaml_to() {
 		return 0
 	fi
 
-	local bool_v6="false" eff_tun4="" eff_tun6=""
+	local bool_v6="false" bool_dns_v6 eff_tun4="" eff_tun6=""
 	[ "$CFG_IPV6" = "1" ] && bool_v6="true"
+	# Preserve the old DNS setting unless the user explicitly overrides it.
+	case "$CFG_DNS_V6" in
+		1) bool_dns_v6="true" ;;
+		0) bool_dns_v6="false" ;;
+		*) bool_dns_v6="$bool_v6" ;;
+	esac
 	eff_tun4="$(resolve_tun_ipv4_cidr)"
 	[ -n "$eff_tun4" ] || eff_tun4="172.19.0.1/30"
 	if [ "$CFG_IPV6" = "1" ]; then
@@ -1855,13 +1862,13 @@ EOF
 	cat >> "$out" <<EOF
 dns:
   enable: true
-  ipv6: ${bool_v6}
+  ipv6: ${bool_dns_v6}
   listen: "${dns_listen}"
   respect-rules: ${bool_respect}
   enhanced-mode: fake-ip
   fake-ip-range: ${CFG_FAKE4:-198.18.0.0/15}
 EOF
-	if [ "$CFG_IPV6" = "1" ]; then
+	if [ "$CFG_IPV6" = "1" ] && [ "$bool_dns_v6" = "true" ]; then
 		printf '  fake-ip-range6: %s\n' "${CFG_FAKE6:-fc00::/18}" >> "$out"
 	fi
 
