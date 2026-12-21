@@ -57,6 +57,7 @@ extern bool zmesh_1905_parse_sta_link_metrics(const uint8_t *val, size_t len,
 #define ZMESH_REASM_TIMEOUT_MS       4000ULL
 #define ZMESH_1905_FRAG_MAX          1470U
 #define ZMESH_UNBIND_HOLD_MS         3600000ULL
+#define ZMESHD_CONF_MAX              262144U
 #define ZMESH_MAX_HOOK_PROCS         4U
 #define ZMESH_NR_DEBOUNCE_MS         3000ULL
 
@@ -186,6 +187,22 @@ struct zmeshd_state {
 	uint8_t                    node_client_cnt[ZMESH_MAX_NODES];
 	size_t                     node_count;
 	struct zmesh_intent_ir     intent;
+
+	/*
+	 * Fronthaul handed to agents: per-band BSS list in M2 TLV order and
+	 * the primary BSS policy, read by OEM modules through the host API.
+	 * fh.band[] is rebuilt from intent + fh_cfg by fronthaul_rebuild().
+	 */
+	struct zmesh_host_fronthaul fh;
+	struct {
+		char                   essid_suffix[17]; /* split-band 5G default suffix */
+		struct zmesh_host_bss  guest;    /* ssid[0] == 0: off */
+		struct zmesh_host_bss  iot;      /* ssid[0] == 0: off */
+		bool                   hidden;
+		uint8_t                acl_policy;
+		/* default off: modules get no fronthaul table (host->fronthaul) */
+		bool                   zte_acd;
+	} fh_cfg;
 
 	/* Async roam.d child PID slots (WNOHANG reaped, capped at 4) */
 	pid_t                      hook_pids[ZMESH_MAX_HOOK_PROCS];
@@ -356,12 +373,186 @@ static void init_default_roam_cfg(struct zmeshd_roam_cfg *rc)
 	rc->fast_roam_offload   = true;
 }
 
+static void fh_bss_set(struct zmesh_host_bss *b, const char *ssid,
+		       const char *pass, uint8_t akm, uint8_t kind)
+{
+	memset(b, 0, sizeof(*b));
+	(void)snprintf(b->ssid, sizeof(b->ssid), "%.32s", ssid ? ssid : "");
+	/* An open BSS holds no key: split-band 5G could inherit the 2.4G one */
+	if (pass && (akm & ZMESH_AKM_OPEN) == 0U)
+		(void)snprintf(b->passphrase, sizeof(b->passphrase), "%.64s", pass);
+	b->akm_mask = akm;
+	b->kind = kind;
+}
+
+/*
+ * Rebuild the per-band BSS lists from the intent and the fronthaul config,
+ * in the layout sync-local-wifi.uc gives the local radios: primary on every
+ * band; with dual-band unification off (intent.split_band) 5G takes
+ * ssid_5g / passphrase_5g / encryption_5g, falling back to ssid + suffix,
+ * the 2.4G key and encryption, and 6G takes the 5gh values, falling back
+ * to the 5G ones and ssid + "-6G". Guest on 2.4G and 5G, IoT on 2.4G only.
+ * Hidden and the MAC ACL apply to the primary BSS only.
+ */
+static void fh_primary_set(const struct zmeshd_state *st, unsigned int b,
+			   struct zmesh_host_bss *p)
+{
+	const struct zmesh_intent_ir *in = &st->intent;
+	const char *ssid = in->ssid, *pass = in->passphrase;
+	uint8_t akm = in->akm_mask;
+	char dflt[33];
+
+	if (in->split_band && b >= 1U) {
+		if (b == 2U && in->ssid_5gh[0])
+			ssid = in->ssid_5gh;
+		else if (in->ssid_5g[0])
+			ssid = in->ssid_5g;
+		else {
+			const char *sfx = (b == 2U) ? "-6G" : st->fh_cfg.essid_suffix;
+
+			(void)snprintf(dflt, sizeof(dflt), "%.*s%s",
+				       (int)(32U - strlen(sfx)), in->ssid, sfx);
+			ssid = dflt;
+		}
+		if (b == 2U && in->passphrase_5gh[0])
+			pass = in->passphrase_5gh;
+		else if (in->passphrase_5g[0])
+			pass = in->passphrase_5g;
+		if (b == 2U && in->akm_mask_5gh != 0U)
+			akm = in->akm_mask_5gh;
+		else if (in->akm_mask_5g != 0U)
+			akm = in->akm_mask_5g;
+	}
+	fh_bss_set(p, ssid, pass, akm, ZMESH_HOST_BSS_PRIMARY);
+}
+
+static void fronthaul_rebuild(struct zmeshd_state *st)
+{
+	unsigned int b;
+
+	for (b = 0U; b < ZMESH_HOST_BANDS; ++b) {
+		struct zmesh_host_band *hb = &st->fh.band[b];
+		struct zmesh_host_bss *p = &hb->bss[0];
+
+		memset(hb, 0, sizeof(*hb));
+		fh_primary_set(st, b, p);
+		p->hidden = st->fh_cfg.hidden;
+		p->acl_policy = (st->fh.acl_cnt > 0U) ? st->fh_cfg.acl_policy :
+							 ZMESH_HOST_ACL_OFF;
+		hb->bss_count = 1U;
+		if (b <= 1U && st->fh_cfg.guest.ssid[0] != '\0')
+			hb->bss[hb->bss_count++] = st->fh_cfg.guest;
+		if (b == 0U && st->fh_cfg.iot.ssid[0] != '\0')
+			hb->bss[hb->bss_count++] = st->fh_cfg.iot;
+	}
+}
+
+static uint8_t extra_bss_akm(const char *key)
+{
+	/* sync-local-wifi.uc: psk2 with a key of 8+ chars, else open */
+	return (key && strlen(key) >= 8U) ? ZMESH_AKM_PSK2 : ZMESH_AKM_OPEN;
+}
+
+/*
+ * Fronthaul keys of zmeshd.json. zmeshd.init always writes them, so a
+ * reload clears what was removed from UCI.
+ */
+static void load_fronthaul_config(struct zmeshd_state *st, const char *buf)
+{
+	char s[80], k[80];
+	int iv = 0;
+	bool bv = false;
+	const char *am;
+
+	memset(&st->fh_cfg, 0, sizeof(st->fh_cfg));
+	if (!json_get_str(buf, "essid_suffix", s, sizeof(s)))
+		s[0] = '\0';
+	(void)snprintf(st->fh_cfg.essid_suffix, sizeof(st->fh_cfg.essid_suffix), "%.16s",
+		       s[0] ? s : "-5G");
+	if (json_get_str(buf, "guest_ssid", s, sizeof(s)) && s[0]) {
+		if (!json_get_str(buf, "guest_key", k, sizeof(k)))
+			k[0] = '\0';
+		fh_bss_set(&st->fh_cfg.guest, s, k, extra_bss_akm(k), ZMESH_HOST_BSS_GUEST);
+	}
+	if (json_get_str(buf, "iot_ssid", s, sizeof(s)) && s[0]) {
+		if (!json_get_str(buf, "iot_key", k, sizeof(k)))
+			k[0] = '\0';
+		fh_bss_set(&st->fh_cfg.iot, s, k, extra_bss_akm(k), ZMESH_HOST_BSS_IOT);
+	}
+	if (json_get_bool(buf, "hidden", &bv))
+		st->fh_cfg.hidden = bv;
+	st->fh.wifi5_compat = (json_get_bool(buf, "wifi5_compat", &bv) && bv);
+	st->fh_cfg.zte_acd = (json_get_bool(buf, "zte_acd", &bv) && bv);
+	st->fh.beacon_int_ms = 100U;
+	if (json_get_int(buf, "beacon_interval", &iv) && iv >= 20 && iv <= 1000)
+		st->fh.beacon_int_ms = (uint16_t)iv;
+	st->fh_cfg.acl_policy = ZMESH_HOST_ACL_OFF;
+	if (json_get_str(buf, "acl_mode", s, sizeof(s))) {
+		if (strcmp(s, "allow") == 0)
+			st->fh_cfg.acl_policy = ZMESH_HOST_ACL_ALLOW;
+		else if (strcmp(s, "deny") == 0)
+			st->fh_cfg.acl_policy = ZMESH_HOST_ACL_DENY;
+	}
+
+	st->fh.acl_cnt = 0U;
+	st->fh.acl_cfg_cnt = 0U;
+	am = json_find_key_val(buf, "acl_macs");
+	if (am && *am == '[') {
+		const char *q = am + 1;
+		unsigned int bad = 0U;
+
+		for (;;) {
+			const char *qs, *qe;
+			uint8_t mac[6];
+			char ms[24];
+			size_t len;
+
+			while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r' || *q == ',')
+				q++;
+			if (*q != '"')
+				break;
+			qs = q + 1;
+			qe = strchr(qs, '"');
+			if (!qe)
+				break;
+			len = (size_t)(qe - qs);
+			q = qe + 1;
+			if (len >= sizeof(ms)) {
+				bad++;
+				continue;
+			}
+			memcpy(ms, qs, len);
+			ms[len] = '\0';
+			if (!zmesh_parse_mac(ms, mac)) {
+				bad++;
+				continue;
+			}
+			if (st->fh.acl_cfg_cnt < 0xFFFFU)
+				st->fh.acl_cfg_cnt++;
+			if (st->fh.acl_cnt < ZMESH_HOST_ACL_MAX)
+				memcpy(st->fh.acl_macs[st->fh.acl_cnt++], mac, 6U);
+		}
+		if (bad)
+			fprintf(stderr, "zmeshd: acl_macs: %u entries are not MAC addresses, ignored\n",
+				bad);
+		if (st->fh.acl_cfg_cnt > st->fh.acl_cnt)
+			fprintf(stderr,
+				"zmeshd: acl_macs: %u entries configured, only the first %u are "
+				"mirrored to agents (limit %u)\n",
+				(unsigned)st->fh.acl_cfg_cnt, (unsigned)st->fh.acl_cnt,
+				(unsigned)ZMESH_HOST_ACL_MAX);
+	}
+	zmesh_wipe_secret(k, sizeof(k));
+	fronthaul_rebuild(st);
+}
+
 ZMESH_NOINLINE
 static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 {
 	FILE *fp;
 	char *buf;
-	size_t n;
+	size_t n, buf_sz;
+	long fsz;
 	char s[160];
 	int iv = 0;
 	bool bv = false;
@@ -371,12 +562,28 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 	fp = fopen(conf_path, "rb");
 	if (!fp)
 		return false;
-	buf = (char *)malloc(8192U);
+	/*
+	 * Read the whole file: a fixed window would silently drop every key
+	 * past it once a long ACL list is in the file.
+	 */
+	if (fseek(fp, 0L, SEEK_END) != 0 || (fsz = ftell(fp)) < 0L ||
+	    fseek(fp, 0L, SEEK_SET) != 0) {
+		(void)fclose(fp);
+		return false;
+	}
+	if ((unsigned long)fsz > ZMESHD_CONF_MAX) {
+		fprintf(stderr, "zmeshd: %s is %ld bytes, over the %u byte limit; not loaded\n",
+			conf_path, fsz, (unsigned)ZMESHD_CONF_MAX);
+		(void)fclose(fp);
+		return false;
+	}
+	buf_sz = (size_t)fsz + 1U;
+	buf = (char *)malloc(buf_sz);
 	if (!buf) {
 		(void)fclose(fp);
 		return false;
 	}
-	n = fread(buf, 1U, 8191U, fp);
+	n = fread(buf, 1U, buf_sz - 1U, fp);
 	(void)fclose(fp);
 	buf[n] = '\0';
 
@@ -502,9 +709,11 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 		}
 	}
 
+	load_fronthaul_config(st, buf);
+
 	st->dp.fast_offload = st->roam_cfg.fast_roam_offload;
 	zmesh_wipe_secret(s, sizeof(s));
-	zmesh_wipe_secret(buf, 8192U);
+	zmesh_wipe_secret(buf, buf_sz);
 	free(buf);
 	return true;
 }
@@ -1063,6 +1272,9 @@ static int run_roam_hooks(struct zmeshd_state *st,
 /* ---- Vendor-agnostic zmesh_mod_host_api callbacks ---- */
 
 static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *host);
+#ifndef ZMESH_NO_WSC
+static bool host_peer_admitted(void *host_ctx, const uint8_t src_mac[6]);
+#endif
 
 static int host_send_l2(void *host_ctx, const uint8_t dst_mac[6], uint16_t ethertype,
 			const uint8_t *payload, size_t len)
@@ -1644,6 +1856,13 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	(void)snprintf(host->ssid_5gh, sizeof(host->ssid_5gh), "%s", st->intent.ssid_5gh);
 	(void)snprintf(host->passphrase_5gh, sizeof(host->passphrase_5gh), "%s", st->intent.passphrase_5gh);
 	host->akm_mask_5gh = st->intent.akm_mask_5gh;
+	fronthaul_rebuild(st);
+	host->is_controller = (st->role == ZMESH_ROLE_CONTROLLER);
+	/* No table, no policy answers to OEM agents */
+	host->fronthaul = st->fh_cfg.zte_acd ? &st->fh : NULL;
+#ifndef ZMESH_NO_WSC
+	host->peer_admitted = host_peer_admitted;
+#endif
 }
 
 /* ---- L0 Datapath Callbacks ---- */
@@ -3321,6 +3540,30 @@ static bool wsc_bridge_port_of_mac(const char *bridge, const uint8_t mac[6],
 	}
 	closedir(dir);
 	return false;
+}
+
+/*
+ * Would the WSC gate admit src_mac right now? Same rules as wsc_m1_admit()
+ * without its side effects (no enrolment, no logging): gate off, pairing
+ * window open, enrolled, or seen on a trusted bridge port.
+ */
+static bool host_peer_admitted(void *host_ctx, const uint8_t src_mac[6])
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
+	uint64_t now = zmesh_mono_ms();
+	char port[32];
+
+	if (!st || !src_mac)
+		return false;
+	if (!st->wps_gate)
+		return true;
+	if (st->pair_until_ms > 0ULL && now < st->pair_until_ms)
+		return true;
+	if (enrolled_has(st, src_mac))
+		return true;
+	return st->trusted_port_count > 0U &&
+	       wsc_bridge_port_of_mac(st->bridge, src_mac, port, sizeof(port)) &&
+	       wsc_is_trusted_port(st, port);
 }
 
 ZMESH_NOINLINE
