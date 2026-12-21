@@ -3,7 +3,6 @@
 		"description": "ZTE ZX279201 + UX3326 FTTR downlink optical topology, sub-ONU provisioning, and DDM diagnostics",
 		"read": {
 			"uci": [
-				"zte_fttr",
 				"pon",
 				"network"
 			],
@@ -24,6 +23,7 @@
 			"ubus": {
 				"luci.zte_fttr": [
 					"set_global",
+					"set_loid",
 					"save_onu",
 					"delete_onu",
 					"olt_action"
