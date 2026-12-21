@@ -1239,7 +1239,7 @@ apply_config() {
 		seed_runtime_table_guard "${table_id}" "${mode}" "${lan_cidr}" "${lan_ip}" "${wan_subif}" "${auth_type}"
 	fi
 
-	for tok in default "${wan_subif}" "${mcast_subif}" br-iptv; do
+	for tok in "${wan_subif}" "${mcast_subif}" br-iptv; do
 		[ -n "${tok}" ] && [ -w "/proc/sys/net/ipv4/conf/${tok}/rp_filter" ] && \
 			echo 0 > "/proc/sys/net/ipv4/conf/${tok}/rp_filter" 2>/dev/null || true
 	done
