@@ -225,6 +225,8 @@
 			compatible = "zxic,zx279133-board", "zxic,zx-board";
 			board_info_id = <0x2080002>;
 			board_info_name = "DCMG150", "V1.0";
+			/* Factory tag 2177 omits a final zero on seven-digit VSSNs. */
+			zte,vssn-pad-trailing-zero;
 			outerphy_desc_mode = <0x0 0x05 0x0>;
 			outerphy_desc_name = "", "phy_RTL8226", "";
 		};
