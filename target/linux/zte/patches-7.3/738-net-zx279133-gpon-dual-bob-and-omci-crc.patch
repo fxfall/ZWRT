@@ -932,9 +932,9 @@ zte_gpon.ko and np.ko:
 +}
 +
 +/*
-+ * Take GEM ports out of the receive table: all of them, or all but the OMCC and
-+ * the ports of flows[]. Goes by what was written to the table, so an entry that
-+ * an earlier clear missed (no downstream, MMIO not ready) goes as well.
++ * Take GEM ports out of the receive table: all, or all but the OMCC and flows[].
++ * Goes by what was written there, so an entry that an earlier clear missed (no
++ * downstream, MMIO not ready) goes as well. XG(S)-PON broadcast ports stay on.
 + */
 +static void zx279133_pon_clear_gems(struct zx279133_pon *pon, bool all)
 +{
@@ -950,14 +950,14 @@ zte_gpon.ko and np.ko:
 +		return;
 +
 +	for_each_set_bit(gem, map, size) {
-+		/* XG(S)-PON broadcast XGEM ports, always on */
 +		if (xgmac && (gem == 0x3fe || gem == 0x3ff))
 +			continue;
 +		if (!all && ((have_omcc && gem == omcc) ||
 +			     zx279133_pon_gem_in_flows(pon, gem)))
 +			continue;
 +		zx279133_pon_cam_write(pon, gem, 0);
-+		zx279133_pon_ugem_write(pon, gem, false);
++		if (xgmac) /* on GPON it could write back what it read too early */
++			zx279133_pon_ugem_write(pon, gem, false);
 +	}
 +}
 +

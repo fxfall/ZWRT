@@ -7,7 +7,8 @@
 Takes the activation reset, the flow apply, the GEM table writers and the PLOAM
 cases that touch the table out of the patched driver, builds them on a register
 model with the host compiler ($CC, default cc) and runs ONU-ID changes on it.
-The model can lose table writes while there is no downstream.
+The model can lose table writes while there is no downstream, and can return the
+old value of a GPON table entry for the first reads after a write.
 """
 import os
 import re
@@ -139,7 +140,8 @@ struct zx279133_pon {
 /* Register model */
 #define PON_SZ 0x300000U
 static u32 regs[PON_SZ / 4], xcam[65536], xaes[65536], cam_data, cam_addr;
-static bool light = true, lossy = true, pll = true;
+static bool light = true, lossy = true, pll = true, late;
+static u32 before[4096], n_late[4096];
 static u8 xg_mode;
 static unsigned long n_mmio;
 static u16 guard[8]; static int n_guard, gaps;
@@ -172,6 +174,10 @@ static u32 readl(const void *p)
 	case 0x84014: return light ? 0 : BIT(4);
 	case 0x58414: return light ? 0 : BIT(4);
 	}
+	if (late && off >= 0x8c000 && off < 0x90000 && n_late[(off - 0x8c000) / 4]) {
+		n_late[(off - 0x8c000) / 4]--;
+		return before[(off - 0x8c000) / 4];
+	}
 	return regs[off / 4];
 }
 static void writel(u32 v, void *p)
@@ -194,8 +200,11 @@ static void writel(u32 v, void *p)
 		if (!lost)
 			xaes[regs[0x5a014 / 4] & 0xffff] = v;
 	} else if (off >= 0x8c000 && off < 0x90000) {
-		if (!lost)
+		if (!lost) {
+			before[(off - 0x8c000) / 4] = regs[off / 4];
+			n_late[(off - 0x8c000) / 4] = 2;
 			regs[off / 4] = v;
+		}
 	} else {
 		regs[off / 4] = v;
 	}
@@ -288,7 +297,7 @@ static void init(u8 mode)
 	P.pon_onu_id = 0x3ff; P.gpon_omcc_port = 0xffff; P.pon_onu_state = 1;
 	memcpy(P.pon_sn, "TEST", 4); memcpy(P.pon_sn_bytes, "TEST\1\2\3\4", 8);
 	xg_mode = mode != ZTE_PON_MODE_GPON;
-	light = pll = lossy = true; n_guard = gaps = 0;
+	light = pll = lossy = true; late = false; memset(n_late, 0, sizeof(n_late)); n_guard = gaps = 0;
 }
 static void table(const char *what, const char *want)
 {
@@ -391,6 +400,11 @@ int main(void)
 	ck("  gone with the next ONU-ID", regs[(0x8c000 + 4 * 0x300) / 4], 0);
 	range(); ploam_g(0x08, (const u8[10]){ 3, 0x30, 0x00 }); APPLY(F1); APPLY(F1, UC(0x300));
 	ck("  encrypted port ID before its flow: AES on", regs[(0x8c000 + 4 * 0x300) / 4], 3);
+
+	init(ZTE_PON_MODE_GPON); late = true; up1(); APPLY(MC(0xffe));
+	table("table reads lag behind: removed flows do not come back", "1 ffe");
+	APPLY(F1); reset(); up0();
+	table("  nor the old ONU-ID", "0 100 ffd ffe");
 
 	printf("-- mode change without light\n");
 	init(ZTE_PON_MODE_GPON); up1(); light = false; reset();
