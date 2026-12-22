@@ -25,7 +25,7 @@ return view.extend({
 		var enInput = E('input', { 'type': 'checkbox', 'checked': cfg.enabled === true ? 'checked' : null });
 		var brInput = E('input', { 'type': 'checkbox', 'checked': cfg.auto_bridge !== false ? 'checked' : null });
 		var hpInput = E('input', { 'type': 'checkbox', 'checked': cfg.hairpin !== false ? 'checked' : null });
-		var upInput = E('input', { 'type': 'checkbox', 'checked': cfg.hw_upstream === true ? 'checked' : null });
+		var upInput = E('input', { 'type': 'checkbox', 'checked': cfg.hw_upstream !== false ? 'checked' : null });
 		var upPath = api.upstreamPath(data);
 		var rgInput = E('input', { 'type': 'checkbox', 'checked': cfg.rogue_detect !== false ? 'checked' : null });
 		var ofInput = E('input', { 'type': 'checkbox', 'checked': cfg.onu_optical_fix !== false ? 'checked' : null });
@@ -75,7 +75,7 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '启用 FTTR 下行光口'), enInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '自动桥接 fttr0 至 br-lan'), brInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '允许不同从光猫间二层互访'), hpInput ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫上行硬件转发（NPU 直转，不经 CPU；实验性，默认关闭）'), upInput ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫上行硬件转发（NPU 直转，不经 CPU；默认开启）'), upInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫上行当前路径'), api.pill(upPath.tone, upPath.text) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '流氓常发光光猫自动隔离'), rgInput ]),
 					E('div', { 'class': 'zfttr-row' }, [

@@ -195,7 +195,7 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.enabled = false;
 	ctx->cfg.auto_auth = true;
 	ctx->cfg.hairpin = true;
-	ctx->cfg.hw_upstream = false;
+	ctx->cfg.hw_upstream = true;
 	ctx->cfg.rogue_detect = true;
 	ctx->cfg.guaranteed_mbps = 100;
 	ctx->cfg.max_mbps = 2400;
