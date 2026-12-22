@@ -3827,6 +3827,46 @@ static bool wsc_m2_per_band(struct zmeshd_state *st, const uint8_t src_mac[6],
 	return rc == (int)ZMESH_OK;
 }
 
+/*
+ * zmesh-agent sends one M1 for all its radios. With different names or keys
+ * for 2.4G and 5G a single WSC TLV would put the 2.4G ones on every radio, so
+ * an agent that says it takes one TLV per band gets two: 2.4G, and 5G with 6G
+ * (a third one does not fit the frame). Fills in[] and rf[], returns false
+ * when one TLV is right.
+ */
+static bool wsc_m2_split(const struct zmeshd_state *st, const struct zmesh_tlv_index *tlvs,
+			 struct zmesh_intent_ir in[2], uint8_t rf[2])
+{
+	const struct zmesh_intent_ir *cfg = &st->intent;
+	uint8_t bands = st->wsc_sess.peer_rf_bands;
+	struct zmesh_ext_caps_msg caps;
+	const uint8_t *p;
+	size_t plen = 0U;
+
+	if (bands == 0U)
+		bands = 0x03U;
+	if (!cfg->split_band || !cfg->ssid_5g[0] ||
+	    (bands & 0x01U) == 0U || (bands & 0x06U) == 0U)
+		return false;
+	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_CAPS, NULL, &plen);
+	if (!p || zmesh_ext_parse_caps(p, plen, &caps) != ZMESH_OK ||
+	    (caps.caps_bitmap & ZMESH_EXT_CAP_WSC_PER_BAND) == 0U)
+		return false;
+
+	in[0] = *cfg;
+	in[0].split_band = false;
+	in[1] = in[0];
+	(void)snprintf(in[1].ssid, sizeof(in[1].ssid), "%s", cfg->ssid_5g);
+	if (cfg->passphrase_5g[0])
+		(void)snprintf(in[1].passphrase, sizeof(in[1].passphrase), "%s",
+			       cfg->passphrase_5g);
+	if (cfg->akm_mask_5g != 0U)
+		in[1].akm_mask = cfg->akm_mask_5g;
+	rf[0] = 0x01U;
+	rf[1] = bands & 0x06U;
+	return true;
+}
+
 ZMESH_NOINLINE
 static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 			     uint16_t mid, const struct zmesh_tlv_index *tlvs)
@@ -3839,6 +3879,7 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 	uint8_t *txbuf = st->tx_frag_buf;
 	size_t txlen = 0U;
 	const char *admit_reason = NULL;
+	uint8_t rf[2];
 
 	if (!wsc || zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, &st->wsc_sess) != ZMESH_OK)
 		return;
@@ -3881,6 +3922,21 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 						&txlen, ++st->mid_seq) == ZMESH_OK)
 			(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
 						 txbuf, txlen);
+	} else if (wsc_m2_split(st, tlvs, st->m2_intents, rf)) {
+		if (zmesh_wsc_build_m2_multi_cmdu(&st->wsc_sess, ruid, st->m2_intents, rf, 2U,
+						  mid, NULL, txbuf, sizeof(st->tx_frag_buf),
+						  &txlen) == ZMESH_OK) {
+			fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s, rf=0x%02x ssid=%s\n",
+				txlen, st->m2_intents[0].ssid, (unsigned)rf[1],
+				st->m2_intents[1].ssid);
+			(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905, txbuf, txlen);
+			st->wsc_handshakes++;
+			if (zmesh_1905_build_topo_query(txbuf, sizeof(st->tx_frag_buf),
+							&txlen, ++st->mid_seq) == ZMESH_OK)
+				(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
+							 txbuf, txlen);
+		}
+		zmesh_wipe_secret(st->m2_intents, sizeof(st->m2_intents));
 	} else if (zmesh_wsc_build_m2_cmdu(&st->wsc_sess, ruid, &st->intent, mid, NULL,
 				    txbuf, sizeof(st->tx_frag_buf), &txlen) == ZMESH_OK) {
 		const char *log_ssid = st->intent.ssid;

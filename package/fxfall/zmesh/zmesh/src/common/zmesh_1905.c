@@ -1758,6 +1758,49 @@ zmesh_err_t zmesh_wsc_build_m2_tlvs(struct zmesh_wsc_session *sess,
 	return ZMESH_OK;
 }
 
+zmesh_err_t zmesh_wsc_build_m2_multi_cmdu(struct zmesh_wsc_session *sess,
+					  const uint8_t ruid[6],
+					  const struct zmesh_intent_ir *intents,
+					  const uint8_t *rf_bands, size_t n,
+					  uint16_t mid,
+					  const struct zmesh_ext_caps_msg *opt_ext,
+					  uint8_t *buf, size_t cap, size_t *out_len)
+{
+	struct zmesh_cmdu_writer w;
+	size_t i, room, m2_len = 0U;
+	zmesh_err_t rc;
+
+	if (!sess || !sess->active || !ruid || !intents || !rf_bands || !buf ||
+	    n == 0U || n > 2U)
+		return ZMESH_ERR_INVAL;
+
+	zmesh_cmdu_init(&w, buf, cap, ZMESH_CMDU_AP_AUTOCFG_WSC, mid, ZMESH_1905_FLAG_LAST_FRAG);
+	(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AP_RADIO_ID, ruid, 6U);
+	for (i = 0U; i < n; ++i) {
+		if (w.overflow)
+			return ZMESH_ERR_NOSPC;
+		if (w.len + 3U + 3U >= w.cap)
+			return ZMESH_ERR_NOSPC;
+		room = w.cap - w.len - 3U - 3U;  /* keep room for the EOM TLV */
+		if (room > 768U)
+			room = 768U;
+		rc = wsc_build_m2_attrs(sess, ruid, &intents[i], rf_bands[i], NULL,
+					w.buf + w.len + 3U, room, &m2_len);
+		if (rc != ZMESH_OK)
+			return rc;
+		w.buf[w.len] = ZMESH_TLV_WSC;
+		put_be16(w.buf + w.len + 1U, (uint16_t)m2_len);
+		w.len += 3U + m2_len;
+	}
+	if (opt_ext)
+		(void)zmesh_ext_put_caps(&w, opt_ext, 0U);
+	rc = zmesh_cmdu_finish(&w, out_len);
+	/* Sent unfragmented: must fit one 1905 frame */
+	if (rc == ZMESH_OK && out_len && *out_len > 1500U)
+		return ZMESH_ERR_NOSPC;
+	return rc;
+}
+
 zmesh_err_t zmesh_wsc_parse_m2_tlv(struct zmesh_wsc_session *sess,
 				   const uint8_t *wsc_val, size_t wsc_len,
 				   struct zmesh_intent_ir *intent_out)

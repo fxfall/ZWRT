@@ -494,7 +494,8 @@ uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 
 	(void)ag;
 #ifndef ZMESH_NO_WSC
-	caps |= ZMESH_EXT_CAP_WSC_M1M2;
+	/* Each WSC TLV of an M2 is applied to the radios of its RF Bands */
+	caps |= ZMESH_EXT_CAP_WSC_M1M2 | ZMESH_EXT_CAP_WSC_PER_BAND;
 #endif
 	return caps;
 }
