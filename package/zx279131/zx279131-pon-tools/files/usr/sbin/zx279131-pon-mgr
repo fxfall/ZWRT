@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# ZX279131 (ZX279131) XG-PON backend for the ZWRT-style LuCI PON application.
+# ZX279131 XPON backend for the ZWRT-style LuCI PON application.
 # Emits the JSON contract consumed by the ZWRT PON frontend, backed by the
 # standalone zx279131-pon driver and its sysfs/debugfs interfaces.
 
@@ -249,7 +249,7 @@ status_json() {
 	local operstate="down" carrier="0" mac="-" mtu="0"
 	local hostname model kernel uptime upsec memtotal memfree
 	local service_ready=0 tx_en=0 opsd=0 pll=0 cdr=0 dsync=0
-	local opt_calib_status="unknown" backend_state="stopped" fac_vendor="" fac_mac="" calib_ok=0
+	local opt_calib_status="unknown" backend_state="stopped" fac_vendor="" fac_mac="" calib_ok=0 epon_registered=0
 	local ddm_line="" ddm_status="-" ddm_page="" ddm_temp_raw="" ddm_vcc_raw="" ddm_bias_raw="" ddm_tx_raw="" ddm_rx_raw=""
 	local opt_rx_power="" opt_tx_power="" opt_tx_bias="" opt_temp="" opt_vcc=""
 	local drv_mode=""
@@ -300,7 +300,7 @@ status_json() {
 	raw=""
 	[ -r "$DBG_FILE" ] && raw=$(cat "$DBG_FILE" 2>/dev/null)
 
-	# GN28L95 live DDM (SFF-8472 A2h 0x60..0x69 on page 0), exposed by zx279131-pon as xpon/bosa_ddm
+	# GN28L97/GN28L95 live DDM (SFF-8472 A2h 0x60..0x69 on page 0), exposed by zx279131-pon as xpon/bosa_ddm
 	if [ "$present" = "1" ] && [ -r "$x/bosa_ddm" ]; then
 		ddm_line=$(cat "$x/bosa_ddm" 2>/dev/null | tr -d '\r\n')
 		for tok in $ddm_line; do
@@ -360,7 +360,13 @@ status_json() {
 	[ -n "$memfree" ] || memfree=0
 
 	# Derived / mapped status for the ZWRT schema
-	if [ "$present" = "1" ] && [ "$state" = "O5" ] && [ "$sync" = "1" ]; then
+	case "$drv_mode" in
+	10gepon*)
+		[ "$state" = "O5" ] && epon_registered=1
+		;;
+	esac
+	if [ "$present" = "1" ] && [ "$state" = "O5" ] && \
+	   { [ "$sync" = "1" ] || [ "$epon_registered" = "1" ]; }; then
 		service_ready=1
 		backend_state="ready"
 	elif [ "$present" = "1" ]; then
@@ -380,7 +386,7 @@ status_json() {
 	fac_mac=$(read_one /sys/class/net/br-lan/address "")
 	[ -n "$fac_mac" ] || fac_mac=$(read_one /sys/class/net/eth0/address "")
 
-	if [ -d /etc/pon-calib ]; then
+	if [ -d /etc/pon-bob ]; then
 		opt_calib_status="partition_present"
 	fi
 	if [ -f "$CALIB_FLAG" ]; then
@@ -416,6 +422,7 @@ status_json() {
 	json_add_string "xgtc_sync" "$sync"
 	json_add_string "phy_ready" "$phy"
 	json_add_string "rx_los" "$los"
+	json_add_string "epon_mpcp_stats" "$mpcp"
 	json_add_string "eqd" "${eqd:--}"
 	json_add_string "sn" "$sn"
 	json_add_string "regid" "$regid"
@@ -495,9 +502,9 @@ status_json() {
 	json_close_object
 
 	json_add_object "optical"
-	json_add_string "chip" "GN28L95"
+	json_add_string "chip" "GN28L97"
 	json_add_string "i2c_bus" "0"
-	json_add_string "calib_partition" "/etc/pon-calib"
+	json_add_string "calib_partition" "/etc/pon-bob"
 	json_add_string "calib_status" "$opt_calib_status"
 	jbool "calib_busy" 0
 	json_add_string "a2_status" "$ddm_status"
@@ -818,15 +825,30 @@ restart_cmd() {
 }
 
 calibrate_cmd() {
-	if [ -x /usr/sbin/gn28l95-cal ] && [ -d /etc/pon-calib ]; then
-		/usr/sbin/gn28l95-cal loadbq /etc/pon-calib >/dev/null 2>&1 || die "GN28L95 校准加载失败"
-		touch "$CALIB_FLAG"
-		json_init; json_add_boolean "ok" 1
-		json_add_string "message" "GN28L95 BOSA 校准已加载"
-		json_dump
-	else
-		die "缺少 gn28l95-cal 或 /etc/pon-calib"
-	fi
+	local mode bus bob
+	mode=$(uci -q get pon.main.mode 2>/dev/null || true)
+	[ -n "$mode" ] || mode=xgpon
+	bus=$(uci -q get pon.main.i2c_bus 2>/dev/null || true)
+	[ -n "$bus" ] || bus=0
+	case "$mode" in
+	10gepon_asym|10gepon|epon-10g-1g)
+		bob=/etc/pon-bob/BOB_GN28L96_EPON_ZX279131_187.bin
+		;;
+	xgpon)
+		bob=/etc/pon-bob/BOB_GN28L96_GPON_ZX279131_187.bin
+		;;
+	*)
+		die "当前模式 $mode 没有对应的 BOSA BOB（仅 10G-EPON Asym / XG-PON）"
+		;;
+	esac
+	[ -x /usr/sbin/zx279131-bob-load ] || die "缺少 zx279131-bob-load"
+	[ -r "$bob" ] || die "缺少 BOB 文件: $bob"
+	/usr/sbin/zx279131-bob-load "$bob" --force --bus "$bus" >/tmp/zx279131-bob.log 2>&1 || \
+		die "BOSA BOB 加载失败: $(tail -n 1 /tmp/zx279131-bob.log 2>/dev/null)"
+	touch "$CALIB_FLAG"
+	json_init; json_add_boolean "ok" 1
+	json_add_string "message" "GN28L97 BOSA BOB 已加载"
+	json_dump
 }
 
 stop_cmd() {
@@ -944,6 +966,20 @@ backup_param_cmd() {
 
 backup_calib_cmd() {
 	local num src size outfile="/tmp/zx279131-pon-mtd-calib.bin" fname="zx279131-pon-mtd-calib.bin"
+
+	if [ -d /etc/pon-bob ] && command -v tar >/dev/null 2>&1; then
+		rm -f "$outfile"
+		tar -czf "$outfile" -C /etc pon-bob 2>/dev/null || die "导出 BOSA BOB 失败"
+		[ -s "$outfile" ] || die "导出文件为空"
+		size=$(wc -c < "$outfile" 2>/dev/null || printf '0')
+		json_init; json_add_boolean "ok" 1
+		json_add_string "path" "$outfile"
+		json_add_string "filename" "zx279131-pon-bob.tar.gz"
+		json_add_int "size" "$size"
+		json_dump
+		return
+	fi
+
 	num=$(find_mtd_num "gn25l95_datas|gn28l95_datas|bosa|calib")
 	if [ -z "$num" ]; then
 		num=$(find_mtd_num "usercfg")

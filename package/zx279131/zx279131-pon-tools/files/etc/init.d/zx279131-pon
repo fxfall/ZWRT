@@ -1,11 +1,51 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-only
-# Boot/init helper for the standalone ZTE ZX279131 XG-PON driver.
+# Boot/init helper for the standalone ZTE ZX279131 XPON driver.
 
 START=19
 STOP=91
 
 CALIB_FLAG="/tmp/.zx279131-pon-calib-ok"
+
+
+bob_path_for_mode() {
+	case "$1" in
+	10gepon_asym|10gepon|epon-10g-1g)
+		printf '%s\n' /etc/pon-bob/BOB_GN28L96_EPON_ZX279131_187.bin
+		;;
+	xgpon)
+		printf '%s\n' /etc/pon-bob/BOB_GN28L96_GPON_ZX279131_187.bin
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+load_bob() {
+	local mode="$1" bus="$2" auto="$3" bob
+
+	[ "$auto" = "1" ] || return 0
+	bob=$(bob_path_for_mode "$mode") || {
+		logger -t zx279131-pon "no BOSA BOB for PON mode $mode"
+		return 0
+	}
+	[ -x /usr/sbin/zx279131-bob-load ] || {
+		logger -t zx279131-pon "zx279131-bob-load is missing"
+		return 1
+	}
+	[ -r "$bob" ] || {
+		logger -t zx279131-pon "BOSA BOB not found: $bob"
+		return 1
+	}
+	if /usr/sbin/zx279131-bob-load "$bob" --bus "$bus" >/tmp/zx279131-bob.log 2>&1; then
+		touch "$CALIB_FLAG"
+		logger -t zx279131-pon "BOSA BOB loaded: $bob"
+	else
+		logger -t zx279131-pon "BOSA BOB load failed: $bob ($(tail -n 1 /tmp/zx279131-bob.log 2>/dev/null))"
+		return 1
+	fi
+}
 
 start() {
 	local enabled sn regid autopoll bosa auto_calibrate i2c_bus ko mode pon_mac
@@ -37,15 +77,11 @@ start() {
 	[ -e "/dev/i2c-${i2c_bus}" ] || mknod "/dev/i2c-${i2c_bus}" c 89 "$i2c_bus" 2>/dev/null
 
 	rm -f "$CALIB_FLAG"
-	if [ "$auto_calibrate" = "1" ] && [ -x /usr/sbin/gn28l95-cal ] && [ -d /etc/pon-calib ]; then
-		if /usr/sbin/gn28l95-cal loadbq /etc/pon-calib >/dev/null 2>&1; then
-			touch "$CALIB_FLAG"
-		else
-			logger -t zx279131-pon "gn28l95-cal loadbq failed"
-		fi
-	fi
 
-	[ -d /sys/module/zx279131_pon ] && return 0
+	if [ -d /sys/module/zx279131_pon ]; then
+		load_bob "$mode" "$i2c_bus" "$auto_calibrate" || true
+		return 0
+	fi
 	ko="/lib/modules/$(uname -r)/zx279131-pon.ko"
 	if [ ! -f "$ko" ]; then
 		logger -t zx279131-pon "module not found: $ko"
@@ -61,6 +97,7 @@ start() {
 		logger -t zx279131-pon "insmod failed"
 		return 1
 	}
+	load_bob "$mode" "$i2c_bus" "$auto_calibrate" || true
 	return 0
 }
 
