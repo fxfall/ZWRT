@@ -634,6 +634,14 @@ ensure_bosa_calibration() {
 	fi
 }
 
+# stop takes the service out of procd together with its reload trigger.
+# Register it again without an instance, so that a later change of
+# /etc/config/pon (uci and reload_config) still starts it.
+register_without_instance() {
+	procd_open_service "$(basename "${basescript:-$initscript}")" "$initscript"
+	procd_close_service
+}
+
 orchestrate_pon_bringup() {
 	local pon_dev="$1" is_reload="${2:-0}" drv_id="" want_id=""
 
@@ -645,6 +653,7 @@ orchestrate_pon_bringup() {
 				ensure_bosa_calibration
 				if [ "$is_reload" = "1" ]; then
 					stop
+					register_without_instance
 					[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" down >/dev/null 2>&1 || true
 				else
 					logger -t zte-pond "deferred PON TX: valid PON SN not configured yet"
@@ -750,6 +759,11 @@ stop_service() {
 		pon_dev="$(find_pon_netdev 2>/dev/null || echo pon)"
 		pon_optical_quiesce "$pon_dev"
 	fi
+}
+
+# PON switched off (also by zte-pon-mgr, which calls stop)
+service_stopped() {
+	pon_master_enabled || register_without_instance
 }
 
 reload_service() {
