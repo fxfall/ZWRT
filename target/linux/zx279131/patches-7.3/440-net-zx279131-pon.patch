@@ -7,7 +7,7 @@ and binds PON RX directly through zx279131_pon.h.
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-pon.c
-@@ -0,0 +1,3140 @@
+@@ -0,0 +1,3595 @@
 +/*
 + * ZTE ZX279131 standalone XPON driver for Linux 7.3
 + *
@@ -207,6 +207,15 @@ and binds PON RX directly through zx279131_pon.h.
 +	0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
 +};
 +
++enum zx131_pon_mode {
++	ZX131_MODE_XGPON = 0,
++	ZX131_MODE_XGSPON,
++	ZX131_MODE_GPON,
++	ZX131_MODE_EPON,
++	ZX131_MODE_10GEPON_ASYM,
++	ZX131_MODE_10GEPON_SYM,
++};
++
 +struct zx279131_pon {
 +	struct device		*dev;
 +	struct net_device	*ndev;
@@ -235,6 +244,9 @@ and binds PON RX directly through zx279131_pon.h.
 +	unsigned long		ranging_deadline;
 +	bool			emergency_stop;
 +	bool			keys_derived;
++	u8			pon_mode;
++	bool			epon_registered;
++	unsigned long		epon_last_rand_jiffies;
 +
 +	/* XG-PON PLOAM/OMCI key material derived from regid/SN/burst profile */
 +	u8			ploam_key[16];
@@ -280,6 +292,24 @@ and binds PON RX directly through zx279131_pon.h.
 +	atomic_t		eop_events;
 +	atomic_t		ept_events;
 +};
++
++static inline bool zx131_mode_is_epon(const struct zx279131_pon *pon)
++{
++	return pon->pon_mode == ZX131_MODE_10GEPON_ASYM ||
++	       pon->pon_mode == ZX131_MODE_10GEPON_SYM ||
++	       pon->pon_mode == ZX131_MODE_EPON;
++}
++
++static inline bool zx131_mode_is_10g_epon(const struct zx279131_pon *pon)
++{
++	return pon->pon_mode == ZX131_MODE_10GEPON_ASYM ||
++	       pon->pon_mode == ZX131_MODE_10GEPON_SYM;
++}
++
++static inline bool zx131_mode_is_epon_asym(const struct zx279131_pon *pon)
++{
++	return pon->pon_mode == ZX131_MODE_10GEPON_ASYM;
++}
 +
 +static struct zx279131_pon *g_pon;
 +
@@ -335,6 +365,15 @@ and binds PON RX directly through zx279131_pon.h.
 +static int zx131_bosa_cycle = 1;
 +module_param_named(bosa_cycle, zx131_bosa_cycle, int, 0444);
 +MODULE_PARM_DESC(bosa_cycle, "power-cycle BOSA through tx-power GPIO at probe (default 1)");
++
++static char *zx131_mode_param = "xgpon";
++module_param_named(mode, zx131_mode_param, charp, 0444);
++MODULE_PARM_DESC(mode, "PON mode: xgpon, xgspon, gpon, epon, 10gepon_asym, 10gepon_sym");
++
++static char *zx131_mac_param;
++module_param_named(mac, zx131_mac_param, charp, 0444);
++MODULE_PARM_DESC(mac, "PON/EPON ONU MAC address (factory parameter-tags 0180)");
++
 +static int zx131_step;
 +
 +static bool zx131_checkpoint(void)
@@ -342,6 +381,70 @@ and binds PON RX directly through zx279131_pon.h.
 +	zx131_step++;
 +	pr_info("z131: step %d\n", zx131_step);
 +	return zx131_stop_stage && zx131_step >= zx131_stop_stage;
++}
++
++static const char *zx131_mode_name(u8 mode)
++{
++	switch (mode) {
++	case ZX131_MODE_XGSPON: return "xgspon";
++	case ZX131_MODE_GPON: return "gpon";
++	case ZX131_MODE_EPON: return "epon";
++	case ZX131_MODE_10GEPON_ASYM: return "10gepon_asym";
++	case ZX131_MODE_10GEPON_SYM: return "10gepon_sym";
++	case ZX131_MODE_XGPON:
++	default: return "xgpon";
++	}
++}
++
++static void zx131_parse_mode(struct zx279131_pon *pon, const char *mode)
++{
++	pon->pon_mode = ZX131_MODE_XGPON;
++	if (!mode || !mode[0])
++		return;
++
++	if (!strcmp(mode, "10gepon_asym") || !strcmp(mode, "10gepon") ||
++	    !strcmp(mode, "epon-10g-1g"))
++		pon->pon_mode = ZX131_MODE_10GEPON_ASYM;
++	else if (!strcmp(mode, "10gepon_sym") || !strcmp(mode, "epon-10g-10g"))
++		pon->pon_mode = ZX131_MODE_10GEPON_SYM;
++	else if (!strcmp(mode, "epon"))
++		pon->pon_mode = ZX131_MODE_EPON;
++	else if (!strcmp(mode, "gpon"))
++		pon->pon_mode = ZX131_MODE_GPON;
++	else if (!strcmp(mode, "xgspon"))
++		pon->pon_mode = ZX131_MODE_XGSPON;
++	else if (!strcmp(mode, "xgpon"))
++		pon->pon_mode = ZX131_MODE_XGPON;
++	else
++		dev_warn(pon->dev, "unknown PON mode '%s', using xgpon\n", mode);
++}
++
++static bool zx131_parse_mac_str(const char *s, u8 mac[6])
++{
++	unsigned int v;
++	int i;
++
++	if (!s || !s[0])
++		return false;
++
++	if (strlen(s) == 12) {
++		for (i = 0; i < 6; i++) {
++			if (sscanf(s + i * 2, "%2x", &v) != 1)
++				return false;
++			mac[i] = (u8)v;
++		}
++		return true;
++	}
++
++	for (i = 0; i < 6; i++) {
++		if (sscanf(s, "%2x", &v) != 1)
++			return false;
++		mac[i] = (u8)v;
++		s += 2;
++		if (*s == ':' || *s == '-')
++			s++;
++	}
++	return true;
 +}
 +
 +static struct zx279131_pon *zx131_from_dev(struct device *dev)
@@ -643,21 +746,31 @@ and binds PON RX directly through zx279131_pon.h.
 +	pon->onu_state = state;
 +	pon->onu_id = id;
 +
-+	val = zx131_rd(pon, XMAC_ONU_STATE);
-+	val &= ~((0x3ffU << 16) | 0x1fU);
-+	val |= ((u32)id << 16) | (state & 0x1fU);
-+	zx131_wr(pon, XMAC_ONU_STATE, val);
++	/*
++	 * EPON has no XG-PON ONU_STATE register.  Its LLID/registration
++	 * state is reported through the EMAC/XEDMAC registers and the
++	 * stock driver keeps pon+0x24 at 0xc8 until online (0x100c8).
++	 */
++	if (!zx131_mode_is_epon(pon)) {
++		val = zx131_rd(pon, XMAC_ONU_STATE);
++		val &= ~((0x3ffU << 16) | 0x1fU);
++		val |= ((u32)id << 16) | (state & 0x1fU);
++		zx131_wr(pon, XMAC_ONU_STATE, val);
++	}
 +
 +	/*
 +	 * Vendor zx_xpon_hw_set_onu_state(): state O5 sets bit16 of 0x24
-+	 * (and clears bit0), all other states clear bit16.
++	 * (and clears bit0), all other states clear bit16.  For EPON,
++	 * clearing BIT(16) on an offline transition wedges the EMAC MPCP
++	 * RegReq path, so leave 0x24 untouched while offline.
 +	 */
 +	if (state == ZX131_STATE_O5) {
 +		zx131_rmw(pon, XMAC_CTRL24, BIT(16) | BIT(0), BIT(16));
 +		if (pon->ndev)
 +			netif_carrier_on(pon->ndev);
 +	} else {
-+		zx131_rmw(pon, XMAC_CTRL24, BIT(16) | BIT(0), 0);
++		if (!zx131_mode_is_epon(pon))
++			zx131_rmw(pon, XMAC_CTRL24, BIT(16) | BIT(0), 0);
 +		if (pon->ndev)
 +			netif_carrier_off(pon->ndev);
 +	}
@@ -1357,6 +1470,9 @@ and binds PON RX directly through zx279131_pon.h.
 +	u32 v, rx_raw, rx_ready, los_raw, los;
 +	bool trace = pon->poll_count && pon->poll_count <= 6;
 +
++	if (zx131_mode_is_epon(pon))
++		return pon->onu_state == ZX131_STATE_O5;
++
 +	/* vendor zx_xpon_hw_xgtc_synced(): bit4 is sync-lost, read-only */
 +	v = zx131_rd(pon, XMAC_DS_SYNC);
 +	if (trace)
@@ -1382,6 +1498,248 @@ and binds PON RX directly through zx279131_pon.h.
 +/* -------------------------------------------------------------------------
 + * PLOAM state machine (polled every 20 ms)
 + * ----------------------------------------------------------------------- */
++/* -------------------------------------------------------------------------
++ * 10G-EPON MAC/PCS/MPCP support (stock 279131 epondrv/xemac sequences)
++ * ----------------------------------------------------------------------- */
++
++static void zx131_epon_write_mac(struct zx279131_pon *pon, u8 llid,
++				 const u8 *mac)
++{
++	u32 reg0, r0, r1;
++
++	if (!mac || llid >= 8 || !zx131_mode_is_10g_epon(pon))
++		return;
++
++	reg0 = (pon->pon_mode == ZX131_MODE_10GEPON_SYM) ?
++	       (0x1c0080U + (u32)llid * 8U) :
++	       (0x180048U + (u32)llid * 8U);
++
++	/* Preserve HW-assigned 16-bit LLID in low half of reg0. */
++	r0 = (zx131_rd(pon, reg0) & 0x0000ffffU) |
++	     ((u32)mac[0] << 24) | ((u32)mac[1] << 16);
++	r1 = ((u32)mac[2] << 24) | ((u32)mac[3] << 16) |
++	     ((u32)mac[4] << 8) | (u32)mac[5];
++	zx131_wr(pon, reg0, r0);
++	zx131_wr(pon, reg0 + 4U, r1);
++}
++
++static void zx131_epon_random_delay(struct zx279131_pon *pon)
++{
++	u32 reg = (pon->pon_mode == ZX131_MODE_10GEPON_SYM) ? 0x0U : 0x180024U;
++	u32 val;
++
++	val = zx131_rd(pon, reg);
++	val &= ~0x00ff0000U;
++	val |= BIT(23) | ((get_random_u32() % 127U) << 16);
++	zx131_wr(pon, reg, val);
++	pon->epon_last_rand_jiffies = jiffies;
++}
++
++static void zx131_epon_pp_config(struct zx279131_pon *pon, bool sym)
++{
++	void __iomem *pp;
++
++	pp = ioremap(0x18000000, 0x1000000);
++	if (!pp) {
++		dev_warn(pon->dev, "EPON: cannot map PP for MAC config\n");
++		return;
++	}
++
++	/* Stock xemac1/xemac2: zte_api_ep_set_up_fec() -> PP reg 0x301b. */
++	writel(1U, pp + 0x0c06c);
++	if (sym) {
++		/* Stock xemac1 PP setup. */
++		writel(9U, pp + 0x20000);
++		writel(1U, pp + 0x20064);
++	}
++	iounmap(pp);
++}
++
++static void zx131_epon_enable_fec(struct zx279131_pon *pon)
++{
++	/* zte_api_ep_set_down_fec(1): xedmac 0x220/0x230/0x222, RX on later. */
++	zx131_wr(pon, 0x200880, 0);
++	zx131_wr(pon, 0x2008c0, 0);
++	zx131_wr(pon, 0x200888, 1);
++}
++
++static void zx131_epon_common_pp(struct zx279131_pon *pon, bool sym)
++{
++	zx131_epon_pp_config(pon, sym);
++	/* Stock xemac1/xemac2 overwrite the SerDes loopback register. */
++	writel(0x03e23333U, pon->serdes + SERDES_LOOP);
++}
++
++static void zx131_epon_init_asym(struct zx279131_pon *pon)
++{
++	/* zte_xemac2.ko::xemac_init(), 10G-EPON Asym (ponmode 128). */
++	zx131_wr(pon, XMAC_RESET_CTRL, 4);
++	zx131_wr(pon, 0x200880, 0);
++	udelay(50);
++	zx131_wr(pon, 0x180370, 0);
++	zx131_wr(pon, 0x180368, 0x50);
++	zx131_wr(pon, 0x24, 0xc8);
++	zx131_wr(pon, 0x68, 0x61a88158);
++	zx131_wr(pon, 0x6c, 0x0bd8);
++	zx131_wr(pon, 0x20, 0x0300);
++
++	zx131_wr(pon, 0x18004c, 1);
++	zx131_wr(pon, 0x18001c, 0x03e8);
++	zx131_wr(pon, 0x180028, 0x26202020);
++	zx131_wr(pon, 0x180100, 0x01010101);
++	zx131_wr(pon, 0x180000, 0x010040cb);
++	zx131_wr(pon, 0x180030, 6);
++	zx131_wr(pon, 0x180004, 0x003c0001);
++	zx131_wr(pon, 0x180008, 0x41900000);
++	zx131_wr(pon, 0x180014, 0);
++	zx131_wr(pon, 0x180018, 0xff00);
++
++	zx131_wr(pon, 0x2001fc, 0xffffff7e);
++	zx131_wr(pon, 0x24000c, 1);
++
++	/* 279133 EPON Asym init parity bits used by the same EMAC block. */
++	zx131_rmw(pon, 0x180374, 0, BIT(13));
++	zx131_rmw(pon, 0x140100, 0, BIT(2));
++	zx131_wr(pon, 0x1800f0, 0x80000003);
++	zx131_wr(pon, 0x200880, 0);
++
++	zx131_epon_common_pp(pon, false);
++	zx131_epon_random_delay(pon);
++
++	/* Stock xemac2 xedmac init. */
++	zx131_wr(pon, 0x200898, 0);
++	zx131_wr(pon, 0x20089c, 0x7c);
++
++	zx131_epon_enable_fec(pon);
++	zx131_epon_write_mac(pon, 0, pon->ndev->dev_addr);
++	zx131_rmw(pon, 0x180034, BIT(31), 0);
++	/* zte_api_ep_set_ponsend(1): eponmac reg0 bit1. */
++	zx131_rmw(pon, 0x180000, BIT(1), BIT(1));
++	zx131_wr(pon, 0x200880, 1);
++}
++
++static void zx131_epon_init_sym(struct zx279131_pon *pon)
++{
++	u32 val;
++
++	/* zte_xemac1.ko::xemac_init(), 10G-EPON Sym (ponmode 256). */
++	zx131_wr(pon, XMAC_RESET_CTRL, 6);
++	zx131_wr(pon, 0x200880, 0);
++	zx131_wr(pon, 0x24, 0xc8);
++	zx131_wr(pon, 0x1c0110, 0x80000003);
++	zx131_wr(pon, 0x1c0014, 0);
++	zx131_wr(pon, 0x1c0018, 0xff00);
++	zx131_wr(pon, 0x1c0a48, 0x6f00080b);
++	zx131_wr(pon, 0x1c0048, 0x32);
++	zx131_wr(pon, 0x2009fc, 0xffffff00);
++	zx131_wr(pon, 0x200a00, 0xffffff7e);
++	zx131_wr(pon, 0x1c005c, 0xc1900000);
++	zx131_wr(pon, 0x68, 0x61a88158);
++	zx131_wr(pon, 0x1c0064, 2);
++	zx131_wr(pon, 0x1c064c, 3);
++	zx131_wr(pon, 0x1c0074, 0x001b300c);
++	zx131_wr(pon, 0x1c00dc, 0x70c);
++
++	/* 279133 Sym+Asym EPON init parity. */
++	zx131_wr(pon, 0x1c0004, 6);
++	zx131_wr(pon, 0x1c0084, 1);
++	zx131_wr(pon, 0x1c0a40, 2);
++
++	zx131_epon_common_pp(pon, true);
++	zx131_epon_random_delay(pon);
++	zx131_wr(pon, 0x200898, 0);
++	zx131_wr(pon, 0x20089c, 0x7c);
++
++	zx131_epon_enable_fec(pon);
++	zx131_epon_write_mac(pon, 0, pon->ndev->dev_addr);
++
++	/* 279133 set_connect(SYM): enable LLID0, normal burst laser. */
++	zx131_rmw(pon, 0x1c0008, 0, BIT(0));
++	val = zx131_rd(pon, 0x1c0a44) & ~0x3U;
++	zx131_wr(pon, 0x1c0a44, val | 0x3U);
++	zx131_wr(pon, 0x1c0a44, val | 0x2U);
++
++	/* zte_api_ep_set_ponsend(1): pon+0x1c0004 bit0. */
++	zx131_rmw(pon, 0x1c0004, BIT(0), BIT(0));
++	zx131_wr(pon, 0x200880, 1);
++}
++
++static void zx131_epon_hw_init(struct zx279131_pon *pon)
++{
++	pon->epon_registered = false;
++	if (pon->pon_mode == ZX131_MODE_10GEPON_ASYM)
++		zx131_epon_init_asym(pon);
++	else
++		zx131_epon_init_sym(pon);
++
++	zx131_set_state(pon, ZX131_STATE_O1, 0x3ff);
++	dev_info(pon->dev,
++		 "EPON %s MAC init complete: 0x18=%#x llid_reg=%#x mpcp_ack=%#x\n",
++		 zx131_mode_name(pon->pon_mode), zx131_rd(pon, XMAC_RESET_CTRL),
++		 zx131_rd(pon, pon->pon_mode == ZX131_MODE_10GEPON_SYM ?
++			  0x1c0008 : 0x180004),
++		 zx131_rd(pon, pon->pon_mode == ZX131_MODE_10GEPON_SYM ?
++			  0x1c01c4 : 0x180158));
++}
++
++static void zx131_epon_poll(struct zx279131_pon *pon)
++{
++	u32 llid_reg, llid_mask, mpcp_req, mpcp_ack, mpcp_report;
++	bool trace = pon->poll_count && pon->poll_count <= 6;
++	u8 llid;
++
++	if (!pon->initialized || !pon->pon_base || !pon->ndev)
++		return;
++
++	if (pon->pon_mode == ZX131_MODE_10GEPON_ASYM) {
++		llid_reg = zx131_rd(pon, 0x180004);
++		mpcp_req = zx131_rd(pon, 0x180154);
++		mpcp_ack = zx131_rd(pon, 0x180158);
++		mpcp_report = zx131_rd(pon, 0x18015c);
++	} else {
++		llid_reg = zx131_rd(pon, 0x1c0008);
++		mpcp_req = zx131_rd(pon, 0x1c01c0);
++		mpcp_ack = zx131_rd(pon, 0x1c01c4);
++		mpcp_report = zx131_rd(pon, 0x1c01c8);
++	}
++	llid_mask = (llid_reg >> 8) & 0xffU;
++
++	if (trace)
++		dev_info(pon->dev,
++			 "epon poll#%u: llid_reg=%#x mask=%#x reg_req=%#x reg_ack=%#x report=%#x\n",
++			 pon->poll_count, llid_reg, llid_mask,
++			 mpcp_req, mpcp_ack, mpcp_report);
++
++	if (llid_mask) {
++		llid = (u8)__ffs(llid_mask);
++		if (pon->onu_state != ZX131_STATE_O5 ||
++		    pon->onu_id != llid) {
++			zx131_epon_write_mac(pon, llid, pon->ndev->dev_addr);
++			zx131_set_state(pon, ZX131_STATE_O5, llid);
++			dev_info(pon->dev,
++				 "EPON registered: llid=%u assigned=%#x mac=%pM\n",
++				 llid,
++				 zx131_rd(pon, pon->pon_mode ==
++					  ZX131_MODE_10GEPON_SYM ?
++					  0x1c0080 : 0x180048) & 0xffff,
++				 pon->ndev->dev_addr);
++		}
++		pon->epon_registered = true;
++		return;
++	}
++
++	if (pon->onu_state != ZX131_STATE_O1) {
++		pon->epon_registered = false;
++		zx131_set_state(pon, ZX131_STATE_O1, 0x3ff);
++		dev_info(pon->dev, "EPON deregistered: llid_reg=%#x\n",
++			 llid_reg);
++	}
++
++	if (time_after_eq(jiffies,
++			  pon->epon_last_rand_jiffies + msecs_to_jiffies(200)))
++		zx131_epon_random_delay(pon);
++}
++
 +static void zx131_poll(struct zx279131_pon *pon)
 +{
 +	u32 val;
@@ -1699,6 +2057,21 @@ and binds PON RX directly through zx279131_pon.h.
 +		dev_info(pon->dev, "work: poll#%u start (state=%u)\n",
 +			 pon->poll_count, pon->onu_state);
 +
++	if (zx131_mode_is_10g_epon(pon)) {
++		mutex_lock(&pon->poll_lock);
++		zx131_epon_poll(pon);
++		mutex_unlock(&pon->poll_lock);
++		if (pon->poll_count <= 6)
++			dev_info(pon->dev, "work: poll#%u end\n",
++				 pon->poll_count);
++		if (pon->running &&
++		    (pon->poll_limit == 0 ||
++		     pon->poll_count < pon->poll_limit))
++			schedule_delayed_work(&pon->work,
++					      msecs_to_jiffies(20));
++		return;
++	}
++
 +	{
 +		u32 xs = zx131_rd(pon, XMAC_IRQ_EN), ts = zx131_rd(pon, 0x40);
 +
@@ -1891,7 +2264,13 @@ and binds PON RX directly through zx279131_pon.h.
 +	int ret;
 +
 +	val = readl(pon->topcrm + TOPCRM_PLL);
-+	writel((val & 0xfffffe07U) | 0x00000140U, pon->topcrm + TOPCRM_PLL);
++	/*
++	 * Stock ref_clk_set(): 10G-EPON Asym/Sym use 0x148, XG-PON/XGS-PON
++	 * and GPON use 0x140.
++	 */
++	writel((val & 0xfffffe07U) |
++	       (zx131_mode_is_10g_epon(pon) ? 0x00000148U : 0x00000140U),
++	       pon->topcrm + TOPCRM_PLL);
 +	udelay(1000);
 +	val = readl(pon->topcrm + TOPCRM_PLL);
 +	writel(val | 0x00000004U, pon->topcrm + TOPCRM_PLL);
@@ -1939,23 +2318,42 @@ and binds PON RX directly through zx279131_pon.h.
 +	for (i = 0; i < ARRAY_SIZE(zx131_serdes_default); i++)
 +		writel(zx131_serdes_default[i], pon->serdes + i * 4);
 +
-+	/*
-+	 * Exact stock 4.1.25 zx_pon_clk_reset_init(7) -> serdes_mode_set(7,0,0)
-+	 * (XG-PON1 / T60G mode 3).  reg 0x00[7:0]=0xf3 selects the 2.5G
-+	 * upstream lane; stock keeps 0x00[23:16]=0x09 and 0x24[31:24]=0x09.
-+	 */
 +	zx131_serdes_write(pon, 0x30, 0x00, 2, 0);
-+	zx131_serdes_write(pon, 0x00, 0xf3, 8, 0);
-+	zx131_serdes_write(pon, 0x08, 0xd0, 8, 0);
-+	zx131_serdes_write(pon, 0x14, 0x8f, 8, 16);
-+	zx131_serdes_write(pon, 0x18, 0x95, 8, 16);
-+	zx131_serdes_write(pon, 0x1c, 0x14, 8, 0);
-+	zx131_serdes_write(pon, 0x1c, 0xe0, 8, 8);
-+	zx131_serdes_write(pon, 0x20, 0x48, 8, 24);
-+	zx131_serdes_write(pon, 0x24, 0x09, 8, 24);
-+	zx131_serdes_write(pon, 0x34, 0x3d, 8, 8);
-+	zx131_serdes_write(pon, 0x4c, 0xa0, 8, 8);
-+	zx131_serdes_write(pon, 0x4c, 0x00, 8, 24);
++
++	if (zx131_mode_is_10g_epon(pon)) {
++		/*
++		 * Exact stock 4.1.25 zx_pon_clk_reset_init(3) ->
++		 * serdes_mode_set(3,0,0): 10G-EPON Asym/Sym SerDes profile.
++		 * The bootloader/old target used this sequence for the
++		 * GN28L96/GN28L97 10G-EPON BOSA.
++		 */
++		zx131_serdes_write(pon, 0x00, 0xf2, 8, 0);
++		zx131_serdes_write(pon, 0x08, 0x90, 8, 0);
++		zx131_serdes_write(pon, 0x18, 0x95, 8, 16);
++		zx131_serdes_write(pon, 0x1c, 0x14, 8, 0);
++		zx131_serdes_write(pon, 0x1c, 0xe0, 8, 8);
++		zx131_serdes_write(pon, 0x24, 0x09, 8, 24);
++		zx131_serdes_write(pon, 0x4c, 0x00, 8, 24);
++		zx131_serdes_write(pon, 0x4c, 0xa2, 8, 8);
++	} else {
++		/*
++		 * Exact stock 4.1.25 zx_pon_clk_reset_init(7) ->
++		 * serdes_mode_set(7,0,0) (XG-PON1 / T60G mode 3).  reg
++		 * 0x00[7:0]=0xf3 selects the 2.5G upstream lane; stock keeps
++		 * 0x00[23:16]=0x09 and 0x24[31:24]=0x09.
++		 */
++		zx131_serdes_write(pon, 0x00, 0xf3, 8, 0);
++		zx131_serdes_write(pon, 0x08, 0xd0, 8, 0);
++		zx131_serdes_write(pon, 0x14, 0x8f, 8, 16);
++		zx131_serdes_write(pon, 0x18, 0x95, 8, 16);
++		zx131_serdes_write(pon, 0x1c, 0x14, 8, 0);
++		zx131_serdes_write(pon, 0x1c, 0xe0, 8, 8);
++		zx131_serdes_write(pon, 0x20, 0x48, 8, 24);
++		zx131_serdes_write(pon, 0x24, 0x09, 8, 24);
++		zx131_serdes_write(pon, 0x34, 0x3d, 8, 8);
++		zx131_serdes_write(pon, 0x4c, 0xa0, 8, 8);
++		zx131_serdes_write(pon, 0x4c, 0x00, 8, 24);
++	}
 +
 +	dev_info(pon->dev, "serdes fields: 0x00=%#x 0x08=%#x 0x24=%#x 0x4c=%#x\n",
 +		 readl(pon->serdes + 0x00), readl(pon->serdes + 0x08),
@@ -2221,13 +2619,22 @@ and binds PON RX directly through zx279131_pon.h.
 +{
 +	int ret;
 +
++	if (pon->pon_mode == ZX131_MODE_EPON ||
++	    pon->pon_mode == ZX131_MODE_GPON ||
++	    pon->pon_mode == ZX131_MODE_XGSPON) {
++		dev_err(pon->dev, "PON mode %s is not implemented yet\n",
++			zx131_mode_name(pon->pon_mode));
++		return -EOPNOTSUPP;
++	}
++
 +	dev_info(pon->dev, "hw_init: vendor_prepare\n");
 +	zx131_vendor_prepare(pon);
 +	dev_info(pon->dev, "hw_init: vendor_pp_config\n");
 +	zx131_vendor_pp_config(pon);
-+	dev_info(pon->dev, "hw_init: direct wr pon+0x18=3\n");
++	dev_info(pon->dev, "hw_init: direct wr pon+0x18=%d\n",
++		 zx131_mode_is_10g_epon(pon) ? 6 : 3);
 +	msleep(50);
-+	zx131_wr(pon, XMAC_RESET_CTRL, 3);
++	zx131_wr(pon, XMAC_RESET_CTRL, zx131_mode_is_10g_epon(pon) ? 6 : 3);
 +	msleep(20);
 +	dev_info(pon->dev, "hw_init: 0x18 rb=%#x\n",
 +		 zx131_rd(pon, XMAC_RESET_CTRL));
@@ -2257,6 +2664,28 @@ and binds PON RX directly through zx279131_pon.h.
 +		 readl(pon->sysctrl + SYSCTRL_10),
 +		 readl(pon->sysctrl + SYSCTRL_18),
 +		 readl(pon->sysctrl + SYSCTRL_20));
++	if (zx131_mode_is_10g_epon(pon)) {
++		if (pon->pon_mode == ZX131_MODE_10GEPON_ASYM) {
++			dev_info(pon->dev, "hw_init: second ref_clk/trim for 10G-EPON Asym\n");
++			zx131_wr(pon, XMAC_RESET_CTRL, 4);
++			zx131_pll_lock(pon);
++			zx131_topcrm_sys_trim(pon);
++		} else {
++			dev_info(pon->dev, "hw_init: second ref_clk/serdes/trim for 10G-EPON Sym\n");
++			zx131_wr(pon, XMAC_RESET_CTRL, 6);
++			zx131_pll_lock(pon);
++			zx131_serdes_init(pon);
++			zx131_topcrm_sys_trim(pon);
++		}
++		zx131_epon_hw_init(pon);
++		dev_info(pon->dev,
++			 "hw init done (EPON): 0x18=%#x serdes+0x68=%#x 0x24=%#x\n",
++			 zx131_rd(pon, XMAC_RESET_CTRL),
++			 readl(pon->serdes + SERDES_RX_STAT),
++			 zx131_rd(pon, XMAC_CTRL24));
++		return 0;
++	}
++
 +	dev_info(pon->dev, "hw_init: xmac_init\n");
 +	if (zx131_xmac_init(pon))
 +		return -EIO;
@@ -2932,7 +3361,16 @@ and binds PON RX directly through zx279131_pon.h.
 +		zx131_parse_regid(pon, rid);
 +	}
 +
-+	dev_info(dev, "probe: creds parsed\n");
++	zx131_parse_mode(pon, zx131_mode_param);
++	if (pon->pon_mode == ZX131_MODE_EPON ||
++	    pon->pon_mode == ZX131_MODE_GPON ||
++	    pon->pon_mode == ZX131_MODE_XGSPON) {
++		dev_err(dev, "PON mode %s is not implemented yet\n",
++			zx131_mode_name(pon->pon_mode));
++		return -EOPNOTSUPP;
++	}
++	dev_info(dev, "probe: creds parsed (mode=%s)\n",
++		 zx131_mode_name(pon->pon_mode));
 +	if (zx131_checkpoint())
 +		return -EIO;
 +
@@ -2945,6 +3383,18 @@ and binds PON RX directly through zx279131_pon.h.
 +	SET_NETDEV_DEV(ndev, dev);
 +	strscpy(ndev->name, "pon%d", IFNAMSIZ);
 +	eth_hw_addr_random(ndev);
++	if (zx131_mac_param && zx131_mac_param[0]) {
++		u8 mac[6];
++
++		if (zx131_parse_mac_str(zx131_mac_param, mac)) {
++			eth_hw_addr_set(ndev, mac);
++			dev_info(dev, "probe: pon MAC %pM (factory param)\n",
++				 mac);
++		} else {
++			dev_warn(dev, "probe: invalid mac parameter '%s'\n",
++				 zx131_mac_param);
++		}
++	}
 +	ndev->netdev_ops = &zx131_netdev_ops;
 +	pon->ndev = ndev;
 +
@@ -3043,6 +3493,10 @@ and binds PON RX directly through zx279131_pon.h.
 +	atomic_set(&pon->sn_req_events, 0);
 +	atomic_set(&pon->eop_events, 0);
 +	atomic_set(&pon->ept_events, 0);
++	if (zx131_mode_is_10g_epon(pon)) {
++		pon->irq = 0;
++		dev_info(dev, "probe: EPON uses polling, XG-PON IRQ setup skipped\n");
++	} else {
 +	pon->irq = platform_get_irq(pdev, 0);
 +	{
 +		struct irq_data *ird = irq_get_irq_data(pon->irq);
@@ -3088,6 +3542,7 @@ and binds PON RX directly through zx279131_pon.h.
 +	} else {
 +		/* make sure top-level XMAC (bit7) is the only unmasked line */
 +		zx131_wr(pon, XMAC_IRQ_MASK, 0xffffff7f);
++	}
 +	}
 +	INIT_DELAYED_WORK(&pon->work, zx131_work_fn);
 +	if (zx131_autopoll) {

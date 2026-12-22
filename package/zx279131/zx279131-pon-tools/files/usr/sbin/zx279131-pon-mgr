@@ -12,6 +12,7 @@ DEBUG_TAR="/tmp/zx279131-pon-debug.tar.gz"
 DBG_FILE="/sys/kernel/debug/zx279131-pon/status"
 SYS_MOD="/sys/module/zx279131_pon"
 CALIB_FLAG="/tmp/.zx279131-pon-calib-ok"
+FACTORY_CACHE="/tmp/.zx279131-factory"
 
 . /usr/share/libubox/jshn.sh
 
@@ -62,6 +63,167 @@ jint() {
 	json_add_int "$1" "$v"
 }
 
+factory_cache_get() {
+	[ -r "$FACTORY_CACHE" ] || return 1
+	awk -F= -v k="$1" '$1 == k { print substr($0, index($0, "=") + 1); exit }' "$FACTORY_CACHE"
+}
+
+factory_raw_get() {
+	local file="$1" tag="$2"
+	[ -r "$file" ] || return 1
+	awk -v t="$tag" '$1 == t { print $2; exit }' "$file"
+}
+
+hex_to_text() {
+	awk -v h="$1" '
+	function hv(c) {
+		return index("0123456789abcdef", tolower(c)) - 1
+	}
+	BEGIN {
+		out = ""
+		for (i = 1; i + 1 <= length(h); i += 2) {
+			hi = hv(substr(h, i, 1))
+			lo = hv(substr(h, i + 1, 1))
+			if (hi < 0 || lo < 0)
+				break
+			c = hi * 16 + lo
+			if (c == 0)
+				break
+			if (c >= 32 && c < 127)
+				out = out sprintf("%c", c)
+		}
+		printf "%s", out
+	}'
+}
+
+hex_to_mac() {
+	awk -v h="$1" 'BEGIN {
+		h = tolower(h)
+		if (length(h) < 12)
+			exit 1
+		printf "%s:%s:%s:%s:%s:%s\n",
+			substr(h, 1, 2), substr(h, 3, 2), substr(h, 5, 2),
+			substr(h, 7, 2), substr(h, 9, 2), substr(h, 11, 2)
+	}'
+}
+
+factory_model_name() {
+	local model
+	model=$(head -n 1 /tmp/sysinfo/model 2>/dev/null)
+	if [ -z "$model" ] && [ -r /proc/device-tree/model ]; then
+		model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null)
+	fi
+	printf '%s' "${model:-ZTE ZX279131}"
+}
+
+load_factory_vars() {
+	local refresh="${1:-0}" tmp model tag_ok=0
+	local sn vendor hw vssn mac pon_sn pon_vendor loid_pass
+
+	FACTORY_MODEL=""
+	FACTORY_SN=""
+	FACTORY_HW_VER=""
+	FACTORY_VENDOR_ID=""
+	FACTORY_VSSN=""
+	FACTORY_MAC=""
+	FACTORY_PON_SN=""
+	FACTORY_PON_VENDOR_ID=""
+	FACTORY_PARAM_PART="parameter-tags"
+	FACTORY_HAS_LOID_PASSWORD=0
+
+	if [ "$refresh" = "1" ] || [ ! -s "$FACTORY_CACHE" ]; then
+		model=$(factory_model_name)
+		tmp="/tmp/.zx279131-paramtag.raw.$$"
+		rm -f "$tmp"
+		if [ -r /lib/functions/zte-paramtag.sh ]; then
+			. /lib/functions/zte-paramtag.sh
+			zte_paramtag_dump_tags > "$tmp" 2>/dev/null || true
+		fi
+
+		sn=""
+		vendor=""
+		hw=""
+		vssn=""
+		mac=""
+		pon_sn=""
+		pon_vendor=""
+		loid_pass=""
+
+		if [ -s "$tmp" ]; then
+			tag_ok=1
+			# parse TAGH0201 tags
+			sn=$(hex_to_text "$(factory_raw_get "$tmp" 0200)")
+			vendor=$(hex_to_text "$(factory_raw_get "$tmp" 0880)")
+			pon_vendor="$vendor"
+			if [ -z "$vendor" ]; then
+				vendor=$(hex_to_text "$(factory_raw_get "$tmp" 0300)")
+			fi
+			hw=$(hex_to_text "$(factory_raw_get "$tmp" 0203)")
+			[ -n "$hw" ] || hw=$(hex_to_text "$(factory_raw_get "$tmp" 8007)")
+			[ -n "$hw" ] || hw=$(hex_to_text "$(factory_raw_get "$tmp" 0205)")
+			[ -n "$hw" ] || hw=$(hex_to_text "$(factory_raw_get "$tmp" 8006)")
+			vssn=$(hex_to_text "$(factory_raw_get "$tmp" 0881)")
+			mac=$(hex_to_mac "$(factory_raw_get "$tmp" 0100)")
+			pon_sn=$(hex_to_text "$(factory_raw_get "$tmp" 0886)")
+			[ -n "$pon_sn" ] || pon_sn=$(hex_to_text "$(factory_raw_get "$tmp" 0884)")
+			loid_pass=$(hex_to_text "$(factory_raw_get "$tmp" 0885)")
+			if [ -z "$sn" ] && [ -n "$pon_vendor" ] && [ -n "$vssn" ]; then
+				sn="${pon_vendor}${vssn}"
+			fi
+		fi
+		rm -f "$tmp"
+
+		[ -n "$mac" ] || mac=$(read_one /sys/class/net/br-lan/address "")
+		[ -n "$mac" ] || mac=$(read_one /sys/class/net/eth0/address "")
+		if [ -z "$hw" ]; then
+			case "$model" in
+				*F4610U*) hw="V1.0" ;;
+				*F7610U*) hw="V1.0" ;;
+			esac
+		fi
+
+		if [ "$tag_ok" = "1" ]; then
+			(
+				umask 077
+				{
+					printf 'factory_model=%s\n' "$model"
+					printf 'factory_sn=%s\n' "$sn"
+					printf 'factory_hw_ver=%s\n' "$hw"
+					printf 'factory_vendor_id=%s\n' "$vendor"
+					printf 'factory_vssn=%s\n' "$vssn"
+					printf 'factory_mac=%s\n' "$mac"
+					printf 'factory_pon_sn=%s\n' "$pon_sn"
+					printf 'factory_pon_vendor_id=%s\n' "$pon_vendor"
+					printf 'factory_has_loid_password=%s\n' "$([ -n "$loid_pass" ] && printf 1 || printf 0)"
+				} > "${FACTORY_CACHE}.tmp.$$"
+			)
+			mv -f "${FACTORY_CACHE}.tmp.$$" "$FACTORY_CACHE"
+		fi
+	fi
+
+	if [ -r "$FACTORY_CACHE" ]; then
+		FACTORY_MODEL=$(factory_cache_get factory_model)
+		FACTORY_SN=$(factory_cache_get factory_sn)
+		FACTORY_HW_VER=$(factory_cache_get factory_hw_ver)
+		FACTORY_VENDOR_ID=$(factory_cache_get factory_vendor_id)
+		FACTORY_VSSN=$(factory_cache_get factory_vssn)
+		FACTORY_MAC=$(factory_cache_get factory_mac)
+		FACTORY_PON_SN=$(factory_cache_get factory_pon_sn)
+		FACTORY_PON_VENDOR_ID=$(factory_cache_get factory_pon_vendor_id)
+		FACTORY_HAS_LOID_PASSWORD=$(factory_cache_get factory_has_loid_password)
+	fi
+	FACTORY_MODEL=$(factory_model_name)
+	if [ -z "$FACTORY_HW_VER" ]; then
+		case "$FACTORY_MODEL" in
+			*F4610U*) FACTORY_HW_VER="V1.0" ;;
+			*F7610U*) FACTORY_HW_VER="V1.0" ;;
+		esac
+	fi
+	[ -n "$FACTORY_MAC" ] || FACTORY_MAC=$(read_one /sys/class/net/br-lan/address "")
+	[ -n "$FACTORY_MAC" ] || FACTORY_MAC=$(read_one /sys/class/net/eth0/address "")
+	[ -n "$FACTORY_HAS_LOID_PASSWORD" ] || FACTORY_HAS_LOID_PASSWORD=0
+}
+
 load_config() {
 	CFG_ENABLED=$(uci -q get pon.main.enabled 2>/dev/null || true)
 	CFG_MODE=$(uci -q get pon.main.mode 2>/dev/null || true)
@@ -90,8 +252,12 @@ status_json() {
 	local opt_calib_status="unknown" backend_state="stopped" fac_vendor="" fac_mac="" calib_ok=0
 	local ddm_line="" ddm_status="-" ddm_page="" ddm_temp_raw="" ddm_vcc_raw="" ddm_bias_raw="" ddm_tx_raw="" ddm_rx_raw=""
 	local opt_rx_power="" opt_tx_power="" opt_tx_bias="" opt_temp="" opt_vcc=""
+	local drv_mode=""
 
 	load_config
+	load_factory_vars 0
+	drv_mode=$(read_one "$SYS_MOD/parameters/mode" 2>/dev/null || true)
+	[ -n "$drv_mode" ] || drv_mode="$CFG_MODE"
 	loaded=0
 	[ -d "$SYS_MOD" ] && loaded=1
 	dev=$(find_dev 2>/dev/null || true)
@@ -242,7 +408,7 @@ status_json() {
 
 	json_add_object "driver"
 	json_add_boolean "present" "$present"
-	json_add_string "mode" "$CFG_MODE"
+	json_add_string "mode" "$drv_mode"
 	json_add_string "onu_state" "$state"
 	json_add_string "state" "$state"
 	jint "state_num" "$state_num" 0
@@ -300,14 +466,14 @@ status_json() {
 	json_close_object
 
 	json_add_object "factory"
-	json_add_string "model" "ZTE ZX279131"
-	json_add_string "sn" ""
-	json_add_string "hw_ver" ""
-	json_add_string "vendor_id" "$fac_vendor"
-	json_add_string "vssn" ""
-	json_add_string "mac" "$fac_mac"
-	json_add_string "param_partition" "parameter tags"
-	jbool "has_loid_password" 0
+	json_add_string "model" "$FACTORY_MODEL"
+	json_add_string "sn" "$FACTORY_SN"
+	json_add_string "hw_ver" "$FACTORY_HW_VER"
+	json_add_string "vendor_id" "$FACTORY_VENDOR_ID"
+	json_add_string "vssn" "$FACTORY_VSSN"
+	json_add_string "mac" "$FACTORY_MAC"
+	json_add_string "param_partition" "$FACTORY_PARAM_PART"
+	jbool "has_loid_password" "$FACTORY_HAS_LOID_PASSWORD"
 	json_close_object
 
 	json_add_object "pond"
@@ -407,8 +573,8 @@ status_json() {
 
 events_json() {
 	local tmp="/tmp/zx279131-pon-ev.$$" line
-	logread 2>/dev/null | grep -iE 'zx279131|zx131|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
-	[ -s "$tmp" ] || dmesg 2>/dev/null | grep -iE 'zx279131|zx131|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
+	logread 2>/dev/null | grep -iE 'zx279131|zx131|epon|mpcp|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
+	[ -s "$tmp" ] || dmesg 2>/dev/null | grep -iE 'zx279131|zx131|epon|mpcp|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
 	json_init
 	json_add_boolean "ok" 1
 	json_add_array "lines"
@@ -435,8 +601,8 @@ events_json() {
 
 events_cmd() {
 	local tmp="/tmp/zx279131-pon-ev.$$" line seq=1
-	logread 2>/dev/null | grep -iE 'zx279131|zx131|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
-	[ -s "$tmp" ] || dmesg 2>/dev/null | grep -iE 'zx279131|zx131|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
+	logread 2>/dev/null | grep -iE 'zx279131|zx131|epon|mpcp|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
+	[ -s "$tmp" ] || dmesg 2>/dev/null | grep -iE 'zx279131|zx131|epon|mpcp|ploam|pon0|gn28l95' | grep -iv 'sn_mic' | tail -n 120 > "$tmp" || true
 	json_init
 	json_add_array "events"
 	while IFS= read -r line; do
@@ -542,7 +708,7 @@ validate_regid_or_die() {
 
 apply_cmd() {
 	local dev x loaded live enabled_after need_reload=0 reloaded=0 changed=0
-	local live_sn live_regid live_auto live_bosa message
+	local live_sn live_regid live_auto live_bosa live_mode message
 
 	load_config
 	validate_sn_or_die "$CFG_SN"
@@ -595,8 +761,10 @@ apply_cmd() {
 			fi
 			live_auto=$(read_one "$SYS_MOD/parameters/autopoll" "$CFG_AUTOPOLL")
 			live_bosa=$(read_one "$SYS_MOD/parameters/bosa" "$CFG_BOSA")
+			live_mode=$(read_one "$SYS_MOD/parameters/mode" "")
 			[ "$live_auto" = "$CFG_AUTOPOLL" ] || need_reload=1
 			[ "$live_bosa" = "$CFG_BOSA" ] || need_reload=1
+			[ -z "$live_mode" ] || [ "$live_mode" = "$CFG_MODE" ] || need_reload=1
 			if [ "$need_reload" = "1" ]; then
 				[ -x /etc/init.d/zx279131-pon ] || die "服务脚本不可用"
 				/etc/init.d/zx279131-pon reload
@@ -610,7 +778,16 @@ apply_cmd() {
 				message="配置已保存，驱动参数无变化"
 			fi
 		else
-			message="配置已保存"
+			live_mode=$(read_one "$SYS_MOD/parameters/mode" "")
+			if [ -n "$live_mode" ] && [ "$live_mode" != "$CFG_MODE" ]; then
+				[ -x /etc/init.d/zx279131-pon ] || die "服务脚本不可用"
+				/etc/init.d/zx279131-pon reload
+				sleep 1
+				reloaded=1
+				message="配置已保存并重新加载驱动"
+			else
+				message="配置已保存"
+			fi
 		fi
 	fi
 
@@ -790,7 +967,53 @@ backup_calib_cmd() {
 }
 
 sync_factory_cmd() {
-	die "ZX279131 暂不支持自动解析出厂 MTD 中的 SN，请在参数页手动填写"
+	local changed=0 cur eff_sn vid eqid
+
+	load_factory_vars 1
+	[ -n "$FACTORY_SN" ] || die "未读取到出厂参数分区中的身份信息"
+
+	[ -f /etc/config/pon ] || touch /etc/config/pon
+	uci -q get pon.main >/dev/null 2>&1 || { uci set pon.main='pon'; changed=1; }
+
+	# Prefer the PON/EPON serial (tag 0x0886/0x0884) for serial_number.
+	# The 32-char device identity (tag 0x0200) is for display, not PON auth.
+	eff_sn="$FACTORY_PON_SN"
+	if [ -z "$eff_sn" ]; then
+		case "${#FACTORY_SN}" in
+			12|16) eff_sn="$FACTORY_SN" ;;
+		esac
+	fi
+	cur=$(uci -q get pon.main.serial_number 2>/dev/null || true)
+	if [ -z "$cur" ] && [ -n "$eff_sn" ]; then
+		uci set "pon.main.serial_number=$eff_sn"
+		changed=1
+	fi
+
+	# Do not put the 6-char OUI into the 4-char PON vendor-id field.
+	vid="$FACTORY_PON_VENDOR_ID"
+	if [ -z "$(uci -q get pon.main.vendor_id 2>/dev/null || true)" ] && [ ${#vid} -eq 4 ]; then
+		uci set "pon.main.vendor_id=$vid"
+		changed=1
+	fi
+
+	eqid=$(printf '%s' "$FACTORY_MODEL" | awk '{print $NF}')
+	if [ -z "$(uci -q get pon.main.equipment_id 2>/dev/null || true)" ] && [ -n "$eqid" ]; then
+		uci set "pon.main.equipment_id=$eqid"
+		changed=1
+	fi
+
+	if [ -z "$(uci -q get pon.main.hardware_version 2>/dev/null || true)" ] && [ -n "$FACTORY_HW_VER" ]; then
+		uci set "pon.main.hardware_version=$(printf '%.14s' "$FACTORY_HW_VER")"
+		changed=1
+	fi
+
+	[ "$changed" -eq 1 ] && uci commit pon
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "sn" "$FACTORY_SN"
+	json_add_string "pon_sn" "$eff_sn"
+	json_dump
 }
 
 cmd="${1:-}"

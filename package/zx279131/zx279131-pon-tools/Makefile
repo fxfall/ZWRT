@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zx279131-pon-tools
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=1
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -34,6 +34,7 @@ define Package/zx279131-pon-tools/install
 	$(INSTALL_CONF) ./files/etc/config/pon $(1)/etc/config/pon
 	$(INSTALL_BIN) ./files/etc/init.d/zx279131-pon $(1)/etc/init.d/zx279131-pon
 	$(INSTALL_BIN) ./files/etc/uci-defaults/97-zx279131-pon-enable $(1)/etc/uci-defaults/97-zx279131-pon-enable
+	$(INSTALL_BIN) ./files/etc/uci-defaults/98-zx279131-f4610u-mode $(1)/etc/uci-defaults/98-zx279131-f4610u-mode
 	$(INSTALL_BIN) ./files/usr/sbin/zx279131-pon-mgr $(1)/usr/sbin/zx279131-pon-mgr
 endef
 

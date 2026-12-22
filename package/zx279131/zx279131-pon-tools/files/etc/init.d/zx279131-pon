@@ -8,18 +8,27 @@ STOP=91
 CALIB_FLAG="/tmp/.zx279131-pon-calib-ok"
 
 start() {
-	local enabled sn regid autopoll bosa auto_calibrate i2c_bus ko
+	local enabled sn regid autopoll bosa auto_calibrate i2c_bus ko mode pon_mac
 
 	config_load pon
 	config_get_bool enabled main enabled 1
 	[ "$enabled" = "1" ] || return 0
 	config_get sn main serial_number ''
 	config_get regid main registration_id ''
+	config_get mode main mode 'xgpon'
 	[ -n "$regid" ] || config_get regid main loid ''
 	config_get_bool autopoll main autopoll 1
 	config_get_bool bosa main bosa 1
 	config_get_bool auto_calibrate main auto_calibrate 1
 	config_get i2c_bus main i2c_bus 0
+
+	pon_mac=""
+	if [ -r /lib/functions/zte-paramtag.sh ]; then
+		. /lib/functions.sh
+		. /lib/functions/zte-paramtag.sh
+		pon_mac=$(zte_paramtag_read_tag 0180 2>/dev/null)
+	fi
+	[ -n "$pon_mac" ] || pon_mac=$(uci -q get network.wan.macaddr 2>/dev/null)
 
 	[ -d /sys/kernel/debug ] && \
 		! grep -q ' /sys/kernel/debug ' /proc/mounts && \
@@ -43,9 +52,11 @@ start() {
 		return 1
 	fi
 
-	set -- autopoll="$autopoll" bosa="$bosa"
+	logger -t zx279131-pon "start: mode=$mode mac=${pon_mac:-unset}"
+	set -- autopoll="$autopoll" bosa="$bosa" mode="$mode"
 	[ -n "$sn" ] && set -- "$@" sn="$sn"
 	[ -n "$regid" ] && set -- "$@" regid="$regid"
+	[ -n "$pon_mac" ] && set -- "$@" mac="$pon_mac"
 	insmod "$ko" "$@" || {
 		logger -t zx279131-pon "insmod failed"
 		return 1
