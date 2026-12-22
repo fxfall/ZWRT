@@ -7,7 +7,7 @@ and binds PON RX directly through zx279131_pon.h.
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-pon.c
-@@ -0,0 +1,3767 @@
+@@ -0,0 +1,3760 @@
 +/*
 + * ZTE ZX279131 standalone XPON driver for Linux 7.3
 + *
@@ -2813,18 +2813,11 @@ and binds PON RX directly through zx279131_pon.h.
 +		 readl(pon->sysctrl + SYSCTRL_18),
 +		 readl(pon->sysctrl + SYSCTRL_20));
 +	if (zx131_mode_is_10g_epon(pon)) {
-+		if (pon->pon_mode == ZX131_MODE_10GEPON_ASYM) {
-+			dev_info(pon->dev, "hw_init: second ref_clk/trim for 10G-EPON Asym\n");
-+			zx131_wr(pon, XMAC_RESET_CTRL, 4);
-+			zx131_pll_lock(pon);
-+			zx131_topcrm_sys_trim(pon);
-+		} else {
-+			dev_info(pon->dev, "hw_init: second ref_clk/serdes/trim for 10G-EPON Sym\n");
-+			zx131_wr(pon, XMAC_RESET_CTRL, 6);
-+			zx131_pll_lock(pon);
-+			zx131_serdes_init(pon);
-+			zx131_topcrm_sys_trim(pon);
-+		}
++		/*
++		 * Stock zte_xemac2.ko/zte_xemac1.ko call
++		 * zx_pon_clk_reset_init(2/3) once, then program the EPON
++		 * registers.  Do not run a second ref_clk/SerDes pass.
++		 */
 +		zx131_epon_hw_init(pon);
 +		dev_info(pon->dev,
 +			 "hw init done (EPON): 0x18=%#x serdes+0x68=%#x 0x24=%#x\n",
