@@ -292,7 +292,10 @@ reload_service() {
 	config_load zmesh
 	config_get_bool enabled global enabled 1
 	if [ "$enabled" -ne 1 ]; then
-		stop
+		# start, which runs no instance now, rather than stop: the service
+		# stays in procd with its reload trigger, so that switching Mesh on
+		# through uci and reload_config starts zmeshd again
+		start
 		return 0
 	fi
 	config_get role global role 'controller'
