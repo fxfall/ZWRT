@@ -7,7 +7,7 @@ and binds PON RX directly through zx279131_pon.h.
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-pon.c
-@@ -0,0 +1,3765 @@
+@@ -0,0 +1,3758 @@
 +/*
 + * ZTE ZX279131 standalone XPON driver for Linux 7.3
 + *
@@ -1708,13 +1708,6 @@ and binds PON RX directly through zx279131_pon.h.
 +	zx131_wr(pon, XMAC_RESET_CTRL, 4);
 +	zx131_wr(pon, 0x200880, 0);
 +	udelay(50);
-+	/*
-+	 * SG350H/279133 EPON TX-wedge ordering (9c7a70605b) applied to the
-+	 * shared 0x180xxx EMAC block; the stock 279131 xemac2 init does not
-+	 * contain these two writes.
-+	 */
-+	zx131_wr(pon, 0x180370, 0);
-+	zx131_wr(pon, 0x180368, 0x50);
 +	zx131_wr(pon, 0x24, 0xc8);
 +	zx131_wr(pon, 0x68, 0x61a88158);
 +	zx131_wr(pon, 0x6c, 0x0bd8);
