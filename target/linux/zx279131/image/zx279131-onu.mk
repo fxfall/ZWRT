@@ -16,6 +16,7 @@ ZX279131_ONU_COMMON_PACKAGES := \
 	luci-app-zx279131-pon \
 	luci-i18n-zx279131-pon-zh-cn \
 	kmod-button-hotplug \
+	kmod-usb-ledtrig-usbport \
 	dnsmasq-full \
 	firewall4 \
 	nftables-json \
