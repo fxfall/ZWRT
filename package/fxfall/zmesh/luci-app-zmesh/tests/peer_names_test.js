@@ -1,7 +1,7 @@
 // LuCI renders a string passed as an E() child or as a ui.showModal() title as
 // HTML, and the entries of an array as text. Runs the zmesh and FTTR views
 // with recorded calls and fails if a name sent by a client, node or slave ONU
-// takes the HTML path.
+// or the address of a node takes the HTML path.
 // Run: node package/fxfall/zmesh/luci-app-zmesh/tests/peer_names_test.js
 'use strict';
 const fs = require('fs');
@@ -9,6 +9,8 @@ const path = require('path');
 const pkg = path.join(__dirname, '..', '..', '..', '..');
 const res = 'htdocs/luci-static/resources';
 const NAME = 'PEERNAME';
+const NODE_IP = '192.0.2.2';
+const fromPeer = s => s.includes(NAME) || s.includes(NODE_IP);
 
 String.prototype.format = function(...a) { return this.replace(/%[sd]/g, () => a.shift()); };
 
@@ -28,8 +30,8 @@ function check(where, child) {
 	if (typeof child === 'function')
 		return;
 	if (Array.isArray(child))
-		child.forEach(c => { if (String(typeof c === 'string' ? c : '').includes(NAME)) seen++; });
-	else if (typeof child === 'string' && child.includes(NAME))
+		child.forEach(c => { if (typeof c === 'string' && fromPeer(c)) seen++; });
+	else if (typeof child === 'string' && fromPeer(child))
 		html.push(where + ': ' + child);
 }
 
@@ -45,7 +47,7 @@ function E(tag, attrs, children) {
 }
 
 const ui = {
-	showModal(title) { check('modal title', title); },
+	showModal(title, children) { check('modal title', title); check('modal body', children); },
 	hideModal() {},
 	createHandlerFn: (ctx, fn) => fn,
 	addTimeLimitedNotification() {},
@@ -94,7 +96,7 @@ async function run(name, fn) {
 	const client = { mac: '02:00:00:00:00:01', ip: '192.0.2.10', hostname: NAME, signal: -50 };
 	const radio = { band: '5g', channel: NAME, htmode: NAME, txpower_label: NAME,
 		supported_channels: [ NAME ], supported_htmodes: [ NAME ] };
-	const node = { node_id: 'n1', hostname: NAME, model: NAME, vendor: NAME, fw_ver: NAME,
+	const node = { node_id: 'n1', ip: NODE_IP, hostname: NAME, model: NAME, vendor: NAME, fw_ver: NAME,
 		role: 'agent', proto: 'owrt-ubus', online: true, radios: [ radio ], clients: [ client ], capabilities: {} };
 	const onu = { onu_id: 1, sn: NAME, display_name: NAME, model: NAME, state: 'O5',
 		online: true, distance_m: 1, unis: [] };
