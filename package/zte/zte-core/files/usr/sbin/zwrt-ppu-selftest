@@ -431,19 +431,44 @@ test_7_zfp_sqm_userland() {
 	fi
 }
 
+# Value of key= in a line of space-separated key=value words
+kv_get() {
+	printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -n 1
+}
+
 # 8. zfp-tun (PC 11800 dual-stack Fake-IP bit-trie & Prism/WOE direct-TUN coordination)
+# State comes from the npu_tun attribute of the NPU platform device
+# (zx279133-main.c): enabled/active/ppu_armed plus the RX steering counters.
+# A loaded tun module proves nothing about the hardware.
 test_8_zfp_tun() {
-	if [ "$SOC_TYPE" = "zx279132" ]; then
-		record_result "8.zfp-tun-Prism" "SKIP" "ZX279132 omits zfp-tun hardware Fake-IP bit-trie by design"
+	_tf=""
+	_tl=""
+	_p=""
+	for _p in /sys/bus/platform/devices/*.ethernet/npu_tun; do
+		[ -r "$_p" ] && _tf="$_p" && break
+	done
+	if [ -z "$_tf" ]; then
+		record_result "8.zfp-tun-Prism" "SKIP" "npu_tun attribute not found (NPU driver without TUN steering)"
 		return
 	fi
-	if [ -d "$DBG/zx279133-tun" ]; then
-		_tline=$(head -n 2 "$DBG/zx279133-tun"/* 2>/dev/null | tr '\n' ' ' | cut -c1-120)
-		record_result "8.zfp-tun-Prism" "PASS" "zfp-tun(PC 11800) + zfp-rss[2](8779/8883): ${_tline:-ready}"
-	elif [ -d /sys/module/tun ]; then
-		record_result "8.zfp-tun-Prism" "PASS" "kmod-npu-tun loaded (no active TUN proxy context)"
+	_tl=$(head -n 1 "$_tf" 2>/dev/null)
+	_en=$(kv_get "$_tl" enabled)
+	_act=$(kv_get "$_tl" active)
+	_arm=$(kv_get "$_tl" ppu_armed)
+	_pc=$(kv_get "$_tl" ppu_pc)
+	_dev=$(kv_get "$_tl" bound_dev)
+	_rx=$(kv_get "$_tl" rx_xmit_packets)
+	_fb=$(kv_get "$_tl" rx_fallbacks)
+	_dr=$(kv_get "$_tl" rx_ring_drops)
+	_cnt="rx_xmit_packets=${_rx:-?} rx_fallbacks=${_fb:-?} rx_ring_drops=${_dr:-?}"
+	if [ "${_en:-0}" != "1" ]; then
+		record_result "8.zfp-tun-Prism" "SKIP" "TUN hardware steering not enabled (no TUN proxy configured)"
+	elif [ "${_act:-0}" != "1" ]; then
+		record_result "8.zfp-tun-Prism" "FAIL" "TUN steering enabled but no TUN device bound (bound_dev=${_dev:-none})"
+	elif [ "${_arm:-0}" != "1" ]; then
+		record_result "8.zfp-tun-Prism" "FAIL" "TUN steering bound to ${_dev:-?} but zfp-tun PPU program not armed (ppu_pc=${_pc:-?}); $_cnt"
 	else
-		record_result "8.zfp-tun-Prism" "SKIP" "tun.ko not loaded"
+		record_result "8.zfp-tun-Prism" "PASS" "zfp-tun armed (PC ${_pc:-11800..11855}) dev=${_dev:-?}; $_cnt"
 	fi
 }
 
