@@ -1397,6 +1397,8 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			char sn_str[17];
 			format_gpon_sn(data, sn_str);
 			struct fttr_onu *o = alloc_or_find_onu(ctx, sn_str, data);
+			if (o)
+				o->enable_sn = false;
 			if (!o || o->blocked || (!ctx->cfg.auto_auth && !o->whitelisted))
 				continue;
 
@@ -1541,6 +1543,27 @@ static uint8_t zx201_discovery_t3(const struct fttr_ctx *ctx, bool *mixed)
 	return t3 ? t3 : FTTR_T3_RANGED;
 }
 
+/*
+ * A slave let in again that has not answered since may have missed the message
+ * (dark, fibre out). One that missed the 0xff before it is still in O5 and
+ * ignores SN_Request, so Deactivate_ONU-ID goes along; in O7 it does nothing.
+ */
+static void zx201_repeat_enable_sn(struct fttr_ctx *ctx)
+{
+	static const uint8_t none[10];
+
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		const struct fttr_onu *o = &ctx->onus[i];
+		uint8_t msg[10] = { 0x00U };
+
+		if (!o->present || !o->enable_sn)
+			continue;
+		memcpy(msg + 1, o->raw_sn, 8);
+		zx201_send_ploamd_repeat(ctx, 0xffU, 0x06U, msg, 3);
+		zx201_send_ploamd_repeat(ctx, o->onu_id, 0x05U, none, 3);
+	}
+}
+
 bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 {
 	uint32_t rogue = 0, ploam_cnt = 0;
@@ -1604,6 +1627,8 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		static const uint8_t overhead[10] = {
 			0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00
 		};
+
+		zx201_repeat_enable_sn(ctx);
 		zx201_send_ploamd_repeat(ctx, 0xffU, 0x01U, overhead, 3);
 		zx201_send_burst_length(ctx, 0xffU, t3);
 		for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -1688,6 +1713,7 @@ int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)
 	memcpy(msg + 1, o->raw_sn, 8);
 
 	o->blocked = isolate;
+	o->enable_sn = !isolate && !o->online;
 	if (isolate) {
 		o->online = false;
 		o->online_since_mono = 0;
