@@ -230,6 +230,10 @@ struct zmeshd_state {
 	uint64_t                   last_roam_ms;
 	uint64_t                   wsc_handshakes;
 	uint64_t                   sync_count;
+	/* For modules (host API): runtime dir, reload count, unit state */
+	char                       run_dir[160];
+	uint32_t                   conf_gen;
+	bool                       fttr_master;
 };
 
 static void on_signal(int sig)
@@ -631,6 +635,8 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 	if (json_get_str(buf, "hook_dir", s, sizeof(s)) && s[0])
 		(void)snprintf(st->hook_dir, sizeof(st->hook_dir), "%.159s", s);
 
+	if (json_get_bool(buf, "fttr_master", &bv))
+		st->fttr_master = bv;
 	if (json_get_bool(buf, "smart_connect", &bv)) {
 		st->roam_cfg.smart_connect = bv;
 		st->intent.split_band = !bv;
@@ -801,6 +807,8 @@ static bool is_generic_model_name(const char *m)
 		return true;
 	if (strncmp(m, "EasyMesh-", 9U) == 0 ||
 	    strncmp(m, "agent:", 6U) == 0 ||
+	    /* zte_oem 1905 frames: protocol version, not the device model */
+	    strncmp(m, "ZTE-OEM-v", 9U) == 0 ||
 	    strcmp(m, "ZMesh-Ext-v1") == 0)
 		return true;
 	len = strlen(m);
@@ -1812,6 +1820,32 @@ static void host_prune_node_clients(void *host_ctx, const uint8_t node_al[6],
 	}
 }
 
+static void host_drop_client(void *host_ctx, const uint8_t node_al[6],
+			     const uint8_t sta_mac[6], uint8_t source_mask)
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
+	int idx;
+	uint8_t c;
+
+	if (!st || !node_al || !sta_mac)
+		return;
+	idx = find_node_idx(st, node_al);
+	if (idx < 0)
+		return;
+	for (c = 0U; c < st->node_client_cnt[idx]; ++c) {
+		struct zmesh_remote_sta *sta = &st->node_clients[idx][c];
+
+		if (memcmp(sta->info.mac, sta_mac, 6U) != 0)
+			continue;
+		if ((sta->source_mask & source_mask) == 0U)
+			return;
+		st->node_client_cnt[idx]--;
+		memmove(sta, sta + 1,
+			(size_t)(st->node_client_cnt[idx] - c) * sizeof(*sta));
+		return;
+	}
+}
+
 static uint16_t host_next_mid(void *host_ctx)
 {
 	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
@@ -1850,6 +1884,7 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 	host->find_node = host_find_node;
 	host->report_client = host_report_client;
 	host->prune_node_clients = host_prune_node_clients;
+	host->drop_client = host_drop_client;
 	host->next_mid = host_next_mid;
 	host->get_node_cred = host_get_node_cred;
 	host->is_node_unbound = host_is_node_unbound;
@@ -1870,6 +1905,10 @@ static void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h
 #ifndef ZMESH_NO_WSC
 	host->peer_admitted = host_peer_admitted;
 #endif
+	host->run_dir = st->run_dir;
+	host->conf_gen = st->conf_gen;
+	host->fttr_master = st->fttr_master;
+	host->mesh_enabled = true;
 }
 
 /* ---- L0 Datapath Callbacks ---- */
@@ -5010,6 +5049,48 @@ static void rpc_handle_inject_frame(struct zmeshd_state *st, const char *req,
 		       (rc == ZMESH_OK) ? "true" : "false", st->rx_ev.source_proto, esum);
 }
 
+/*
+ * zmesh.mod.call: {"method":"zmesh.mod.call","module":"<id>","params":{..}}.
+ * The module gets the whole request and answers the "result" value.
+ */
+ZMESH_NOINLINE
+static void rpc_handle_mod_call(struct zmeshd_state *st, const char *req,
+				char *resp, size_t resp_sz)
+{
+	struct zmesh_mod_host_api host;
+	char mod[48];
+	size_t bsz;
+	char *body;
+	int n;
+
+	if (!json_get_str(req, "module", mod, sizeof(mod)) || !mod[0]) {
+		(void)snprintf(resp, resp_sz,
+			       "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"missing module\"}}\n");
+		return;
+	}
+	if (resp_sz < 128U)
+		return;
+	bsz = resp_sz - 64U;
+	body = (char *)malloc(bsz);
+	if (!body) {
+		(void)snprintf(resp, resp_sz,
+			       "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"oom\"}}\n");
+		return;
+	}
+	build_host_api(st, &host);
+	n = zmeshd_ir_mod_call(&st->ir, &host, mod, req, strlen(req), body, bsz);
+	if (n < 0 || !body[0]) {
+		(void)snprintf(resp, resp_sz,
+			       "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":%d,\"message\":\"%s\"}}\n",
+			       n == ZMESH_ERR_NOENT ? -32601 : -32000,
+			       n == ZMESH_ERR_NOENT ? "no such module" :
+			       n == ZMESH_ERR_UNSUPPORTED ? "module has no RPC" : "module call failed");
+	} else {
+		(void)snprintf(resp, resp_sz, "{\"jsonrpc\":\"2.0\",\"result\":%s}\n", body);
+	}
+	free(body);
+}
+
 ZMESH_NOINLINE
 static void handle_rpc(struct zmeshd_state *st, const char *req, char *resp, size_t resp_sz)
 {
@@ -5100,6 +5181,10 @@ static void handle_rpc(struct zmeshd_state *st, const char *req, char *resp, siz
 	}
 	if (strcmp(method, "zmesh.debug.inject_frame") == 0) {
 		rpc_handle_inject_frame(st, req, resp, resp_sz);
+		return;
+	}
+	if (strcmp(method, "zmesh.mod.call") == 0) {
+		rpc_handle_mod_call(st, req, resp, resp_sz);
 		return;
 	}
 
@@ -5199,6 +5284,19 @@ static void print_usage(const char *prog)
 		ZMESH_DEFAULT_MOD_DIR, ZMESH_DEFAULT_PROFILE_DIR, ZMESH_DEFAULT_HOOK_DIR);
 }
 
+/* Modules keep their files next to the IPC socket (/var/run/zmesh). */
+static void set_run_dir(struct zmeshd_state *st)
+{
+	char *slash;
+
+	(void)snprintf(st->run_dir, sizeof(st->run_dir), "%s", st->sock_path);
+	slash = strrchr(st->run_dir, '/');
+	if (slash && slash != st->run_dir)
+		*slash = '\0';
+	else
+		(void)snprintf(st->run_dir, sizeof(st->run_dir), "/var/run/zmesh");
+}
+
 static struct zmeshd_state *zmeshd_state_alloc(void)
 {
 	struct zmeshd_state *st = (struct zmeshd_state *)calloc(1U, sizeof(*st));
@@ -5208,6 +5306,7 @@ static struct zmeshd_state *zmeshd_state_alloc(void)
 	zmeshd_ir_init(&st->ir);
 	init_default_roam_cfg(&st->roam_cfg);
 	(void)snprintf(st->sock_path, sizeof(st->sock_path), "%s", ZMESH_DEFAULT_SOCK_PATH);
+	(void)snprintf(st->run_dir, sizeof(st->run_dir), "/var/run/zmesh");
 	(void)snprintf(st->conf_path, sizeof(st->conf_path), "%s", ZMESH_DEFAULT_CONF_PATH);
 	(void)snprintf(st->mod_dir, sizeof(st->mod_dir), "%s", ZMESH_DEFAULT_MOD_DIR);
 	(void)snprintf(st->profile_dir, sizeof(st->profile_dir), "%s", ZMESH_DEFAULT_PROFILE_DIR);
@@ -5336,6 +5435,8 @@ int main(int argc, char **argv)
 		}
 	}
 
+	set_run_dir(st);
+
 	zmeshd_ir_register_builtins(&st->ir);
 	(void)zmeshd_ir_scan_module_dir(&st->ir, st->mod_dir);
 	(void)zmeshd_ir_scan_profile_dir(&st->ir, st->profile_dir);
@@ -5376,16 +5477,18 @@ int main(int argc, char **argv)
 		(void)broadcast_autocfg_renew(st);
 
 	while (!g_stop) {
-		struct pollfd pfds[4U + ZMESHD_LOCAL_MAX_VAPS];
+		struct pollfd pfds[4U + ZMESHD_LOCAL_MAX_VAPS + ZMESHD_IR_MAX_MOD_PFDS];
 		int hapd_fds[ZMESHD_LOCAL_MAX_VAPS];
-		size_t hapd_fd_cnt = 0U, hi;
-		nfds_t nfds = 0U, hapd_pfd_base = 0U;
+		size_t hapd_fd_cnt = 0U, hi, mod_pfd_cnt;
+		nfds_t nfds = 0U, hapd_pfd_base = 0U, mod_pfd_base;
 		int idx_ipc = -1, idx_l2 = -1, idx_udp = -1, idx_nl = -1;
+		int poll_tmo = 500, prc;
 		uint64_t now;
 
 		if (g_reload) {
 			g_reload = 0;
 			(void)load_json_config(st, st->conf_path);
+			st->conf_gen++;
 #ifndef ZMESH_NO_WSC
 			enrolled_load(st);
 #endif
@@ -5427,8 +5530,26 @@ int main(int argc, char **argv)
 			pfds[nfds].revents = 0;
 			nfds++;
 		}
+		mod_pfd_base = nfds;
+		mod_pfd_cnt = zmeshd_ir_fill_pollfds(&st->ir, pfds + nfds,
+						     ZMESHD_IR_MAX_MOD_PFDS, &poll_tmo);
+		nfds += mod_pfd_cnt;
+		if (poll_tmo < 0 || poll_tmo > 500)
+			poll_tmo = 500;
 
-		if (poll(pfds, nfds, 500) > 0) {
+		prc = poll(pfds, nfds, poll_tmo);
+		{
+			struct zmesh_mod_host_api mhost;
+
+			/* Module sockets and timers; also when nothing was ready. */
+			build_host_api(st, &mhost);
+			if (prc <= 0)
+				for (hi = 0U; hi < mod_pfd_cnt; ++hi)
+					pfds[mod_pfd_base + hi].revents = 0;
+			zmeshd_ir_dispatch_pollfds(&st->ir, &mhost, pfds + mod_pfd_base,
+						   mod_pfd_cnt);
+		}
+		if (prc > 0) {
 			now = zmesh_mono_ms();
 			if (idx_nl >= 0 && (pfds[idx_nl].revents & POLLIN))
 				zmeshd_datapath_pump_netlink(&st->dp, &st->net, now);
@@ -5617,6 +5738,7 @@ static void zmeshd_no_main_keep_refs(void)
 	(void)open_ipc_socket;
 	(void)serve_client;
 	(void)print_usage;
+	(void)set_run_dir;
 	(void)zmeshd_load_cluster_ft_state;
 	(void)zmeshd_reconcile_11k_neighbors;
 	(void)zmeshd_run_roam_arbitrator_tick;
