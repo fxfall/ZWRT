@@ -1430,13 +1430,73 @@ static bool req_fallback(struct rp_slave *s, struct rp_mf *m, json_object *resp,
 	return true;
 }
 
+static void sta_note(struct rp_slave *s, const char *key, bool joined);
+static void poll_clients(struct rp_slave *s);
+
+/* A station on a LAN port, by the interface name of its report */
+static bool sta_wired(json_object *e)
+{
+	const char *v = jstr(e, "Interface");
+
+	return v && (!strncasecmp(v, "eth", 3) || !strncasecmp(v, "lan", 3));
+}
+
+/*
+ * GET_STA_INFO lists every station, STA_INFO reports only joins and leaves:
+ * one that joined before this master ran, or whose report got lost, is known
+ * from the list alone. A new Wi-Fi station is counted but not reported to the
+ * node: the list may still hold one that has just roamed to another AP, and
+ * the report would take it from there (see sta_note).
+ */
+static void sta_list_store(struct rp_slave *s, json_object *root)
+{
+	json_object *l = sta_list_get(root), *now;
+	size_t i;
+
+	if (!l || !json_object_is_type(l, json_type_array))
+		return;
+	now = json_object_new_object();
+	for (i = 0; i < json_object_array_length(l); i++) {
+		json_object *in = json_object_array_get_idx(l, i), *e;
+		const char *mac, *ifn;
+		uint8_t sm[6];
+		char key[18];
+
+		if (!json_object_is_type(in, json_type_object) || !json_fits(in, RP_KEEP_STA))
+			continue;
+		mac = jstr(in, "MAC");
+		if (!mac || rp_mac_parse(mac, sm))
+			continue;
+		if (json_object_object_length(now) >= RP_MAX_STA)
+			break;
+		rp_mac_fmt17(sm, key);
+		e = json_object_new_object();
+		json_object_object_foreach(in, k, val)
+			json_object_object_add(e, k, json_object_get(val));
+		/* STA_INFO calls it Interface */
+		ifn = jstr(in, "ConnectInterface");
+		if (ifn)
+			json_object_object_add(e, "Interface", json_object_new_string(ifn));
+		json_object_object_add(e, "time", json_object_new_int64((int64_t)time(NULL)));
+		json_object_object_add(now, key, e);
+		if (sta_wired(e) && !json_object_object_get_ex(s->sta, key, NULL))
+			sta_note(s, key, true);
+	}
+	json_object_object_foreach(s->sta, key, old) {
+		(void)old;
+		if (!json_object_object_get_ex(now, key, NULL))
+			sta_note(s, key, false);
+	}
+	jset(&s->sta, now);
+}
+
 /* An answer (resp) or a failure (err, resp NULL) for a pending request. */
 static void req_finish(struct rp_mf *m, json_object *resp, const char *err)
 {
 	struct rp_slave *s = slave_find(m->mac);
 	const char *result = NULL, *status = NULL;
 	char rbuf[24], sbuf[24], ebuf[96];
-	bool ok = false, partial = false;
+	bool ok = false, partial = false, polled;
 
 	if (resp) {
 		if (m->proto == CH_MF)
@@ -1472,7 +1532,14 @@ static void req_finish(struct rp_mf *m, json_object *resp, const char *err)
 		slave_notify(s, "slave.offline", NULL);
 	}
 	req_reply(m, resp, ok ? NULL : err, ok, result, status, partial);
+	/* complete list only: a partial one says nothing about who left */
+	if (ok && s && !strcmp(m->cmd, "GET_STA_INFO"))
+		sta_list_store(s, resp);
+	polled = ok && s && !m->deferred && (!strcmp(m->cmd, "GET_SFU_INFO") ||
+					     !strcmp(m->cmd, "GET_FSU_INFO"));
 	req_free(m);
+	if (polled)
+		poll_clients(s);
 }
 
 static void upgrade_record(struct rp_slave *s, const char *state, const char *seq,
@@ -3239,6 +3306,22 @@ static void poll_slave(struct rp_slave *s)
 	req_start(NULL, s, m, 0);
 }
 
+/*
+ * After a poll answer: ask for the station list too (own design). MF only,
+ * the ZSCP list does not name the port.
+ */
+static void poll_clients(struct rp_slave *s)
+{
+	static const struct route r = { "poll", "GET_STA_INFO", NULL };
+	struct rp_mf *m;
+
+	if (cfg.force_channel == FORCE_ZSCP || !use_mf(s, &r) || poll_pending(s))
+		return;
+	m = req_new(s, CH_MF, r.mf);
+	if (m)
+		req_start(NULL, s, m, 0);
+}
+
 static void poll_timer_cb(struct rp_tmo *t)
 {
 	struct rp_slave *s;
@@ -4748,8 +4831,7 @@ static void node_client(const struct zmesh_mod_host_api *host, const uint8_t al[
 	memset(&cli, 0, sizeof(cli));
 	if (!host->report_client || rp_mac_parse(key, cli.mac))
 		return;
-	v = jstr(e, "Interface");
-	if (v && (!strncasecmp(v, "eth", 3) || !strncasecmp(v, "lan", 3))) {
+	if (sta_wired(e)) {
 		snprintf(cli.conn_type, sizeof(cli.conn_type), "wired");
 		snprintf(cli.band, sizeof(cli.band), "LAN");
 		cli.source_bit = ZMESH_CLI_SRC_OEM_WIRED;

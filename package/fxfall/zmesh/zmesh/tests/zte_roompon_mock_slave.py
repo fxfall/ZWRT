@@ -690,6 +690,19 @@ def main():
     rc, out, evs = call(srv, "clients", SLAVE_MAC17, n=2)
     check(rc == 0 and out.get("ok") and out.get("via") == "zscp" and "mf_partial" not in out,
           "MF Status -3 without a list: ZSCP answers, no mf_partial")
+    # 7d. A complete list replaces the stations known from STA_INFO
+    mf_answers["GET_STA_INFO"] = lambda P: {"Result": "0", "return_Parameter": {
+        "Status": "0", "CmdType": "GET_STA_INFO", "SequenceId": P.get("SequenceId"),
+        "STAInfoList": [{"MAC": "a1a2a3a4a5%02x" % i, "ConnectInterface": "SSID5",
+                         "PowerLevel": "-40", "RadioType": "5G"} for i in range(0xb0, 0xb3)]}}
+    rc, out, evs = call(srv, "clients", SLAVE_MAC17)
+    rc, info, _ = ubus("info", {"mac": SLAVE_MAC17})
+    sta = info.get("stations", {})
+    check(out.get("ok") and out.get("via") == "mf" and info.get("clients") == 3 and
+          sorted(sta) == ["a1:a2:a3:a4:a5:b%d" % i for i in range(3)] and
+          sta["a1:a2:a3:a4:a5:b0"].get("Interface") == "SSID5",
+          "GET_STA_INFO list is counted, stations that left it are gone: %s" % sorted(sta))
+    mf_answers["GET_STA_INFO"] = mf_error
 
     # 8. alarms: MF event 30 to history; ZSCP event 12 raise and clear
     send_event(30, json.dumps({"sn": "ZTEGFAKE0001", "alarmid": "1"}).encode())
