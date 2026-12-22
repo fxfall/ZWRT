@@ -1570,6 +1570,19 @@ static bool node_matches_radio_bssid(const struct zmesh_node_ir *nd,
 	return false;
 }
 
+/*
+ * Copy a string field of a client record. The compiler knows the size of the
+ * local copy in host_report_client() and rejects snprintf("%s") from it
+ * (-Wformat-truncation).
+ */
+static void copy_field(char *dst, size_t cap, const char *src)
+{
+	size_t n = strnlen(src, cap - 1U);
+
+	memcpy(dst, src, n);
+	dst[n] = '\0';
+}
+
 ZMESH_NOINLINE
 static void host_report_client(void *host_ctx, const uint8_t node_al[6],
 			       const struct zmesh_client_ir *cli)
@@ -1730,52 +1743,45 @@ static void host_report_client(void *host_ctx, const uint8_t node_al[6],
 
 		if (is_oem) {
 			if (cli->conn_type[0])
-				(void)snprintf(dst->conn_type, sizeof(dst->conn_type), "%s",
-					       cli->conn_type);
+				copy_field(dst->conn_type, sizeof(dst->conn_type), cli->conn_type);
 			if (cli->band[0])
-				(void)snprintf(dst->band, sizeof(dst->band), "%s", cli->band);
-			(void)snprintf(dst->port_label, sizeof(dst->port_label), "%s",
-				       cli->port_label);
+				copy_field(dst->band, sizeof(dst->band), cli->band);
+			copy_field(dst->port_label, sizeof(dst->port_label), cli->port_label);
 			if (cli->source_bit & ZMESH_CLI_SRC_OEM_WIRED) {
 				memcpy(dst->bssid, cli->bssid, 6U);
-				(void)snprintf(dst->vap_role, sizeof(dst->vap_role), "%s",
-					       cli->vap_role);
+				copy_field(dst->vap_role, sizeof(dst->vap_role), cli->vap_role);
 			} else {
 				if (!zmesh_mac_is_zero(cli->bssid))
 					memcpy(dst->bssid, cli->bssid, 6U);
 				if (cli->vap_role[0])
-					(void)snprintf(dst->vap_role, sizeof(dst->vap_role),
-						       "%s", cli->vap_role);
+					copy_field(dst->vap_role, sizeof(dst->vap_role), cli->vap_role);
 			}
 		} else {
 			if (!zmesh_mac_is_zero(cli->bssid))
 				memcpy(dst->bssid, cli->bssid, 6U);
 			if (cli->conn_type[0] && !dst->conn_type[0])
-				(void)snprintf(dst->conn_type, sizeof(dst->conn_type), "%s",
-					       cli->conn_type);
+				copy_field(dst->conn_type, sizeof(dst->conn_type), cli->conn_type);
 			if (cli->band[0] &&
 			    (same_node_band_roam || !dst->band[0] ||
 			     (slot->source_mask &
 			      (ZMESH_CLI_SRC_OEM_WIFI | ZMESH_CLI_SRC_OEM_WIRED)) == 0U))
-				(void)snprintf(dst->band, sizeof(dst->band), "%s", cli->band);
+				copy_field(dst->band, sizeof(dst->band), cli->band);
 			if (cli->vap_role[0] && !dst->vap_role[0])
-				(void)snprintf(dst->vap_role, sizeof(dst->vap_role), "%s",
-					       cli->vap_role);
+				copy_field(dst->vap_role, sizeof(dst->vap_role), cli->vap_role);
 			if (cli->port_label[0] && !dst->port_label[0])
-				(void)snprintf(dst->port_label, sizeof(dst->port_label), "%s",
-					       cli->port_label);
+				copy_field(dst->port_label, sizeof(dst->port_label), cli->port_label);
 		}
 
 		if (cli->ip[0])
-			(void)snprintf(dst->ip, sizeof(dst->ip), "%s", cli->ip);
+			copy_field(dst->ip, sizeof(dst->ip), cli->ip);
 		else if (prev_ip[0] && !dst->ip[0])
-			(void)snprintf(dst->ip, sizeof(dst->ip), "%s", prev_ip);
+			copy_field(dst->ip, sizeof(dst->ip), prev_ip);
 		if (cli->hostname[0])
-			(void)snprintf(dst->hostname, sizeof(dst->hostname), "%s", cli->hostname);
+			copy_field(dst->hostname, sizeof(dst->hostname), cli->hostname);
 		else if (prev_hostname[0] && !dst->hostname[0])
-			(void)snprintf(dst->hostname, sizeof(dst->hostname), "%s", prev_hostname);
+			copy_field(dst->hostname, sizeof(dst->hostname), prev_hostname);
 		if (cli->phy_mode[0])
-			(void)snprintf(dst->phy_mode, sizeof(dst->phy_mode), "%s", cli->phy_mode);
+			copy_field(dst->phy_mode, sizeof(dst->phy_mode), cli->phy_mode);
 		{
 			int8_t san = zmesh_sanitize_rssi_dbm((int)cli->signal_dbm,
 							     (int)st->nodes[idx].rssi_offset_db);
