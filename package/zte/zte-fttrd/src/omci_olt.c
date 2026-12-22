@@ -356,8 +356,10 @@ static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool rese
 		bool ok = onu->prov_phase == OMCI_PROV_CONFIG && !onu->prov_failed;
 
 		onu->prov_phase = OMCI_PROV_IDLE;
+		onu->omci_timeouts = 0U;
 		if (ok && onu->state == ONU_STATE_O5_OPERATION) {
 			onu->state = ONU_STATE_OMCI_SYNCED;
+			onu->reregs = 0U;
 			fprintf(stderr, "zte-fttrd: onu=%u SN=%s provisioned over OMCI (uni=%u veip=%d tcont=0x%x)\n",
 				onu->onu_id, onu->sn, onu->omci_uni_cnt,
 				onu->omci_has_veip, onu->omci_tcont);
@@ -487,6 +489,7 @@ static void omci_prov_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 	    ntohs(f->me_class_be) != r.me_class || ntohs(f->me_inst_be) != r.me_inst)
 		return;
 
+	fttr_omci_answered(onu, onu->prov_resends);
 	switch (onu->prov_phase) {
 	case OMCI_PROV_RESET:
 		if (f->content[0] != 0U)
@@ -566,6 +569,8 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 		fprintf(stderr, "zte-fttrd: onu=%u SN=%s OMCI timeout in phase %u step %u\n",
 			o->onu_id, o->sn, o->prov_phase, o->prov_step);
 		o->prov_phase = OMCI_PROV_IDLE;
+		if (o->omci_timeouts < 255U)
+			o->omci_timeouts++;
 	}
 	return pending;
 }
@@ -581,6 +586,8 @@ int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	/* One request at a time. ONU data (ME 2) reports the MIB data sync */
 	turn = onu->telemetry_turn++;
 	if (turn & 1U) {
+		if (onu->sync_unanswered < 255U)
+			onu->sync_unanswered++;
 		c[0] = 0x80U;
 		return omci_send_pdu(ctx, onu->omci_gem, 0x49U, 2U, 0U, c);
 	}
@@ -738,6 +745,10 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 		}
 
 		omci_prov_reply(ctx, o, &f);
+		if (action == 9U && me_class == 2U && o->sync_unanswered) {
+			fttr_omci_answered(o, o->sync_unanswered - 1U);
+			o->sync_unanswered = 0U;
+		}
 		if (action == 9U && me_class == 2U && f.content[0] == 0)
 			omci_audit(ctx, o, f.content[3]);
 	}

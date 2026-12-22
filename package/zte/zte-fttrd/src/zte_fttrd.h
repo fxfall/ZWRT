@@ -49,6 +49,21 @@
 #define FTTR_LOST_BURST_WEIGHT	8U	/* BIP errors a lost burst counts for */
 #define FTTR_MAX_RELOCKS	3U
 #define FTTR_RELOCK_MS		300U
+/*
+ * A slave in O5 that hardly gets through: its OMCI runs time out, and requests
+ * it does answer needed a repeat. With another slave in service the laser
+ * stays on (zx201_relock()), so this one alone is deactivated and ranges
+ * again, which measures its EqD anew: after so many runs that timed out, then
+ * at least 60, 120, ... s apart, FTTR_REREG_MAX times until it is provisioned.
+ * The receiver's error count says nothing here: it covers all slaves, and it
+ * has been 0 with a slave that did not get through.
+ */
+#define FTTR_REREG_TIMEOUTS	2U
+#define FTTR_REREG_LOSS		2U
+#define FTTR_REREG_LOSS_CAP	8U
+#define FTTR_REREG_MIN_SEC	60LL
+#define FTTR_REREG_MAX		5U
+#define FTTR_REREG_HOLD_SEC	30LL	/* meanwhile no relock of the one in service */
 #define FTTR_TUNE_MIN_SEC	30LL
 #define FTTR_TUNE_MAX_SEC	600LL
 
@@ -242,7 +257,38 @@ struct fttr_onu {
 	uint16_t omci_usq_tcont;	/* the T-CONT that queue feeds */
 	uint16_t omci_ds_queue;
 	uint8_t prov_tries;	/* attempts since the ONU entered O5 */
+	uint8_t omci_timeouts;	/* OMCI runs in a row that ended in a timeout, this O5 */
+	uint8_t omci_loss;	/* recent lost tries of requests it answers, see fttr_omci_answered() */
+	uint8_t sync_unanswered;	/* ME 2 polls since its last answer to one */
+	uint8_t reregs;		/* registered again for that since it was provisioned */
+	int64_t rereg_mono;	/* the last time */
 };
+
+/*
+ * The slave answered a request after so many tries that got nothing. Only such
+ * a request shows a loss: one that is never answered may be unknown to it.
+ * Each answer to the first try takes one back, so a line that is clean again
+ * is soon forgotten.
+ */
+static inline void fttr_omci_answered(struct fttr_onu *o, unsigned int lost)
+{
+	if (lost)
+		o->omci_loss = o->omci_loss + lost < FTTR_REREG_LOSS_CAP ?
+			       (uint8_t)(o->omci_loss + lost) : (uint8_t)FTTR_REREG_LOSS_CAP;
+	else if (o->omci_loss)
+		o->omci_loss--;
+}
+
+/* Whether to register a slave again, see FTTR_REREG_TIMEOUTS */
+static inline bool fttr_rereg_due(const struct fttr_onu *o, int64_t mono_now)
+{
+	return o->state == ONU_STATE_O5_OPERATION && !o->prov_phase &&
+	       o->omci_timeouts >= FTTR_REREG_TIMEOUTS &&
+	       o->omci_loss >= FTTR_REREG_LOSS &&
+	       o->reregs < FTTR_REREG_MAX &&
+	       (!o->reregs ||
+		mono_now - o->rereg_mono >= FTTR_REREG_MIN_SEC << (o->reregs - 1U));
+}
 
 /* Downstream BOSA on the ZX279201 FTTR port, chosen by DT zte,fttr-bob */
 enum fttr_bob_chip {
@@ -317,6 +363,7 @@ struct fttr_ctx {
 	uint8_t relocks;	/* laser restarts in a row without a clean signal */
 	int64_t relock_mono;	/* last relock timestamp */
 	int64_t relock_wait;	/* exponential backoff between relocks */
+	int64_t rereg_mono;	/* last time a slave was made to register again */
 	bool relight_pending;	/* non-blocking relock/recovery laser-off window */
 	int64_t tune_mono;	/* last run of the receiver tuning */
 	int64_t tune_wait;	/* seconds before the next one */

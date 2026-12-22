@@ -1130,6 +1130,18 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 
 static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o);
 
+/* Another slave carries traffic: the laser has to stay on */
+static bool zx201_other_onu_in_service(const struct fttr_ctx *ctx, const struct fttr_onu *o)
+{
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		const struct fttr_onu *n = &ctx->onus[i];
+
+		if (n != o && n->present && n->online && n->state == ONU_STATE_OMCI_SYNCED)
+			return true;
+	}
+	return false;
+}
+
 /*
  * No setting is clean. Losing the downstream makes the ONU lock again, most
  * likely with a better phase. Only done when no other ONU would be cut off.
@@ -1142,6 +1154,10 @@ static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o,
 
 	if (zx201_online_count(ctx) != 1 || ctx->relocks >= FTTR_MAX_RELOCKS ||
 	    ctx->relight_pending)
+		return false;
+	/* In service, and alone only while another slave ranges again */
+	if (o->state == ONU_STATE_OMCI_SYNCED && ctx->rereg_mono > 0 &&
+	    mono_now - ctx->rereg_mono < FTTR_REREG_HOLD_SEC)
 		return false;
 	if (check_backoff && ctx->relock_mono > 0 &&
 	    mono_now - ctx->relock_mono < ctx->relock_wait)
@@ -1486,6 +1502,9 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			ctx->bip_watch_valid = false;
 			ctx->bip_clean_since_mono = mono_now;
 			o->prov_tries = 0;
+			o->omci_timeouts = 0;
+			o->omci_loss = 0;
+			o->sync_unanswered = 0;
 			(void)omci_olt_provision_onu(ctx, o);
 			*mask_changed = true;
 			fprintf(stderr, "zte-fttrd: O4->O5 ONLINE onu=%u SN=%s EqD=%u bits (~%.1fm) omci_gem=%u data_gem=0x%x\n",
@@ -1648,6 +1667,18 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 			continue;
 		}
 		active = true;
+		/* Not zx201_relock(): the other slave would lose its service */
+		if (ctx->urx_2x && fttr_rereg_due(o, mono_now) &&
+		    zx201_other_onu_in_service(ctx, o)) {
+			o->reregs++;
+			o->rereg_mono = mono_now;
+			ctx->rereg_mono = mono_now;
+			fprintf(stderr, "zte-fttrd: onu=%u SN=%s %u OMCI runs timed out and its answers get lost, registering it again (%u/%u)\n",
+				o->onu_id, o->sn, o->omci_timeouts, o->reregs, FTTR_REREG_MAX);
+			zx201_onu_offline(ctx, o);
+			mask_changed = true;
+			continue;
+		}
 		(void)zx201_reg_write(ctx, ZX201_REG_RSSI_TRIG,
 				      0xc100002bU | ((uint32_t)o->onu_id << 8));
 		usleep(1000);
