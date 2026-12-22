@@ -65,6 +65,7 @@ start() {
 	pon_mac=""
 	if [ -r /lib/functions/zte-paramtag.sh ]; then
 		. /lib/functions.sh
+		[ -r /lib/functions/system.sh ] && . /lib/functions/system.sh
 		. /lib/functions/zte-paramtag.sh
 		pon_mac=$(zte_paramtag_read_tag 0180 2>/dev/null)
 	fi

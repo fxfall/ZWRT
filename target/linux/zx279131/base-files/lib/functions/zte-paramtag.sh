@@ -3,6 +3,9 @@
 # Read a 6-byte MAC entry from ZTE parameter-tags JFFS2 "paramtag" (TAGH0201).
 # Usage: zte_paramtag_read_tag <4-hex-digit-tag>   (e.g. 0001, 0180, 0401)
 
+# macaddr_canonicalize() lives in system.sh; callers may only source this file.
+[ -r /lib/functions/system.sh ] && . /lib/functions/system.sh
+
 zte_paramtag_read_tag() {
 	local want="$1"
 	local mtd_idx mnt mac

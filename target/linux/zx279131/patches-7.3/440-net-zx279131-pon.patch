@@ -7,7 +7,7 @@ and binds PON RX directly through zx279131_pon.h.
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-pon.c
-@@ -0,0 +1,3758 @@
+@@ -0,0 +1,3767 @@
 +/*
 + * ZTE ZX279131 standalone XPON driver for Linux 7.3
 + *
@@ -2756,6 +2756,7 @@ and binds PON RX directly through zx279131_pon.h.
 +
 +static int zx131_hw_init(struct zx279131_pon *pon)
 +{
++	u32 mac_mode;
 +	int ret;
 +
 +	if (pon->pon_mode == ZX131_MODE_EPON ||
@@ -2770,10 +2771,18 @@ and binds PON RX directly through zx279131_pon.h.
 +	zx131_vendor_prepare(pon);
 +	dev_info(pon->dev, "hw_init: vendor_pp_config\n");
 +	zx131_vendor_pp_config(pon);
-+	dev_info(pon->dev, "hw_init: direct wr pon+0x18=%d\n",
-+		 zx131_mode_is_10g_epon(pon) ? 6 : 3);
++	/*
++	 * PON global reg 6 selects the MAC mode.  Stock zte_xemac2.ko
++	 * (10G-EPON Asym) writes 4 before zx_pon_clk_reset_init(2);
++	 * zte_xemac1.ko (Sym) writes 6; the XG-PON path uses 3.
++	 */
++	if (zx131_mode_is_10g_epon(pon))
++		mac_mode = pon->pon_mode == ZX131_MODE_10GEPON_ASYM ? 4 : 6;
++	else
++		mac_mode = 3;
++	dev_info(pon->dev, "hw_init: direct wr pon+0x18=%u\n", mac_mode);
 +	msleep(50);
-+	zx131_wr(pon, XMAC_RESET_CTRL, zx131_mode_is_10g_epon(pon) ? 6 : 3);
++	zx131_wr(pon, XMAC_RESET_CTRL, mac_mode);
 +	msleep(20);
 +	dev_info(pon->dev, "hw_init: 0x18 rb=%#x\n",
 +		 zx131_rd(pon, XMAC_RESET_CTRL));
