@@ -556,11 +556,15 @@ static ZMESH_NOINLINE zmesh_err_t qwrt_exec_argv(const char *const argv[],
 			}
 		}
 
-		wr = waitpid(pid, &status, WNOHANG);
+		do {
+			wr = waitpid(pid, &status, WNOHANG);
+		} while (wr < 0 && errno == EINTR);
 		if (wr == pid) {
 			reaped = true;
 			break;
 		}
+		if (wr < 0 && errno == ECHILD)
+			break;
 		elapsed = zmesh_mono_ms() - start_ms;
 		if (elapsed >= limit_ms)
 			break;
@@ -588,7 +592,8 @@ static ZMESH_NOINLINE zmesh_err_t qwrt_exec_argv(const char *const argv[],
 
 	if (!reaped) {
 		(void)kill(pid, SIGKILL);
-		(void)waitpid(pid, &status, 0);
+		while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+			;
 		return ZMESH_ERR_IO;
 	}
 	if (out_exit_code)
@@ -2094,8 +2099,14 @@ static ZMESH_NOINLINE zmesh_err_t spawn_detached_deadman(const char *arm_script_
 		execve("/bin/sh", argv_sh, env_sh);
 		_exit(127);
 	}
-	(void)waitpid(pid, &status, 0);
-	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? ZMESH_OK : ZMESH_ERR_IO;
+	{
+		pid_t wr;
+		do {
+			wr = waitpid(pid, &status, 0);
+		} while (wr < 0 && errno == EINTR);
+		return (wr == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+			? ZMESH_OK : ZMESH_ERR_IO;
+	}
 }
 
 static size_t append_sh_sq(char *dst, size_t cap, size_t off, const char *s)
@@ -2581,6 +2592,7 @@ static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	    strcmp(g_qwrt.last_intent.ssid, intent->ssid) == 0 &&
 	    strcmp(g_qwrt.last_intent.passphrase, intent->passphrase) == 0 &&
 	    g_qwrt.last_intent.akm_mask == akm &&
+	    g_qwrt.last_intent.band_mask == intent->band_mask &&
 	    g_qwrt.last_intent.channel_2g == intent->channel_2g &&
 	    g_qwrt.last_intent.channel_5g == intent->channel_5g &&
 	    g_qwrt.last_intent.roam_11k == intent->roam_11k &&
@@ -2600,6 +2612,26 @@ static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	if (rc != ZMESH_OK || rcnt == 0U)
 		return ZMESH_ERR_NOENT;
 
+	{
+		size_t matched_radios = 0U;
+		for (i = 0U; i < rcnt; ++i) {
+			const struct zmesh_radio_ir *r = &radios[i];
+			uint8_t band_bit = (r->band <= 2U) ? (uint8_t)(1U << r->band) : 0U;
+			if (r->aux_iot || !r->ifname[0])
+				continue;
+			if (intent->band_mask != 0U && (intent->band_mask & band_bit) == 0U)
+				continue;
+			matched_radios++;
+		}
+		if (matched_radios == 0U) {
+			if (log_buf && log_sz > 0U)
+				(void)snprintf(log_buf, log_sz,
+					       "qwrt: no matching radios for band_mask=0x%x",
+					       (unsigned)intent->band_mask);
+			return ZMESH_ERR_NOENT;
+		}
+	}
+
 	tx_id = intent->tx_id ? intent->tx_id : (g_qwrt.active_tx_id + 1U);
 	if (g_qwrt.deadman_override != 0U)
 		deadline_s = g_qwrt.deadman_override;
@@ -2617,9 +2649,12 @@ static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	for (i = 0U; i < rcnt; ++i) {
 		const struct zmesh_radio_ir *r = &radios[i];
 		uint8_t want_ch = 0U;
+		uint8_t band_bit = (r->band <= 2U) ? (uint8_t)(1U << r->band) : 0U;
 		bool do_csa = false;
 
 		if (r->aux_iot || !r->ifname[0])
+			continue;
+		if (intent->band_mask != 0U && (intent->band_mask & band_bit) == 0U)
 			continue;
 
 		if (r->band == 0U && radio_supports_channel(r, intent->channel_2g)) {

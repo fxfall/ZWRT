@@ -769,8 +769,14 @@ static int run_sh_cmd(const char *cmd)
 		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
 		_exit(127);
 	}
-	if (waitpid(pid, &st, 0) < 0)
-		return -1;
+	{
+		pid_t wr;
+		do {
+			wr = waitpid(pid, &st, 0);
+		} while (wr < 0 && errno == EINTR);
+		if (wr < 0)
+			return -1;
+	}
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
@@ -805,13 +811,22 @@ static __attribute__((noinline)) void spawn_fttr_net_deadman(const struct zmesh_
 	mk_path(fc, cfgdir, sizeof(cfgdir), "/etc/config");
 
 	pid = fork();
+	if (pid < 0)
+		return;
 	if (pid == 0) {
 		static const char *const files[] = {
 			"network", "dhcp", "firewall", "wireless", "zmesh", "zte_mesh"
 		};
 		size_t i;
+		pid_t grand;
 
 		(void)setsid();
+		grand = fork();
+		if (grand < 0)
+			_exit(127);
+		if (grand > 0)
+			_exit(0);
+
 		(void)sleep(dm);
 		if (access(pend, F_OK) == 0) {
 			for (i = 0U; i < sizeof(files) / sizeof(files[0]); ++i) {
@@ -826,6 +841,11 @@ static __attribute__((noinline)) void spawn_fttr_net_deadman(const struct zmesh_
 			}
 		}
 		_exit(0);
+	}
+	{
+		int st = 0;
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+			;
 	}
 }
 

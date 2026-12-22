@@ -401,8 +401,20 @@ static void spawn_exec_detached(char *const argv[])
 	if (g_dry_run || g_root_prefix[0] != '\0')
 		return;
 	pid = fork();
+	if (pid < 0)
+		return;
 	if (pid == 0) {
-		int fd = open("/dev/null", O_RDWR);
+		pid_t grand;
+		int fd;
+
+		(void)setsid();
+		grand = fork();
+		if (grand < 0)
+			_exit(127);
+		if (grand > 0)
+			_exit(0);
+
+		fd = open("/dev/null", O_RDWR);
 		if (fd >= 0) {
 			(void)dup2(fd, STDIN_FILENO);
 			(void)dup2(fd, STDOUT_FILENO);
@@ -410,9 +422,13 @@ static void spawn_exec_detached(char *const argv[])
 			if (fd > 2)
 				close(fd);
 		}
-		(void)setsid();
 		execvp(argv[0], argv);
 		_exit(127);
+	}
+	{
+		int st = 0;
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+			;
 	}
 }
 
@@ -438,8 +454,14 @@ static int run_exec_sync(char *const argv[])
 		execvp(argv[0], argv);
 		_exit(127);
 	}
-	if (waitpid(pid, &st, 0) < 0)
-		return -1;
+	{
+		pid_t wr;
+		do {
+			wr = waitpid(pid, &st, 0);
+		} while (wr < 0 && errno == EINTR);
+		if (wr < 0)
+			return -1;
+	}
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
@@ -491,8 +513,14 @@ static int run_exec_capture(char *const argv[], char *out, size_t out_cap)
 	}
 	out[used] = '\0';
 	close(pfd[0]);
-	if (waitpid(pid, &st, 0) < 0)
-		return -1;
+	{
+		pid_t wr;
+		do {
+			wr = waitpid(pid, &st, 0);
+		} while (wr < 0 && errno == EINTR);
+		if (wr < 0)
+			return -1;
+	}
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
@@ -910,7 +938,8 @@ static __attribute__((noinline)) void spawn_2pc_deadman(uint32_t tx_id, uint16_t
 	}
 	{
 		int status = 0;
-		(void)waitpid(pid, &status, 0);
+		while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+			;
 	}
 }
 
