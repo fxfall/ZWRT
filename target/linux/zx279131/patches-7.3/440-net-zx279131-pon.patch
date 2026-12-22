@@ -7,7 +7,7 @@ and binds PON RX directly through zx279131_pon.h.
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-pon.c
-@@ -0,0 +1,3760 @@
+@@ -0,0 +1,3770 @@
 +/*
 + * ZTE ZX279131 standalone XPON driver for Linux 7.3
 + *
@@ -831,17 +831,27 @@ and binds PON RX directly through zx279131_pon.h.
 +
 +static void zx131_leds_init(struct zx279131_pon *pon)
 +{
-+	char name[IFNAMSIZ + 32];
++	const char *name;
 +
 +	if (!pon->ndev)
 +		return;
 +
-+	snprintf(name, sizeof(name), "%s-registration", pon->ndev->name);
-+	led_trigger_register_simple(name, &pon->led_registration);
-+	snprintf(name, sizeof(name), "%s-los", pon->ndev->name);
-+	led_trigger_register_simple(name, &pon->led_los);
-+	snprintf(name, sizeof(name), "%s-online", pon->ndev->name);
-+	led_trigger_register_simple(name, &pon->led_online);
++	/*
++	 * led_trigger_register_simple() keeps the name pointer, so each
++	 * trigger needs its own lifetime-long string.  Reusing a stack
++	 * buffer made pon0-registration/los/online collide (-EEXIST) or
++	 * point at the last formatted name.
++	 */
++	name = devm_kasprintf(pon->dev, GFP_KERNEL, "%s-registration",
++			      pon->ndev->name);
++	if (name)
++		led_trigger_register_simple(name, &pon->led_registration);
++	name = devm_kasprintf(pon->dev, GFP_KERNEL, "%s-los", pon->ndev->name);
++	if (name)
++		led_trigger_register_simple(name, &pon->led_los);
++	name = devm_kasprintf(pon->dev, GFP_KERNEL, "%s-online", pon->ndev->name);
++	if (name)
++		led_trigger_register_simple(name, &pon->led_online);
 +
 +	if (!pon->led_registration && !pon->led_los && !pon->led_online) {
 +		dev_warn(pon->dev, "failed to register PON LED triggers\n");
