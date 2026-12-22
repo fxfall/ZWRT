@@ -37,12 +37,13 @@ return view.extend({
 
 		var errEl = E('div', { 'class': 'alert-message danger', 'style': 'display:none;margin-bottom:10px;' });
 
-		ui.showModal('从光猫节点详情 — ' + (onu.display_name || onu.alias || onu.sn), [
+		/* ui.showModal() renders a string title as HTML; an array becomes text. */
+		ui.showModal([ '从光猫节点详情 — ' + (onu.display_name || onu.alias || onu.sn) ], [
 			E('div', { 'class': 'zfttr-modal' }, [
 				errEl,
 				E('div', { 'class': 'zfttr-form' }, [
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '设备 SN'), E('strong', {}, onu.sn) ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '终端型号 / GEM'), E('span', {}, (onu.model || '-') + ' (GEM: ' + (onu.data_gem || '-') + ')') ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '设备 SN'), E('strong', {}, [ onu.sn ]) ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '终端型号 / GEM'), E('span', {}, [ (onu.model || '-') + ' (GEM: ' + (onu.data_gem || '-') + ')' ]) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '双端光功率'), E('span', {}, [ '从光猫收光: ' + api.fmtDbm(onu.onu_rx_dbm) + ' / 主光猫突发收光: ' + api.fmtDbm(onu.olt_rx_dbm), api.opticalFixMark(onu) ]) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '房间/位置别名'), aliasInput ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '加入准入白名单'), wlCheck ])
@@ -133,7 +134,7 @@ return view.extend({
 				E('td', {}, o.onu_id >= 0 ? ('#' + o.onu_id) : '-'),
 				E('td', {}, E('strong', {}, [ o.display_name || o.alias || o.sn ])),
 				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, [ o.sn || '' ]),
-				E('td', {}, o.model || '-'),
+				E('td', {}, [ o.model || '-' ]),
 				E('td', {}, api.pill(tone, o.state)),
 				E('td', {}, o.online ? (o.distance_m.toFixed(1) + ' m') : '-'),
 				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_rx_dbm)), api.opticalFixMark(o) ]),
