@@ -64,18 +64,21 @@
 			color = <LED_COLOR_ID_GREEN>;
 			function = "pon";
 			gpios = <&gpio4 11 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "pon0-registration";
 		};
 
 		led_los: led-los {
 			color = <LED_COLOR_ID_RED>;
 			function = LED_FUNCTION_FAULT;
 			gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "pon0-los";
 		};
 
 		led_wan: led-wan {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WAN;
 			gpios = <&gpio3 3 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "pon0-online";
 		};
 
 		led_wlan: led-wlan {
