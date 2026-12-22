@@ -30,15 +30,64 @@ static void write_sysfs_str(const char *path, const char *val)
 	close(fd);
 }
 
+#define FTTR_MC_UC_SYSFS	"/sys/class/net/fttr0/brport/multicast_to_unicast"
+
+/*
+ * The stock G1615 bridge learns a multicast group only while its own
+ * configuration has a bridged WAN (cspd set_brige_wan_exist() sets the flag
+ * sub_handle_report() in its kernel checks). As an FTTR slave it has none: it
+ * forwards the report but learns nothing, and br_multicast_ipv4_rcv() then
+ * drops every frame to a multicast MAC, except for 224.0.0.x and a few fixed
+ * groups. A frame to the client's own MAC passes as plain unicast.
+ */
+static bool fttr_onu_drops_mcast(const struct fttr_onu *o)
+{
+	return !strcmp(o->model, "G1615");
+}
+
+/*
+ * Send multicast to each listener's MAC on fttr0. The bridge does so for
+ * groups in its MDB, that is with snooping on and a querier, which the IPTV
+ * proxy brings along. Compared every time: the flag is lost when fttr0
+ * leaves the bridge.
+ */
+static void fttr_sync_mcast_uc(struct fttr_ctx *ctx, bool need)
+{
+	FILE *f;
+	int cur = EOF;
+
+	if (ctx->cfg.mcast_unicast != FTTR_MC_UC_AUTO)
+		need = ctx->cfg.mcast_unicast == FTTR_MC_UC_ON;
+	if (need != ctx->mcast_uc)
+		fprintf(stderr, "zte-fttrd: multicast to the slaves goes %s\n",
+			need ? "to each listener's MAC" : "out as multicast");
+	/* Off: only undo what this daemon set */
+	if (need || ctx->mcast_uc) {
+		f = fopen(FTTR_MC_UC_SYSFS, "r");
+		if (f) {
+			cur = fgetc(f);
+			fclose(f);
+		}
+		if (cur != EOF && (cur == '1') != need)
+			write_sysfs_str(FTTR_MC_UC_SYSFS, need ? "1\n" : "0\n");
+	}
+	ctx->mcast_uc = need;
+}
+
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 {
 	uint32_t mask = 0;
+	bool mc_uc = false;
 	char buf[24];
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
-		if (ctx->onus[i].present && ctx->onus[i].online && !ctx->onus[i].blocked)
+		if (ctx->onus[i].present && ctx->onus[i].online && !ctx->onus[i].blocked) {
 			mask |= (1U << (ctx->onus[i].onu_id & 0x1fU));
+			if (fttr_onu_drops_mcast(&ctx->onus[i]))
+				mc_uc = true;
+		}
 	}
+	fttr_sync_mcast_uc(ctx, mc_uc);
 
 	if (!force && ctx->sysfs_synced &&
 	    mask == ctx->last_onu_mask &&
@@ -116,6 +165,7 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.enabled = false;
 	ctx->cfg.auto_auth = true;
 	ctx->cfg.hairpin = true;
+	ctx->cfg.mcast_unicast = FTTR_MC_UC_AUTO;
 	ctx->cfg.rogue_detect = true;
 	ctx->cfg.guaranteed_mbps = 100;
 	ctx->cfg.max_mbps = 2400;
@@ -137,6 +187,11 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.auto_auth = strcmp(v, "whitelist") != 0;
 				if ((v = uci_lookup_option_string(u, s, "hairpin")))
 					ctx->cfg.hairpin = atoi(v) != 0;
+				if ((v = uci_lookup_option_string(u, s, "mcast_unicast")))
+					ctx->cfg.mcast_unicast =
+						!strcmp(v, "1") ? FTTR_MC_UC_ON :
+						!strcmp(v, "0") ? FTTR_MC_UC_OFF :
+								  FTTR_MC_UC_AUTO;
 				if ((v = uci_lookup_option_string(u, s, "rogue_detect")))
 					ctx->cfg.rogue_detect = atoi(v) != 0;
 				if ((v = uci_lookup_option_string(u, s, "guaranteed_mbps")))
@@ -220,6 +275,8 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_double(&b, "olt_vcc_v", g_ctx.bosa.vcc_v);
 	blobmsg_add_u8(&b, "rogue_alarm", g_ctx.rogue_alarm);
 	blobmsg_add_u32(&b, "rogue_slot", (uint32_t)g_ctx.rogue_slot);
+	/* Multicast goes to each listener's MAC (a G1615 is in service) */
+	blobmsg_add_u8(&b, "mcast_unicast", g_ctx.mcast_uc);
 	blobmsg_add_u8(&b, "onu_optical_fix", g_ctx.cfg.onu_optical_fix);
 
 	void *arr = blobmsg_open_array(&b, "onus");
@@ -555,6 +612,8 @@ int main(int argc, char **argv)
 	(void)zx201_olt_set_laser(&g_ctx, false);
 	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
+	g_ctx.cfg.mcast_unicast = FTTR_MC_UC_AUTO;
+	fttr_sync_mcast_uc(&g_ctx, false);
 	if (g_ubus)
 		ubus_free(g_ubus);
 	omci_olt_close(&g_ctx);

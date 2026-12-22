@@ -278,10 +278,18 @@ struct ux3326_ctx {
 	double rx_power_dbm;	/* UX3326S DDM RX power (last triggered burst) */
 };
 
+/* zte_fttr mcast_unicast: auto = while a G1615 is in service */
+enum fttr_mc_uc_mode {
+	FTTR_MC_UC_AUTO = 0,
+	FTTR_MC_UC_ON,
+	FTTR_MC_UC_OFF,
+};
+
 struct fttr_cfg {
 	bool enabled;
 	bool auto_auth;
 	bool hairpin;
+	uint8_t mcast_unicast;	/* enum fttr_mc_uc_mode */
 	bool rogue_detect;
 	uint32_t guaranteed_mbps;
 	uint32_t max_mbps;
@@ -301,6 +309,7 @@ struct fttr_ctx {
 	bool sysfs_synced;
 	uint32_t last_onu_mask;
 	bool last_hairpin;
+	bool mcast_uc;		/* fttr0 sends multicast to each listener's MAC */
 	uint32_t idle_ticks;
 	uint32_t poll_tick;
 	bool dba_active;
