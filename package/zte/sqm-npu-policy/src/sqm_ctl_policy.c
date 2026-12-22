@@ -884,7 +884,7 @@ static uint8_t resolve_strict_mask_uci(const struct zc_uci_sec *wan, bool is_sma
 	sm = zc_uci_get(wan, "strict_mask", NULL);
 	if (sm && *sm) {
 		mask = parse_u8_mask_str(sm, 0U);
-		if (mask != 0U || strcmp(sm, "0") != 0)
+		if (mask != 0U)
 			return mask;
 	}
 	return zc_uci_get_bool(wan, "strict_q0", false) ? 0x01U : 0U;
@@ -1213,6 +1213,8 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	uint32_t pcq_up_pir = zc_uci_get_u32(wan, "pcq_up_pir_kbps", 0U);
 	uint32_t pcq_dn_cir = zc_uci_get_u32(wan, "pcq_down_cir_kbps", 0U);
 	uint32_t pcq_dn_pir = zc_uci_get_u32(wan, "pcq_down_pir_kbps", 0U);
+	uint32_t q_caps_pct[8];
+	parse_q_caps_pct_uci(wan, q_caps_pct);
 
 	uint32_t ds_bt_mode_cfg = parse_ds_bt_mode_str(zc_uci_get(wan, "ds_bt_mode", "auto"));
 	uint32_t ds_bt_mode = is_smart ? ds_bt_mode_cfg : 0U;
@@ -1318,9 +1320,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	/* 1. Stage/configure WAN upload shaper, Q0..Q7 per-queue caps, USCH scheduler & PON SECSCH */
 	if (wan_phys[0]) {
 		struct zte_npu_qos_op_req op;
-		uint32_t q_caps_pct[8];
 
-		parse_q_caps_pct_uci(wan, q_caps_pct);
 		memset(&op, 0, sizeof(op));
 		op.version = ZTE_NPU_CTL_VERSION;
 		snprintf(op.ifname, sizeof(op.ifname), "%s", wan_phys);
@@ -1388,7 +1388,8 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 		}
 
 		if (err == 0) {
-			if (is_smart && zc_uci_get_bool(wan, "pon_secsch_enable", false)) {
+			if (is_smart && strcmp(wan_phys, "pon") == 0 &&
+			    zc_uci_get_bool(wan, "pon_secsch_enable", false)) {
 				uint8_t sp_m = parse_u8_mask_str(
 					zc_uci_get(wan, "pon_sp_qmask", "0x03"), 0x03U);
 				uint32_t q_w[8];
@@ -1401,7 +1402,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 				op.op = ZTE_NPU_QOS_OP_SECSCH_SET;
 				snprintf(op.ifname, sizeof(op.ifname), "%s", wan_phys);
 				encode_pon_secsch_op(sp_m, q_w, &op);
-				/* Ignore -EOPNOTSUPP gracefully when WAN is Ethernet/USB */
+				/* Ignore -EOPNOTSUPP gracefully when PON USCH is absent/unprepared */
 				rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
 				if (rc < 0 && rc != -EOPNOTSUPP) {
 					fprintf(stderr, "sqm-npu-ctl: pon secsch %s failed: %s\n",
@@ -1409,7 +1410,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 					err = 1;
 				}
 			} else {
-				reset_pon_secsch_quiet(wan_phys);
+				reset_pon_secsch_quiet("pon");
 			}
 		}
 	}
@@ -1750,12 +1751,25 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 		const char *safe_wan_phys = (wan_phys[0] &&
 					     zc_valid_ifname(wan_phys)) ?
 					    wan_phys : "none";
-		uint32_t ar_q0_pct = is_smart ? zc_uci_get_u32(wan, "q0_cap_percent", 25U) : 0U;
+		uint32_t ar_q0_pct = is_smart ? q_caps_pct[0] : 0U;
 		if (ar_q0_pct > 100U)
 			ar_q0_pct = 100U;
+		char ar_caps_csv[64] = "";
+		size_t ar_caps_len = 0U;
+		for (uint32_t q = 0; q < 8U; q++) {
+			uint32_t pct = is_smart ? q_caps_pct[q] : 0U;
+			if (pct > 100U)
+				pct = 100U;
+			int n = snprintf(ar_caps_csv + ar_caps_len,
+					 sizeof(ar_caps_csv) - ar_caps_len,
+					 "%s%u", q ? "," : "", pct);
+			if (n < 0 || (size_t)n >= sizeof(ar_caps_csv) - ar_caps_len)
+				break;
+			ar_caps_len += (size_t)n;
+		}
 		FILE *af = fopen(ar_path, "w");
 		if (af) {
-			fprintf(af, "%s\n%s\n%u\n%u\n%s\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n",
+			fprintf(af, "%s\n%s\n%u\n%u\n%s\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%s\n",
 				safe_wan_phys,
 				(download > 0 && lan_csv[0]) ? lan_csv : "none",
 				upload, download,
@@ -1770,7 +1784,8 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 				ar_q0_pct,
 				dl_use_plcr ? 1U : 0U,
 				ecn_ce_mark ? 1U : 0U,
-				ecn_cir_pct);
+				ecn_cir_pct,
+				ar_caps_csv);
 			fclose(af);
 		}
 	} else {
@@ -1836,7 +1851,7 @@ static int cmd_set_weights(int argc, char **argv)
 	}
 
 	if (!zc_root_prefix()[0] && access("/sbin/uci", X_OK) == 0) {
-		char w_cmd[160], m_cmd[64], s_cmd[64];
+		char w_cmd[160], m_cmd[64];
 		int nw = snprintf(w_cmd, sizeof(w_cmd),
 				  "set sqm-npu.wan.wan_weights='%u %u %u %u %u %u %u %u'",
 				  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
@@ -1846,13 +1861,11 @@ static int cmd_set_weights(int argc, char **argv)
 			int nm = snprintf(m_cmd, sizeof(m_cmd),
 					  "set sqm-npu.wan.strict_mask='%u'",
 					  (unsigned int)strict_mask);
-			int ns = snprintf(s_cmd, sizeof(s_cmd),
-					  "set sqm-npu.wan.strict_q0='%u'",
-					  (strict_mask & 1U) ? 1U : 0U);
-			if (nm < 0 || (size_t)nm >= sizeof(m_cmd) ||
-			    ns < 0 || (size_t)ns >= sizeof(s_cmd))
+			if (nm < 0 || (size_t)nm >= sizeof(m_cmd))
 				return 1;
-			const char *cmds[] = { w_cmd, m_cmd, s_cmd, "commit sqm-npu" };
+			const char *cmds[] = { w_cmd, m_cmd,
+					       "delete sqm-npu.wan.strict_q0",
+					       "commit sqm-npu" };
 			(void)zc_uci_run_batch(cmds, 4);
 		} else {
 			const char *cmds[] = { w_cmd, "commit sqm-npu" };
@@ -2533,6 +2546,8 @@ int sqm_npu_ctl_main(int argc, char **argv)
 	int lock_fd = -1;
 	int rc = 2;
 	bool need_procd_notify = false;
+	const char *from_init_env = getenv("SQM_NPU_FROM_INIT");
+	bool from_init = (from_init_env && !strcmp(from_init_env, "1"));
 
 	if (sqm_ctl_cmd_is_mutating(sub, argc, argv)) {
 		lock_fd = sqm_ctl_lock_acquire();
@@ -2568,13 +2583,16 @@ int sqm_npu_ctl_main(int argc, char **argv)
 		rc = cmd_connections_json();
 	} else if (!strcmp(sub, "apply")) {
 		rc = cmd_apply_policy(true, false);
-		need_procd_notify = (rc == 0);
+		need_procd_notify = !from_init;
 	} else if (!strcmp(sub, "start")) {
 		rc = cmd_apply_policy(true, true);
+		need_procd_notify = !from_init;
 	} else if (!strcmp(sub, "reload")) {
 		rc = cmd_apply_policy(false, false);
+		need_procd_notify = !from_init;
 	} else if (!strcmp(sub, "stop")) {
 		rc = cmd_stop_policy();
+		need_procd_notify = !from_init;
 	} else if (!strcmp(sub, "oaf-reload")) {
 		rc = cmd_oaf_reload();
 		need_procd_notify = (rc == 0);

@@ -30,9 +30,9 @@
 当前主线（`next` 分支）共收录 **32 款** 机型。刷机或选购前请先核对下表中的 **适配状态** 与 **刷机方式**：
 
 - <kbd>🟢 已验证</kbd> **（13 款）**：可刷入闪存长期使用，断电重启配置正常保存，核心有线、光口（或交换机）及 Wi-Fi 均已通过真机测试。
-- <kbd>🟡 部分可用</kbd> **（5 款）**：系统可正常刷入闪存运行，但个别硬件模块尚在修复或有额外编译要求（详见表格说明）。
+- <kbd>🟡 部分可用</kbd> **（6 款）**：系统可正常刷入闪存运行，但个别硬件模块尚在修复或有额外编译要求（详见表格说明）。
 - <kbd>🔵 测试中</kbd> **（7 款）**：已按原厂硬件参数和分区表生成正式刷机包（`sysupgrade.bin`），欢迎有真机的用户反馈测试结果。
-- <kbd>🧪 仅内存版</kbd> **（7 款）**：安全起见暂不生成写闪存刷机包（`IMAGES :=`），默认仅编译出 `initramfs.itb` 内存测试包，供串口 + TFTP 临时引导进系统测试，断电重启即恢复原厂系统。
+- <kbd>🧪 仅内存版</kbd> **（6 款）**：安全起见暂不生成写闪存刷机包（`IMAGES :=`），默认仅编译出 `initramfs.itb` 内存测试包，供串口 + TFTP 临时引导进系统测试，断电重启即恢复原厂系统。
 
 > **重要提醒**：
 > 1. 所有带电话接口的光猫**均不支持电话语音（POTS / VoIP）功能**。
@@ -80,7 +80,7 @@
 | **中兴 ZXHN G7615V2**<br>*(联通 FTTR `vid=77`)* | `zte_g7615v2` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 多制式 10G PON + 1× 2.5G (`ZX279201`+`RTL8226B`) + 3× 1G + 双 USB + **Wi-Fi 6** + `zte-fttrd` | <kbd>🔵 测试中</kbd><br>TTL 需改引导变量（`16M @0x1700000 + 216M UBI`） | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-g7615v2.md) |
 | **中兴 ZXHN F7615UV3b**<br>*(联通 FTTR `vid=63`)* | `zte_f7615uv3b` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 多制式 10G PON + 1× 2.5G (`RTL8221B/8226B`) + 3× 1G + 双 USB + **Wi-Fi 6** (`MT7916`) | <kbd>🔵 测试中</kbd><br>TTL 需改引导变量（下行 FTTR 口暂未适配） | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-f7615uv3b.md) |
 | **创维 Skyworth SK-D849N CU**<br>*(联通版 `vid=2`)* | `skyworth_sk-d849n-cu` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 10G PON + 1× 2.5G (`RTL8221B`) + 3× 1G + 双 USB + 可选 **Wi-Fi 6** (`MT7916`) | <kbd>🔵 测试中</kbd><br>TTL 需改引导变量（默认未勾无线包，带无线卡机器可在 `menuconfig` 勾选 `mt76`） | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-sk-d849n-cu.md) |
-| **中移铁通 CMDC DCMG150**<br>*(Combo PON + FTTR)* | `cmdc_dcmg150` | ZX279133 (双核)<br>512M / 256M 并行 NAND | Combo PON + 1× 2.5G (`ZX279201A`+`YT8821`) + 3× 1G + `UX3326C` FTTR + **Wi-Fi 6** | <kbd>🧪 仅内存版</kbd><br>内存引导已实机点亮（[已知问题](docs/flashing/ttl-flash-dcmg150.md#九已知问题)），待写闪存回退验证完成后放开直刷包 | **仅 `initramfs.itb`**<br>[调试与刷机说明](docs/flashing/ttl-flash-dcmg150.md) |
+| **中移铁通 CMDC DCMG150**<br>*(Combo PON + FTTR)* | `cmdc_dcmg150` | ZX279133 (双核)<br>512M / 256M 并行 NAND | Combo PON + 1× 2.5G (`ZX279201A`+`YT8821`) + 3× 1G + `UX3326C` FTTR + **Wi-Fi 6** | <kbd>🟡 部分可用</kbd><br>已验证持久化及冷启动（185 MiB UBI），[已知问题](docs/flashing/ttl-flash-dcmg150.md#九已知问题) | `sysupgrade.bin` + `initramfs.itb`<br>[安装与恢复指南](docs/flashing/ttl-flash-dcmg150.md) |
 | **中国移动 FXM6000**<br>*(繁星 FTTR 主网关)* | `cmcc_fxm6000` | ZX279133 (双核)<br>512M / 256M 并行 NAND | XG-PON + 1× 2.5G (`ZX279201`+`YT8821C`) + 3× 1G + USB 3.0 + `UX3326` FTTR + **Wi-Fi 6** | <kbd>🧪 仅内存版</kbd><br>并行闪存免改引导分区已就绪，待真机落盘测试确认后放开直刷包 | **仅 `initramfs.itb`**<br>[调试与刷机说明](docs/flashing/ttl-flash-fxm6000.md) |
 | **中兴 ZXHN G7611V2**<br>*(`vid=81` 千兆 FTTR)* | `zte_g7611v2` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 10G PON + 4× 1G + 双 USB + `ZX279201` 内部 FTTR + **Wi-Fi 6** (`MT7916`) | <kbd>🧪 仅内存版</kbd><br>全原厂分区只读保护，供 TFTP 内存启动测试 | **仅 `initramfs.itb`**<br>[TFTP 内存启动说明](docs/flashing/README.md) |
 | **星网锐捷 STAR SG659HZ**<br>*(联通 Wi-Fi 6)* | `star_sg659hz` | ZX279133 (双核)<br>512M / 256M SPI-NAND | XG-PON + 1× 2.5G (`YT8821`) + 3× 1G + 双 USB + **Wi-Fi 6** (`MT7916`) | <kbd>🧪 仅内存版</kbd><br>6M 内核槽压缩方案已预置，待真机刷写验证后放开 | **仅 `initramfs.itb`**<br>[TFTP 内存启动说明](docs/flashing/README.md) |

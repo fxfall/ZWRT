@@ -4,12 +4,12 @@
 static void read_proc_sqm_v6_ext(uint64_t *quic_sni_out,
 				 uint64_t pcq_kbps_out[4])
 {
-	char rel[384], line[768];
+	char rel[384], line[2048];
 	FILE *fp;
 
 	*quic_sni_out = 0ULL;
 	memset(pcq_kbps_out, 0, sizeof(uint64_t) * 4U);
-	fp = fopen(zc_rel_path("/proc/net/nf_flowtable_sqm", rel, sizeof(rel)), "r");
+	fp = fopen(zc_rel_path("/proc/net/nf_sqm_learn", rel, sizeof(rel)), "r");
 	if (!fp)
 		return;
 	for (int ln = 0; ln < 4 && fgets(line, sizeof(line), fp); ln++) {
@@ -108,9 +108,11 @@ int cmd_status_json(void)
 			const char *dp = zc_uci_get(wan_sec, "dl_pipe_mode", "plcr");
 			const char *sm = zc_uci_get(wan_sec, "strict_mask", NULL);
 			(void)parse_weights_str(zc_uci_get(wan_sec, "wan_weights", NULL), weights);
-			strict_q0 = zc_uci_get_bool(wan_sec, "strict_q0", false);
-			strict_mask = (sm && *sm) ? (uint8_t)(strtoul(sm, NULL, 0) & 0xffUL) :
-				      (strict_q0 ? 1U : 0U);
+			bool legacy_strict_q0 = zc_uci_get_bool(wan_sec, "strict_q0", false);
+			unsigned long sm_v = (sm && *sm) ? strtoul(sm, NULL, 0) : 0UL;
+			strict_mask = (sm && *sm && sm_v <= 255UL && sm_v != 0UL) ?
+				      (uint8_t)sm_v : (legacy_strict_q0 ? 1U : 0U);
+			strict_q0 = (strict_mask & 1U) != 0U;
 			ecn_ce_mark = zc_uci_get_bool(wan_sec, "ecn_ce_mark", true);
 			ecn_cir_pct = zc_uci_get_u32(wan_sec, "ecn_cir_pct", 85U);
 			pon_secsch_en = zc_uci_get_bool(wan_sec, "pon_secsch_enable", false);
