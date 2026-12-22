@@ -733,6 +733,17 @@ static void t_mesh_switch(int *sfd)
 	CHECK(post(STA) == 0);
 	CHECK(mesh_rx(*sfd, 12000, &v) == 1 && v == 0);
 	CHECK(state_mesh(false) == 0);
+	/* on while it is away, back without a word (poll off): within a minute */
+	close(*sfd);
+	zte_roompon_shutdown();
+	host.mesh_enabled = true;
+	host.mgmt_only = false;
+	pump(17000);
+	CHECK(state_mesh(false) == 0);
+	*sfd = slave_port();
+	CHECK(*sfd >= 0);
+	CHECK(mesh_rx(*sfd, 75000, &v) == 1 && v == 1);
+	CHECK(state_mesh(false) == 1);
 	/* the slave does not take Mesh settings: not sent, not remembered */
 	CHECK(post(CAP) == 0 && post(BR0) == 0);
 	restart_mesh(*sfd, true);

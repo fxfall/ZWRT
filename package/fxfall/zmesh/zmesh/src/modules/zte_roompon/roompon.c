@@ -1029,20 +1029,23 @@ static void push_meshcfg(struct rp_slave *s)
  * alone, as the stock master does. The switch restarts zmeshd, and the
  * slave does not register again for that, so without this it would keep
  * the old setting until its next registration. Not while a registration is
- * due (that sends it), at most once per 10 s, and to an offline slave only
- * until a send fails; it gets it when it talks again.
+ * due (that sends it), and at most once per 10 s. An offline slave a send
+ * failed to is tried once a minute: with the poll off it may never talk by
+ * itself, however long it is back.
  */
 static void mesh_sync(struct rp_slave *s)
 {
 	time_t el = time(NULL) - s->last_push;
+	bool away = !s->online && s->out_fail;
 	int on = mesh_enabled() != 0;
 
 	if (!s->registered || s->rejoin || s->reboot_at || s->reg_timer.pending ||
-	    (!s->online && s->out_fail) || s->mesh_given == on || !wants_meshcfg(s) ||
-	    (el >= 0 && el < 10))
+	    s->mesh_given == on || !wants_meshcfg(s) ||
+	    (el >= 0 && el < (away ? 60 : 10)))
 		return;
 	s->last_push = time(NULL);
-	rp_log(LOG_NOTICE, "telling slave %s that Mesh is %s", s->mac_str, on ? "on" : "off");
+	rp_log(away ? LOG_DEBUG : LOG_NOTICE, "telling slave %s that Mesh is %s", s->mac_str,
+	       on ? "on" : "off");
 	push_meshcfg(s);
 }
 
