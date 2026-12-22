@@ -62,6 +62,7 @@ ZWRT v4.0 (`next` mainline) delivers a three-layer lockless/ordered hardware acc
 | **`zfp-sqm`** | Zone E2A (`10800..10807`, 8) | NPU Smart SQM v5 queue dispatch & extended `PLCR-4K` policer hook (lossless hot-toggle at `PC 2334`) | Lossless runtime dynamic enable/disable |
 | **`zfp-acl`** | Zone E2A (`10808..10823`, 16) | Per-client source-MAC hardware rate limiting & ACL gate (`O(1)` MAC hash in `zx279133-host`) | Coordinated with `zte-client-limits` |
 | **`zfp-wifi`** / **`zfp-wmm`** | Zone E2A (`10824..10875`, 52) | Wireless fastpath, `wifi_wcid_valid` bitmap, per-VAP isolation & VLAN PCP / DSCP→WMM priority restoration | `zfp-wifi` resident; `zfp-wmm` gated by hardware WOE |
+| **`zfp-l2b-ut-ovf`** | Zone E2A (`11576..11579`) | Seventh untagged LAN ingress port of `zfp-l2b` | Written only when seven ports are needed; `IDLE` otherwise |
 | **`zfp-usb`** | Zone E2A (`11136..11163`, 28) | USB NIC / peripheral NPU hardware loopback fastpath (dedicated vport 47 / SSCH Port 0) | Dynamically gated by active DT `xHCI` nodes |
 | **`zfp-mesh`** / **`zfp-fttr`** | Zone E2A (`11180..11195`, `11316..11327`) | FTTR `UNI56` TX/RX fastpath (`zfp-fttr`, 12 slots) & 802.11s / 4-addr WDS Mesh backhaul fastpath | On-demand for companion FTTR & Mesh topologies |
 | **`zfp-tun`** | Zone E2B (`11800..11855`, 56) | Dual-stack Fake-IP Bit-Trie hardware steering hook paired with `kmod-npu-tun` XDP direct-TUN | Dynamic on `ZX279133` (scrubs to `IDLE` when off); **intentionally omitted on `ZX279132`** |

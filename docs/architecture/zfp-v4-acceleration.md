@@ -62,6 +62,7 @@ ZWRT v4.0（`next` 主线）围绕 **L1 `nf_flow_table` → L2 `fnoffload.ko` �
 | **`zfp-sqm`** | Zone E2A (`10800..10807`, 8 槽) | NPU Smart SQM v5 队列调度与扩展 `PLCR-4K` 限速钩子（`PC 2334` 原子热切换） | 支持运行期无损动态启停 |
 | **`zfp-acl`** | Zone E2A (`10808..10823`, 16 槽) | 本地转发源 MAC 硬件限速与 ACL 门控（联动 `zx279133-host` `O(1)` MAC 哈希） | 随 `zte-client-limits` / NPU 策略联动 |
 | **`zfp-wifi`** / **`zfp-wmm`** | Zone E2A (`10824..10875`, 52 槽) | 无线快转、`wifi_wcid_valid` 位图、每 VAP 隔离及 VLAN PCP / DSCP→WMM 优先级恢复 | `zfp-wifi` 常驻；`zfp-wmm` 随硬件 WOE 启用 |
+| **`zfp-l2b-ut-ovf`** | Zone E2A (`11576..11579`) | `zfp-l2b` 的第 7 个无标签 LAN 入端口 | 需要 7 个端口时才写入，否则为 `IDLE` |
 | **`zfp-usb`** | Zone E2A (`11136..11163`, 28 槽) | USB 网卡 / 外设 NPU 硬件回环快转（独立 vport 47 / SSCH Port 0） | 按设备树活跃 xHCI 节点动态门控加载 |
 | **`zfp-mesh`** / **`zfp-fttr`** | Zone E2A (`11180..11195`, `11316..11327`) | FTTR `UNI56` 上下行快转（`zfp-fttr` 12 槽）与 802.11s / 4-addr WDS Mesh 回程快转 | 伴随桥 FTTR / Mesh 场景按需启用 |
 | **`zfp-tun`** | Zone E2B (`11800..11855`, 56 槽) | 双栈 Fake-IP Bit-Trie 硬件分流钩子，联动 `kmod-npu-tun` XDP 直通 | `ZX279133` 动态启停（停用刷回 `IDLE`）；**`ZX279132` 按设计省略硬件位树** |
