@@ -23,6 +23,15 @@
 	};
 };
 
+/*
+ * The ZX279133 watchdog reset-route register does not latch on the
+ * ZX279131, so keep this watchdog disabled until 131 reset routing is
+ * implemented.
+ */
+&watchdog0 {
+	status = "disabled";
+};
+
 &spifc {
 	status = "okay";
 

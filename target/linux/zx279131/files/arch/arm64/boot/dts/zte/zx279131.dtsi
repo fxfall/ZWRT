@@ -214,8 +214,6 @@
 			interrupts = <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
 			gpio-controller;
 			#gpio-cells = <2>;
-			gpio-ranges = <&pinctrl 0 14 1>, <&pinctrl 1 0 14>,
-				      <&pinctrl 15 15 1>;
 			ngpios = <16>;
 			interrupt-controller;
 			#interrupt-cells = <2>;
@@ -226,8 +224,6 @@
 			reg = <0x0 0x10d10040 0x0 0x40>;
 			gpio-controller;
 			#gpio-cells = <2>;
-			gpio-ranges = <&pinctrl 0 16 9>, <&pinctrl 9 66 4>,
-				      <&pinctrl 13 25 3>;
 			ngpios = <16>;
 		};
 
@@ -237,7 +233,6 @@
 			interrupts = <GIC_SPI 36 IRQ_TYPE_LEVEL_HIGH>;
 			gpio-controller;
 			#gpio-cells = <2>;
-			gpio-ranges = <&pinctrl 0 28 16>;
 			ngpios = <16>;
 			interrupt-controller;
 			#interrupt-cells = <2>;
@@ -254,7 +249,6 @@
 			reg = <0x0 0x10d100c0 0x0 0x40>;
 			gpio-controller;
 			#gpio-cells = <2>;
-			gpio-ranges = <&pinctrl 0 44 16>;
 			ngpios = <16>;
 		};
 

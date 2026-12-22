@@ -24,7 +24,7 @@
  # The following drivers are for devices that use the generic ACPI
 --- /dev/null
 +++ b/drivers/pci/controller/dwc/pcie-zx279131.c
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,278 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * PCIe host controller driver for ZTE ZX279131 SoC
@@ -103,17 +103,26 @@
 +static void zx279131_enable_cci(struct zx279131_pcie *zp)
 +{
 +	unsigned long flags;
++	bool need_wait = false;
 +	int i;
 +
 +	spin_lock_irqsave(&zx279131_pcie_lock, flags);
-+	if (zx279131_cci_done) {
-+		spin_unlock_irqrestore(&zx279131_pcie_lock, flags);
-+		return;
++	if (!zx279131_cci_done) {
++		writel(0x3, zp->cci + ZX_CCI_S3_SNOOP);
++		zx279131_cci_done = true;
++		need_wait = true;
 +	}
-+	zx279131_cci_done = true;
-+	writel(readl(zp->cci + ZX_CCI_S3_SNOOP) | 0x3,
-+	       zp->cci + ZX_CCI_S3_SNOOP);
 +	spin_unlock_irqrestore(&zx279131_pcie_lock, flags);
++
++	if (!need_wait)
++		return;
++
++	writel(0x20, zp->sysctrl + 0x58);
++	writel(0x20, zp->sysctrl + 0x5c);
++	writel(0x20, zp->sysctrl + 0x60);
++	writel(0x20, zp->sysctrl + 0x64);
++	writel(0x20, zp->sysctrl + 0x70);
++	writel(0x20, zp->sysctrl + 0x74);
 +
 +	for (i = 0; i < 1000; i++) {
 +		if (!(readl(zp->cci + ZX_CCI_STATUS) & BIT(0)))
@@ -259,7 +268,24 @@
 +		return ret;
 +	}
 +
-+	dev_info(dev, "PCIe%u host initialized\n", port_id);
++	dev_info(dev,
++		 "PCIe%u link %s (DBI80=0x%08x LTSSM=0x%08x sys0=0x%x sys1=0x%x phy0=0x%x phy30=0x%x top10=0x%x top50=0x%x top64=0x%x pmx=0x%x cci=0x%x)\n",
++		 port_id,
++		 zx279131_pcie_link_up(&zp->pci) ? "up" : "down",
++		 dw_pcie_readl_dbi(&zp->pci, 0x80),
++		 readl(zp->phy + ZX_PHY_LTSSM_STATUS),
++		 readl(zp->sysctrl +
++		       (port_id ? ZX_SYSCTRL_P1_CTRL0 : ZX_SYSCTRL_P0_CTRL0)),
++		 readl(zp->sysctrl +
++		       (port_id ? ZX_SYSCTRL_P1_CTRL1 : ZX_SYSCTRL_P0_CTRL1)),
++		 readl(zp->phy + ZX_PHY_CTRL0),
++		 readl(zp->phy + 0x30),
++		 readl(zp->topcrm + 0x10),
++		 readl(zp->topcrm + ZX_TOPCRM_RST_CTRL),
++		 readl(zp->topcrm + ZX_TOPCRM_CLK_CTRL),
++		 readl(zp->pinmux + ZX_PINMUX_PCIE),
++		 readl(zp->cci + ZX_CCI_S3_SNOOP));
++
 +	return 0;
 +}
 +

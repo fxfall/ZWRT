@@ -37,7 +37,7 @@ pure gpiolib controllers via platform_get_irq_optional().
  obj-$(CONFIG_GPIO_ZYNQMP_MODEPIN)	+= gpio-zynqmp-modepin.o
 --- /dev/null
 +++ b/drivers/gpio/gpio-zx279133.c
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,353 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitops.h>
@@ -48,6 +48,7 @@ pure gpiolib controllers via platform_get_irq_optional().
 +#include <linux/irqchip/chained_irq.h>
 +#include <linux/mod_devicetable.h>
 +#include <linux/module.h>
++#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/property.h>
 +#include <linux/spinlock.h>
@@ -66,6 +67,10 @@ pure gpiolib controllers via platform_get_irq_optional().
 +#define ZX279133_GPIO_IRQ_ACK		0x34
 +
 +#define ZX279133_GPIO_LINES		16
++
++#define ZX279131_LSP0CRPM_BASE		0x10d00000
++#define ZX279131_LSP0CRPM_SIZE		0x100
++#define ZX279131_LSP0_GPIO_CLK		0x40
 +
 +struct zx279133_gpio {
 +	struct gpio_chip chip;
@@ -294,6 +299,7 @@ pure gpiolib controllers via platform_get_irq_optional().
 +	struct device *dev = &pdev->dev;
 +	struct gpio_irq_chip *irq_chip;
 +	struct zx279133_gpio *gpio;
++	void __iomem *lsp0;
 +	u32 ngpios;
 +	int irq, ret;
 +
@@ -304,6 +310,19 @@ pure gpiolib controllers via platform_get_irq_optional().
 +	gpio->base = devm_platform_ioremap_resource(pdev, 0);
 +	if (IS_ERR(gpio->base))
 +		return PTR_ERR(gpio->base);
++
++	/*
++	 * The shared ZX279133 clock driver does not model the ZX279131
++	 * GPIO pclk gate.  Make sure it is enabled before accessing the
++	 * GPIO banks, matching the old ZX279131 GPIO driver and U-Boot.
++	 */
++	if (of_machine_is_compatible("zte,zx279131")) {
++		lsp0 = devm_ioremap(dev, ZX279131_LSP0CRPM_BASE,
++				    ZX279131_LSP0CRPM_SIZE);
++		if (lsp0)
++			writel(readl(lsp0 + ZX279131_LSP0_GPIO_CLK) | BIT(0),
++			       lsp0 + ZX279131_LSP0_GPIO_CLK);
++	}
 +
 +	ret = device_property_read_u32(dev, "ngpios", &ngpios);
 +	if (ret)

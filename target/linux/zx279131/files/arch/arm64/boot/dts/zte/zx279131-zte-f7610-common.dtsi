@@ -35,9 +35,13 @@
 		#size-cells = <2>;
 		ranges;
 
+		/*
+		 * Keep the PP pool in the linear map: the Ethernet driver
+		 * accesses it through the DMA API, which cannot sync a
+		 * no-map region.
+		 */
 		pp_pool: pp-pool@9cc00000 {
 			reg = <0x0 0x9cc00000 0x0 0x01900000>;
-			no-map;
 		};
 
 		pp_rings: pp-rings@9e500000 {
