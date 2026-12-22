@@ -112,6 +112,8 @@ struct zmesh_agent_ctx {
 	uint16_t                              mid_seq;
 	uint64_t                              boot_ms;
 	struct zmesh_intent_ir                current_intent;
+	struct zmesh_intent_ir                band_intents[3];
+	bool                                  band_intent_valid[3];
 
 	/* 2PC Dead-Man's Switch & WSC inflight state */
 	bool                                  pending_2pc_armed;

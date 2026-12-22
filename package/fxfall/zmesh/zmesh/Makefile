@@ -258,8 +258,8 @@ define Build/Compile
 	$(foreach m,$(DYN_MODS),$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) -fPIC -shared \
 		$(PKG_BUILD_DIR)/src/modules/proto_$(m).c \
 		$(if $(filter zte_oem,$(m)),$(RP_CFLAGS) $(RP_SRCS)) \
-		-L$(PKG_BUILD_DIR) -lzmeshd_ir \
-		$(if $(filter zte_oem,$(m)),$(TARGET_LDFLAGS) $(RP_LIBS)) \
+		$(TARGET_LDFLAGS) -L$(PKG_BUILD_DIR) -lzmeshd_ir \
+		$(if $(filter zte_oem,$(m)),$(RP_LIBS)) \
 		-o $(PKG_BUILD_DIR)/mod_$(m).so && ) true
 endef
 
