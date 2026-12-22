@@ -60,6 +60,14 @@ extern bool zmesh_1905_parse_sta_link_metrics(const uint8_t *val, size_t len,
 #define ZMESHD_CONF_MAX              262144U
 #define ZMESH_MAX_HOOK_PROCS         4U
 #define ZMESH_NR_DEBOUNCE_MS         3000ULL
+/* Unicast Renews to a node that has not fetched the Wi-Fi profile (renew_tick) */
+#define ZMESH_RENEW_TRIES_EXT        10U  /* zmesh-agent */
+#define ZMESH_RENEW_TRIES_STD        3U   /* any other 1905 agent */
+#define ZMESH_RENEW_WAIT_MS          10000U
+#define ZMESH_RENEW_HEARD_MS         (ZMESH_TOPO_QUERY_INTERVAL_MS + 5000ULL)
+#define ZMESH_RENEW_2G               0x01U  /* as WSC RF Bands */
+#define ZMESH_RENEW_5G               0x02U
+#define ZMESH_RENEW_BANDS            (ZMESH_RENEW_2G | ZMESH_RENEW_5G)
 
 typedef enum {
 	ZMESH_11R_OFF  = 0,
@@ -114,6 +122,15 @@ struct zmesh_unbind_entry {
 	bool     active;
 	uint8_t  al_mac[6];
 	uint64_t until_ms;
+};
+
+/* Has the node fetched the current Wi-Fi profile? See renew_tick(). */
+struct zmesh_node_renew {
+	uint8_t  bands;     /* ZMESH_RENEW_BANDS it got an M2 for since the profile was loaded */
+	bool     all_bss;   /* stock ZTE: with zte_acd its M2s carry Guest and IoT too */
+	bool     online;    /* as of the last tick */
+	uint8_t  tries;     /* unicast Renews since the profile was loaded */
+	uint64_t next_ms;
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -179,6 +196,9 @@ struct zmeshd_state {
 	char                       cluster_state_path[160];
 	int8_t                     node_ft_pushed[ZMESH_MAX_NODES];
 	uint16_t                   node_ft_mdid[ZMESH_MAX_NODES];
+	struct zmesh_node_renew    node_renew[ZMESH_MAX_NODES]; /* parallel to nodes[] */
+	uint32_t                   profile_crc; /* names and keys node_renew[] is about */
+	uint32_t                   profile_crc_all; /* the same with what zte_acd adds */
 	uint64_t                   ft_transitions;
 	uint64_t                   last_hapd_poll_ms;
 	uint64_t                   nr_sync_pushes;
@@ -1175,6 +1195,7 @@ static int upsert_node_idx(struct zmeshd_state *st,
 	st->nodes[st->node_count].rx_packets = 1U;
 	st->nodes[st->node_count].last_seen_ms = zmesh_mono_ms();
 	st->node_client_cnt[st->node_count] = 0U;
+	memset(&st->node_renew[st->node_count], 0, sizeof(st->node_renew[0]));
 	if (is_new_out)
 		*is_new_out = true;
 	return (int)(st->node_count++);
@@ -1447,6 +1468,7 @@ static struct zmesh_node_ir *host_find_or_add_node(void *host_ctx,
 	nd->rx_packets = 1U;
 	nd->last_seen_ms = zmesh_mono_ms();
 	st->node_client_cnt[st->node_count] = 0U;
+	memset(&st->node_renew[st->node_count], 0, sizeof(st->node_renew[0]));
 	st->node_count++;
 	return nd;
 }
@@ -3549,6 +3571,18 @@ static bool wsc_bridge_port_of_mac(const char *bridge, const uint8_t mac[6],
 	return false;
 }
 
+/* Ours without a pairing window: gate off, enrolled, or on a trusted bridge port */
+static bool wsc_peer_is_ours(const struct zmeshd_state *st, const uint8_t src_mac[6])
+{
+	char port[32];
+
+	if (!st->wps_gate || enrolled_has(st, src_mac))
+		return true;
+	return st->trusted_port_count > 0U &&
+	       wsc_bridge_port_of_mac(st->bridge, src_mac, port, sizeof(port)) &&
+	       wsc_is_trusted_port(st, port);
+}
+
 /*
  * Would the WSC gate admit src_mac right now? Same rules as wsc_m1_admit()
  * without its side effects (no enrolment, no logging): gate off, pairing
@@ -3557,20 +3591,12 @@ static bool wsc_bridge_port_of_mac(const char *bridge, const uint8_t mac[6],
 static bool host_peer_admitted(void *host_ctx, const uint8_t src_mac[6])
 {
 	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
-	uint64_t now = zmesh_mono_ms();
-	char port[32];
 
 	if (!st || !src_mac)
 		return false;
-	if (!st->wps_gate)
+	if (st->pair_until_ms > 0ULL && zmesh_mono_ms() < st->pair_until_ms)
 		return true;
-	if (st->pair_until_ms > 0ULL && now < st->pair_until_ms)
-		return true;
-	if (enrolled_has(st, src_mac))
-		return true;
-	return st->trusted_port_count > 0U &&
-	       wsc_bridge_port_of_mac(st->bridge, src_mac, port, sizeof(port)) &&
-	       wsc_is_trusted_port(st, port);
+	return wsc_peer_is_ours(st, src_mac);
 }
 
 ZMESH_NOINLINE
@@ -3746,6 +3772,45 @@ static bool wsc_m2_per_band(struct zmeshd_state *st, const uint8_t src_mac[6],
 	return rc == (int)ZMESH_OK;
 }
 
+/* Node idx got an M2 for @bands: no more Renews for these (renew_tick) */
+static void renew_note_m2(struct zmeshd_state *st, int idx, uint8_t bands)
+{
+	uint64_t next = zmesh_mono_ms() + ZMESH_RENEW_WAIT_MS;
+	struct zmesh_node_renew *r;
+
+	if (idx < 0)
+		return;
+	r = &st->node_renew[idx];
+	r->bands  |= bands;
+	r->all_bss = bands != ZMESH_RENEW_BANDS;
+	/* The M1 of the other band may be on its way */
+	if (r->next_ms < next)
+		r->next_ms = next;
+}
+
+/*
+ * An M2 for @bands went out to node widx: count it and ask for the topology.
+ * Whether the M2 arrived is not known: asking again after a lost one is up to
+ * the agent.
+ */
+static void wsc_m2_sent(struct zmeshd_state *st, const uint8_t src_mac[6], int widx,
+			uint8_t bands)
+{
+	uint8_t *txbuf = st->tx_frag_buf;
+	size_t txlen = 0U;
+	int sidx = find_node_idx(st, src_mac);
+
+	st->wsc_handshakes++;
+	/* An M1 may name another MAC than its sender: that one is done as well */
+	if (sidx >= 0 && widx != sidx)
+		renew_note_m2(st, widx, ZMESH_RENEW_BANDS);
+	renew_note_m2(st, sidx >= 0 ? sidx : widx, bands);
+	if (zmesh_1905_build_topo_query(txbuf, sizeof(st->tx_frag_buf),
+					&txlen, ++st->mid_seq) == ZMESH_OK)
+		(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
+					 txbuf, txlen);
+}
+
 ZMESH_NOINLINE
 static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 			     uint16_t mid, const struct zmesh_tlv_index *tlvs)
@@ -3757,6 +3822,8 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 			      ((rid && rid->len >= 6U) ? rid->val : st->net.local_mac);
 	uint8_t *txbuf = st->tx_frag_buf;
 	size_t txlen = 0U;
+	int widx;
+	uint8_t bands = ZMESH_RENEW_BANDS;
 	const char *admit_reason = NULL;
 
 	if (!wsc || zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, &st->wsc_sess) != ZMESH_OK)
@@ -3783,7 +3850,11 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 	if (st->wsc_sess.peer_serial[0])
 		(void)snprintf(st->rx_wnode.serial_number, sizeof(st->rx_wnode.serial_number),
 			       "%s", st->wsc_sess.peer_serial);
-	(void)upsert_node_idx(st, &st->rx_wnode, NULL);
+	widx = upsert_node_idx(st, &st->rx_wnode, NULL);
+	/* Stock ZTE runs WSC per band; other agents answer any Renew for all radios */
+	if ((st->wsc_sess.peer_rf_bands == ZMESH_RENEW_2G ||
+	     st->wsc_sess.peer_rf_bands == ZMESH_RENEW_5G) && wsc_peer_is_zte(st, src_mac, tlvs))
+		bands = st->wsc_sess.peer_rf_bands;
 
 	fprintf(stderr,
 		"zmeshd: WSC M1 rx src=%02x:%02x:%02x:%02x:%02x:%02x ruid=%02x:%02x:%02x:%02x:%02x:%02x(%s) auth=0x%04x rf=0x%02x m1=%zu\n",
@@ -3795,11 +3866,7 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 		st->wsc_sess.m1_len);
 
 	if (wsc_m2_per_band(st, src_mac, ruid, mid, tlvs)) {
-		st->wsc_handshakes++;
-		if (zmesh_1905_build_topo_query(txbuf, sizeof(st->tx_frag_buf),
-						&txlen, ++st->mid_seq) == ZMESH_OK)
-			(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
-						 txbuf, txlen);
+		wsc_m2_sent(st, src_mac, widx, bands);
 	} else if (zmesh_wsc_build_m2_cmdu(&st->wsc_sess, ruid, &st->intent, mid, NULL,
 				    txbuf, sizeof(st->tx_frag_buf), &txlen) == ZMESH_OK) {
 		const char *log_ssid = st->intent.ssid;
@@ -3821,12 +3888,7 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 		fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x\n",
 			txlen, log_ssid, (unsigned)log_akm);
 		(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905, txbuf, txlen);
-		st->wsc_handshakes++;
-		if (zmesh_1905_build_topo_query(txbuf, sizeof(st->tx_frag_buf),
-						&txlen, ++st->mid_seq) == ZMESH_OK) {
-			(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
-						 txbuf, txlen);
-		}
+		wsc_m2_sent(st, src_mac, widx, bands);
 	}
 	zmesh_wsc_session_clear(&st->wsc_sess);
 }
@@ -4271,9 +4333,10 @@ static const char *err_to_str(zmesh_err_t rc)
 	}
 }
 
-static bool broadcast_autocfg_renew(struct zmeshd_state *st)
+static bool send_autocfg_renew(struct zmeshd_state *st, const uint8_t dst_mac[6], uint8_t rf)
 {
 	static const uint8_t bands[2] = { ZMESH_1905_BAND_24G, ZMESH_1905_BAND_5G };
+	static const uint8_t rf_bit[2] = { ZMESH_RENEW_2G, ZMESH_RENEW_5G };
 	uint8_t txbuf[256];
 	size_t txlen = 0U;
 	size_t i;
@@ -4282,16 +4345,136 @@ static bool broadcast_autocfg_renew(struct zmeshd_state *st)
 	if (!st || st->role == ZMESH_ROLE_AGENT || st->net.l2_fd < 0)
 		return false;
 	for (i = 0U; i < 2U; ++i) {
+		if ((rf & rf_bit[i]) == 0U)
+			continue;
 		if (zmesh_1905_build_autocfg_renew(txbuf, sizeof(txbuf), &txlen,
 						   ++st->mid_seq, st->net.local_mac,
 						   bands[i]) == ZMESH_OK) {
-			if (zmeshd_net_send_l2(&st->net, ZMESH_1905_MCAST_MAC, ZMESH_ETH_P_1905,
+			/* A unicast CMDU is not relayed */
+			if ((dst_mac[0] & 0x01U) == 0U)
+				txbuf[7] &= (uint8_t)~ZMESH_1905_FLAG_RELAY;
+			if (zmeshd_net_send_l2(&st->net, dst_mac, ZMESH_ETH_P_1905,
 					       txbuf, txlen) == ZMESH_OK)
 				ok = true;
 		}
 	}
 	return ok;
 }
+
+static bool broadcast_autocfg_renew(struct zmeshd_state *st)
+{
+	return send_autocfg_renew(st, ZMESH_1905_MCAST_MAC, ZMESH_RENEW_BANDS);
+}
+
+#ifndef ZMESH_NO_WSC
+/* Is there a Wi-Fi profile to hand out? Not on a unit nobody has set up. */
+static bool profile_is_set(const struct zmeshd_state *st)
+{
+	return st->intent.passphrase[0] != '\0' || strcmp(st->intent.ssid, "ZMesh") != 0;
+}
+
+/*
+ * The Wi-Fi profile was loaded or synced: when the names, keys or encryption
+ * are not the ones from before, every node has to fetch them again. Guest,
+ * IoT, hidden and the ACL only reach stock ZTE nodes (all_bss), and only with
+ * zte_acd on.
+ */
+static void renew_profile_loaded(struct zmeshd_state *st)
+{
+	uint32_t crc = 0xFFFFFFFFU, crc_all;
+	bool changed;
+	size_t i;
+
+	fronthaul_rebuild(st);
+	for (i = 0U; i < ZMESH_HOST_BANDS; ++i) {
+		const struct zmesh_host_bss *p = &st->fh.band[i].bss[0];
+
+		crc = nr_crc32_step(crc, p->ssid, sizeof(p->ssid));
+		crc = nr_crc32_step(crc, p->passphrase, sizeof(p->passphrase));
+		crc = nr_crc32_step(crc, &p->akm_mask, sizeof(p->akm_mask));
+	}
+	crc_all = !st->fh_cfg.zte_acd ? crc :
+		  nr_crc32_step(0xFFFFFFFFU, &st->fh, sizeof(st->fh));
+	changed = crc != st->profile_crc;
+	for (i = 0U; i < ZMESH_MAX_NODES; ++i) {
+		if (changed || (crc_all != st->profile_crc_all && st->node_renew[i].all_bss))
+			memset(&st->node_renew[i], 0, sizeof(st->node_renew[i]));
+	}
+	st->profile_crc     = crc;
+	st->profile_crc_all = crc_all;
+}
+
+/* A 1905 agent whose M1 comes to handle_rx_wsc_m1() and would be answered */
+static bool renew_node_ok(struct zmeshd_state *st, const struct zmesh_node_ir *nd)
+{
+	/* tplink_tpds pairs on its own; owrt_ubus and aimesh are no 1905 agents */
+	if (nd->role == ZMESH_ROLE_CONTROLLER ||
+	    (strcmp(nd->proto_id, "easymesh") != 0 &&
+	     strcmp(nd->proto_id, "zte_oem") != 0 &&
+	     strcmp(nd->proto_id, "zmesh_ext") != 0))
+		return false;
+	return !host_is_node_unbound(st, nd->al_mac) && wsc_peer_is_ours(st, nd->al_mac);
+}
+
+/*
+ * The multicast Renew at start and on a sync goes out once. A node that was
+ * away or lost it would keep the old Wi-Fi until the next one, so ask every
+ * online node that has got no M2 since the profile was loaded again, by
+ * unicast: nodes that are up to date must not see it, a Renew makes any agent
+ * redo WSC. A stock ZTE agent that has fetched one band is asked for the other
+ * one only. Stock ZTE controllers do the same (up to three times, 5 s apart),
+ * prplMesh sends unicast Renews too, and agents of both, and zmesh-agent, do
+ * not look at the destination.
+ *
+ * Waits 10 s, 30 s, 60 s, then 5 min; 10 s at least after coming online. An
+ * agent that never answers, or whose M1 matches no node, gets ZMESH_RENEW_TRIES_*
+ * of them per profile. Coming online does not start the count again: a node
+ * heard about once a minute goes offline and online all the time. None goes to
+ * a node that was silent for a while, so an absence does not use them up. One
+ * node per tick, so several do not run WSC at the same moment.
+ */
+static void renew_tick(struct zmeshd_state *st, uint64_t now_ms)
+{
+	static const uint32_t wait_ms[4] = { ZMESH_RENEW_WAIT_MS, 30000U, 60000U, 300000U };
+	bool sent = false;
+	char mac_s[18];
+	size_t i;
+
+	if (st->role != ZMESH_ROLE_CONTROLLER || !st->net.l2_active || !profile_is_set(st))
+		return;
+	for (i = 0U; i < st->node_count; ++i) {
+		const struct zmesh_node_ir *nd = &st->nodes[i];
+		struct zmesh_node_renew *r = &st->node_renew[i];
+		unsigned int max;
+
+		if (!nd->online) {
+			r->online = false;
+			continue;
+		}
+		if (!r->online) {
+			r->online = true;
+			if (r->next_ms < now_ms + wait_ms[0])
+				r->next_ms = now_ms + wait_ms[0];
+		}
+		max = (strcmp(nd->proto_id, "zmesh_ext") == 0) ?
+		      ZMESH_RENEW_TRIES_EXT : ZMESH_RENEW_TRIES_STD;
+		if (sent || r->bands == ZMESH_RENEW_BANDS || r->tries >= max ||
+		    now_ms < r->next_ms || now_ms > nd->last_seen_ms + ZMESH_RENEW_HEARD_MS)
+			continue;
+		if (!renew_node_ok(st, nd)) {
+			r->next_ms = now_ms + wait_ms[0];
+			continue;
+		}
+		r->tries++;
+		r->next_ms = now_ms + wait_ms[r->tries < 3U ? r->tries : 3U];
+		zmesh_format_mac(nd->al_mac, mac_s);
+		fprintf(stderr, "zmeshd: %s has not fetched the current Wi-Fi profile (bands 0x%02x), Renew %u/%u\n",
+			mac_s, (unsigned)r->bands, (unsigned)r->tries, max);
+		(void)send_autocfg_renew(st, nd->al_mac, ZMESH_RENEW_BANDS & (uint8_t)~r->bands);
+		sent = true;
+	}
+}
+#endif
 
 /* ---- Stack-Isolated JSON-RPC Method Handlers (FG-ZRM-37) ---- */
 
@@ -4358,6 +4541,9 @@ static void rpc_handle_reload(struct zmeshd_state *st, char *resp, size_t resp_s
 	int loaded_profs = zmeshd_ir_scan_profile_dir(&st->ir, st->profile_dir);
 	const char *m11r;
 
+#ifndef ZMESH_NO_WSC
+	renew_profile_loaded(st);
+#endif
 	zmeshd_reconcile_ft_state(st, zmesh_mono_ms());
 	m11r = roam_11r_mode_str(st->roam_cfg.roam_11r_mode);
 
@@ -4424,6 +4610,9 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 	}
 	if (broadcast_autocfg_renew(st) && sent == 0U)
 		sent = 1U;
+#ifndef ZMESH_NO_WSC
+	renew_profile_loaded(st);
+#endif
 	(void)snprintf(resp, resp_sz,
 		       "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"tx_id\":%u,\"dispatched\":%zu}}\n",
 		       (unsigned)st->intent.tx_id, sent);
@@ -4878,6 +5067,8 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 						(st->node_count - i - 1U) * sizeof(st->node_ft_pushed[0]));
 					memmove(&st->node_ft_mdid[i], &st->node_ft_mdid[i + 1U],
 						(st->node_count - i - 1U) * sizeof(st->node_ft_mdid[0]));
+					memmove(&st->node_renew[i], &st->node_renew[i + 1U],
+						(st->node_count - i - 1U) * sizeof(st->node_renew[0]));
 				}
 				st->node_count--;
 				/* Explicit user unbind clears boot hetero latch so 11r can recover immediately */
@@ -5374,6 +5565,9 @@ int main(int argc, char **argv)
 	if (st->role != ZMESH_ROLE_AGENT &&
 	    (st->intent.passphrase[0] != '\0' || strcmp(st->intent.ssid, "ZMesh") != 0))
 		(void)broadcast_autocfg_renew(st);
+#ifndef ZMESH_NO_WSC
+	renew_profile_loaded(st);
+#endif
 
 	while (!g_stop) {
 		struct pollfd pfds[4U + ZMESHD_LOCAL_MAX_VAPS];
@@ -5388,6 +5582,7 @@ int main(int argc, char **argv)
 			(void)load_json_config(st, st->conf_path);
 #ifndef ZMESH_NO_WSC
 			enrolled_load(st);
+			renew_profile_loaded(st);
 #endif
 		}
 
@@ -5584,6 +5779,9 @@ int main(int argc, char **argv)
 					}
 				}
 			}
+#ifndef ZMESH_NO_WSC
+			renew_tick(st, now);
+#endif
 			zmeshd_run_roam_arbitrator_tick(st, now);
 			st->last_tick_ms = now;
 		}
@@ -5620,5 +5818,8 @@ static void zmeshd_no_main_keep_refs(void)
 	(void)zmeshd_load_cluster_ft_state;
 	(void)zmeshd_reconcile_11k_neighbors;
 	(void)zmeshd_run_roam_arbitrator_tick;
+#ifndef ZMESH_NO_WSC
+	(void)renew_tick;
+#endif
 }
 #endif /* !ZMESHD_NO_MAIN */
