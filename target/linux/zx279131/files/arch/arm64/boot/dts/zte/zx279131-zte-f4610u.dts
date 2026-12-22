@@ -19,8 +19,70 @@
 	led_phone: led-phone {
 		color = <LED_COLOR_ID_GREEN>;
 		function = "phone";
-		gpios = <&gpio4 9 GPIO_ACTIVE_LOW>;
+		gpios = <&gpio0 73 GPIO_ACTIVE_LOW>;
 	};
+};
+
+/*
+ * F4610U front-panel LEDs:
+ *   power, registration(pon), optical(los), LAN1-4 (PHY),
+ *   USB1 = USB2.0 (back), USB2 = USB3.0 (right side).
+ * The LAN LEDs are driven by the Ethernet PHYs; the LEDs below are the
+ * board GPIO LEDs.
+ */
+&led_power {
+	gpios = <&gpio0 52 GPIO_ACTIVE_LOW>;
+	default-state = "on";
+};
+
+&led_pon {
+	gpios = <&gpio0 75 GPIO_ACTIVE_LOW>;
+	linux,default-trigger = "pon0-registration";
+};
+
+&led_los {
+	gpios = <&gpio0 21 GPIO_ACTIVE_LOW>;
+	linux,default-trigger = "pon0-los";
+};
+
+&led_wan {
+	gpios = <&gpio0 51 GPIO_ACTIVE_LOW>;
+	linux,default-trigger = "pon0-online";
+};
+
+&led_wlan {
+	gpios = <&gpio0 49 GPIO_ACTIVE_LOW>;
+};
+
+&led_wps {
+	gpios = <&gpio0 18 GPIO_ACTIVE_LOW>;
+};
+
+&led_usb1 {
+	gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+	trigger-sources = <&usb2_port1>;
+};
+
+&led_usb2 {
+	gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+	trigger-sources = <&usb3_port1>;
+};
+
+&pon {
+	tx-power-gpios = <&gpio0 48 GPIO_ACTIVE_LOW>;
+	rx-los-gpios = <&gpio0 47 GPIO_ACTIVE_HIGH>;
+};
+
+&reset_button {
+	gpios = <&gpio0 44 GPIO_ACTIVE_LOW>;
+};
+
+&wlan_button {
+	gpios = <&gpio0 40 GPIO_ACTIVE_LOW>;
+};
+
+&lights_button {
+	gpios = <&gpio0 42 GPIO_ACTIVE_LOW>;
 };
 
 /*

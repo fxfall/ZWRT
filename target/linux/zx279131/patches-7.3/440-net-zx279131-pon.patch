@@ -7,7 +7,7 @@ and binds PON RX directly through zx279131_pon.h.
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-pon.c
-@@ -0,0 +1,3595 @@
+@@ -0,0 +1,3735 @@
 +/*
 + * ZTE ZX279131 standalone XPON driver for Linux 7.3
 + *
@@ -57,6 +57,7 @@ and binds PON RX directly through zx279131_pon.h.
 +#include <linux/gpio/consumer.h>
 +#include <linux/i2c.h>
 +#include <linux/ctype.h>
++#include <linux/leds.h>
 +
 +#define ZX131_DRV_NAME		"zx279131-pon"
 +
@@ -285,6 +286,14 @@ and binds PON RX directly through zx279131_pon.h.
 +
 +	struct dentry		*dbgdir;
 +	struct gpio_desc	*txp;
++	struct gpio_desc	*rxlos;
++	struct led_trigger	*led_registration;
++	struct led_trigger	*led_los;
++	struct led_trigger	*led_online;
++	unsigned long		led_last_jiffies;
++	int			led_registration_state;
++	int			led_los_state;
++	int			led_online_state;
 +	u16			bosa_i2c_addr;
 +	int			irq;
 +	atomic_t		irq_events;
@@ -736,6 +745,124 @@ and binds PON RX directly through zx279131_pon.h.
 +}
 +
 +/* -------------------------------------------------------------------------
++ * PON front-panel LED triggers (pon0-registration / pon0-los / pon0-online)
++ * ----------------------------------------------------------------------- */
++enum zx131_led_state {
++	ZX131_LED_UNKNOWN = 0,
++	ZX131_LED_OFF,
++	ZX131_LED_BLINK,
++	ZX131_LED_ON,
++};
++
++static bool zx131_optical_signal(struct zx279131_pon *pon)
++{
++	if (!pon || !pon->serdes)
++		return false;
++
++	if (pon->rxlos)
++		return !gpiod_get_value_cansleep(pon->rxlos);
++
++	if (zx131_mode_is_epon(pon))
++		return !!(readl(pon->serdes + SERDES_RX_STAT) & BIT(4));
++
++	return !(zx131_rd(pon, XMAC_DS_LOS) & BIT(5));
++}
++
++static void zx131_led_apply(struct led_trigger *trigger, int state)
++{
++	if (!trigger)
++		return;
++
++	switch (state) {
++	case ZX131_LED_ON:
++		led_trigger_event(trigger, LED_FULL);
++		break;
++	case ZX131_LED_BLINK:
++		led_trigger_blink(trigger, 200, 200);
++		break;
++	case ZX131_LED_OFF:
++	default:
++		led_trigger_event(trigger, LED_OFF);
++		break;
++	}
++}
++
++static void zx131_leds_update(struct zx279131_pon *pon, bool force)
++{
++	bool optical, registered, online;
++	int registration, los, on;
++
++	if (!pon->led_registration && !pon->led_los && !pon->led_online)
++		return;
++
++	if (!force &&
++	    time_before(jiffies,
++			pon->led_last_jiffies + msecs_to_jiffies(100)))
++		return;
++	pon->led_last_jiffies = jiffies;
++
++	optical = zx131_optical_signal(pon);
++	registered = pon->onu_state == ZX131_STATE_O5;
++	online = registered && optical;
++
++	/* Keep the registration LED blinking until O5, then hold it steady. */
++	registration = registered ? ZX131_LED_ON :
++		       (optical ? ZX131_LED_BLINK : ZX131_LED_OFF);
++	los = optical ? ZX131_LED_OFF : ZX131_LED_ON;
++	on = online ? ZX131_LED_ON : ZX131_LED_OFF;
++
++	if (pon->led_registration_state != registration) {
++		pon->led_registration_state = registration;
++		zx131_led_apply(pon->led_registration, registration);
++	}
++	if (pon->led_los_state != los) {
++		pon->led_los_state = los;
++		zx131_led_apply(pon->led_los, los);
++	}
++	if (pon->led_online_state != on) {
++		pon->led_online_state = on;
++		zx131_led_apply(pon->led_online, on);
++	}
++}
++
++static void zx131_leds_init(struct zx279131_pon *pon)
++{
++	char name[IFNAMSIZ + 32];
++
++	if (!pon->ndev)
++		return;
++
++	snprintf(name, sizeof(name), "%s-registration", pon->ndev->name);
++	led_trigger_register_simple(name, &pon->led_registration);
++	snprintf(name, sizeof(name), "%s-los", pon->ndev->name);
++	led_trigger_register_simple(name, &pon->led_los);
++	snprintf(name, sizeof(name), "%s-online", pon->ndev->name);
++	led_trigger_register_simple(name, &pon->led_online);
++
++	if (!pon->led_registration && !pon->led_los && !pon->led_online) {
++		dev_warn(pon->dev, "failed to register PON LED triggers\n");
++		return;
++	}
++
++	dev_info(pon->dev, "PON LED triggers registered: %s-registration/%s-los/%s-online\n",
++		 pon->ndev->name, pon->ndev->name, pon->ndev->name);
++	zx131_leds_update(pon, true);
++}
++
++static void zx131_leds_destroy(struct zx279131_pon *pon)
++{
++	if (pon->led_online)
++		led_trigger_unregister_simple(pon->led_online);
++	if (pon->led_los)
++		led_trigger_unregister_simple(pon->led_los);
++	if (pon->led_registration)
++		led_trigger_unregister_simple(pon->led_registration);
++	pon->led_online = NULL;
++	pon->led_los = NULL;
++	pon->led_registration = NULL;
++}
++
++/* -------------------------------------------------------------------------
 + * PLOAM / control plane primitives (131 XMAC)
 + * ----------------------------------------------------------------------- */
 +static void zx131_set_state(struct zx279131_pon *pon, u8 state, u16 onu_id)
@@ -777,6 +904,7 @@ and binds PON RX directly through zx279131_pon.h.
 +
 +	pon->state_changes++;
 +	dev_dbg(pon->dev, "state -> O%u onu_id=%u\n", state, id);
++	zx131_leds_update(pon, true);
 +}
 +
 +static void zx131_set_upstream(struct zx279131_pon *pon, bool enable)
@@ -2061,6 +2189,7 @@ and binds PON RX directly through zx279131_pon.h.
 +		mutex_lock(&pon->poll_lock);
 +		zx131_epon_poll(pon);
 +		mutex_unlock(&pon->poll_lock);
++		zx131_leds_update(pon, false);
 +		if (pon->poll_count <= 6)
 +			dev_info(pon->dev, "work: poll#%u end\n",
 +				 pon->poll_count);
@@ -2115,6 +2244,7 @@ and binds PON RX directly through zx279131_pon.h.
 +	mutex_lock(&pon->poll_lock);
 +	zx131_poll(pon);
 +	mutex_unlock(&pon->poll_lock);
++	zx131_leds_update(pon, false);
 +
 +	if (pon->poll_count <= 6)
 +		dev_info(pon->dev, "work: poll#%u end\n", pon->poll_count);
@@ -2818,9 +2948,7 @@ and binds PON RX directly through zx279131_pon.h.
 +{
 +	struct zx279131_pon *pon = zx131_from_dev(dev);
 +
-+	/* XMAC_DS_LOS bit5: 1 = loss of signal (observed 0 while XGTC synced) */
-+	return sysfs_emit(buf, "%u\n",
-+			  (zx131_rd(pon, XMAC_DS_LOS) & BIT(5)) ? 1 : 0);
++	return sysfs_emit(buf, "%u\n", zx131_optical_signal(pon) ? 0 : 1);
 +}
 +static DEVICE_ATTR_RO(rx_los);
 +
@@ -3395,6 +3523,9 @@ and binds PON RX directly through zx279131_pon.h.
 +				 zx131_mac_param);
 +		}
 +	}
++	dev_info(dev, "probe: mac param=%s\n",
++		 zx131_mac_param && zx131_mac_param[0] ?
++		 zx131_mac_param : "(none)");
 +	ndev->netdev_ops = &zx131_netdev_ops;
 +	pon->ndev = ndev;
 +
@@ -3460,6 +3591,13 @@ and binds PON RX directly through zx279131_pon.h.
 +			 zx131_rd(pon, XMAC_IRQ_MASK), zx131_rd(pon, 0x5800c),
 +			 zx131_rd(pon, XMAC_IRQ_EN), zx131_rd(pon, XMAC_IRQ_CFG));
 +	}
++	pon->rxlos = devm_gpiod_get_optional(dev, "rx-los", GPIOD_IN);
++	if (IS_ERR(pon->rxlos)) {
++		dev_warn(dev, "probe: failed to request rx-los-gpios: %ld\n",
++			 PTR_ERR(pon->rxlos));
++		pon->rxlos = NULL;
++	}
++
 +	if (zx131_bosa) {
 +		/*
 +		 * Drive board-defined tx-power-gpios via gpiolib so polarity
@@ -3544,6 +3682,7 @@ and binds PON RX directly through zx279131_pon.h.
 +		zx131_wr(pon, XMAC_IRQ_MASK, 0xffffff7f);
 +	}
 +	}
++	zx131_leds_init(pon);
 +	INIT_DELAYED_WORK(&pon->work, zx131_work_fn);
 +	if (zx131_autopoll) {
 +		schedule_delayed_work(&pon->work, msecs_to_jiffies(20));
@@ -3576,6 +3715,7 @@ and binds PON RX directly through zx279131_pon.h.
 +
 +	pon->running = false;
 +	cancel_delayed_work_sync(&pon->work);
++	zx131_leds_destroy(pon);
 +	debugfs_remove_recursive(pon->dbgdir);
 +	device_remove_group(&ndev->dev, &zx131_xpon_group);
 +	zx279131_eth_register_pon_rx(NULL, NULL);
