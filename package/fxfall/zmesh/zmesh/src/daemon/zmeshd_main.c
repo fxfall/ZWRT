@@ -90,6 +90,7 @@ struct zmesh_remote_sta {
 	struct zmesh_client_ir info;
 	uint64_t               last_seen_ms;
 	uint8_t                source_mask;
+	uint8_t                pend_bssid[6]; /* unlisted BSSID of the last metrics report */
 };
 
 struct zmesh_cmdu_reasm {
@@ -185,6 +186,9 @@ struct zmeshd_state {
 	struct zmesh_node_ir       nodes[ZMESH_MAX_NODES];
 	struct zmesh_remote_sta    node_clients[ZMESH_MAX_NODES][ZMESH_MAX_REMOTE_CLIENTS];
 	uint8_t                    node_client_cnt[ZMESH_MAX_NODES];
+	/* BSSs of the node's last AP Operational BSS TLV; count 0 = not known */
+	uint8_t                    node_bss[ZMESH_MAX_NODES][ZMESH_MAX_VAPS][6];
+	uint8_t                    node_bss_cnt[ZMESH_MAX_NODES];
 	size_t                     node_count;
 	struct zmesh_intent_ir     intent;
 
@@ -1175,6 +1179,7 @@ static int upsert_node_idx(struct zmeshd_state *st,
 	st->nodes[st->node_count].rx_packets = 1U;
 	st->nodes[st->node_count].last_seen_ms = zmesh_mono_ms();
 	st->node_client_cnt[st->node_count] = 0U;
+	st->node_bss_cnt[st->node_count] = 0U;
 	if (is_new_out)
 		*is_new_out = true;
 	return (int)(st->node_count++);
@@ -1447,6 +1452,7 @@ static struct zmesh_node_ir *host_find_or_add_node(void *host_ctx,
 	nd->rx_packets = 1U;
 	nd->last_seen_ms = zmesh_mono_ms();
 	st->node_client_cnt[st->node_count] = 0U;
+	st->node_bss_cnt[st->node_count] = 0U;
 	st->node_count++;
 	return nd;
 }
@@ -3180,6 +3186,78 @@ static void parse_assoc_clients_tlv(struct zmeshd_state *st, int idx,
 	}
 }
 
+/* Keep every BSS (guest and backhaul too) the node lists in TLV 0x83 */
+static void note_node_bss(struct zmeshd_state *st, int idx,
+			  const struct zmesh_tlv_index *tlvs)
+{
+	bool seen = false, whole = true;
+	uint8_t n = 0U;
+	uint16_t ti;
+
+	for (ti = 0U; ti < tlvs->count; ++ti) {
+		const struct zmesh_tlv_span *t = &tlvs->items[ti];
+		size_t pos = 1U;
+		uint8_t ri, bi, nbss;
+
+		if (t->type != ZMESH_TLV_AP_OPER_BSS || t->len < 1U)
+			continue;
+		seen = true;
+		for (ri = 0U; ri < t->val[0] && pos + 7U <= t->len; ++ri) {
+			nbss = t->val[pos + 6U];
+			pos += 7U;
+			for (bi = 0U; bi < nbss && pos + 7U <= t->len; ++bi) {
+				if (n < ZMESH_MAX_VAPS)
+					memcpy(st->node_bss[idx][n++], t->val + pos, 6U);
+				else
+					whole = false;
+				pos += 7U + (size_t)t->val[pos + 6U];
+			}
+		}
+	}
+	if (seen)
+		st->node_bss_cnt[idx] = whole ? n : 0U;
+}
+
+static bool node_has_bss(const struct zmeshd_state *st, int idx, const uint8_t bssid[6])
+{
+	uint8_t i;
+
+	for (i = 0U; i < st->node_bss_cnt[idx]; ++i) {
+		if (memcmp(st->node_bss[idx][i], bssid, 6U) == 0)
+			return true;
+	}
+	return st->node_bss_cnt[idx] == 0U ||
+	       resolve_band_for_bssid(&st->nodes[idx], bssid)[0] != '\0';
+}
+
+/*
+ * A change of BSSID counts as a roam and flushes the client's FDB entry and
+ * hardware flows. A measurement (0x96, 0xC8) that names a BSS its node does not
+ * list moves a client of that node only when the next one names it again. The
+ * association reports (0x84, 0x92) always move it at once.
+ */
+static void hold_unlisted_bssid(struct zmeshd_state *st, int idx,
+				struct zmesh_client_ir *cli)
+{
+	struct zmesh_remote_sta *sta = NULL;
+	uint8_t c;
+
+	for (c = 0U; c < st->node_client_cnt[idx] && !sta; ++c) {
+		if (memcmp(st->node_clients[idx][c].info.mac, cli->mac, 6U) == 0)
+			sta = &st->node_clients[idx][c];
+	}
+	if (!sta || zmesh_mac_is_zero(sta->info.bssid) || zmesh_mac_is_zero(cli->bssid))
+		return;
+	if (memcmp(sta->info.bssid, cli->bssid, 6U) == 0 ||
+	    memcmp(sta->pend_bssid, cli->bssid, 6U) == 0 ||
+	    node_has_bss(st, idx, cli->bssid)) {
+		memset(sta->pend_bssid, 0, sizeof(sta->pend_bssid));
+		return;
+	}
+	memcpy(sta->pend_bssid, cli->bssid, 6U);
+	memcpy(cli->bssid, sta->info.bssid, 6U);
+}
+
 ZMESH_NOINLINE
 static void parse_sta_link_metrics_tlvs(struct zmeshd_state *st, int idx,
 					const struct zmesh_tlv_index *tlvs)
@@ -3196,6 +3274,7 @@ static void parse_sta_link_metrics_tlvs(struct zmeshd_state *st, int idx,
 		if (t->type == ZMESH_TLV_ASSOC_STA_LINK_METRIC) {
 			if (!zmesh_1905_parse_sta_link_metrics(t->val, t->len, &cli))
 				continue;
+			hold_unlisted_bssid(st, idx, &cli);
 			bname = resolve_band_for_bssid(&st->nodes[idx], cli.bssid);
 			if (bname[0])
 				(void)snprintf(cli.band, sizeof(cli.band), "%s", bname);
@@ -3213,6 +3292,7 @@ static void parse_sta_link_metrics_tlvs(struct zmeshd_state *st, int idx,
 			cli.tx_mbps = dlm;
 			cli.rx_mbps = ulm;
 			cli.source_bit = ZMESH_CLI_SRC_1905_METRICS;
+			hold_unlisted_bssid(st, idx, &cli);
 			bname = resolve_band_for_bssid(&st->nodes[idx], cli.bssid);
 			if (bname[0])
 				(void)snprintf(cli.band, sizeof(cli.band), "%s", bname);
@@ -3942,6 +4022,7 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 		bool is_new = false;
 		int idx = upsert_node_idx(st, &st->rx_ev.node, &is_new);
 		if (idx >= 0 && ethertype == ZMESH_ETH_P_1905) {
+			note_node_bss(st, idx, &st->rx_tlvs);
 			parse_assoc_clients_tlv(st, idx, &st->rx_tlvs);
 			if (hdr.msg_type == ZMESH_CMDU_ASSOC_STA_METRICS_R ||
 			    hdr.msg_type == ZMESH_CMDU_AP_METRICS_RESP)
@@ -4874,6 +4955,10 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 						(st->node_count - i - 1U) * sizeof(st->node_clients[0]));
 					memmove(&st->node_client_cnt[i], &st->node_client_cnt[i + 1U],
 						(st->node_count - i - 1U) * sizeof(st->node_client_cnt[0]));
+					memmove(&st->node_bss[i], &st->node_bss[i + 1U],
+						(st->node_count - i - 1U) * sizeof(st->node_bss[0]));
+					memmove(&st->node_bss_cnt[i], &st->node_bss_cnt[i + 1U],
+						(st->node_count - i - 1U) * sizeof(st->node_bss_cnt[0]));
 					memmove(&st->node_ft_pushed[i], &st->node_ft_pushed[i + 1U],
 						(st->node_count - i - 1U) * sizeof(st->node_ft_pushed[0]));
 					memmove(&st->node_ft_mdid[i], &st->node_ft_mdid[i + 1U],
