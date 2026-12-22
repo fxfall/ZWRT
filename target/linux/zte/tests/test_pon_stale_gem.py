@@ -7,8 +7,9 @@
 Takes the activation reset, the flow apply, the GEM table writers and the PLOAM
 cases that touch the table out of the patched driver, builds them on a register
 model with the host compiler ($CC, default cc) and runs ONU-ID changes on it.
-The model can lose table writes while there is no downstream, and can return the
-old value of a GPON table entry for the first reads after a write.
+The model can lose table writes while there is no downstream. A read of the GPON
+table returns the entry that the read before it asked for, as measured on the
+device; a write does not change what the next read returns.
 """
 import os
 import re
@@ -31,7 +32,7 @@ uapi = next(t for d, _, fs in os.walk(os.path.join(T, "include/uapi")) for n in 
 
 
 def func(name, required=True):
-    m = re.search(r"^(?:static )?(?:inline )?(?:int|u16|bool|void|unsigned int)\s%s"
+    m = re.search(r"^(?:static )?(?:inline )?(?:int|u16|u32|bool|void|unsigned int)\s%s"
                   r"\([^;{}]*\)\n\{.*?^\}\n" % name, hdr + src, re.M | re.S)
     if not m and required:
         sys.exit("%s() not found" % name)
@@ -59,6 +60,8 @@ m = re.search(r"case 0x08: (?=\{ /\* Encrypted_Port-ID)", gpon)
 encrypt_g = block(gpon, m.end())
 m = re.search(r"case 0x0e: (?=\{ /\* Configure_Port-ID)", gpon)
 omcc_g = block(gpon, m.end())
+m = re.search(r'seq_puts\(m, "gem_rx_table="\);\s*(for \([^{]*)', src)
+dump_g = m.group(1) + block(src, m.end()) if m else ""
 
 structs = "".join(re.search(r"^struct %s \{.*?^\};\n" % n, t, re.M | re.S).group(0)
                   for n, t in (("zte_pon_flow", uapi), ("zx279133_pon_flow_entry", hdr)))
@@ -71,6 +74,7 @@ code = "".join(func(n, r) for n, r in (
     ("zx279133_pon_get_omcc_gem_id", True),
     ("zx279133_pon_mmio_ready", True),
     ("zx279133_pon_rx_table_live", False),
+    ("zx279133_pon_gem_entry", False),
     ("zx279133_pon_cam_write", True),
     ("zx279133_pon_ugem_write", True),
     ("zx279133_pon_write_tcont", True),
@@ -105,6 +109,7 @@ typedef u8 __u8; typedef u16 __u16; typedef u32 __u32;
 #define get_random_u32_below(n) ((n) / 2)
 #define get_unaligned_be16(p) ((u16)((p)[0] << 8 | (p)[1]))
 #define dev_info(...) ((void)0)
+#define lockdep_assert_held(l) ((void)0)
 #define jiffies 0UL
 #define msecs_to_jiffies(x) (x)
 #define ZX279133_PON_TX_IDLE 0U
@@ -140,8 +145,8 @@ struct zx279133_pon {
 /* Register model */
 #define PON_SZ 0x300000U
 static u32 regs[PON_SZ / 4], xcam[65536], xaes[65536], cam_data, cam_addr;
-static bool light = true, lossy = true, pll = true, late;
-static u32 before[4096], n_late[4096];
+static bool light = true, lossy = true, pll = true, delayed = true;
+static u32 fetched;	/* table entry of the last read */
 static u8 xg_mode;
 static unsigned long n_mmio;
 static u16 guard[8]; static int n_guard, gaps;
@@ -174,9 +179,11 @@ static u32 readl(const void *p)
 	case 0x84014: return light ? 0 : BIT(4);
 	case 0x58414: return light ? 0 : BIT(4);
 	}
-	if (late && off >= 0x8c000 && off < 0x90000 && n_late[(off - 0x8c000) / 4]) {
-		n_late[(off - 0x8c000) / 4]--;
-		return before[(off - 0x8c000) / 4];
+	if (delayed && off >= 0x8c000 && off < 0x90000) {
+		u32 v = fetched;
+
+		fetched = regs[off / 4];
+		return v;
 	}
 	return regs[off / 4];
 }
@@ -200,11 +207,8 @@ static void writel(u32 v, void *p)
 		if (!lost)
 			xaes[regs[0x5a014 / 4] & 0xffff] = v;
 	} else if (off >= 0x8c000 && off < 0x90000) {
-		if (!lost) {
-			before[(off - 0x8c000) / 4] = regs[off / 4];
-			n_late[(off - 0x8c000) / 4] = 2;
+		if (!lost)
 			regs[off / 4] = v;
-		}
 	} else {
 		regs[off / 4] = v;
 	}
@@ -297,7 +301,7 @@ static void init(u8 mode)
 	P.pon_onu_id = 0x3ff; P.gpon_omcc_port = 0xffff; P.pon_onu_state = 1;
 	memcpy(P.pon_sn, "TEST", 4); memcpy(P.pon_sn_bytes, "TEST\1\2\3\4", 8);
 	xg_mode = mode != ZTE_PON_MODE_GPON;
-	light = pll = lossy = true; late = false; memset(n_late, 0, sizeof(n_late)); n_guard = gaps = 0;
+	light = pll = lossy = true; fetched = 0; n_guard = gaps = 0;
 }
 static void table(const char *what, const char *want)
 {
@@ -313,6 +317,24 @@ static void table(const char *what, const char *want)
 	}
 	printf("\n");
 }
+static char dumped[512];
+static void seq_printf(void *m, const char *fmt, unsigned int gem, unsigned int ent)
+{ size_t n = strlen(dumped); (void)m; snprintf(dumped + n, sizeof(dumped) - n, fmt, gem, ent); }
+static void dump(const char *what, const char *want)
+{
+	void *m = NULL; unsigned int gem = 0;
+
+	(void)m; (void)gem;
+	dumped[0] = 0;
+	@DUMP_G@
+	printf("%s %-62s [%s]", strcmp(dumped, want) ? "FAIL" : "ok  ", what, dumped);
+	if (strcmp(dumped, want)) {
+		printf(" want [%s]", want);
+		bad++;
+	}
+	printf("\n");
+}
+static u32 entry(unsigned int g) { return regs[(0x8c000 + 4 * g) / 4]; }
 static void ck(const char *what, long got, long want)
 {
 	printf("%s %-62s %ld\n", got == want ? "ok  " : "FAIL", what, got);
@@ -377,6 +399,9 @@ int main(void)
 	unsigned int i;
 
 	both_modes(ZTE_PON_MODE_GPON, "GPON");
+	delayed = false;
+	both_modes(ZTE_PON_MODE_GPON, "GPON without delayed table reads");
+	delayed = true;
 	both_modes(ZTE_PON_MODE_XGSPON, "XGS-PON");
 	ck("XGS-PON broadcast ports 3fe, 3ff keep their mark", (xcam[0x3fe] & 1) + (xcam[0x3ff] & 1), 2);
 	reset();
@@ -395,16 +420,41 @@ int main(void)
 	light = false; reset(); up0();
 	table("  ONU-ID 0: OMCC port back to the ONU-ID", "0 100 ffd ffe");
 	ploam_g(0x08, (const u8[10]){ 3, 0x30, 0x00 });
-	ck("Encrypted_Port-ID 300: entry", regs[(0x8c000 + 4 * 0x300) / 4], 2);
+	ck("Encrypted_Port-ID 300: entry", entry(0x300), 2);
 	light = false; reset(); light = true; assign(1);
-	ck("  gone with the next ONU-ID", regs[(0x8c000 + 4 * 0x300) / 4], 0);
+	ck("  gone with the next ONU-ID", entry(0x300), 0);
 	range(); ploam_g(0x08, (const u8[10]){ 3, 0x30, 0x00 }); APPLY(F1); APPLY(F1, UC(0x300));
-	ck("  encrypted port ID before its flow: AES on", regs[(0x8c000 + 4 * 0x300) / 4], 3);
+	ck("  encrypted port ID before its flow: AES on", entry(0x300), 3);
 
-	init(ZTE_PON_MODE_GPON); late = true; up1(); APPLY(MC(0xffe));
-	table("table reads lag behind: removed flows do not come back", "1 ffe");
+	init(ZTE_PON_MODE_GPON); up1(); APPLY(MC(0xffe));
+	table("removed flows do not come back", "1 ffe");
 	APPLY(F1); reset(); up0();
 	table("  nor the old ONU-ID", "0 100 ffd ffe");
+	for (i = 0, n_mmio = 0; i < 4096; i++)
+		n_mmio += test_bit(i, pon->gpon_gem_hw);
+	ck("  no cleared port left in the tracked ports", n_mmio, 4);
+
+	printf("-- GPON, delayed table reads\n");
+	init(ZTE_PON_MODE_GPON); light = true; assign(0); range(); APPLY(F0, MC(0xfff));
+	dump("debugfs", "0:1 0x100:1 0xffd:1 0xffe:1 0xfff:1 ");
+	dump("  read again", "0:1 0x100:1 0xffd:1 0xffe:1 0xfff:1 ");
+	init(ZTE_PON_MODE_GPON); up1();
+	APPLY(F1, { .alloc_id = 0x101, .gem_id = 0x200, .uni_vid = 0xffff, .ani_vid = 0xffff,
+		    .aes_enable = 1 });
+	ck("new encrypted GEM port: valid and AES", entry(0x200), 3);
+	(void)readl(pon->pon_base + 0x8c000 + 4 * 0x200);
+	APPLY(F1, UC(0x201));
+	ck("new clear GEM port after an encrypted one: no AES", entry(0x201), 1);
+	APPLY(F1, UC(0x201), MC(0x202));
+	ck("  multicast one too", entry(0x202), 1);
+	(void)readl(pon->pon_base + 0x8c000 + 4 * 0x300);
+	ploam_g(0x08, (const u8[10]){ 3, 0x20, 0x10 });
+	ck("Encrypted_Port-ID keeps a valid port valid", entry(0x201), 3);
+	ploam_g(0x08, (const u8[10]){ 3, 0x30, 0x00 });
+	ck("  and does not make another one valid", entry(0x300), 2);
+	(void)readl(pon->pon_base + 0x8c000 + 4 * 0x300);
+	ploam_g(0x08, (const u8[10]){ 2, 0x20, 0x10 });
+	ck("  AES off again: port stays valid", entry(0x201), 1);
 
 	printf("-- mode change without light\n");
 	init(ZTE_PON_MODE_GPON); up1(); light = false; reset();
@@ -430,6 +480,7 @@ int main(void)
 }
 """
 POST = (POST.replace("@ASSIGN_G@", assign_g).replace("@ENCRYPT_G@", encrypt_g + "\n\t\tbreak;")
+        .replace("@DUMP_G@", dump_g or 'strcpy(dumped, "no dump");')
         .replace("@OMCC_G@", omcc_g + "\n\t\tbreak;").replace("@ASSIGN_X@", assign_x))
 code = code.replace("unsigned long *map", "unsigned long long *map")
 
