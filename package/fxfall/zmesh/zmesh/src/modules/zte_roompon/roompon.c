@@ -20,6 +20,8 @@
  *    (0x1a1c0).
  *  - Registration pushes after BR0_ADDRESS (FTTR_reg_event_deal_with 0x15d44):
  *    11 mesh config, 5 WAN LED, 13 master OUI+SN, 14 link info.
+ *  - A changed Mesh switch goes out as event 11 alone, once, to the slaves
+ *    that are registered (FTTR_Proccmd_webinfo_Master_Push 0x15798).
  *  - Master -> slave: one TCP connection to <BR0_Address>:23002 per message
  *    (fttr_connect_server 0x1df74, FTTR_Binary_Msg_Send 0x1f458).
  *  - Management: MF JSON in event 31, answers in event 32, upgrade result in
@@ -202,6 +204,7 @@ struct rp_out {
 	struct rp_slave *s;
 	uint32_t event;
 	unsigned int tag;	/* pending request it carries, 0 = none */
+	int mesh;		/* Mesh setting it carries (event 11), -1 = none */
 	uint8_t *buf;
 	size_t len, off;
 	struct rp_fd fd;
@@ -246,6 +249,7 @@ struct rp_slave {
 	time_t reboot_at;	/* monotonic s of an accepted reboot, 0 = none or back */
 	bool rejoin;		/* REPORT_CAP came: the next BR0 report registers anew */
 	int out_fail;
+	int mesh_given;		/* Mesh setting it was last given, -1 = unknown */
 	struct list_head outq;
 	struct rp_out *active;
 	bool in_next;		/* out_next is running for this slave */
@@ -619,6 +623,7 @@ static struct rp_slave *slave_get(const char *mac_str)
 	s->uplink_pon = json_object_new_object();
 	s->perf = json_object_new_object();
 	s->events = json_object_new_object();
+	s->mesh_given = -1;
 	s->first_seen = time(NULL);
 	s->reg_timer.cb = slave_reg_cb;
 	list_add_tail(&s->list, &slaves);
@@ -712,6 +717,11 @@ static void out_done(struct rp_out *o, bool ok)
 			       s->out_fail);
 		s->out_fail = 0;
 		s->last_out_ok = time(NULL);
+		if (o->mesh >= 0 && o->mesh != s->mesh_given) {
+			s->mesh_given = o->mesh;
+			if (s->registered)
+				state_save();
+		}
 		/*
 		 * A slave that answers nothing is not brought back online by a
 		 * TCP connect alone (the stock 23002 listener accepts even while
@@ -968,6 +978,8 @@ static int send_event_tag(struct rp_slave *s, uint32_t event, const void *body,
 	o->s = s;
 	o->event = event;
 	o->tag = tag;
+	o->mesh = event == RP_EV_WEB_MASTER_SYNCHRONIZE_SLAVE && blen == RP_MESHCFG_LEN ?
+		  ((const uint8_t *)body)[RP_MESHCFG_ENABLE_OFF] != 0 : -1;
 	o->fd.fd = -1;
 	o->tmo.cb = out_tmo_cb;
 	rp_mac_fmt17(s->mac, mac);
@@ -999,18 +1011,51 @@ static int mesh_enabled(void)
 	return host_mesh_enabled;
 }
 
+static bool wants_meshcfg(struct rp_slave *s)
+{
+	return cfg.push_meshcfg && slave_supports(s, RP_EV_WEB_MASTER_SYNCHRONIZE_SLAVE);
+}
+
+static void push_meshcfg(struct rp_slave *s)
+{
+	uint8_t mesh[RP_MESHCFG_LEN];
+
+	rp_build_meshcfg(mesh, mesh_enabled());
+	send_event(s, RP_EV_WEB_MASTER_SYNCHRONIZE_SLAVE, mesh, sizeof(mesh));
+}
+
+/*
+ * The Mesh switch changed since the slave was given it: send event 11
+ * alone, as the stock master does. The switch restarts zmeshd, and the
+ * slave does not register again for that, so without this it would keep
+ * the old setting until its next registration. Not while a registration is
+ * due (that sends it), at most once per 10 s, and to an offline slave only
+ * until a send fails; it gets it when it talks again.
+ */
+static void mesh_sync(struct rp_slave *s)
+{
+	time_t el = time(NULL) - s->last_push;
+	int on = mesh_enabled() != 0;
+
+	if (!s->registered || s->rejoin || s->reboot_at || s->reg_timer.pending ||
+	    (!s->online && s->out_fail) || s->mesh_given == on || !wants_meshcfg(s) ||
+	    (el >= 0 && el < 10))
+		return;
+	s->last_push = time(NULL);
+	rp_log(LOG_NOTICE, "telling slave %s that Mesh is %s", s->mac_str, on ? "on" : "off");
+	push_meshcfg(s);
+}
+
 static void push_registration(struct rp_slave *s)
 {
-	uint8_t mesh[RP_MESHCFG_LEN], ouisn[RP_OUISN_LEN], link[RP_LINKINFO_LEN];
+	uint8_t ouisn[RP_OUISN_LEN], link[RP_LINKINFO_LEN];
 	uint8_t led[4], mac[6];
 	char oui[16], sn[65];
 	size_t i;
 
 	s->last_push = time(NULL);
-	if (cfg.push_meshcfg && slave_supports(s, RP_EV_WEB_MASTER_SYNCHRONIZE_SLAVE)) {
-		rp_build_meshcfg(mesh, mesh_enabled());
-		send_event(s, RP_EV_WEB_MASTER_SYNCHRONIZE_SLAVE, mesh, sizeof(mesh));
-	}
+	if (wants_meshcfg(s))
+		push_meshcfg(s);
 	/*
 	 * WAN LED on (own design): lit whenever the slave can reach the
 	 * master, whatever the master's WAN state; never switched off from
@@ -1807,6 +1852,8 @@ static void state_save(void)
 		json_object_object_add(e, "reg_time", json_object_new_int64((int64_t)s->reg_time));
 		/* same boot (tmpfs file): the monotonic clock carries on */
 		json_object_object_add(e, "reg_mono", json_object_new_int64((int64_t)s->reg_mono));
+		if (s->mesh_given >= 0)
+			json_object_object_add(e, "mesh_given", json_object_new_int(s->mesh_given));
 		if (s->cap_slave)
 			json_object_object_add(e, "cap_slave", json_object_get(s->cap_slave));
 		if (s->cap_bin)
@@ -1870,6 +1917,9 @@ static void state_load(void)
 		if (json_object_object_get_ex(e, "reg_mono", &v) &&
 		    json_object_get_int64(v) > 0 && json_object_get_int64(v) <= (int64_t)mono())
 			s->reg_mono = (time_t)json_object_get_int64(v);
+		/* absent in files of older versions: unknown, it is sent once */
+		if (json_object_object_get_ex(e, "mesh_given", &v))
+			s->mesh_given = json_object_get_int(v) != 0;
 		if (json_object_object_get_ex(e, "cap_slave", &v))
 			jset(&s->cap_slave, json_object_get(v));
 		if (json_object_object_get_ex(e, "cap_bin", &v))
@@ -2065,6 +2115,7 @@ static void handle_json(const char *js, struct in_addr peer, struct in_addr loca
 				       s->registered ? "registered again" : "registered",
 				       inet_ntop(AF_INET, &s->ip, ipbuf, sizeof(ipbuf)));
 				s->registered = true;
+				s->mesh_given = -1;	/* until the push below reaches it */
 				s->reg_time = time(NULL);
 				s->reg_mono = mono();
 				slave_notify(s, "slave.registered", NULL);
@@ -3114,7 +3165,8 @@ static void poll_slave(struct rp_slave *s);
 /*
  * Offline when nothing came from the slave for offline_timeout s. A slave
  * that took a reboot and did not come back is asked once, so that one that
- * did not reboot gets online again with the poll off, too.
+ * did not reboot gets online again with the poll off, too. The Mesh switch
+ * is followed here as well (mesh_sync).
  */
 static void health_timer_cb(struct rp_tmo *t)
 {
@@ -3126,6 +3178,7 @@ static void health_timer_cb(struct rp_tmo *t)
 			s->reboot_at = 0;
 			poll_slave(s);
 		}
+		mesh_sync(s);
 		if (!s->online || !slave_silent(s))
 			continue;
 		s->online = false;

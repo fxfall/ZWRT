@@ -594,6 +594,152 @@ static void t_state_mode(void)
 	CHECK(!stat(path, &sb) && (sb.st_mode & 0777) == 0600);
 }
 
+/*
+ * Reads what the module sends to the slave's 23002 for up to ms (0 = only
+ * what waits there) and counts the Mesh settings (event 11); *last is the
+ * last one. Stops 7 s (more than a health round) after the first.
+ */
+static int mesh_rx(int sfd, int ms, int *last)
+{
+	uint64_t end = now_ms() + (uint64_t)ms;
+	int got = 0;
+
+	fcntl(sfd, F_SETFL, O_NONBLOCK);
+	for (;;) {
+		static uint8_t f[4096];
+		uint64_t stop = now_ms() + 2000;
+		size_t len = 0;
+		int fd = accept(sfd, NULL, NULL);
+
+		if (fd < 0) {
+			if (now_ms() >= end)
+				return got;
+			pump(20);
+			continue;
+		}
+		fcntl(fd, F_SETFL, O_NONBLOCK);
+		while (now_ms() < stop && len < sizeof(f)) {
+			ssize_t n = read(fd, f + len, sizeof(f) - len);
+
+			if (n > 0)
+				len += (size_t)n;
+			else if (!n || errno != EAGAIN)
+				break;
+			if (len >= 5 && len >= 4U + (((size_t)f[2] << 8) | f[3]))
+				break;
+			if (n < 0)
+				pump(10);
+		}
+		close(fd);
+		/* 5 B frame header, 4 B event, 672 B body: name@28, enable@124 */
+		if (len == 5 + 4 + 672 + 2 && f[8] == 11 && !memcmp(f + 9 + 28, "OBJ_MESHCFG_ID", 15)) {
+			*last = f[9 + 124];
+			if (!got++ && now_ms() + 7000 < end)
+				end = now_ms() + 7000;
+		}
+	}
+}
+
+/* zmeshd restarts with Mesh on or off */
+static void restart_mesh(int sfd, bool on)
+{
+	int v;
+
+	zte_roompon_shutdown();
+	(void)mesh_rx(sfd, 0, &v);
+	host.mesh_enabled = on;
+	host.mgmt_only = !on;
+	pump(50);
+}
+
+/* "mesh_given" in the state file, -1 = none; drop: rewrite it without */
+static int state_mesh(bool drop)
+{
+	static char js[8192];
+	char path[200], *p;
+	int v = -1;
+	size_t n;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/roompon.json", run_dir);
+	f = fopen(path, "r");
+	if (!f)
+		return -2;
+	n = fread(js, 1, sizeof(js) - 1, f);
+	fclose(f);
+	js[n] = '\0';
+	p = strstr(js, "\"mesh_given\":");
+	if (!p)
+		return -1;
+	v = atoi(p + 13);
+	if (drop) {
+		memmove(p, p + 15, strlen(p + 15) + 1);	/* with value and comma */
+		f = fopen(path, "w");
+		if (f) {
+			fputs(js, f);
+			fclose(f);
+		}
+	}
+	return v;
+}
+
+static int slave_port(void);
+
+/*
+ * The Mesh switch restarts zmeshd and the slave does not register again: it
+ * is sent the changed setting once, on as well as off, and nothing when it
+ * already has it.
+ */
+static void t_mesh_switch(int *sfd)
+{
+	static const char cap[] =
+		"{\"rpcMethod\":\"Post\",\"parameter\":{\"CmdType\":\"ROOMPON_SLAVE_REPORT_CAP\","
+		"\"MAC\":\"00:11:22:33:44:aa\",\"SlaveApiCapInStr\":["
+		"\"ID_FTTR_WEB_MASTER_SYNCHRONIZE_SLAVE\"],\"BinaryCmptlist\":[]}}";
+	int v = -1;
+
+	restart_mesh(*sfd, false);
+	/* not registered (REPORT_CAP only): nothing */
+	CHECK(post(cap) == 0);
+	CHECK(mesh_rx(*sfd, 16000, &v) == 0);
+	/* registration with Mesh off */
+	CHECK(post(BR0) == 0);
+	CHECK(mesh_rx(*sfd, 8000, &v) == 1 && v == 0);
+	CHECK(state_mesh(false) == 0);
+	/* on: sent once, not in the first seconds */
+	restart_mesh(*sfd, true);
+	CHECK(mesh_rx(*sfd, 7000, &v) == 0);
+	CHECK(mesh_rx(*sfd, 12000, &v) == 1 && v == 1);
+	CHECK(state_mesh(false) == 1);
+	/* a restart that changes nothing */
+	restart_mesh(*sfd, true);
+	CHECK(mesh_rx(*sfd, 16000, &v) == 0);
+	/* state file of an older version: unknown, sent once */
+	zte_roompon_shutdown();
+	CHECK(state_mesh(true) == 1 && state_mesh(false) == -1);
+	restart_mesh(*sfd, true);
+	CHECK(mesh_rx(*sfd, 18000, &v) == 1 && v == 1);
+	CHECK(state_mesh(false) == 1);
+	/* off while the slave is away: not taken as given, sent when it talks */
+	close(*sfd);
+	zte_roompon_shutdown();
+	host.mesh_enabled = false;
+	host.mgmt_only = true;
+	pump(17000);
+	CHECK(state_mesh(false) == 1);
+	*sfd = slave_port();
+	CHECK(*sfd >= 0);
+	CHECK(mesh_rx(*sfd, 7000, &v) == 0);
+	CHECK(post(STA) == 0);
+	CHECK(mesh_rx(*sfd, 12000, &v) == 1 && v == 0);
+	CHECK(state_mesh(false) == 0);
+	/* the slave does not take Mesh settings: not sent, not remembered */
+	CHECK(post(CAP) == 0 && post(BR0) == 0);
+	restart_mesh(*sfd, true);
+	CHECK(mesh_rx(*sfd, 16000, &v) == 0);
+	CHECK(state_mesh(false) == -1);
+}
+
 /* the slave's 23002: the kernel completes the connections, nobody reads */
 static int slave_port(void)
 {
@@ -633,6 +779,7 @@ int main(void)
 	t_oversized();
 	t_tickets();
 	t_unbind();
+	t_mesh_switch(&sfd);
 	zte_roompon_shutdown();
 	printf("test_zte_roompon_mod: %d passed, %d failed\n", passes, fails);
 	if (!fails)
