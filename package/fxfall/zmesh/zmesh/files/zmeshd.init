@@ -312,5 +312,6 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "zmesh"
+	# zte_fttr: fttr0 is a trusted port only while FTTR is on
+	procd_add_reload_trigger "zmesh" "zte_fttr"
 }
