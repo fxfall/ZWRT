@@ -339,6 +339,8 @@ const methods = {
 			if (!uci.get('zte_fttr', 'global'))
 				uci.set('zte_fttr', 'global', 'fttr');
 
+			const switched = (uci.get('zte_fttr', 'global', 'enabled') == '1') != !!p.enabled;
+
 			uci.set('zte_fttr', 'global', 'enabled', p.enabled ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'auth_mode', (p.auth_mode == 'whitelist') ? 'whitelist' : 'auto');
 			uci.set('zte_fttr', 'global', 'auto_bridge', p.auto_bridge ? '1' : '0');
@@ -384,7 +386,13 @@ const methods = {
 			const svc_cmd = p.enabled ?
 				'(/etc/init.d/zte-fttrd reload >/dev/null 2>&1) &' :
 				'(/etc/init.d/zte-fttrd stop >/dev/null 2>&1) &';
-			system(['/bin/sh', '-c', svc_cmd]);
+			/*
+			 * FTTR switched on or off: run reload_config first. It tells the
+			 * other services that follow zte_fttr and records the new state,
+			 * or a later uci change back plus reload_config goes unnoticed.
+			 */
+			system(['/bin/sh', '-c', switched ?
+				'(/sbin/reload_config >/dev/null 2>&1; ' + substr(svc_cmd, 1) : svc_cmd]);
 			return { ok: true };
 		}
 	},
