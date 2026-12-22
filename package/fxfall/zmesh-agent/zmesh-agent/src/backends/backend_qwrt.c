@@ -2592,6 +2592,23 @@ static bool intent_is_applied(const struct zmesh_intent_ir *intent, uint8_t akm)
 	return true;
 }
 
+static zmesh_err_t qwrt_confirm_2pc(uint32_t tx_id, char *log_buf, size_t log_sz);
+static zmesh_err_t qwrt_rollback(uint32_t tx_id, char *log_buf, size_t log_sz);
+
+/*
+ * A radio failed after @updated others got the new config. Go back now and not
+ * when the dead-man timer runs out: by then the agent may have asked again and
+ * applied the config, and the timer would undo that.
+ */
+static zmesh_err_t apply_failed(uint32_t tx_id, size_t updated)
+{
+	if (updated > 0U)
+		(void)qwrt_rollback(tx_id, NULL, 0U);
+	else
+		(void)qwrt_confirm_2pc(tx_id, NULL, 0U); /* nothing changed: only end the timer */
+	return ZMESH_ERR_IO;
+}
+
 static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				     char *log_buf, size_t log_sz)
 {
@@ -2694,7 +2711,7 @@ static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 
 		if (is_mtk_dialect(r->dialect)) {
 			if (apply_mtk_radio_intent(bi, r, intent, akm, want_ch, do_csa) != ZMESH_OK)
-				return ZMESH_ERR_IO;
+				return apply_failed(tx_id, updated);
 			persist_qwrt_uci_vif(r, intent);
 			updated++;
 			continue;
@@ -2713,7 +2730,7 @@ static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				continue;
 
 			if (rewrite_hostapd_conf(conf_abs, r, intent, want_ch) != ZMESH_OK)
-				return ZMESH_ERR_IO;
+				return apply_failed(tx_id, updated);
 
 			(void)exec_qca_set(ctl_tool, r->ifname, "wds", "1");
 			(void)exec_qca_set(ctl_tool, r->ifname, "rrm", intent->roam_11k ? "1" : "0");
