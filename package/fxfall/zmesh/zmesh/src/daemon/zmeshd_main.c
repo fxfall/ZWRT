@@ -4455,6 +4455,21 @@ static void rpc_handle_reload(struct zmeshd_state *st, char *resp, size_t resp_s
 		       loaded_mods, loaded_profs);
 }
 
+/*
+ * May Wi-Fi names and keys be pushed to this node? Not while the user has
+ * unbound it, and a 1905 agent only once the WSC gate admits it, the same as
+ * for its M1. tplink_tpds, owrt_ubus and aimesh nodes are adopted on their own.
+ */
+static bool node_may_get_profile(struct zmeshd_state *st, const struct zmesh_node_ir *nd)
+{
+	if (host_is_node_unbound(st, nd->al_mac))
+		return false;
+	return strcmp(nd->proto_id, "tplink_tpds") == 0 ||
+	       strcmp(nd->proto_id, "owrt_ubus") == 0 ||
+	       strcmp(nd->proto_id, "aimesh") == 0 ||
+	       host_peer_admitted(st, nd->al_mac);
+}
+
 ZMESH_NOINLINE
 static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp, size_t resp_sz)
 {
@@ -4463,7 +4478,7 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 	bool sc = true;
 	struct zmesh_mod_host_api host;
 	struct zmesh_action_ir sync_act;
-	size_t i, sent = 0U;
+	size_t i, sent = 0U, skipped = 0U;
 
 	if (json_get_str(req, "ssid", ssid, sizeof(ssid)) && ssid[0])
 		(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "%s", ssid);
@@ -4493,6 +4508,10 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 		bool node_sent = false;
 		if (!st->nodes[i].online)
 			continue;
+		if (!node_may_get_profile(st, &st->nodes[i])) {
+			skipped++;
+			continue;
+		}
 		if (zmeshd_ir_exec_action(&st->ir, &host, &st->nodes[i], &sync_act) == ZMESH_OK)
 			node_sent = true;
 		if (zmeshd_ir_lower_intent(&st->ir, &st->nodes[i], &st->intent, &st->rpc_tx) == ZMESH_OK) {
@@ -4506,8 +4525,8 @@ static void rpc_handle_sync(struct zmeshd_state *st, const char *req, char *resp
 	if (broadcast_autocfg_renew(st) && sent == 0U)
 		sent = 1U;
 	(void)snprintf(resp, resp_sz,
-		       "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"tx_id\":%u,\"dispatched\":%zu}}\n",
-		       (unsigned)st->intent.tx_id, sent);
+		       "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"tx_id\":%u,\"dispatched\":%zu,\"not_admitted\":%zu}}\n",
+		       (unsigned)st->intent.tx_id, sent, skipped);
 }
 
 ZMESH_NOINLINE
@@ -4974,6 +4993,9 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 				zmesh_action_kind_t kind = parse_action_kind(act);
 				if (kind == ZMESH_ACT_NONE) {
 					err_str = "unknown action";
+				} else if (kind == ZMESH_ACT_WIRELESS_SYNC &&
+					   !node_may_get_profile(st, &st->nodes[i])) {
+					err_str = "node is not admitted";
 				} else {
 					struct zmesh_action_ir act_ir;
 					struct zmesh_mod_host_api host;
