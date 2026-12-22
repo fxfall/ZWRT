@@ -221,6 +221,10 @@ ifeq ($(ZMESH_ZTE_ROOMPON),1)
 	$(CC) $(CFLAGS) $(SAN_FLAGS) $(RP_CFLAGS) $(RP_SRCS) tests/test_zte_roompon_mod.c \
 		$(RP_LIBS) -o $(BUILD_DIR)/tests/test_zte_roompon_mod
 	$(BUILD_DIR)/tests/test_zte_roompon_mod
+	$(CC) $(CFLAGS) $(SAN_FLAGS) $(RP_CFLAGS) \
+		$(filter-out %/roompon.c,$(RP_SRCS)) tests/test_zte_roompon_reap.c \
+		$(RP_LIBS) -o $(BUILD_DIR)/tests/test_zte_roompon_reap
+	$(BUILD_DIR)/tests/test_zte_roompon_reap
 	$(CC) $(CFLAGS) -shared -fPIC tests/zte_roompon_fail_bind.c $(DL_LIBS) \
 		-o $(BUILD_DIR)/tests/zte_roompon_fail_bind.so
 	@echo "mock slave run: tests/zte_roompon_mock_slave.py (see its header)"

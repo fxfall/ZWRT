@@ -2939,7 +2939,12 @@ static void close_other_fds(int keep_a, int keep_b)
 			(void)close(fd);
 }
 
-/* Reap image streams that ended (zmeshd has no SIGCHLD handler). */
+/*
+ * Free the slots of image streams that ended. zmeshd reaps every child
+ * in its loop too (waitpid(-1)) and may come first: a pid that is gone
+ * already (ECHILD) is a stream that ended. Only our own pids are waited
+ * for here, never -1: the roam.d hooks are zmeshd's.
+ */
 static void upg_reap(void)
 {
 	size_t i;
@@ -2958,18 +2963,11 @@ static void upg_reap(void)
 static int upg_kid_slot(void)
 {
 	size_t i;
-	pid_t r;
 
-	for (i = 0; i < ARRAY_SIZE(upg.kids); i++) {
-		if (upg.kids[i] > 0) {
-			/* reaped here (WNOHANG); ECHILD if someone else did */
-			r = waitpid(upg.kids[i], NULL, WNOHANG);
-			if (r == upg.kids[i] || (r < 0 && errno == ECHILD))
-				upg.kids[i] = 0;
-		}
+	upg_reap();
+	for (i = 0; i < ARRAY_SIZE(upg.kids); i++)
 		if (upg.kids[i] <= 0)
 			return (int)i;
-	}
 	return -1;
 }
 

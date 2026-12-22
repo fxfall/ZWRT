@@ -1004,6 +1004,7 @@ def main():
         body = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
         check(body == payload, "slave downloads the exact image (%d bytes)" % len(body))
         os.truncate(img, len(payload))
+        image_children_test(url.split(":23080")[1], payload)
         rc, info, _ = ubus("info", {"mac": SLAVE_MAC17})
         check(info.get("upgrade", {}).get("state") == "started", "info.upgrade state started")
         # a report with another SequenceId does not finish it
@@ -1345,6 +1346,62 @@ def zscp_tests(restart_with):
     rc, st, _ = ubus("status")
     check(st.get("mf_timeout") == 6, "mf_timeout out of range falls back to 6 s: %s" %
           st.get("mf_timeout"))
+
+
+def children(pid):
+    """(pid, state) of the children of pid, Z = ended but not reaped."""
+    out = []
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                st = open("/proc/%s/stat" % p).read().rsplit(")", 1)[1].split()
+            except OSError:
+                continue
+            if int(st[1]) == pid:
+                out.append((int(p), st[0]))
+    return out
+
+
+def wait_children(pid, n, tmo=5):
+    end = time.time() + tmo
+    while len(children(pid)) != n and time.time() < end:
+        time.sleep(0.05)
+    return children(pid)
+
+
+def image_children_test(path, image):
+    """12b. Each image stream is a child of zmeshd, two at most, and zmeshd
+    reaps all its children itself: an ended stream frees its slot, a running
+    one keeps it, no zombie stays. (Who reaps first is up to timing here;
+    tests/test_zte_roompon_reap.c has both orders.)"""
+    pid = procs[-1].pid
+    kids = wait_children(pid, 0)
+    check(kids == [], "image stream reaped after the download: %s" % kids)
+    held = [socket.create_connection(("127.0.0.1", 23080), timeout=5,
+                                     source_address=(SLAVE_IP, 0)) for _ in range(2)]
+    kids = wait_children(pid, 2)
+    check(len(kids) == 2, "two open connections, two image streams: %s" % kids)
+
+    def refused():
+        try:
+            return http_get(SLAVE_IP, path) == b""
+        except (ConnectionResetError, BrokenPipeError):
+            return True
+    check(refused(), "third connection closed while two streams run")
+    held.pop().close()
+    kids = wait_children(pid, 1)
+    check(len(kids) == 1 and kids[0][1] != "Z", "one stream ended and reaped: %s" % kids)
+    data = http_get(SLAVE_IP, path)
+    check(data.split(b"\r\n\r\n", 1)[-1] == image, "its slot serves the image again")
+    held.pop().close()
+    n = 0
+    for _ in range(6):
+        wait_children(pid, 0)
+        data = http_get(SLAVE_IP, path)
+        n += data.split(b"\r\n\r\n", 1)[-1] == image
+    check(n == 6, "six more downloads one after the other: %d complete" % n)
+    kids = wait_children(pid, 0)
+    check(kids == [], "no child of zmeshd left: %s" % kids)
 
 
 def http_get(ip, path):
