@@ -29,6 +29,7 @@ ZTE_ONU_COMMON_PACKAGES := \
 	kmod-gpio-button-hotplug \
 	kmod-zte-direct-ge kmod-zte-npu-pon \
 	zte-pon-tools luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
+	zte-mcast-offload \
 	npu-qos sqm-npu-policy luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
 	kmod-usb-core kmod-usb-storage kmod-usb-storage-uas kmod-loop \
 	dnsmasq-full ip-full ip-bridge mdio-tools i2c-tools \

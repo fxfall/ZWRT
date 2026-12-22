@@ -64,6 +64,7 @@ ZWRT v4.0（`next` 主线）围绕 **L1 `nf_flow_table` → L2 `fnoffload.ko` �
 | **`zfp-ack-boost`** | Zone E1 (`9356..9367`, 12 槽) + 钩子 `346`（单口）或 `8916`（多口） | SQM 开启时把上行纯 TCP ACK 提升到 Q2 | 与 `zfp-sqm` 同启同停 |
 | **`zfp-acl`** | Zone E2A (`10808..10823`, 16 槽) | 本地转发源 MAC 硬件限速与 ACL 门控（联动 `zx279133-host` `O(1)` MAC 哈希） | 随 `zte-client-limits` / NPU 策略联动 |
 | **`zfp-wifi`** / **`zfp-wmm`** | Zone E2A (`10824..10875`, 52 槽) | 无线快转、`wifi_wcid_valid` 位图、每 VAP 隔离及 VLAN PCP / DSCP→WMM 优先级恢复 | `zfp-wifi` 常驻；`zfp-wmm` 随硬件 WOE 启用 |
+| **`zfp-fttr-mcgem`** | Zone E2A (`11672..11679`；`11680..11703` 留给组播) | 发往 FTTR 从猫的硬件组播副本所用的 GEM 端口 | 设置 `fttr_mc_gem` 后才写入，默认为 `IDLE` |
 | **`zfp-usb`** | Zone E2A (`11136..11163`, 28 槽) | USB 网卡 / 外设 NPU 硬件回环快转（独立 vport 47 / SSCH Port 0） | 按设备树活跃 xHCI 节点动态门控加载 |
 | **`zfp-mesh`** / **`zfp-fttr`** | Zone E2A (`11180..11195`, `11316..11327`) | FTTR `UNI56` 上下行快转（`zfp-fttr` 12 槽）与 802.11s / 4-addr WDS Mesh 回程快转 | 伴随桥 FTTR / Mesh 场景按需启用 |
 | **`zfp-fttr-l2hp`** / **`zfp-fttr-hp`** / **`zfp-fttr-hp-miss`** | Zone E2A (`11384..11391`、`11392..11403`、`11404..11411`, 28 槽) + 钩子 `zfp-fttr` `11321`/`11322`、`zfp-l2b` `5457`/`5598` | 上行硬件转发时从光猫之间（UNI56 → UNI56）的二层转发与水平分割（不回原 GEM、未命中不泛洪回 `0x0ffe`） | 与 `zfp-fttr-gem-tail` 同启同停；`l2hp` 放行字随 `fttr_hairpin` |
