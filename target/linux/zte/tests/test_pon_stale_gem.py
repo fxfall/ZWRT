@@ -455,6 +455,11 @@ int main(void)
 	(void)readl(pon->pon_base + 0x8c000 + 4 * 0x300);
 	ploam_g(0x08, (const u8[10]){ 2, 0x20, 0x10 });
 	ck("  AES off again: port stays valid", entry(0x201), 1);
+	ploam_g(0x08, (const u8[10]){ 3, 0x00, 0x10 });
+	APPLY(F1); APPLY(F1);
+	ck("encrypted OMCC keeps its AES bit at a flow apply", entry(1), 3);
+	reset(); assign(1);
+	ck("  not in the next activation", entry(1), 1);
 
 	printf("-- mode change without light\n");
 	init(ZTE_PON_MODE_GPON); up1(); light = false; reset();
