@@ -7,7 +7,7 @@ and binds PON RX directly through zx279131_pon.h.
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279131-pon.c
-@@ -0,0 +1,3735 @@
+@@ -0,0 +1,3765 @@
 +/*
 + * ZTE ZX279131 standalone XPON driver for Linux 7.3
 + *
@@ -248,6 +248,10 @@ and binds PON RX directly through zx279131_pon.h.
 +	u8			pon_mode;
 +	bool			epon_registered;
 +	unsigned long		epon_last_rand_jiffies;
++	u32			epon_llid_reg;
++	u32			epon_mpcp_req;
++	u32			epon_mpcp_ack;
++	u32			epon_mpcp_report;
 +
 +	/* XG-PON PLOAM/OMCI key material derived from regid/SN/burst profile */
 +	u8			ploam_key[16];
@@ -370,7 +374,7 @@ and binds PON RX directly through zx279131_pon.h.
 +
 +static int zx131_bosa = 1;
 +module_param_named(bosa, zx131_bosa, int, 0444);
-+MODULE_PARM_DESC(bosa, "power up BOSA (tx-power GPIO + GN28L95 page6 reg0x6e bit6) at probe");
++MODULE_PARM_DESC(bosa, "power up BOSA (tx-power GPIO + GN28L96/GN28L97 page6 reg0x6e bit6) at probe");
 +static int zx131_bosa_cycle = 1;
 +module_param_named(bosa_cycle, zx131_bosa_cycle, int, 0444);
 +MODULE_PARM_DESC(bosa_cycle, "power-cycle BOSA through tx-power GPIO at probe (default 1)");
@@ -1663,7 +1667,7 @@ and binds PON RX directly through zx279131_pon.h.
 +	pon->epon_last_rand_jiffies = jiffies;
 +}
 +
-+static void zx131_epon_pp_config(struct zx279131_pon *pon, bool sym)
++static void zx131_epon_pp_config(struct zx279131_pon *pon)
 +{
 +	void __iomem *pp;
 +
@@ -1673,13 +1677,13 @@ and binds PON RX directly through zx279131_pon.h.
 +		return;
 +	}
 +
-+	/* Stock xemac1/xemac2: zte_api_ep_set_up_fec() -> PP reg 0x301b. */
++	/*
++	 * Stock zte_xemac1/xemac2 zte_api_ep_set_up_fec(1): register index
++	 * 0x301b -> byte offset 0x301b * 4 = 0x0c06c.  Both 279131 EPON
++	 * modes use this same PP FEC register; the old 0x20000/0x20064
++	 * writes were 279133-only and must not be used here.
++	 */
 +	writel(1U, pp + 0x0c06c);
-+	if (sym) {
-+		/* Stock xemac1 PP setup. */
-+		writel(9U, pp + 0x20000);
-+		writel(1U, pp + 0x20064);
-+	}
 +	iounmap(pp);
 +}
 +
@@ -1691,9 +1695,9 @@ and binds PON RX directly through zx279131_pon.h.
 +	zx131_wr(pon, 0x200888, 1);
 +}
 +
-+static void zx131_epon_common_pp(struct zx279131_pon *pon, bool sym)
++static void zx131_epon_common_pp(struct zx279131_pon *pon)
 +{
-+	zx131_epon_pp_config(pon, sym);
++	zx131_epon_pp_config(pon);
 +	/* Stock xemac1/xemac2 overwrite the SerDes loopback register. */
 +	writel(0x03e23333U, pon->serdes + SERDES_LOOP);
 +}
@@ -1704,6 +1708,11 @@ and binds PON RX directly through zx279131_pon.h.
 +	zx131_wr(pon, XMAC_RESET_CTRL, 4);
 +	zx131_wr(pon, 0x200880, 0);
 +	udelay(50);
++	/*
++	 * SG350H/279133 EPON TX-wedge ordering (9c7a70605b) applied to the
++	 * shared 0x180xxx EMAC block; the stock 279131 xemac2 init does not
++	 * contain these two writes.
++	 */
 +	zx131_wr(pon, 0x180370, 0);
 +	zx131_wr(pon, 0x180368, 0x50);
 +	zx131_wr(pon, 0x24, 0xc8);
@@ -1725,13 +1734,11 @@ and binds PON RX directly through zx279131_pon.h.
 +	zx131_wr(pon, 0x2001fc, 0xffffff7e);
 +	zx131_wr(pon, 0x24000c, 1);
 +
-+	/* 279133 EPON Asym init parity bits used by the same EMAC block. */
-+	zx131_rmw(pon, 0x180374, 0, BIT(13));
-+	zx131_rmw(pon, 0x140100, 0, BIT(2));
++	/* Stock xemac2 init: eponmac reg 0x3c. */
 +	zx131_wr(pon, 0x1800f0, 0x80000003);
 +	zx131_wr(pon, 0x200880, 0);
 +
-+	zx131_epon_common_pp(pon, false);
++	zx131_epon_common_pp(pon);
 +	zx131_epon_random_delay(pon);
 +
 +	/* Stock xemac2 xedmac init. */
@@ -1773,7 +1780,7 @@ and binds PON RX directly through zx279131_pon.h.
 +	zx131_wr(pon, 0x1c0084, 1);
 +	zx131_wr(pon, 0x1c0a40, 2);
 +
-+	zx131_epon_common_pp(pon, true);
++	zx131_epon_common_pp(pon);
 +	zx131_epon_random_delay(pon);
 +	zx131_wr(pon, 0x200898, 0);
 +	zx131_wr(pon, 0x20089c, 0x7c);
@@ -1830,6 +1837,10 @@ and binds PON RX directly through zx279131_pon.h.
 +		mpcp_ack = zx131_rd(pon, 0x1c01c4);
 +		mpcp_report = zx131_rd(pon, 0x1c01c8);
 +	}
++	pon->epon_llid_reg = llid_reg;
++	pon->epon_mpcp_req = mpcp_req;
++	pon->epon_mpcp_ack = mpcp_ack;
++	pon->epon_mpcp_report = mpcp_report;
 +	llid_mask = (llid_reg >> 8) & 0xffU;
 +
 +	if (trace)
@@ -2450,12 +2461,10 @@ and binds PON RX directly through zx279131_pon.h.
 +
 +	zx131_serdes_write(pon, 0x30, 0x00, 2, 0);
 +
-+	if (zx131_mode_is_10g_epon(pon)) {
++	if (pon->pon_mode == ZX131_MODE_10GEPON_SYM) {
 +		/*
-+		 * Exact stock 4.1.25 zx_pon_clk_reset_init(3) ->
-+		 * serdes_mode_set(3,0,0): 10G-EPON Asym/Sym SerDes profile.
-+		 * The bootloader/old target used this sequence for the
-+		 * GN28L96/GN28L97 10G-EPON BOSA.
++		 * Stock zte_xemac1.ko (10G-EPON Sym, ponmode 256) calls
++		 * zx_pon_clk_reset_init(3) -> serdes_mode_set(3,0,0).
 +		 */
 +		zx131_serdes_write(pon, 0x00, 0xf2, 8, 0);
 +		zx131_serdes_write(pon, 0x08, 0x90, 8, 0);
@@ -2465,6 +2474,13 @@ and binds PON RX directly through zx279131_pon.h.
 +		zx131_serdes_write(pon, 0x24, 0x09, 8, 24);
 +		zx131_serdes_write(pon, 0x4c, 0x00, 8, 24);
 +		zx131_serdes_write(pon, 0x4c, 0xa2, 8, 8);
++	} else if (pon->pon_mode == ZX131_MODE_10GEPON_ASYM) {
++		/*
++		 * Stock zte_xemac2.ko (10G-EPON Asym, ponmode 128) calls
++		 * zx_pon_clk_reset_init(2) -> serdes_mode_set(2,0,0), which
++		 * is a no-op: the default SerDes table above is already the
++		 * correct Asym profile.  Do not apply the Sym mode-3 writes.
++		 */
 +	} else {
 +		/*
 +		 * Exact stock 4.1.25 zx_pon_clk_reset_init(7) ->
@@ -2952,6 +2968,19 @@ and binds PON RX directly through zx279131_pon.h.
 +}
 +static DEVICE_ATTR_RO(rx_los);
 +
++static ssize_t epon_mpcp_stats_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct zx279131_pon *pon = zx131_from_dev(dev);
++
++	return sysfs_emit(buf,
++			  "llid_reg=%#x req=%#x ack=%#x report=%#x registered=%u\n",
++			  pon->epon_llid_reg, pon->epon_mpcp_req,
++			  pon->epon_mpcp_ack, pon->epon_mpcp_report,
++			  pon->epon_registered ? 1 : 0);
++}
++static DEVICE_ATTR_RO(epon_mpcp_stats);
++
 +static ssize_t serial_number_show(struct device *dev,
 +				  struct device_attribute *attr, char *buf)
 +{
@@ -3233,6 +3262,7 @@ and binds PON RX directly through zx279131_pon.h.
 +	&dev_attr_xgtc_sync.attr,
 +	&dev_attr_phy_ready.attr,
 +	&dev_attr_rx_los.attr,
++	&dev_attr_epon_mpcp_stats.attr,
 +	&dev_attr_serial_number.attr,
 +	&dev_attr_registration_id.attr,
 +	&dev_attr_eqd.attr,
