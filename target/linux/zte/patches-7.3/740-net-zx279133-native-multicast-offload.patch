@@ -1381,7 +1381,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
  	 zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o \
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1425,6 +1425,8 @@
+@@ -1474,6 +1474,8 @@
  	struct mutex np_ind_lock;
  	/* Atomic leaf lock + per-bit nesting refcounts for NPPT+0xb8 & PPS+0x1c */
  	spinlock_t gate_lock;
@@ -1392,8 +1392,8 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
  	/* Serializes read-modify-write of shared WANID table entries. */
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -1728,6 +1728,7 @@
- 	mutex_init(&eth->datapath_lock);
+@@ -1729,6 +1729,7 @@
+ 	mutex_init(&eth->fttr_up_lock);
  	mutex_init(&eth->np_ind_lock);
  	spin_lock_init(&eth->gate_lock);
 +	spin_lock_init(&eth->zcam_lock);
@@ -1483,7 +1483,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
  int zx279133_hosts_ready(struct zx279133_host_manager *manager)
 --- a/include/linux/zte_nppt_offload.h
 +++ b/include/linux/zte_nppt_offload.h
-@@ -152,6 +152,8 @@
+@@ -155,6 +155,8 @@
  struct zte_nppt_host *zte_nppt_host_get(struct zte_nppt *np, const u8 *mac, u16 port);
  int zte_nppt_host_put(struct zte_nppt *np, struct zte_nppt_host *host);
  void zte_nppt_hosts_show(struct zte_nppt *np, struct seq_file *s);
@@ -1903,7 +1903,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
  	zx279133_pps_agclk_put(eth, agclk);
  
  	return ret;
-@@ -4439,6 +4598,7 @@
+@@ -4443,6 +4602,7 @@
  	int ret;
  
  	/* Stop event producers before taking locks needed by the event worker. */
@@ -1911,7 +1911,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
  	zx279133_hosts_quiesce(np->hosts);
  	down_write(&np->eth_lock);
  	mutex_lock(&zte_nppt_devices_lock);
-@@ -4492,6 +4652,18 @@
+@@ -4496,6 +4656,18 @@
  	ret = zx279133_hosts_start(np->hosts);
  	if (ret)
  		goto fail;
@@ -1930,7 +1930,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
  	mutex_lock(&zte_nppt_devices_lock);
  	list_for_each_entry(quarantined, &zte_nppt_quarantined, list) {
  		if (dev_fwnode(quarantined->dev) == dev_fwnode(eth->dev)) {
-@@ -4514,6 +4686,7 @@
+@@ -4518,6 +4690,7 @@
  out_unlock:
  	mutex_unlock(&zte_nppt_devices_lock);
  	if (ret) {
