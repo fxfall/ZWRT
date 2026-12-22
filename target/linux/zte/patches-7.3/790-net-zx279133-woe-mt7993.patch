@@ -1,0 +1,2538 @@
+From: ZWRT <dev@openwrt.org>
+Subject: [PATCH] net: zte: zx279133: WOE for the MT7993 (connac3 RX, DT band layout, TCF queue mode)
+
+What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
+
+- PPU overlay Variant C: the RX path of the stock G100P microcode, moved into
+  the slots of Variant A. "zte,woe-rx-connac3" on the nppt node selects it. It
+  is exclusive with the MT7916 and the QCN9224 overlay and needs no new slot.
+- "zte,woe-band-tokens", "zte,woe-band-buffers" and "zte,woe-tx-buf-size" on
+  the woe node take the layout of the stock woe_global_cfg.dat. Without them
+  nothing changes.
+- "zte,woe-tcf-queue-mode": the 15 TCF sections and the queue per station of the
+  stock firmware, read back after the write, with a fall-back to EXT mode.
+  npu.woe_tcf_mode overrides the DT.
+- npu.woe_ps_q11_punt is an experiment for stations in power save. It is off by
+  default.
+- zx279133_ppu_mcode_restore() holds np_ind_lock over all blocks that write
+  through the indirect registers, because the TCF helpers called from mt76 use
+  the same registers.
+
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -2468,6 +2468,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	}
+ 	eth->woe_ext_desc_32b = eth->has_hw_woe && !eth->is_zx279132 &&
+ 		of_property_read_bool(dev->of_node, "zte,woe-ext-desc-32b");
++	eth->woe_rx_connac3 = eth->has_hw_woe && !eth->is_zx279132 &&
++		!eth->woe_ext_desc_32b &&
++		of_property_read_bool(dev->of_node, "zte,woe-rx-connac3");
+ 	eth->zx201_tagging = !eth->is_zx279132 && eth->multi_port_mode &&
+ 		eth->primary_hw_port == 5 &&
+ 		of_property_read_bool(dev->of_node, "zte,companion-port");
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -27,6 +27,7 @@
+ #include "zx279133-native.h"
+ #include "zx279133-rx-hash.h"
+ #include "zx279133-rx-hash-ipv6.h"
++#include "zx279133-ppu-woe-mt7992.h"
+ 
+ /* Cold-load only: key layout and SE mask must never change under live flows. */
+ static bool vlan_offload = true;
+@@ -6155,6 +6156,9 @@ static const u64 zx279133_wifi_d15_ext_prog[ZX279133_PPU_WIFI_D15A_WORDS +
+  *  - Mutually-exclusive dual overlay across Zone G (5640..5715) & Zone E2 (10896..11099):
+  *      * Variant A (!woe_ext_desc_32b, mt76 MT7916): Zone G 5640..5715 (76/72) + Zone E2 10896..11099 (204/192)
+  *      * Variant B (woe_ext_desc_32b, ath12k QCN9224): Zone G 5640..5647 (8) + Zone E2 10896..11027 (132)
++ *      * Variant C (woe_rx_connac3, mt76 MT7993, zx279133-ppu-woe-mt7992.h): Variant A with
++ *        the D-16b RX arrays replaced (Zone G 5704..5705 + Zone E2 10924..11005 used) and
++ *        d16a_ext_133[1] written as NOP, as the stock G100P mcode_mtk7992 RX path does
+  */
+ #define ZX279133_PPU_WOE_RX_ORIG_PC		5174U
+ #define ZX279133_PPU_PC4757_ORIG		0x0108094b00053620ULL
+@@ -6545,7 +6549,12 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
+ 		}
+ 		eth->ppu_wifi_d18_loaded = true;
+ 	} else {
+-		/* Dual Overlay Variant A: mt76 MT7916 (Zone G 76/72 + Zone E2 204/192) */
++		/*
++		 * Dual Overlay Variant A: mt76 MT7916 (Zone G 76/72 + Zone E2 204/192).
++		 * Variant C (MT7993) reuses A's slots and TX side with its own RX arrays.
++		 */
++		bool connac3 = !eth->is_zx279132 && eth->woe_rx_connac3;
++		u64 d16a_ext_c[ZX279133_PPU_WIFI_D16A_EXT_WORDS];
+ 		const u64 *d16a_low = eth->is_zx279132 ?
+ 				      zx279133_ppu_d16a_low_132 :
+ 				      zx279133_ppu_d16a_low_133;
+@@ -6560,9 +6569,11 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
+ 				      ARRAY_SIZE(zx279133_ppu_d16a_ext_133);
+ 		const u64 *d16b_low = eth->is_zx279132 ?
+ 				      zx279133_ppu_d16b_low_132 :
++				      connac3 ? zx279133_ppu_d16c_low_133 :
+ 				      zx279133_ppu_d16b_low_133;
+ 		const u64 *d16b_ext = eth->is_zx279132 ?
+ 				      zx279133_ppu_d16b_ext_132 :
++				      connac3 ? zx279133_ppu_d16c_ext_133 :
+ 				      zx279133_ppu_d16b_ext_133;
+ 		u32 d16b_ext_pc = eth->is_zx279132 ?
+ 				  ZX279132_PPU_WIFI_D16B_EXT_PC :
+@@ -6573,6 +6584,21 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
+ 		    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_WOE_HIGH_OVERLAY_PC,
+ 						  ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS))
+ 			return 0;
++		if (connac3) {
++			memcpy(d16a_ext_c, zx279133_ppu_d16a_ext_133,
++			       sizeof(d16a_ext_c));
++			/* skip the overlay, as for a busy slot: WOE stays off */
++			if (d16a_ext_c[ZX279133_PPU_D16C_TX_NOP_IDX] !=
++			    ZX279133_PPU_D16C_TX_NOP_ORIG) {
++				dev_err(eth->dev,
++					"PPU WOE Variant C: d16a_ext word %u changed, overlay not loaded\n",
++					ZX279133_PPU_D16C_TX_NOP_IDX);
++				return 0;
++			}
++			/* stock G drops AV5 PC 4439 (no-STA wcid 0x3ff) */
++			d16a_ext_c[ZX279133_PPU_D16C_TX_NOP_IDX] = 0;
++			d16a_ext = d16a_ext_c;
++		}
+ 		for (i = 0; i < d16a_low_len; i += 4) {
+ 			ret = zx279133_ppu_hash_write(
+ 				eth, ZX279133_PPU_WIFI_D16A_LOW_PC + i,
+@@ -6601,6 +6627,9 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
+ 				return ret;
+ 		}
+ 		eth->ppu_wifi_d16_loaded = true;
++		dev_info(eth->dev, "PPU WOE overlay: Variant %c (%s)\n",
++			 connac3 ? 'C' : 'A',
++			 connac3 ? "MT7993 connac3 RX" : "MT7916");
+ 	}
+ 	return 0;
+ }
+@@ -7195,7 +7224,7 @@ int zx279133_np_wltbl_init_locked(struct zx279133_eth *eth, bool woe_hw_active,
+ 			r32 |= BIT(30);
+ 		if (wmm_qos_en && eth->ppu_wifi_d17_loaded)
+ 			r32 |= ZX279133_WIFI_GLOBAL_F_WMM_QOS;
+-		gnode[0] = 2048U << 16;
++		gnode[0] = zte_woe_get_tx_buf_size() << 16;
+ 		gnode[1] = r32;
+ 	}
+ 
+@@ -7232,7 +7261,8 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
+ 		u32 woe_port = (band_idx & 1U) ? 0x32U : 0x31U;
+ 		u16 mc_tid_addr = ZX279133_WIFI_MC_TID_SLOT(band_idx) * 8U;
+ 		u32 policy_flags = extra_flags &
+-				   (ZX279133_WIFI_VPORT_F_ISOLATE |
++				   (ZX279133_WIFI_VPORT_F_IDM |
++				    ZX279133_WIFI_VPORT_F_ISOLATE |
+ 				    ZX279133_WIFI_VPORT_F_HAIRPIN_CPU |
+ 				    ZX279133_WIFI_VPORT_F_MC2UC);
+ 
+@@ -7269,11 +7299,12 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
+  * Even idx -> node[1]=r40, node[0]=r41; odd idx -> node[3]=r40, node[2]=r41.
+  */
+ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
+-				       u8 band_idx, u8 baid, bool baid_valid,
+-				       bool valid)
++				       u8 band_idx, u16 tcf_qid, u8 baid,
++				       bool baid_valid, bool valid)
+ {
+ 	u32 blk, r40 = 0U, r41 = 0U;
+ 	u32 node[4] = {};
++	bool verify_tcf = false;
+ 	int ret;
+ 
+ 	if (tid_idx >= 1200U)
+@@ -7292,10 +7323,21 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
+ 		if (baid_valid)
+ 			r40 |= BIT(18) | (((u32)(baid & 0x3fU)) << 24);
+ 		if (!eth->is_zx279132) {
+-			u32 woe_qid_133 = (band_idx & 1U) ? 0x1b3U : 0x1b1U;
++			u32 woe_qid_133;
++
++			if (tcf_qid) {
++				if (tcf_qid >= ZX133_TCF_QIDS)
++					return -EINVAL;
++				woe_qid_133 = tcf_qid;
++				verify_tcf = true;
++			} else {
++				woe_qid_133 = (band_idx & 1U) ? 0x1b3U : 0x1b1U;
++			}
+ 
+ 			r41 = (0x300U << 22) | (woe_qid_133 << 13);
+ 		}
++	} else if (!eth->is_zx279132 && READ_ONCE(eth->wifi_tcf_active)) {
++		verify_tcf = true;
+ 	}
+ 
+ 	if (tid_idx & 1U) {
+@@ -7306,8 +7348,26 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
+ 		node[0] = r41;
+ 	}
+ 
+-	return zx279133_smmu0_write(eth, blk << 7, node, 4,
+-				    ZX279133_SMMU0_CMD_WRITE);
++	ret = zx279133_smmu0_write(eth, blk << 7, node, 4,
++				   ZX279133_SMMU0_CMD_WRITE);
++	if (!verify_tcf)
++		return ret;
++
++	if (!ret)
++		ret = zx279133_smmu0_read(eth, blk << 7, node, 4,
++					  ZX279133_SMMU0_CMD_READ);
++	if (!ret) {
++		unsigned int lane = (tid_idx & 1U) * 2U;
++
++		if (((node[lane] ^ r41) & GENMASK(21, 13)) ||
++		    ((node[lane + 1U] ^ r40) & BIT(7)))
++			ret = -EIO;
++	}
++	if (ret)
++		atomic64_inc(&eth->wifi_tcf_hw_errors);
++	else
++		atomic64_inc(&eth->wifi_tcf_tid_writes);
++	return ret;
+ }
+ 
+ /*
+@@ -10433,6 +10493,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 	    READ_ONCE(eth->zfp_fttr_active)) {
+ 		bool had_fttr = READ_ONCE(eth->zfp_fttr_active);
+ 
++		mutex_lock(&eth->np_ind_lock);
+ 		if (eth->zfp_x2g5_orig_588[2] == ZX279133_PPU_PC590_ORIG)
+ 			(void)zx279133_ppu_hash_write(eth, 588,
+ 						      eth->zfp_x2g5_orig_588);
+@@ -10454,7 +10515,15 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 		if (had_fttr)
+ 			(void)zx279133_ppu_scrub_idle_range(
+ 				eth, ZFP_FTTR_TX_PC, ZFP_FTTR_TX_WORDS);
++		mutex_unlock(&eth->np_ind_lock);
+ 	}
++	/*
++	 * The rest rewrites PPU instruction RAM through the same indirect
++	 * registers as the WOE_SCH helpers, which only take np_ind_lock
++	 * (and still see hardware_prepared set here). The mesh block above
++	 * holds it too.
++	 */
++	mutex_lock(&eth->np_ind_lock);
+ 	zx279133_ppu_ddr4_chain_restore(eth);
+ 	eth->ppu_prolog_active = false;
+ 	eth->ppu_usb_d22_loaded = false;
+@@ -10501,6 +10570,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 				ZX279133_PPU_TUN_DPORT_WORDS);
+ 		zx279133_pps_agclk_put(eth, gate);
+ 	}
++	mutex_unlock(&eth->np_ind_lock);
+ 	WRITE_ONCE(eth->ppu_tun_ext_active, false);
+ 	WRITE_ONCE(eth->ppu_tun_classify_active, false);
+ 	WRITE_ONCE(eth->ppu_tun_classify_loaded, false);
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-ppu-woe-mt7992.h
+@@ -0,0 +1,212 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * ZX279133 PPU WOE overlay, Variant C: MT7993 ("MT7990", connac3 RXD,
++ * RRO 3.1 RXDMAD_C) behind WOE0, as on the ZTE G100P-17N3.
++ *
++ * Generated offline (gen_c.py relocator) from the stock G100P
++ * mcode_mtk7992.bin (16 B header + 12930 big-endian words): the RX path
++ * G 4684..4780, relocated into the D-16b slots. Regenerate rather than
++ * edit by hand.
++ *
++ * Mutually exclusive with Variant A (MT7916) and Variant B (QCN9224); it
++ * reuses the D-16b slots, so no new Zone E2A slot:
++ *   Zone G  D-16b  5664..5715 (52): only 5704..5705 used (CBR-reachable
++ *                  trap 0x12; the CBR target field has 13 bits)
++ *   Zone E2 D-16b 10924..11099 (176): 10924.. entry + forward + traps,
++ *                  entry PC unchanged (ZX279133_PPU_WIFI_D16B_EXT_PC)
++ *   D-16a (TX) stays Variant A's (stock G TX is the same code), except
++ *                  that the loader must write NOP over d16a_ext_133[1]
++ *                  (PC 10897 = A 4439, "wcid = 0x3ff if no STA"): stock G
++ *                  deletes that word. See ZX279133_PPU_D16C_TX_NOP_*.
++ * Unused slots hold ZX279133_PPU_IDLE_INSN.
++ *
++ * Changes against the stock G path (relocation aside):
++ *   - G 4706, the SDT 0x67 (tid) lookup in its 0x533 form, becomes the
++ *     ZWRT two-word form used by d16b_ext_133 (10965..10966): MOV key=r3,
++ *     then the direct ERAM lookup. Its results r40/r41 are read by
++ *     G 4726/4727 (r40 BIT(8), r41[31:22]); zx279133_np_wltbl_tid_write_locked
++ *     writes exactly those (BIT(8), 0x300 << 22) on ZX279133. TID is forced
++ *     to 0, as stock G does.
++ *   - G 4748..4761 (0x63 reorder punt) and G 4781 dropped: unreachable
++ *     in stock G (no NPPT reorder on MT7993).
++ *   - G 2104 (stock punt handler) -> ZWRT d16b_punt_stub at 10876.
++ *   - punt queue Q16 -> Q11 (ZX279133_PPU_Q11_TRAP), as Variant A.
++ * Branch relocation was checked by the same tool against Variant A: every
++ * internal branch of zx279133_ppu_d16{a,b}_{low,ext}_133 maps back to the
++ * stock AV5 mcode_mtk.bin target; the residue is the named ZWRT changes.
++ *
++ * Word map:
++ *    5704 <- G 4770  trap 0x12  MOVI r17[24+:7]=0x12
++ *    5705 <- G 4771  trap 0x12  BR yes=10997 no=5706
++ *   10924 <- G 4684  entry+fwd  NOP
++ *   10925 <- G 4685  entry+fwd  LD  r13 <- desc+0.0 (w1)
++ *   10926 <- G 4686  entry+fwd  LD  r10 <- desc+5.0 (w4)
++ *   10927 <- G 4687  entry+fwd  LD  r11 <- desc+9.0 (w4)
++ *   10928 <- G 4688  entry+fwd  LD  r12 <- desc+49.0 (w4)
++ *   10929 <- G 4689  entry+fwd  BR yes=10989 no=10930 if c14.0[c=0x7000]
++ *   10930 <- G 4690  entry+fwd  BR yes=10991 no=10931 if r10.8[c=0x2900]
++ *   10931 <- G 4691  entry+fwd  BR yes=10989 no=10932 if r11.6[c=0x30c0]
++ *   10932 <- G 4692  entry+fwd  BR yes=10993 no=10933 if c1.10[c=0x940]
++ *   10933 <- G 4693  entry+fwd  BR yes=10993 no=10934 if c1.13[c=0x9a0]
++ *   10934 <- G 4694  entry+fwd  ?
++ *   10935 <- G 4695  entry+fwd  ?
++ *   10936 <- G 4696  entry+fwd  ?
++ *   10937 <- G 4697  entry+fwd  ?
++ *   10938 <- G 4698  entry+fwd  ?
++ *   10939 <- G 4699  entry+fwd  ?
++ *   10940 <- G 4700  entry+fwd  LOOKUP/SPEC 0x18000dc1800004
++ *   10941 <- G 4701  entry+fwd  BR yes=10995 no=10942 if c11.31[c=0x5be0]
++ *   10942 <- G 4702  entry+fwd  CBR ->5704 r44[28+:2] == 0x2
++ *   10943 <- G 4703  entry+fwd  MOV r3[0+:16]=r45[16..] clr
++ *   10944 <- G 4704  entry+fwd  MOVI r3[0+:3]=0x0
++ *   10945 <- G 4705  entry+fwd  NOP
++ *   10946 <- ZWRT    entry+fwd  ?
++ *   10947 <- ZWRT    entry+fwd  LOOKUP/SPEC 0x18000ce1000002
++ *   10948 <- G 4707  entry+fwd  BR yes=10949 no=10949 if r32.24[c=0x3b00]
++ *   10949 <- G 4708  entry+fwd  MOVI r16[0+:2]=0x1
++ *   10950 <- G 4709  entry+fwd  LD  r3 <- meta+44.0 (w4)
++ *   10951 <- G 4710  entry+fwd  MOV r17[26+:6]=r44[2..] clr
++ *   10952 <- G 4711  entry+fwd  MOV r17[13+:2]=r3[24..]
++ *   10953 <- G 4712  entry+fwd  LD  r18 <- desc+1.0 (w4)
++ *   10954 <- G 4713  entry+fwd  LD  r3 <- desc+5.0 (w4)
++ *   10955 <- G 4714  entry+fwd  NOP
++ *   10956 <- G 4715  entry+fwd  MOV r4[1+:7]=r3[0..] clr
++ *   10957 <- G 4716  entry+fwd  NOP
++ *   10958 <- G 4717  entry+fwd  MOV r19[24+:8]=r4[0..] clr
++ *   10959 <- G 4718  entry+fwd  ALU 0x611401c040001ad
++ *   10960 <- G 4719  entry+fwd  NOP
++ *   10961 <- G 4720  entry+fwd  MOV r19[10+:14]=r5[0..]
++ *   10962 <- G 4721  entry+fwd  LD  r3 <- desc+49.0 (w4)
++ *   10963 <- G 4722  entry+fwd  MOV r20[24+:2]=r44[29..] clr
++ *   10964 <- G 4723  entry+fwd  MOV r20[22+:2]=r3[8..]
++ *   10965 <- G 4724  entry+fwd  MOVI r20[11+:4]=0x0
++ *   10966 <- G 4725  entry+fwd  MOV r20[0+:11]=r44[8..]
++ *   10967 <- G 4726  entry+fwd  MOV r21[31+:1]=r40[8..] clr
++ *   10968 <- G 4727  entry+fwd  MOV r21[8+:10]=r41[22..]
++ *   10969 <- G 4728  entry+fwd  MOVI r21[8+:1]=0x1
++ *   10970 <- G 4729  entry+fwd  ?
++ *   10971 <- G 4730  entry+fwd  MOV r22[24+:8]=r45[0..]
++ *   10972 <- G 4731  entry+fwd  ST  0x880000 val=0x101f
++ *   10973 <- G 4732  entry+fwd  ST  0x980000 val=0x111f
++ *   10974 <- G 4733  entry+fwd  ST  0xa80000 val=0x121f
++ *   10975 <- G 4734  entry+fwd  ST  0xb80000 val=0x131f
++ *   10976 <- G 4735  entry+fwd  LD  r3 <- meta+32.0 (w4)
++ *   10977 <- G 4736  entry+fwd  NOP
++ *   10978 <- G 4737  entry+fwd  MOVI r3[18+:14]=0x20
++ *   10979 <- G 4738  entry+fwd  MOV r3[0+:14]=r19[10..]
++ *   10980 <- G 4739  entry+fwd  NOP
++ *   10981 <- G 4740  entry+fwd  ST  0x180000 val=0x41b
++ *   10982 <- G 4741  entry+fwd  LD  r4 <- meta+8.0 (w4)
++ *   10983 <- G 4742  entry+fwd  LD  r5 <- meta+20.0 (w4)
++ *   10984 <- G 4743  entry+fwd  MOVI r4[7+:9]=0x1ab
++ *   10985 <- G 4744  entry+fwd  MOVI r5[2+:6]=0xf
++ *   10986 <- G 4745  entry+fwd  ST  0x200000 val=0x11b
++ *   10987 <- G 4746  entry+fwd  ST  0x280000 val=0x29b
++ *   10988 <- G 4747  entry+fwd  COMMIT_EOP
++ *   10989 <- G 4762  trap 0x10  MOVI r17[24+:7]=0x10
++ *   10990 <- G 4763  trap 0x10  BR yes=10997 no=10991
++ *   10991 <- G 4764  trap 0x24  MOVI r17[24+:7]=0x24
++ *   10992 <- G 4765  trap 0x24  BR yes=10997 no=10993
++ *   10993 <- G 4766  trap 0x11  MOVI r17[24+:7]=0x11
++ *   10994 <- G 4767  trap 0x11  BR yes=10997 no=10995
++ *   10995 <- G 4768  trap 0x4   MOVI r17[24+:7]=0x4
++ *   10996 <- G 4769  trap 0x4   BR yes=10997 no=10997
++ *   10997 <- G 4772  punt 0x62  ST  0x1902 val=0x101f
++ *   10998 <- G 4773  punt 0x62  ST  0x1912 val=0x111f
++ *   10999 <- G 4774  punt 0x62  MOVI r20[0+:14]=0x20
++ *   11000 <- G 4775  punt 0x62  ?
++ *   11001 <- G 4776  punt 0x62  MOVI r16[16+:5]=0xb
++ *   11002 <- G 4777  punt 0x62  NOP
++ *   11003 <- G 4778  punt 0x62  ?
++ *   11004 <- G 4779  punt 0x62  MOVI r17[16+:8]=0x62
++ *   11005 <- G 4780  punt 0x62  BR yes=10876 no=11006
++ */
++#ifndef __ZX279133_PPU_WOE_MT7992_H
++#define __ZX279133_PPU_WOE_MT7992_H
++
++/* D-16a: d16a_ext_133[ZX279133_PPU_D16C_TX_NOP_IDX] must hold this word */
++#define ZX279133_PPU_D16C_TX_NOP_IDX		1U
++#define ZX279133_PPU_D16C_TX_NOP_ORIG		0x01075007fe004f69ULL
++
++static const u64 zx279133_ppu_d16c_low_133[ZX279133_PPU_WIFI_D16B_LOW_WORDS] = {
++	/*  5664 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5668 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5672 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5676 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5680 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5684 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5688 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5692 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5696 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5700 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5704 */ 0x0104700024000526ULL, 0x01080b25157a8520ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5708 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/*  5712 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++};
++
++static const u64 zx279133_ppu_d16c_ext_133[ZX279133_PPU_WIFI_D16B_EXT_WORDS] = {
++	/* 10924 */ 0x0000000000000000ULL, 0x0703400019000520ULL, 0x07028000190a0523ULL, 0x0702c00019120523ULL,
++	/* 10928 */ 0x0703000019620523ULL, 0x010815591576f000ULL, 0x010815599577a900ULL, 0x0108155a1576b0c0ULL,
++	/* 10932 */ 0x0108155a95788940ULL, 0x0108155b157889a0ULL, 0x0750000019640520ULL, 0x0750100019620520ULL,
++	/* 10936 */ 0x0750200019700520ULL, 0x07503000196e0520ULL, 0x07504000196c0520ULL, 0x07505000196a0520ULL,
++	/* 10940 */ 0x0018000dc1800004ULL, 0x0108155f1579dbe0ULL, 0x0290b36700010041ULL, 0x0500c16c0000852fULL,
++	/* 10944 */ 0x0100c00000000522ULL, 0x0000000000000000ULL, 0x0540001800000523ULL, 0x0018000ce1000002ULL,
++	/* 10948 */ 0x010815629562bb00ULL, 0x0104000002008521ULL, 0x0700c00018580523ULL, 0x0504756080008525ULL,
++	/* 10952 */ 0x05045a1e00000521ULL, 0x0704800019020523ULL, 0x0700c000190a0523ULL, 0x0000000000000000ULL,
++	/* 10956 */ 0x0501021800008526ULL, 0x0000000000000000ULL, 0x0504f02000008527ULL, 0x0611401c040001adULL,
++	/* 10960 */ 0x0000000000000000ULL, 0x0504d4280000052dULL, 0x0700c00019620523ULL, 0x0505316740008521ULL,
++	/* 10964 */ 0x05052c1a00000521ULL, 0x0105160000000523ULL, 0x050501620000052aULL, 0x05057f4200008520ULL,
++	/* 10968 */ 0x0505514d80000529ULL, 0x0105500002000520ULL, 0x0015c0000001001fULL, 0x0505b16800000527ULL,
++	/* 10972 */ 0x040000880000101fULL, 0x040000980000111fULL, 0x040000a80000121fULL, 0x040000b80000131fULL,
++	/* 10976 */ 0x0700c00018400523ULL, 0x0000000000000000ULL, 0x0100e4004000052dULL, 0x0500c09a8000052dULL,
++	/* 10980 */ 0x0000000000000000ULL, 0x040000180000041bULL, 0x0701000018100523ULL, 0x0701400018280523ULL,
++	/* 10984 */ 0x01010e0356000528ULL, 0x010144001e000525ULL, 0x040000200000011bULL, 0x040000280000029bULL,
++	/* 10988 */ 0x0018000000000000ULL, 0x0104700020000526ULL, 0x01081577957a8520ULL, 0x0104700048000526ULL,
++	/* 10992 */ 0x01081578957a8520ULL, 0x0104700022000526ULL, 0x01081579957a8520ULL, 0x0104700008000526ULL,
++	/* 10996 */ 0x0108157a957a8520ULL, 0x040800001902101fULL, 0x040800001912111fULL, 0x010500004000052dULL,
++	/* 11000 */ 0x001420000000000fULL, 0x0104200016008524ULL, 0x0000000000000000ULL, 0x020420840064c1efULL,
++	/* 11004 */ 0x01046000c4000527ULL, 0x0108157f153e0520ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11008 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11012 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11016 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11020 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11024 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11028 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11032 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11036 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11040 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11044 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11048 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11052 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11056 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11060 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11064 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11068 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11072 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11076 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11080 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11084 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11088 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11092 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++	/* 11096 */ 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL, 0x0018000000000040ULL,
++};
++
++/*
++ * Slot ledger, Variant C. It uses only the MTK WOE RX (D-16b) slots,
++ * which are exclusive per WOE type: no Zone E2A word.
++ *   Zone G  5704..5705 (CBR trap area)
++ *   Zone E2 10924..11005
++ * The arrays were generated for these PCs: refuse to build if they move.
++ */
++static_assert(ZFP_WOE_MTK_RX_LOW_PC == 5664U);
++static_assert(ZFP_WOE_MTK_RX_LOW_WORDS == 52U);
++static_assert(ZFP_WOE_MTK_RX_CBR_LOW_PC == 5704U);
++static_assert(ZFP_WOE_MTK_RX_CBR_LOW_PC + 2U <= ZFP_WOE_MTK_RX_LOW_PC + ZFP_WOE_MTK_RX_LOW_WORDS);
++static_assert(ZFP_WOE_MTK_RX_CBR_LOW_PC + 2U < 8192U);	/* 13-bit CBR target */
++static_assert(ZFP_WOE_MTK_RX_EXT_PC == 10924U);
++static_assert(ZFP_WOE_MTK_RX_EXT_WORDS == 176U);
++static_assert(11005U < ZFP_WOE_MTK_RX_EXT_PC + ZFP_WOE_MTK_RX_EXT_WORDS);
++static_assert(ZFP_WOE_PUNT_PC == 10876U);
++static_assert(ZX279133_PPU_D16C_TX_NOP_IDX < ZX279133_PPU_WIFI_D16A_EXT_WORDS);
++
++#endif
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-tcf.h
+@@ -0,0 +1,485 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * ZTE ZX279133 WOE TCF Queue Mode (queue_mode=1) Hardware Programming
++ *
++ * Private to zx279133-wifi.c. Caller serializes all helpers under
++ * eth->np_ind_lock with ZX279133_SCH_AUTO_GATE_BIT (NPPT 0x00b8 BIT(6))
++ * acquired via zx279133_nppt_gate_get(), and guarantees TX rings are
++ * quiescent before switching EXT <-> TCF.
++ *
++ * Register layout and section geometry follow stock G100P-17N3 np.ko
++ * (woeTCFModeQueueInit, woeOtherSetting, woe_global_cfg.dat chip_id=0):
++ *   - 15 sections covering 384 queues (0..383), 16B descriptor (desc_mode=0)
++ *   - Section 0..5: 4 queues each, depth 64 (code 0), rings 0..5
++ *   - Section 6 (2.4G): queues 24..63 (40 queues), depth 1024 (code 4), ring 0
++ *   - Section 7 (5G):   queues 64..191 (128 queues), depth 8192 (code 7), ring 2
++ *   - Section 8..14: unused monotonic endpoints 199..383, depth 64 (code 0)
++ *     (correcting the stock cfg typo where sec8=143, sec9=183 < sec7=191)
++ */
++#ifndef _ZX279133_TCF_H
++#define _ZX279133_TCF_H
++
++#include <linux/bitops.h>
++#include <linux/build_bug.h>
++#include <linux/errno.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/limits.h>
++#include <linux/printk.h>
++#include <linux/types.h>
++#include <linux/zte_woe.h>
++
++#define ZX133_TCF_SECTIONS		15U
++#define ZX133_TCF_DESC_BYTES		16U
++#define ZX133_TCF_SEC_PAD_BYTES		256U
++#define ZX133_TCF_RING_GROUPS		45U
++#define ZX133_TCF_EXPECTED_FIELDS	90U
++
++/* Exact sum of stock 15-section DDR sizes (including 256B pad per section) */
++#define ZX133_TCF_POOL_MIN_BYTES	( \
++	6U * (4U * 64U * ZX133_TCF_DESC_BYTES + ZX133_TCF_SEC_PAD_BYTES) + \
++	(40U * 1024U * ZX133_TCF_DESC_BYTES + ZX133_TCF_SEC_PAD_BYTES) + \
++	(128U * 8192U * ZX133_TCF_DESC_BYTES + ZX133_TCF_SEC_PAD_BYTES) + \
++	(192U * 64U * ZX133_TCF_DESC_BYTES + 7U * ZX133_TCF_SEC_PAD_BYTES))
++
++static_assert(ZX133_TCF_POOL_MIN_BYTES == 0x010d6f00U);
++static_assert(ZX133_TCF_POOL_RESERVE >= ZX133_TCF_POOL_MIN_BYTES);
++static_assert((ZX133_TCF_POOL_RESERVE & 0xffffU) == 0U);
++static_assert(ZX133_TCF_B0_SHARED_QID == 24U && ZX133_TCF_B0_STA_BASE == 25U &&
++	      ZX133_TCF_B0_STA_BASE + ZX133_TCF_B0_STA_COUNT - 1U == 63U);
++static_assert(ZX133_TCF_B1_SHARED_QID == 64U && ZX133_TCF_B1_STA_BASE == 65U &&
++	      ZX133_TCF_B1_STA_BASE + ZX133_TCF_B1_STA_COUNT - 1U == 191U);
++
++struct zx133_tcf_section {
++	u16 end;
++	u8 code;
++	u8 ring;
++};
++
++static const struct zx133_tcf_section zx133_tcf_sections[ZX133_TCF_SECTIONS] = {
++	{   3, 0, 0 }, {   7, 0, 1 }, {  11, 0, 2 }, {  15, 0, 3 },
++	{  19, 0, 4 }, {  23, 0, 5 }, {  63, 4, 0 }, { 191, 7, 2 },
++	{ 199, 0, 2 }, { 207, 0, 2 }, { 223, 0, 4 }, { 263, 0, 4 },
++	{ 303, 0, 0 }, { 343, 0, 0 }, { 383, 0, 0 },
++};
++
++enum zx133_tcf_pass {
++	ZX133_TCF_PASS_APPLY,
++	ZX133_TCF_PASS_VERIFY,
++	ZX133_TCF_PASS_RESTORE,
++};
++
++struct zx133_tcf_prog_state {
++	u32 bases[ZX133_TCF_SECTIONS];
++	u32 saved[96];
++	u8 old_sel[ZX133_TCF_QIDS];
++	unsigned int saved_num;
++	unsigned int sel_num;
++	u32 delta;
++	u32 hi_thd;
++	u32 lo_thd;
++};
++
++static int zx133_tcf_calc_bases(phys_addr_t pa, size_t len,
++				u32 bases[ZX133_TCF_SECTIONS])
++{
++	unsigned int i, first = 0;
++	size_t rem = len;
++	phys_addr_t cur = pa;
++
++	if (!cur || (cur & 255U) || rem < ZX133_TCF_POOL_MIN_BYTES ||
++	    cur > U32_MAX || rem - 1U > U32_MAX - cur)
++		return -EINVAL;
++
++	for (i = 0; i < ZX133_TCF_SECTIONS; i++) {
++		const struct zx133_tcf_section *s = &zx133_tcf_sections[i];
++		u32 nq, depth, bytes;
++
++		if (s->end < first || s->end >= ZX133_TCF_QIDS ||
++		    s->code > 7U || s->ring >= ZX133_WOE_MAX_TX_RINGS ||
++		    (i >= 6U && ((s->end + 1U) & 7U)))
++			return -EINVAL;
++
++		nq = s->end + 1U - first;
++		depth = 64U << s->code;
++		/* OEM woe_config advances to the next 256B boundary (+256 on exact fits) */
++		bytes = nq * depth * ZX133_TCF_DESC_BYTES + ZX133_TCF_SEC_PAD_BYTES;
++		if (bytes > rem)
++			return -ENOSPC;
++
++		bases[i] = (u32)cur;
++		cur += bytes;
++		rem -= bytes;
++		first = s->end + 1U;
++	}
++
++	return first == ZX133_TCF_QIDS ? 0 : -EINVAL;
++}
++
++static int zx133_tcf_rmw_verify(void __iomem *reg, u32 mask, u32 val)
++{
++	u32 old = readl(reg);
++	u32 got;
++
++	if ((old ^ val) & mask)
++		writel((old & ~mask) | (val & mask), reg);
++	got = readl(reg);
++	if ((got ^ val) & mask) {
++		pr_warn_ratelimited("zx279133-tcf: readback mismatch mask=%#010x old=%#010x exp=%#010x got=%#010x\n",
++				    mask, old & mask, val & mask, got & mask);
++		return -EIO;
++	}
++	return 0;
++}
++
++static int zx133_tcf_wait_done(void __iomem *nppt)
++{
++	u32 status;
++	int ret;
++
++	ret = readl_poll_timeout_atomic(nppt + ZX133_WOE_SCH_IND_DONE, status,
++					status & BIT(0), 1, 200);
++	if (ret)
++		return ret;
++	return status == U32_MAX ? -EIO : 0;
++}
++
++/*
++ * WOE_SCH indirect RAM access (0x2c814/18/1c):
++ *  - ram 0: 4-bit dequeue threshold template selector (0..15) per queue 0..383
++ *  - ram 1: 16-bit read-only pending packet count per queue 0..383
++ * Caller holds eth->np_ind_lock with 0x00b8 BIT(6) cleared.
++ */
++static int zx133_tcf_ind_rw_locked(void __iomem *nppt, u16 qid, bool ram1,
++				   bool write, u32 *data)
++{
++	u32 cmd, val;
++	int ret;
++
++	if (!nppt || !data || qid >= ZX133_TCF_QIDS ||
++	    (write && (ram1 || *data > 15U)))
++		return -EINVAL;
++
++	ret = zx133_tcf_wait_done(nppt);
++	if (ret)
++		return ret;
++
++	cmd = readl(nppt + ZX133_WOE_SCH_IND_CMD) & ~0xffc001ffU;
++	cmd |= (u32)qid | (ram1 ? BIT(22) : 0U) | (write ? 0U : BIT(27));
++	writel(cmd, nppt + ZX133_WOE_SCH_IND_CMD);
++	if (write)
++		writel(*data, nppt + ZX133_WOE_SCH_IND_DATA);
++
++	ret = zx133_tcf_wait_done(nppt);
++	if (ret || write)
++		return ret;
++
++	val = readl(nppt + ZX133_WOE_SCH_IND_DATA);
++	if (val == U32_MAX)
++		return -EIO;
++	*data = val & (ram1 ? 0xffffU : 0xfU);
++	return 0;
++}
++
++static int zx133_tcf_pending_locked(void __iomem *nppt, u16 qid, u32 *pending)
++{
++	if (!nppt || !pending || qid >= ZX133_TCF_QIDS)
++		return -EINVAL;
++	if (readl(nppt + ZX133_NPPT_GLB_EXTEND_MODE) & BIT(0))
++		return -EOPNOTSUPP;
++	return zx133_tcf_ind_rw_locked(nppt, qid, true, false, pending);
++}
++
++static int zx133_tcf_all_empty_locked(void __iomem *nppt)
++{
++	u16 q;
++
++	for (q = 0; q < ZX133_TCF_QIDS; q++) {
++		u32 cnt = 0;
++		int ret = zx133_tcf_ind_rw_locked(nppt, q, true, false, &cnt);
++
++		if (ret)
++			return ret;
++		if (cnt)
++			return -EBUSY;
++	}
++	return 0;
++}
++
++static int zx133_tcf_program_words(void __iomem *nppt, void __iomem *woe,
++				   struct zx133_tcf_prog_state *st,
++				   enum zx133_tcf_pass pass)
++{
++	unsigned int i, j, n = 0, sec = 6U;
++	int err = 0;
++
++#define TCF_FIELD(reg, m, v) do {					\
++	void __iomem *r_ = (reg);					\
++	u32 m_ = (m), v_ = (v);						\
++	if (n >= ARRAY_SIZE(st->saved))					\
++		return -EOVERFLOW;					\
++	if (pass == ZX133_TCF_PASS_RESTORE) {				\
++		if (n < st->saved_num &&				\
++		    zx133_tcf_rmw_verify(r_, m_, st->saved[n]))		\
++			err = -EUCLEAN;					\
++	} else if (pass == ZX133_TCF_PASS_APPLY) {			\
++		st->saved[n] = readl(r_) & m_;				\
++		st->saved_num = n + 1U;					\
++		if (zx133_tcf_rmw_verify(r_, m_, v_))			\
++			return -EIO;					\
++	} else {							\
++		u32 got_ = readl(r_);					\
++		if ((got_ ^ v_) & m_) {					\
++			pr_warn_ratelimited("zx279133-tcf: verify field %u exp=%#010x got=%#010x\n", \
++					    n, v_ & m_, got_ & m_);	\
++			return -EIO;					\
++		}							\
++	}								\
++	n++;								\
++} while (0)
++
++	for (i = 0; i < ZX133_TCF_SECTIONS; i++) {
++		TCF_FIELD(nppt + ZX133_QMG_TCF_BASE(i), U32_MAX, st->bases[i]);
++		TCF_FIELD(woe + ZX133_WOE_TCF_DESCRD_BASE(i), U32_MAX,
++			  st->bases[i]);
++	}
++
++	for (i = 0; i < ZX133_TCF_SECTIONS; i += 2U) {
++		u32 qmg = 0, desc = 0, seq = 0;
++		u32 pair_mask = (i == 14U) ? 1U : 0x00010001U;
++
++		for (j = 0; j < 2U && i + j < ZX133_TCF_SECTIONS; j++) {
++			const struct zx133_tcf_section *s =
++				&zx133_tcf_sections[i + j];
++			u32 shift = j * 16U;
++
++			qmg |= ((u32)s->end | ((u32)s->code << 9)) << shift;
++			desc |= ((u32)s->code | ((u32)s->end << 3) |
++				 ((u32)s->ring << 12)) << shift;
++			seq |= (u32)s->end << shift;
++		}
++		TCF_FIELD(nppt + ZX133_QMG_TCF_CFG(i / 2U),
++			  0x0fffU * pair_mask, qmg);
++		TCF_FIELD(woe + ZX133_WOE_TCF_DESCRD_CFG(i / 2U),
++			  0x7fffU * pair_mask, desc);
++		/* WOE_SCH stores 14 partition boundaries (sec 0..13; 383 implicit) */
++		if (i < 14U)
++			TCF_FIELD(nppt + ZX133_WOE_SCH_SEQ_END(i / 2U),
++				  0x01ffU * pair_mask, seq);
++	}
++
++	/* Timer thresholds transposed across 4 words (word=s%4, byte=s/4): all 100 */
++	for (i = 0; i < 4U; i++)
++		TCF_FIELD(nppt + ZX133_WOE_SCH_TIMER_THD(i),
++			  (i == 3U) ? 0x00ffffffU : U32_MAX, 0x64646464U);
++	/* Timer unit selection for sec 0..14: all unit 0 */
++	TCF_FIELD(nppt + ZX133_WOE_SCH_TIMER_SEL, 0x3fffffffU, 0U);
++	/* Timer units 0..3: all 10 */
++	for (i = 0; i < 2U; i++)
++		TCF_FIELD(nppt + ZX133_WOE_SCH_TIMER_UNIT(i),
++			  U32_MAX, 0x000a000aU);
++
++	/* Dequeue threshold templates 0..14: [1, 2, 1, ..., 1]; preserve 15 for SER */
++	for (i = 0; i < 8U; i++)
++		TCF_FIELD(nppt + ZX133_WOE_SCH_DEQ_THD(i),
++			  (i == 7U) ? 0x01ffU : 0x01ff01ffU,
++			  i ? 0x00010001U : 0x00020001U);
++
++	/* Queue-group -> TX ring map for 45 groups of 8 queues (Q24..Q383) */
++	for (i = 0; i < ZX133_TCF_RING_GROUPS; i += 8U) {
++		u32 bits = 0, mask = 0;
++
++		for (j = 0; j < 8U && i + j < ZX133_TCF_RING_GROUPS; j++) {
++			u32 q_end = 31U + (i + j) * 8U;
++
++			while (sec < ZX133_TCF_SECTIONS &&
++			       zx133_tcf_sections[sec].end < q_end)
++				sec++;
++			if (sec >= ZX133_TCF_SECTIONS)
++				return -EINVAL;
++			bits |= (u32)zx133_tcf_sections[sec].ring << (4U * j);
++			mask |= 0x7U << (4U * j);
++		}
++		TCF_FIELD(nppt + ZX133_WOE_SCH_RING_MAP(i / 8U), mask, bits);
++	}
++
++	/* woe_sch_set_spend_byte(0) */
++	TCF_FIELD(nppt + ZX133_WOE_SCH_SPEND_BYTE, 0x3fU, 0U);
++
++	/*
++	 * Stock woeOtherSetting TCF thresholds (max_pkt_cnt_th = 2):
++	 *   hi = 315 + (10 - delta) * 2 = 335 - 2 * delta
++	 *   lo = 215 + (10 - delta) * 2 = 235 - 2 * delta
++	 */
++	st->hi_thd = 335U - 2U * st->delta;
++	st->lo_thd = 235U - 2U * st->delta;
++	for (i = 0; i < ZX133_WOE_MAX_TX_RINGS; i++) {
++		TCF_FIELD(woe + ZX133_WOE_TX_RING_HIGH_THD(i), 0x1ffU,
++			  st->hi_thd);
++		TCF_FIELD(woe + ZX133_WOE_TX_RING_LOW_THD(i), 0xffU,
++			  st->lo_thd);
++	}
++	for (i = 0; i < 3U; i++)
++		TCF_FIELD(woe + ZX133_WOE_TX_TOK_DDR_AEPT_GAP(i), 0xffU,
++			  st->lo_thd);
++
++#undef TCF_FIELD
++	if (pass != ZX133_TCF_PASS_RESTORE && n != ZX133_TCF_EXPECTED_FIELDS)
++		return -EIO;
++	return err;
++}
++
++static int zx133_tcf_check_fmt(void __iomem *nppt, void __iomem *woe)
++{
++	u32 mode = readl(woe + ZX133_WOE_TX_MODE_EN);
++
++	if ((mode & 0x1000bU) != 0x0000bU ||
++	    (readl(nppt + ZX133_NPPT_GLB_WOE_DESC_MODE) & 0x7U) != 0U ||
++	    (readl(woe + ZX133_WOE_TX_DESC_LEN) & 0x7fU) != 16U ||
++	    (readl(woe + ZX133_WOE_TXD_LEN) & 0xffU) != 76U ||
++	    (readl(woe + ZX133_WOE_DMAD_LEN) & 0x3fU) != 16U)
++		return -EINVAL;
++	return 0;
++}
++
++static int zx133_tcf_selectors_locked(void __iomem *nppt,
++				      struct zx133_tcf_prog_state *st,
++				      bool restore)
++{
++	unsigned int limit = restore ? st->sel_num : ZX133_TCF_QIDS;
++	unsigned int q;
++
++	for (q = 0; q < limit; q++) {
++		u32 val = 0;
++		int ret;
++
++		if (!restore) {
++			ret = zx133_tcf_ind_rw_locked(nppt, q, false, false,
++						      &val);
++			if (ret)
++				return ret;
++			st->old_sel[q] = (u8)val;
++			st->sel_num = q + 1U;
++		}
++		if (!st->old_sel[q])
++			continue;
++		val = restore ? st->old_sel[q] : 0U;
++		ret = zx133_tcf_ind_rw_locked(nppt, q, false, true, &val);
++		if (ret)
++			return ret;
++	}
++
++	for (q = 0; q < limit; q++) {
++		u32 val = 0;
++		u32 exp = restore ? st->old_sel[q] : 0U;
++		int ret = zx133_tcf_ind_rw_locked(nppt, q, false, false, &val);
++
++		if (ret)
++			return ret;
++		if (val != exp)
++			return -EIO;
++	}
++	return 0;
++}
++
++static int zx133_tcf_verify_locked(void __iomem *nppt, void __iomem *woe,
++				   phys_addr_t pa, size_t len,
++				   u32 *hi_out, u32 *lo_out)
++{
++	struct zx133_tcf_prog_state st = {};
++	int ret;
++
++	if (!nppt || !woe)
++		return -EINVAL;
++	if ((readl(nppt + ZX133_NPPT_GLB_EXTEND_MODE) & BIT(0)) ||
++	    !(readl(woe + ZX133_WOE_TX_MODE_EN) & BIT(2)))
++		return -EUCLEAN;
++	ret = zx133_tcf_check_fmt(nppt, woe);
++	if (ret)
++		return ret;
++	ret = zx133_tcf_calc_bases(pa, len, st.bases);
++	if (ret)
++		return ret;
++	st.delta = readl(woe + ZX133_WOE_EXT_QUE_THD_CFG) & 0xfU;
++	ret = zx133_tcf_program_words(nppt, woe, &st, ZX133_TCF_PASS_VERIFY);
++	if (!ret) {
++		if (hi_out)
++			*hi_out = st.hi_thd;
++		if (lo_out)
++			*lo_out = st.lo_thd;
++	}
++	return ret;
++}
++
++static int zx133_tcf_prepare_locked(void __iomem *nppt, void __iomem *woe,
++				    phys_addr_t pa, size_t len,
++				    u32 *hi_out, u32 *lo_out)
++{
++	struct zx133_tcf_prog_state st = {};
++	int ret;
++
++	if (!nppt || !woe)
++		return -EINVAL;
++	if (readl(woe + ZX133_WOE_TX_RING_EN) & 0x7fffU)
++		return -EBUSY;
++
++	/* Ensure desc_mode=0 (16B desc) and WSCH woe_spend_byte=0 after TM reset */
++	ret = zx133_tcf_rmw_verify(nppt + ZX133_NPPT_GLB_WOE_DESC_MODE,
++				   GENMASK(2, 0), 0U);
++	if (ret)
++		return ret;
++	ret = zx133_tcf_rmw_verify(nppt + ZX133_WSCH_SPEND_BYTE,
++				   GENMASK(15, 8), 0U);
++	if (ret)
++		return ret;
++	ret = zx133_tcf_check_fmt(nppt, woe);
++	if (ret)
++		return ret;
++	ret = zx133_tcf_calc_bases(pa, len, st.bases);
++	if (ret)
++		return ret;
++
++	ret = zx133_tcf_wait_done(nppt);
++	if (ret)
++		return ret;
++
++	st.delta = readl(woe + ZX133_WOE_EXT_QUE_THD_CFG) & 0xfU;
++	ret = zx133_tcf_program_words(nppt, woe, &st, ZX133_TCF_PASS_APPLY);
++	if (!ret)
++		ret = zx133_tcf_selectors_locked(nppt, &st, false);
++	if (!ret)
++		ret = zx133_tcf_program_words(nppt, woe, &st,
++					      ZX133_TCF_PASS_VERIFY);
++	if (!ret && (readl(woe + ZX133_WOE_TX_RING_EN) & 0x7fffU))
++		ret = -EUCLEAN;
++	if (!ret)
++		ret = zx133_tcf_rmw_verify(nppt + ZX133_NPPT_GLB_EXTEND_MODE,
++					   BIT(0), 0U);
++	if (!ret)
++		ret = zx133_tcf_rmw_verify(woe + ZX133_WOE_TX_MODE_EN,
++					   BIT(2), BIT(2));
++	if (!ret)
++		ret = zx133_tcf_all_empty_locked(nppt);
++	if (!ret) {
++		if (hi_out)
++			*hi_out = st.hi_thd;
++		if (lo_out)
++			*lo_out = st.lo_thd;
++		return 0;
++	}
++
++	/* Fail closed: restore EXT mode and original field values */
++	pr_warn("zx279133-tcf: init failed (%d), rolling back to EXT mode\n",
++		ret);
++	if (readl(woe + ZX133_WOE_TX_RING_EN) & 0x7fffU)
++		return -EUCLEAN;
++	(void)zx133_tcf_rmw_verify(woe + ZX133_WOE_TX_MODE_EN, BIT(2), 0U);
++	(void)zx133_tcf_rmw_verify(nppt + ZX133_NPPT_GLB_EXTEND_MODE,
++				   BIT(0), BIT(0));
++	if (st.sel_num)
++		(void)zx133_tcf_selectors_locked(nppt, &st, true);
++	(void)zx133_tcf_program_words(nppt, woe, &st, ZX133_TCF_PASS_RESTORE);
++	return ret;
++}
++
++#endif /* _ZX279133_TCF_H */
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -25,6 +25,7 @@
+ #include <linux/bitmap.h>
+ #include <linux/ctype.h>
+ #include <linux/debugfs.h>
++#include <linux/delay.h>
+ #include <linux/etherdevice.h>
+ #include <linux/hashtable.h>
+ #include <linux/if_arp.h>
+@@ -52,6 +53,7 @@
+ #include "zx279133.h"
+ #include "zx279133-host.h"
+ #include "zx279133-wifi.h"
++#include "zx279133-tcf.h"
+ 
+ static struct zx279133_eth __rcu *zx279133_wifi_primary_eth __read_mostly;
+ static DEFINE_MUTEX(zx279133_wifi_reg_lock);
+@@ -113,11 +115,60 @@ module_param_cb(wifi_wmm_qos, &zx279133_wifi_wmm_qos_ops, &wifi_wmm_qos, 0644);
+ MODULE_PARM_DESC(wifi_wmm_qos,
+ 		 "Map NPU-SQM v5 / OAF 3.0 queues to MT7916 WMM AC via PPU zfp-wmm (default: Y)");
+ 
++/*
++ * Experimental; stock G100P np.ko / mt_wifi.ko has no PS->IDM Q11 switch.
++ * Kept strictly default-OFF: when N, zte_wifi_vport_set_ps_punt() returns
++ * -EOPNOTSUPP immediately and SDT 0x65 r36[29] (ZX279133_WIFI_VPORT_F_IDM)
++ * is never set. See docs/experimental-hooks.md.
++ */
++static bool woe_ps_q11_punt;
++
++static int zx279133_woe_ps_q11_punt_set(const char *val,
++					const struct kernel_param *kp)
++{
++	struct zx279133_eth *eth;
++	bool old_v = READ_ONCE(woe_ps_q11_punt);
++	int ret = param_set_bool(val, kp);
++	unsigned int i;
++
++	if (ret || old_v == READ_ONCE(woe_ps_q11_punt))
++		return ret;
++
++	if (!READ_ONCE(woe_ps_q11_punt)) {
++		rcu_read_lock();
++		eth = rcu_dereference(zx279133_wifi_primary_eth);
++		if (eth) {
++			for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++)
++				WRITE_ONCE(eth->wifi_slots[i].ps_punt, false);
++			queue_work(system_percpu_wq, &eth->wifi_sync_work);
++		}
++		rcu_read_unlock();
++	}
++	return 0;
++}
++
++static const struct kernel_param_ops zx279133_woe_ps_q11_punt_ops = {
++	.set = zx279133_woe_ps_q11_punt_set,
++	.get = param_get_bool,
++};
++
++module_param_cb(woe_ps_q11_punt, &zx279133_woe_ps_q11_punt_ops,
++		&woe_ps_q11_punt, 0644);
++MODULE_PARM_DESC(woe_ps_q11_punt,
++		 "Experimental: enable PS-to-IDM-Q11 vport punt hook via SDT 0x65 r36[29] (not in stock; default: N)");
++
++bool zte_wifi_ps_q11_punt_enabled(void)
++{
++	return READ_ONCE(woe_ps_q11_punt);
++}
++EXPORT_SYMBOL_GPL(zte_wifi_ps_q11_punt_enabled);
+ static inline u32
+ zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
+ {
+ 	u32 flags = 0;
+ 
++	if (READ_ONCE(woe_ps_q11_punt) && READ_ONCE(s->ps_punt))
++		flags |= ZX279133_WIFI_VPORT_F_IDM;
+ 	if (READ_ONCE(s->isolate) && !READ_ONCE(s->is_mesh_backhaul))
+ 		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
+ 	if (READ_ONCE(s->hairpin_cpu))
+@@ -127,6 +178,226 @@ zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
+ 	return flags;
+ }
+ 
++/*
++ * Stock TCF hardware programming and WOE_SCH indirect RAM helpers.
++ * Lock order: datapath_lock (if held) -> w->lock (if held) -> np_ind_lock.
++ */
++static int zx279133_wifi_tcf_read_pending_eth(struct zx279133_eth *eth,
++					      u16 qid, u32 *pending)
++{
++	u32 gate;
++	int ret;
++
++	if (!eth || eth->is_zx279132 || !READ_ONCE(eth->hardware_prepared) ||
++	    !READ_ONCE(eth->woe_sch_prepared))
++		return -ENODEV;
++
++	mutex_lock(&eth->np_ind_lock);
++	gate = zx279133_nppt_gate_get(eth, ZX279133_SCH_AUTO_GATE_BIT);
++	ret = zx133_tcf_pending_locked(eth->base, qid, pending);
++	zx279133_nppt_gate_put(eth, gate);
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
++}
++
++int zx279133_wifi_tcf_hw_prepare(void __iomem *woe_base, phys_addr_t pool_pa,
++				 size_t pool_size, u32 *hi_out, u32 *lo_out)
++{
++	struct zx279133_eth *eth;
++	u32 gate;
++	int ret;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	rcu_read_unlock();
++	if (!eth)
++		return -ENODEV;
++	if (eth->is_zx279132 || eth->woe_ext_desc_32b)
++		return -EOPNOTSUPP;
++	if (!READ_ONCE(eth->hardware_prepared) ||
++	    !READ_ONCE(eth->qmg_prepared) ||
++	    !READ_ONCE(eth->woe_sch_prepared))
++		return -EAGAIN;
++
++	mutex_lock(&eth->np_ind_lock);
++	gate = zx279133_nppt_gate_get(eth, ZX279133_SCH_AUTO_GATE_BIT);
++	ret = zx133_tcf_prepare_locked(eth->base, woe_base, pool_pa, pool_size,
++				       hi_out, lo_out);
++	zx279133_nppt_gate_put(eth, gate);
++	mutex_unlock(&eth->np_ind_lock);
++	if (ret)
++		atomic64_inc(&eth->wifi_tcf_hw_errors);
++	return ret;
++}
++
++int zx279133_wifi_tcf_hw_verify(void __iomem *woe_base, phys_addr_t pool_pa,
++				size_t pool_size, u32 *hi_out, u32 *lo_out)
++{
++	struct zx279133_eth *eth;
++	u32 gate;
++	int ret;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	rcu_read_unlock();
++	if (!eth || eth->is_zx279132 || !READ_ONCE(eth->hardware_prepared) ||
++	    !READ_ONCE(eth->qmg_prepared) || !READ_ONCE(eth->woe_sch_prepared))
++		return -ENODEV;
++
++	mutex_lock(&eth->np_ind_lock);
++	gate = zx279133_nppt_gate_get(eth, ZX279133_SCH_AUTO_GATE_BIT);
++	ret = zx133_tcf_verify_locked(eth->base, woe_base, pool_pa, pool_size,
++				      hi_out, lo_out);
++	zx279133_nppt_gate_put(eth, gate);
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
++}
++
++void zx279133_wifi_tcf_set_active(bool active)
++{
++	struct zx279133_eth *eth;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (eth)
++		WRITE_ONCE(eth->wifi_tcf_active, active);
++	rcu_read_unlock();
++}
++
++void zx279133_wifi_tcf_fill_stats(struct zte_woe_tcf_status *st)
++{
++	struct zx279133_eth *eth;
++	unsigned long flags;
++	unsigned int q;
++
++	if (!st)
++		return;
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	if (!eth) {
++		rcu_read_unlock();
++		return;
++	}
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	for (q = ZX133_TCF_B0_STA_BASE;
++	     q < ZX133_TCF_B0_STA_BASE + ZX133_TCF_B0_STA_COUNT; q++) {
++		if (test_bit(q, eth->wifi_tcf_qid_used))
++			st->b0_active_qids++;
++	}
++	for (q = ZX133_TCF_B1_STA_BASE;
++	     q < ZX133_TCF_B1_STA_BASE + ZX133_TCF_B1_STA_COUNT; q++) {
++		if (test_bit(q, eth->wifi_tcf_qid_used))
++			st->b1_active_qids++;
++	}
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++
++	st->qid_allocs = (u64)atomic64_read(&eth->wifi_tcf_qid_allocs);
++	st->qid_frees = (u64)atomic64_read(&eth->wifi_tcf_qid_frees);
++	st->qid_overflows = (u64)atomic64_read(&eth->wifi_tcf_qid_overflows);
++	st->retire_nonempty = (u64)atomic64_read(&eth->wifi_tcf_retire_nonempty);
++	st->tid_writes = (u64)atomic64_read(&eth->wifi_tcf_tid_writes);
++	st->hw_errors = (u64)atomic64_read(&eth->wifi_tcf_hw_errors);
++	rcu_read_unlock();
++}
++
++void zx279133_wifi_tcf_dump_pending(struct seq_file *s)
++{
++	struct zx279133_eth *eth;
++	u16 q;
++	u32 shown = 0;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	rcu_read_unlock();
++	if (!eth || eth->is_zx279132 || !READ_ONCE(eth->wifi_tcf_active) ||
++	    !READ_ONCE(eth->hardware_prepared) || !READ_ONCE(eth->woe_sch_prepared))
++		return;
++
++	for (q = ZX133_TCF_B0_SHARED_QID;
++	     q < ZX133_TCF_B1_STA_BASE + ZX133_TCF_B1_STA_COUNT; q++) {
++		u32 pend = 0;
++
++		if (zx279133_wifi_tcf_read_pending_eth(eth, q, &pend) || !pend)
++			continue;
++		if (!shown)
++			seq_puts(s, "  tcf_pending:");
++		if (shown < 16U)
++			seq_printf(s, " q%u=%u", q, pend);
++		shown++;
++	}
++	if (shown > 16U)
++		seq_printf(s, " (+%u more)", shown - 16U);
++	if (shown)
++		seq_putc(s, '\n');
++}
++
++/* Allocate a per-STA TCF QID (25..63 on band 0, 65..191 on band 1; fallback 24/64) */
++static u16 zx279133_wifi_tcf_alloc_qid_locked(struct zx279133_eth *eth,
++					      u8 band_idx, bool *dedicated)
++{
++	unsigned int base = (band_idx & 1U) ? ZX133_TCF_B1_STA_BASE :
++					      ZX133_TCF_B0_STA_BASE;
++	unsigned int end = base + ((band_idx & 1U) ? ZX133_TCF_B1_STA_COUNT :
++						     ZX133_TCF_B0_STA_COUNT);
++	unsigned long q;
++
++	lockdep_assert_held(&eth->wifi_sta_lock);
++	q = find_next_zero_bit(eth->wifi_tcf_qid_used, end, base);
++	if (q < end) {
++		__set_bit(q, eth->wifi_tcf_qid_used);
++		*dedicated = true;
++		atomic64_inc(&eth->wifi_tcf_qid_allocs);
++		return (u16)q;
++	}
++	*dedicated = false;
++	atomic64_inc(&eth->wifi_tcf_qid_overflows);
++	return (band_idx & 1U) ? ZX133_TCF_B1_SHARED_QID :
++				 ZX133_TCF_B0_SHARED_QID;
++}
++
++static void zx279133_wifi_tcf_free_qid_locked(struct zx279133_eth *eth,
++					      u16 qid, bool dedicated)
++{
++	lockdep_assert_held(&eth->wifi_sta_lock);
++	if (!dedicated || qid < ZX133_TCF_B0_STA_BASE || qid >= ZX133_TCF_QIDS)
++		return;
++	if (__test_and_clear_bit(qid, eth->wifi_tcf_qid_used))
++		atomic64_inc(&eth->wifi_tcf_qid_frees);
++}
++
++/* Allocate or refresh per-STA TCF QID before writing SDT 0x67 TIDs */
++static bool zx279133_wifi_tcf_prepare_sta_qid(struct zx279133_eth *eth,
++					      unsigned int wcid,
++					      struct zx279133_wifi_sta_entry *snap)
++{
++	bool tcf_on = READ_ONCE(eth->wifi_tcf_active);
++	bool changed = false;
++	unsigned long flags;
++
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	if (snap->tcf_qid && (!tcf_on || snap->tcf_band != snap->band_idx)) {
++		zx279133_wifi_tcf_free_qid_locked(eth, snap->tcf_qid,
++						  snap->tcf_dedicated);
++		snap->tcf_qid = 0;
++		snap->tcf_dedicated = false;
++		eth->wifi_stas[wcid].tcf_qid = 0;
++		eth->wifi_stas[wcid].tcf_dedicated = false;
++		changed = true;
++	}
++	if (tcf_on && !snap->tcf_qid) {
++		snap->tcf_qid = zx279133_wifi_tcf_alloc_qid_locked(
++			eth, snap->band_idx, &snap->tcf_dedicated);
++		snap->tcf_band = snap->band_idx;
++		eth->wifi_stas[wcid].tcf_qid = snap->tcf_qid;
++		eth->wifi_stas[wcid].tcf_band = snap->tcf_band;
++		eth->wifi_stas[wcid].tcf_dedicated = snap->tcf_dedicated;
++		eth->wifi_stas[wcid].tcf_retire_retries = 0;
++		changed = true;
++	}
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++	return changed;
++}
++
+ static bool zx279133_wifi_any_mc2uc(const struct zx279133_eth *eth)
+ {
+ 	unsigned int i;
+@@ -242,9 +513,13 @@ static bool zx279133_wifi_classify_netdev(const struct net_device *dev,
+ 		/*
+ 		 * Distinguish 5GHz/6GHz secondary band on mac80211/mt76 across
+ 		 * multi-phy (phy1-ap*, wlan1*), single-wiphy multi-radio
+-		 * (phy0.1-ap*, dev_port & 1), and multi-BSS (wlan1-1) naming.
++		 * (phy0.1-ap*, phy2.1-ap*, dev_port & 1), and multi-BSS
++		 * (wlan1-1) naming. Guard phy1/phy2 against single-wiphy
++		 * multi-radio band-0 names after reload (e.g. phy1.0-ap0,
++		 * phy2.0-ap0) so band 0 stays on even vport 16.
+ 		 */
+-		if (strstr(n, "phy1") || strstr(n, "phy2") ||
++		if ((!strstr(n, ".0-") &&
++		     (strstr(n, "phy1") || strstr(n, "phy2"))) ||
+ 		    strstr(n, ".1-") || strstr(n, ".2-") ||
+ 		    !strncmp(n, "wlan1", 5) || !strncmp(n, "wlan2", 5) ||
+ 		    (dev->dev_port & 1U))
+@@ -846,6 +1121,10 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
+ 		return;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
++	if (woe_hw && !eth->is_zx279132)
++		WRITE_ONCE(eth->wifi_tcf_active,
++			   zx279133_woe_tcf_sync_on_reprogram(
++				   READ_ONCE(eth->wifi_woe_ppu_armed)));
+ 	WRITE_ONCE(eth->wifi_woe_hw_active, woe_hw);
+ 	/*
+ 	 * Zero-touch fast exit on non-Wi-Fi boards (SR1010 / SG350H / F7005MV3
+@@ -881,10 +1160,13 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
+ 	/* Program MC/BC reserved SDT 0x67 TID slots (148..149 -> 1184..1199) */
+ 	for (b = 0; b < 2U; b++) {
+ 		u16 base = ZX279133_WIFI_MC_TID_SLOT(b) * 8U;
++		u16 mc_qid = (woe_hw && READ_ONCE(eth->wifi_tcf_active)) ?
++			     (b ? ZX133_TCF_B1_SHARED_QID :
++				  ZX133_TCF_B0_SHARED_QID) : 0U;
+ 
+ 		for (t = 0; t < 8U; t++)
+ 			(void)zx279133_np_wltbl_tid_write_locked(
+-				eth, base + t, b, 0, false, woe_hw);
++				eth, base + t, b, mc_qid, 0, false, woe_hw);
+ 	}
+ 
+ 	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+@@ -1908,6 +2190,61 @@ int zte_wltbl_bssid_update(u8 vport, const u8 *bssid, u8 band_idx, bool valid)
+ }
+ EXPORT_SYMBOL_GPL(zte_wltbl_bssid_update);
+ 
++int zte_wifi_vport_set_ps_punt(u8 vport, bool asleep)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_wifi_slot *sl;
++	u8 bssid[ETH_ALEN];
++	u8 band_idx, bss_idx;
++	bool was_ps, up;
++	int ret = -ENODEV;
++
++	if (!READ_ONCE(woe_ps_q11_punt))
++		return -EOPNOTSUPP;
++	if (vport < ZX279133_WIFI_VPORT_BASE ||
++	    vport > ZX279133_WIFI_DYN_VPORT_MAX)
++		return -EINVAL;
++
++	rcu_read_lock();
++	eth = rcu_dereference(zx279133_wifi_primary_eth);
++	rcu_read_unlock();
++	if (!eth || eth->is_zx279132)
++		return -ENODEV;
++
++	sl = &eth->wifi_slots[vport - ZX279133_WIFI_VPORT_BASE];
++	if (!READ_ONCE(sl->used) || READ_ONCE(sl->is_usb))
++		return -ENOENT;
++
++	was_ps = READ_ONCE(sl->ps_punt);
++	if (was_ps == asleep)
++		return 0;
++
++	WRITE_ONCE(sl->ps_punt, asleep);
++	band_idx = READ_ONCE(sl->band_idx);
++	bss_idx = READ_ONCE(sl->bss_idx);
++	up = READ_ONCE(sl->up);
++	ether_addr_copy(bssid, sl->bssid);
++
++	mutex_lock(&eth->datapath_lock);
++	if (!READ_ONCE(woe_ps_q11_punt)) {
++		WRITE_ONCE(sl->ps_punt, false);
++		ret = -EOPNOTSUPP;
++	} else if (eth->hardware_prepared) {
++		ret = zx279133_np_wltbl_bssid_write_locked(
++			eth, vport, bssid, band_idx, bss_idx,
++			zx279133_wifi_slot_policy_flags(sl), up);
++		if (!ret)
++			atomic64_inc(&eth->wifi_ps_q11_switches);
++		else
++			WRITE_ONCE(sl->ps_punt, was_ps);
++	} else {
++		ret = 0;
++	}
++	mutex_unlock(&eth->datapath_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_wifi_vport_set_ps_punt);
++
+ /*
+  * Build 256-bit (8-word) SE Hash SDT 0x6e (staid) ZCAM entry:
+  *   bytes[31]     = 0xc0 (width=2, age=0, hash_id=0)
+@@ -2015,6 +2352,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 		struct zx279133_wifi_ba_entry bsnap;
+ 		unsigned long flags;
+ 		u16 sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
++		u16 sta_tcf_qid = 0;
+ 		u8 band_idx = 0;
+ 		bool sta_has_slot = false, sta_alive = false, tid_reused = false;
+ 		int del_ret = 0;
+@@ -2036,6 +2374,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 		    ZX279133_WIFI_MAX_STA_SLOTS) {
+ 			sta_slot = eth->wifi_stas[bsnap.wcid].sta_slot;
+ 			band_idx = eth->wifi_stas[bsnap.wcid].band_idx;
++			sta_tcf_qid = eth->wifi_stas[bsnap.wcid].tcf_qid;
+ 			sta_alive = eth->wifi_stas[bsnap.wcid].valid;
+ 			sta_has_slot = true;
+ 		}
+@@ -2061,7 +2400,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 			if (sta_has_slot && !tid_reused)
+ 				(void)zx279133_np_wltbl_tid_write_locked(
+ 					eth, sta_slot * 8U + (bsnap.tid & 7U),
+-					band_idx, 0, false, sta_alive);
++					band_idx, sta_alive ? sta_tcf_qid : 0U,
++					0, false, sta_alive);
+ 			(void)zx279133_np_wltbl_baid_update_locked(
+ 				eth, (u8)b, bsnap.wcid,
+ 				bsnap.vport, bsnap.tid, false);
+@@ -2173,6 +2513,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 
+ 			if (!snap.valid) {
++				bool defer_qid_free = false;
++
+ 				/* OEM STA DOWN order: invalidate TIDs first, delete ZCAM last */
+ 				if (snap.hw_programmed &&
+ 				    snap.sta_slot < ZX279133_WIFI_MAX_STA_SLOTS) {
+@@ -2181,7 +2523,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 					for (t = 0; t < 8U; t++)
+ 						(void)zx279133_np_wltbl_tid_write_locked(
+ 							eth, base + t, snap.band_idx,
+-							0, false, false);
++							0, 0, false, false);
+ 				}
+ 				if (snap.zcam_valid) {
+ 					(void)zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
+@@ -2200,6 +2542,24 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 					snap.mul_zcam_valid = false;
+ 				}
+ 				topology_changed = true;
++				if (snap.tcf_dedicated && snap.tcf_qid &&
++				    READ_ONCE(eth->wifi_tcf_active)) {
++					u32 pend = 0;
++					unsigned int poll;
++
++					for (poll = 0; poll < 20U; poll++) {
++						if (zx279133_wifi_tcf_read_pending_eth(
++							    eth, snap.tcf_qid, &pend) ||
++						    !pend)
++							break;
++						udelay(50);
++					}
++					if (pend) {
++						atomic64_inc(&eth->wifi_tcf_retire_nonempty);
++						if (snap.tcf_retire_retries < 5U)
++							defer_qid_free = true;
++					}
++				}
+ 				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+ 				eth->wifi_stas[i].zcam_valid = false;
+ 				eth->wifi_stas[i].mul_zcam_valid = false;
+@@ -2209,14 +2569,27 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 				eth_zero_addr(eth->wifi_stas[i].zcam_mac);
+ 				eth->wifi_stas[i].mul_zcam_mp = 0;
+ 				if (!eth->wifi_stas[i].valid && !eth->wifi_stas[i].dirty) {
+-					if (eth->wifi_stas[i].sta_slot <
+-					    ZX279133_WIFI_MAX_STA_SLOTS)
+-						clear_bit(eth->wifi_stas[i].sta_slot,
+-							  eth->wifi_sta_slot_used);
+-					eth->wifi_stas[i].sta_slot =
+-						ZX279133_WIFI_MAX_STA_SLOTS;
+-					eth->wifi_stas[i].dl_plcr_en = false;
+-					eth->wifi_stas[i].dl_plcr_bucket = 0;
++					if (defer_qid_free) {
++						eth->wifi_stas[i].tcf_retire_retries++;
++						eth->wifi_stas[i].dirty = true;
++						retry = true;
++						retry_fast = true;
++					} else {
++						zx279133_wifi_tcf_free_qid_locked(
++							eth, eth->wifi_stas[i].tcf_qid,
++							eth->wifi_stas[i].tcf_dedicated);
++						eth->wifi_stas[i].tcf_qid = 0;
++						eth->wifi_stas[i].tcf_dedicated = false;
++						eth->wifi_stas[i].tcf_retire_retries = 0;
++						if (eth->wifi_stas[i].sta_slot <
++						    ZX279133_WIFI_MAX_STA_SLOTS)
++							clear_bit(eth->wifi_stas[i].sta_slot,
++								  eth->wifi_sta_slot_used);
++						eth->wifi_stas[i].sta_slot =
++							ZX279133_WIFI_MAX_STA_SLOTS;
++						eth->wifi_stas[i].dl_plcr_en = false;
++						eth->wifi_stas[i].dl_plcr_bucket = 0;
++					}
+ 				} else if (eth->wifi_stas[i].valid ||
+ 					   eth->wifi_stas[i].dirty) {
+ 					eth->wifi_stas[i].dirty = true;
+@@ -2255,7 +2628,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 							(void)zx279133_np_wltbl_tid_write_locked(
+ 								eth, base + t,
+ 								snap.band_idx,
+-								0, false, false);
++								0, 0, false, false);
+ 					}
+ 					if (snap.zcam_valid) {
+ 						(void)zte_nppt_zcam_write(
+@@ -2286,6 +2659,12 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 					eth->wifi_stas[i].mul_zcam_mp = 0;
+ 					if (!eth->wifi_stas[i].valid &&
+ 					    !eth->wifi_stas[i].dirty) {
++						zx279133_wifi_tcf_free_qid_locked(
++							eth, eth->wifi_stas[i].tcf_qid,
++							eth->wifi_stas[i].tcf_dedicated);
++						eth->wifi_stas[i].tcf_qid = 0;
++						eth->wifi_stas[i].tcf_dedicated = false;
++						eth->wifi_stas[i].tcf_retire_retries = 0;
+ 						if (eth->wifi_stas[i].sta_slot <
+ 						    ZX279133_WIFI_MAX_STA_SLOTS)
+ 							clear_bit(eth->wifi_stas[i].sta_slot,
+@@ -2304,15 +2683,22 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 				}
+ 
+ 				if (same_zcam_key) {
++					bool tcf_qid_changed;
++
+ 					zb = snap.zblock;
+ 					zc = snap.zcell;
+ 					za = snap.zaddr;
+-					if (!snap.tid_programmed || topo_delta) {
++					tcf_qid_changed =
++						zx279133_wifi_tcf_prepare_sta_qid(
++							eth, i, &snap);
++					if (!snap.tid_programmed || topo_delta ||
++					    tcf_qid_changed) {
+ 						for (t = 0; t < 8U; t++)
+ 							(void)zx279133_np_wltbl_tid_write_locked(
+ 								eth,
+ 								snap.sta_slot * 8U + t,
+ 								snap.band_idx,
++								snap.tcf_qid,
+ 								tid_baid[t],
+ 								tid_ba_valid[t],
+ 								true);
+@@ -2398,12 +2784,16 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 						continue;
+ 					}
+ 
++					(void)zx279133_wifi_tcf_prepare_sta_qid(
++						eth, i, &snap);
++
+ 					/* OEM STA UP order: populate 8 TIDs in SDT 0x67 BEFORE writing ZCAM */
+ 					for (t = 0; t < 8U; t++)
+ 						(void)zx279133_np_wltbl_tid_write_locked(
+ 							eth,
+ 							snap.sta_slot * 8U + t,
+ 							snap.band_idx,
++							snap.tcf_qid,
+ 							tid_baid[t],
+ 							tid_ba_valid[t], true);
+ 
+@@ -2571,6 +2961,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 		struct zx279133_wifi_ba_entry bsnap;
+ 		unsigned long flags;
+ 		u16 sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
++		u16 sta_tcf_qid = 0;
+ 		u8 band_idx = 0;
+ 		bool sta_owned = false;
+ 
+@@ -2595,6 +2986,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 		    ZX279133_WIFI_MAX_STA_SLOTS) {
+ 			sta_slot = eth->wifi_stas[bsnap.wcid].sta_slot;
+ 			band_idx = eth->wifi_stas[bsnap.wcid].band_idx;
++			sta_tcf_qid = eth->wifi_stas[bsnap.wcid].tcf_qid;
+ 			sta_owned = true;
+ 		}
+ 		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+@@ -2614,7 +3006,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 
+ 				(void)zx279133_np_wltbl_tid_write_locked(
+ 					eth, sta_slot * 8U + (bsnap.tid & 7U),
+-					band_idx, 0, false, true);
++					band_idx, sta_tcf_qid, 0, false, true);
+ 				(void)zx279133_np_wltbl_baid_update_locked(
+ 					eth, (u8)b, bsnap.wcid,
+ 					bsnap.vport, bsnap.tid, false);
+@@ -2665,7 +3057,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+ 					bsnap.vport, bsnap.tid, true);
+ 				(void)zx279133_np_wltbl_tid_write_locked(
+ 					eth, sta_slot * 8U + (bsnap.tid & 7U),
+-					band_idx, (u8)b, true, true);
++					band_idx, sta_tcf_qid, (u8)b, true,
++					true);
+ 				if (bsnap.bar_dirty)
+ 					(void)zx279133_np_reorder_ba_cmd_locked(
+ 						eth, (u8)b,
+@@ -2902,6 +3295,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
+ 	struct zx279133_eth *eth;
+ 	unsigned long flags;
+ 	u16 sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
++	u16 sta_tcf_qid = 0;
+ 	u8 band_idx = 0;
+ 	bool sta_owned = false;
+ 	int ret = -ENODEV;
+@@ -2924,6 +3318,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
+ 		    eth->wifi_stas[wcid].sta_slot < ZX279133_WIFI_MAX_STA_SLOTS) {
+ 			sta_slot = eth->wifi_stas[wcid].sta_slot;
+ 			band_idx = eth->wifi_stas[wcid].band_idx;
++			sta_tcf_qid = eth->wifi_stas[wcid].tcf_qid;
+ 			sta_owned = true;
+ 		}
+ 		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+@@ -2936,7 +3331,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
+ 		if (!ret && sta_owned)
+ 			(void)zx279133_np_wltbl_tid_write_locked(
+ 				eth, sta_slot * 8U + (tid & 7U), band_idx,
+-				baid, valid, true);
++				sta_tcf_qid, baid, valid, true);
+ 	}
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
+@@ -3669,6 +4064,27 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
+ 			   eth->is_zx279132 ? "q378" : "q393",
+ 			   enq1, prob1, pass1, tail1);
+ 	}
++	seq_printf(s, "policy: qmode=%s ps_q11_punt=%u(sw=%lld)\n",
++		   READ_ONCE(eth->wifi_tcf_active) ? "tcf" : "ext",
++		   READ_ONCE(woe_ps_q11_punt) ? 1U : 0U,
++		   (long long)atomic64_read(&eth->wifi_ps_q11_switches));
++	if (READ_ONCE(eth->wifi_tcf_active)) {
++		seq_puts(s, "tcf_stas:");
++		spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++		for_each_set_bit(i, eth->wifi_wcid_valid,
++				 ZX279133_WIFI_MAX_WCIDS) {
++			const struct zx279133_wifi_sta_entry *se =
++				&eth->wifi_stas[i];
++
++			if (!se->valid || !se->tcf_qid)
++				continue;
++			seq_printf(s, " wcid%u(vp%u,b%u)=q%u%s",
++				   se->wcid, se->vport, se->band_idx,
++				   se->tcf_qid, se->tcf_dedicated ? "" : "*");
++		}
++		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++		seq_putc(s, '\n');
++	}
+ 	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
+ 
+ 	mutex_lock(&zx279133_wifi_reg_lock);
+@@ -3992,6 +4408,7 @@ static void zx279133_wifi_cleanup_action(void *data)
+ 			eth->wifi_stas[i].tid_programmed = false;
+ 		}
+ 		bitmap_zero(eth->wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);
++		bitmap_zero(eth->wifi_tcf_qid_used, ZX133_TCF_QIDS);
+ 		hash_init(eth->wifi_sta_by_mac);
+ 		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+ 	}
+@@ -4087,6 +4504,7 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
+ 	atomic_set(&eth->wifi_rx_rls_active, 0);
+ 	bitmap_zero(eth->wifi_sta_slot_used, ZX279133_WIFI_MAX_STA_SLOTS);
+ 	bitmap_zero(eth->wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);
++	bitmap_zero(eth->wifi_tcf_qid_used, ZX133_TCF_QIDS);
+ 	hash_init(eth->wifi_sta_by_mac);
+ 	for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
+ 		INIT_HLIST_NODE(&eth->wifi_stas[i].mac_node);
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -52,6 +52,7 @@ struct seq_file;
+ #define ZX279133_WLTBL_MUL_SELECTOR	0x07U
+ 
+ /* SDT 0x65 (bssid) bnode[3] (r36) Phase C zfp-wmm per-VAP policy bits */
++#define ZX279133_WIFI_VPORT_F_IDM		BIT(29)	/* experimental: D-16a PC 4887 -> Q11 punt */
+ #define ZX279133_WIFI_VPORT_F_ISOLATE		BIT(24)	/* zfp-wmm: 0-CPU hairpin DROP -> PC 4256 */
+ #define ZX279133_WIFI_VPORT_F_HAIRPIN_CPU	BIT(23)	/* zfp-wmm: hairpin CPU 0x65 trap -> PC 4789 */
+ #define ZX279133_WIFI_VPORT_F_MC2UC		BIT(22)	/* zfp-wmm: per-VAP SDT 0x6f MC-to-UC gate */
+@@ -63,6 +64,9 @@ struct zx279133_wifi_sta_entry {
+ 	struct hlist_node mac_node;
+ 	u16 wcid;
+ 	u16 sta_slot;
++	u16 tcf_qid;
++	u8 tcf_band;
++	u8 tcf_retire_retries;
+ 	u8 vport;
+ 	u8 bss_idx;
+ 	u8 band_idx;
+@@ -80,6 +84,7 @@ struct zx279133_wifi_sta_entry {
+ 	u8 dl_plcr_bucket;
+ 	u8 zcam_retries;
+ 	bool dl_plcr_en;
++	bool tcf_dedicated;
+ 	unsigned long last_hw_active;
+ 	bool valid;
+ 	bool zcam_valid;
+@@ -133,6 +138,7 @@ struct zx279133_wifi_slot {
+ 	bool isolate;
+ 	bool hairpin_cpu;
+ 	bool mc2uc;
++	bool ps_punt;
+ 	bool is_mesh_backhaul;
+ 	bool gro_disabled;
+ 	netdev_features_t gro_lro_saved;
+@@ -179,6 +185,15 @@ u32 zx279133_wifi_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+ void zx279133_wifi_sync_rls_irq(void);
+ void __iomem *zx279133_wifi_get_nppt_base(void);
+ bool zte_woe_get_reorder_ddr(phys_addr_t *pa, size_t *sz);
++u32 zte_woe_get_tx_buf_size(void);
++bool zx279133_woe_tcf_sync_on_reprogram(bool ppu_armed);
++int zx279133_wifi_tcf_hw_prepare(void __iomem *woe_base, phys_addr_t pool_pa,
++				 size_t pool_size, u32 *hi_out, u32 *lo_out);
++int zx279133_wifi_tcf_hw_verify(void __iomem *woe_base, phys_addr_t pool_pa,
++				size_t pool_size, u32 *hi_out, u32 *lo_out);
++void zx279133_wifi_tcf_set_active(bool active);
++void zx279133_wifi_tcf_fill_stats(struct zte_woe_tcf_status *st);
++void zx279133_wifi_tcf_dump_pending(struct seq_file *s);
+ 
+ /* NP & IDM helpers in zx279133-np.c / zx279133-idm.c */
+ int zx279133_np_wifi_port_setup(struct zx279133_eth *eth, u8 vport, bool wan);
+@@ -190,8 +205,8 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
+ 					 bool valid);
+ void zx279133_wifi_sync_global_locked(struct zx279133_eth *eth);
+ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
+-				       u8 band_idx, u8 baid, bool baid_valid,
+-				       bool valid);
++				       u8 band_idx, u16 tcf_qid, u8 baid,
++				       bool baid_valid, bool valid);
+ int zx279133_np_wltbl_baid_update_locked(struct zx279133_eth *eth, u8 baid,
+ 					 u16 wcid, u8 vport, u8 tid,
+ 					 bool valid);
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -62,7 +62,7 @@
+ #define ZTE_WOE_BAND0_TOKEN_COUNT	2048U /* 1024..3071 (inside Band0 0..4095) */
+ #define ZTE_WOE_BAND1_TOKEN_START	4096U
+ #define ZTE_WOE_BAND1_TOKEN_COUNT	4096U /* 4096..8191 (Issue #49 + MT7916 Band1) */
+-#define ZTE_WOE_MAX_TOKENS_PER_PORT	8192U
++#define ZTE_WOE_MAX_TOKENS_PER_PORT	16384U
+ #define ZTE_WOE_DEFERRED_FREE_MAX		ZTE_WOE_MAX_TOKENS_PER_PORT
+ #define ZTE_WOE_RX_SLAB_REJECT_MAX		16U
+ #define ZTE_WOE_RX_SLAB_SLOT_SHIFT		11U
+@@ -116,6 +116,33 @@ static_assert(ZTE_WOE_RX_SLAB_MAX_SLOTS < ZTE_WOE_SPSC_RING_SIZE);
+ #define ZTE_WOE_CPU_RING_MAX		ZTE_WOE_7916_CPU_RING_BAND1
+ #define ZTE_WOE_TX_BUFRING_MAX		(ZTE_WOE_TX_TOKRING_OFFSET / 4U)
+ 
++/*
++ * DT layout (G100P: stock woe_global_cfg.dat band sizes) on the &woe node:
++ *   zte,woe-band-tokens = <start0 count0>, <start1 count1>;
++ *   zte,woe-band-buffers = <nbuf0 nbuf1>;
++ * Band slices are packed from 0 (1 MiB rings + nbuf x 2 KiB, 64 KiB aligned),
++ * then TKPLA (256 KiB) and the BA reorder area up to the end of woe_ddr.
++ * A BP ring deeper than 8192 moves from slice offset 0 into the free
++ * 0x90000..0xc0000 window between the CPU TXD ring (2560 x 128 B at most)
++ * and the WOE TXD ring; the token ring at 0x8000 holds 16384 entries.
++ * Without the properties the layout above is used.
++ */
++#define ZTE_WOE_TX_BUFRING_HI_OFFSET	0x00090000U
++#define ZTE_WOE_TX_BUFRING_HI_MAX	((ZTE_WOE_133_TX_TXDRING_OFFSET - \
++					  ZTE_WOE_TX_BUFRING_HI_OFFSET) / 4U)
++#define ZTE_WOE_TX_TOKRING_MAX		((ZTE_WOE_TX_DMADRING_OFFSET - \
++					  ZTE_WOE_TX_TOKRING_OFFSET) / 2U)
++#define ZTE_WOE_TKPLA_DDR_SIZE		(ZTE_WOE_REORDER_DDR_OFFSET - \
++					 ZTE_WOE_TKPLA_DDR_OFFSET)
++#define ZTE_WOE_DT_TOKEN_END		0x8000U	/* 15-bit TXFREE MSDU id */
++#define ZTE_WOE_DT_SLICE_ALIGN		0x10000U
++#define ZTE_WOE_TX_BUF_SIZE_MIN		1600U	/* stock G100P woe_global_cfg.dat */
++#define ZTE_WOE_G100P_B0_SLICE_SIZE	(ZTE_WOE_TX_BUF_POOL_OFFSET + \
++					 8192U * ZTE_WOE_TX_BUF_SIZE_MIN)
++#define ZTE_WOE_G100P_B1_SLICE_SIZE	(ZTE_WOE_TX_BUF_POOL_OFFSET + \
++					 16384U * ZTE_WOE_TX_BUF_SIZE_MIN)
++#define ZTE_WOE_G100P_DDR_SIZE		0x04000000U /* 64 MiB woe_ddr_reserved */
++
+ static_assert(ZTE_WOE_BAND0_TOKEN_START + ZTE_WOE_BAND0_TOKEN_COUNT <=
+ 	      ZTE_WOE_BAND1_TOKEN_START);
+ static_assert(ZTE_WOE_BAND1_TOKEN_START + ZTE_WOE_BAND1_TOKEN_COUNT <= 8192U);
+@@ -149,6 +176,26 @@ static_assert(ZTE_WOE_133_TX_TXDRING_OFFSET +
+ 	      ZTE_WOE_WFDMA_MAX_SAFE_DEPTH * ZTE_WOE_CPU_TXD_STRIDE <=
+ 	      ZTE_WOE_TX_BUF_POOL_OFFSET);
+ static_assert(ZTE_WOE_WFDMA_MAX_SAFE_DEPTH == 2048U);
++static_assert(ZTE_WOE_CPU_TXDRING_OFFSET +
++	      ZTE_WOE_CPU_RING_MAX * ZTE_WOE_CPU_TXD_STRIDE <=
++	      ZTE_WOE_TX_BUFRING_HI_OFFSET);
++static_assert(ZTE_WOE_TX_TOKRING_MAX >= ZTE_WOE_MAX_TOKENS_PER_PORT);
++static_assert(ZTE_WOE_TKPLA_DEPTH * 8U <= ZTE_WOE_TKPLA_DDR_SIZE);
++static_assert(ZTE_WOE_DT_TOKEN_END - 1U <= U16_MAX);
++/* Compile-time G100P 64 MiB TCF woe_ddr layout & non-overlap checks */
++static_assert(ZTE_WOE_G100P_B0_SLICE_SIZE == 0x00d80000U);
++static_assert(ZTE_WOE_G100P_B1_SLICE_SIZE == 0x01a00000U);
++static_assert((ZTE_WOE_G100P_B0_SLICE_SIZE & (ZTE_WOE_DT_SLICE_ALIGN - 1U)) == 0U);
++static_assert((ZTE_WOE_G100P_B1_SLICE_SIZE & (ZTE_WOE_DT_SLICE_ALIGN - 1U)) == 0U);
++static_assert((ZX133_TCF_POOL_RESERVE & (ZTE_WOE_DT_SLICE_ALIGN - 1U)) == 0U);
++static_assert(ZTE_WOE_G100P_B0_SLICE_SIZE + ZTE_WOE_G100P_B1_SLICE_SIZE +
++	      ZTE_WOE_TKPLA_DDR_SIZE + ZX133_TCF_POOL_RESERVE <
++	      ZTE_WOE_G100P_DDR_SIZE);
++
++static int woe_tcf_mode = -1;
++module_param(woe_tcf_mode, int, 0444);
++MODULE_PARM_DESC(woe_tcf_mode,
++		 "ZX279133 WOE TCF queue mode: -1 follow DT (default), 0 force EXT, 1 force TCF");
+ 
+ static unsigned int woe_band0_tokens = ZTE_WOE_133_BAND0_TOKENS_MAX;
+ module_param(woe_band0_tokens, uint, 0444);
+@@ -258,6 +305,7 @@ struct zte_woe_port_ctx {
+ 	/* Ring geometry & token ranges */
+ 	u32 tx_ring_depth;
+ 	u32 buf_ring_depth;
++	u32 buf_ring_off;	/* BP ring offset in the slice */
+ 	u32 tok_ring_depth;
+ 	u32 rx_ring_depth;
+ 	u32 token_start;
+@@ -339,12 +387,30 @@ struct zte_woe_dev {
+ 	void *ddr_virt;
+ 	bool has_reserved_ddr;
+ 
++	/* woe_ddr layout: built-in, or DT zte,woe-band-tokens/-buffers */
++	bool dt_layout;
++	u32 tx_buf_size;
++	u32 dt_tok_start[ZTE_WOE_MAX_PORTS];
++	u32 dt_tok_count[ZTE_WOE_MAX_PORTS];
++	resource_size_t dt_slice_off[ZTE_WOE_MAX_PORTS];
++	size_t dt_slice_size[ZTE_WOE_MAX_PORTS];
++	resource_size_t tkpla_off;
++	resource_size_t tcf_off;
++	size_t tcf_size;
++	resource_size_t reorder_off;
++	bool tcf_dt_requested;
++	bool tcf_pending;
++	bool tcf_active;
++	u32 tcf_hi_thd;
++	u32 tcf_lo_thd;
++
+ 	/* ZX279133 shared IRQ, shared RMW reg lock & global TKPLA state */
+ 	int shared_tx_irq;
+ 	int shared_rx_irq;
+ 	u32 shared_irq_users;
+ 	bool fmt_133_programmed;
+ 	bool tkpla_initialized;
++	bool rx_connac3;	/* DT nppt zte,woe-rx-connac3 (PPU Variant C) */
+ 	spinlock_t tkpla_lock;
+ 	spinlock_t hw_reg_lock;
+ 	struct tasklet_struct tkpla_tasklet;
+@@ -386,6 +452,73 @@ static inline bool zte_woe_is_132(const struct zte_woe_dev *w)
+ 	return w && w->soc && w->soc->is_zx279132;
+ }
+ 
++static inline u32 zte_woe_tx_buf_size(const struct zte_woe_dev *w)
++{
++	return (w && !zte_woe_is_132(w) && w->tx_buf_size) ?
++	       w->tx_buf_size : ZTE_WOE_TX_BUF_SIZE;
++}
++
++static inline bool zte_woe_tcf_wanted(const struct zte_woe_dev *w)
++{
++	if (!w || zte_woe_is_132(w) || !w->has_reserved_ddr || !w->tcf_size)
++		return false;
++	if (woe_tcf_mode == 0)
++		return false;
++	if (woe_tcf_mode > 0)
++		return true;
++	return w->tcf_dt_requested;
++}
++
++u32 zte_woe_get_tx_buf_size(void)
++{
++	return zte_woe_tx_buf_size(READ_ONCE(g_zte_woe));
++}
++
++bool zte_woe_tcf_is_active(void)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++
++	return w && READ_ONCE(w->tcf_active);
++}
++EXPORT_SYMBOL_GPL(zte_woe_tcf_is_active);
++
++int zte_woe_get_tcf_status(struct zte_woe_tcf_status *st)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++
++	if (!st)
++		return -EINVAL;
++	memset(st, 0, sizeof(*st));
++	if (!w)
++		return -ENODEV;
++
++	st->requested = zte_woe_tcf_wanted(w);
++	st->active = READ_ONCE(w->tcf_active);
++	if (w->has_reserved_ddr && w->tcf_size) {
++		st->pool_pa = w->ddr_phys + w->tcf_off;
++		st->pool_size = w->tcf_size;
++	}
++	st->tx_buf_size = zte_woe_tx_buf_size(w);
++	st->hi_thd = READ_ONCE(w->tcf_hi_thd);
++	st->lo_thd = READ_ONCE(w->tcf_lo_thd);
++	zx279133_wifi_tcf_fill_stats(st);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zte_woe_get_tcf_status);
++
++static resource_size_t zte_woe_dev_slice_off(const struct zte_woe_dev *w,
++					     u32 idx)
++{
++	return w->dt_layout ? w->dt_slice_off[idx] :
++			      zte_woe_slice_off(zte_woe_is_132(w), idx);
++}
++
++static size_t zte_woe_dev_slice_size(const struct zte_woe_dev *w, u32 idx)
++{
++	return w->dt_layout ? w->dt_slice_size[idx] :
++			      zte_woe_slice_size(zte_woe_is_132(w), idx);
++}
++
+ static inline u32 zte_woe_ctrl_reg(const struct zte_woe_dev *w)
+ {
+ 	return zte_woe_is_132(w) ? ZX132_WOE_CTRL : ZX133_WOE_CTRL;
+@@ -429,12 +562,12 @@ bool zte_woe_get_reorder_ddr(phys_addr_t *pa, size_t *sz)
+ 	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
+ 
+ 	if (!w || !w->has_reserved_ddr ||
+-	    w->ddr_size <= ZTE_WOE_REORDER_DDR_OFFSET)
++	    w->ddr_size <= w->reorder_off)
+ 		return false;
+ 	if (pa)
+-		*pa = w->ddr_phys + ZTE_WOE_REORDER_DDR_OFFSET;
++		*pa = w->ddr_phys + w->reorder_off;
+ 	if (sz)
+-		*sz = w->ddr_size - ZTE_WOE_REORDER_DDR_OFFSET;
++		*sz = w->ddr_size - w->reorder_off;
+ 	return true;
+ }
+ 
+@@ -556,7 +689,9 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
+ 	writel(0x00000000U, w->base + ZX133_WOE_TXD_LOC_RSVD1);
+ 	writel(0x00000801U, w->base + ZX133_WOE_SDP0_LOC_DMAD);
+ 	writel(0x00002801U, w->base + ZX133_WOE_SDP1_LOC_DMAD);
+-	writel(0x00000000U, w->base + ZX133_WOE_RING_STEP_CFG);
++	/* Stock G100P np.ko woe_rx_setup: rxdring_rdp_minus1_en=1 on Connac3 */
++	writel(w->rx_connac3 ? BIT(1) : 0x00000000U,
++	       w->base + ZX133_WOE_RING_STEP_CFG);
+ 
+ 	/*
+ 	 * OEM f7005mv3/np.ko woeExtModeQueueInit + woeOtherSetting:
+@@ -617,10 +752,10 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
+ 
+ 	/* Shared 8B non-PAO TKPLA ring (token -> TX buffer PA mapping) */
+ 	if (w->has_reserved_ddr && w->ddr_virt &&
+-	    w->ddr_size > ZTE_WOE_TKPLA_DDR_OFFSET + ZTE_WOE_TKPLA_DEPTH * 8U) {
+-		phys_addr_t tkpla_pa = w->ddr_phys + ZTE_WOE_TKPLA_DDR_OFFSET;
++	    w->ddr_size > w->tkpla_off + ZTE_WOE_TKPLA_DEPTH * 8U) {
++		phys_addr_t tkpla_pa = w->ddr_phys + w->tkpla_off;
+ 
+-		memset((u8 *)w->ddr_virt + ZTE_WOE_TKPLA_DDR_OFFSET, 0,
++		memset((u8 *)w->ddr_virt + w->tkpla_off, 0,
+ 		       ZTE_WOE_TKPLA_DEPTH * sizeof(struct zte_woe_tkpla_entry_8b));
+ 		w->tkpla_rdp = 0;
+ 		writel(lower_32_bits(tkpla_pa), w->base + ZX133_WOE_TKPLA_SADDR);
+@@ -637,15 +772,115 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
+ 	w->fmt_133_programmed = true;
+ }
+ 
++static void zte_woe_133_tcf_activate_locked(struct zte_woe_dev *w)
++{
++	phys_addr_t pool_pa;
++	u32 hi = 0, lo = 0;
++	int ret;
++
++	if (!zte_woe_tcf_wanted(w) || !w->ddr_virt ||
++	    w->tcf_off + w->tcf_size > w->ddr_size)
++		return;
++
++	pool_pa = w->ddr_phys + w->tcf_off;
++	if (READ_ONCE(w->tcf_active)) {
++		if (!zx279133_wifi_tcf_hw_verify(w->base, pool_pa,
++						 w->tcf_size, &hi, &lo)) {
++			WRITE_ONCE(w->tcf_hi_thd, hi);
++			WRITE_ONCE(w->tcf_lo_thd, lo);
++			return;
++		}
++		WRITE_ONCE(w->tcf_active, false);
++		zx279133_wifi_tcf_set_active(false);
++	}
++
++	if (readl(w->base + ZX133_WOE_TX_RING_EN) & 0x7fffU) {
++		w->tcf_pending = true;
++		return;
++	}
++
++	memset((u8 *)w->ddr_virt + w->tcf_off, 0, w->tcf_size);
++	dma_wmb();
++	ret = zx279133_wifi_tcf_hw_prepare(w->base, pool_pa, w->tcf_size,
++					   &hi, &lo);
++	if (!ret) {
++		WRITE_ONCE(w->tcf_hi_thd, hi);
++		WRITE_ONCE(w->tcf_lo_thd, lo);
++		WRITE_ONCE(w->tcf_active, true);
++		w->tcf_pending = false;
++		zx279133_wifi_tcf_set_active(true);
++		dev_info(w->dev,
++			 "WOE TCF queue mode active: 15 sections, 384 queues, pool %pa+%#zx, hi=%u lo=%u, tx_buf=%u\n",
++			 &pool_pa, w->tcf_size, hi, lo,
++			 zte_woe_tx_buf_size(w));
++	} else if (ret == -EAGAIN || ret == -ENODEV) {
++		/* Primary NPU not yet prepared; retry on eth_open reprogram */
++		w->tcf_pending = true;
++	} else {
++		w->tcf_pending = false;
++		zx279133_wifi_tcf_set_active(false);
++		dev_warn(w->dev,
++			 "WOE TCF queue mode init failed (%d), falling back to EXT mode\n",
++			 ret);
++	}
++}
++
++bool zx279133_woe_tcf_sync_on_reprogram(bool ppu_armed)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++	u32 saved_ring_en = 0;
++	bool paused_tx = false;
++	bool active;
++	unsigned long hflags;
++
++	if (!w || zte_woe_is_132(w))
++		return false;
++
++	mutex_lock(&w->lock);
++	if (!zte_woe_tcf_wanted(w) || !w->fmt_133_programmed || !w->ddr_virt) {
++		WRITE_ONCE(w->tcf_active, false);
++		mutex_unlock(&w->lock);
++		return false;
++	}
++
++	/*
++	 * If mt7996e enabled WOE rings before eth0 opened (PPU not yet armed),
++	 * pause TX_RING_EN while switching EXT -> TCF, then restore it.
++	 */
++	if (!READ_ONCE(w->tcf_active) && !ppu_armed) {
++		spin_lock_irqsave(&w->hw_reg_lock, hflags);
++		saved_ring_en = readl(w->base + ZX133_WOE_TX_RING_EN);
++		if (saved_ring_en & 0x7fffU) {
++			writel(saved_ring_en & ~0x7fffU,
++			       w->base + ZX133_WOE_TX_RING_EN);
++			(void)readl(w->base + ZX133_WOE_TX_RING_EN);
++			paused_tx = true;
++		}
++		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
++	}
++
++	zte_woe_133_tcf_activate_locked(w);
++
++	if (paused_tx) {
++		spin_lock_irqsave(&w->hw_reg_lock, hflags);
++		writel(saved_ring_en, w->base + ZX133_WOE_TX_RING_EN);
++		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
++	}
++	active = READ_ONCE(w->tcf_active);
++	mutex_unlock(&w->lock);
++	return active;
++}
++
+ /* Buffers seeded into the BP ring: the slice pool on 133 (<= ring depth) */
+ static u32 zte_woe_port_buf_count(const struct zte_woe_port_ctx *p)
+ {
++	u32 buf_sz = zte_woe_tx_buf_size(p->parent);
+ 	size_t n;
+ 
+ 	if (zte_woe_is_132(p->parent) ||
+ 	    p->ddr_size <= ZTE_WOE_TX_BUF_POOL_OFFSET)
+ 		return p->buf_ring_depth;
+-	n = (p->ddr_size - ZTE_WOE_TX_BUF_POOL_OFFSET) / ZTE_WOE_TX_BUF_SIZE;
++	n = (p->ddr_size - ZTE_WOE_TX_BUF_POOL_OFFSET) / buf_sz;
+ 	return min_t(u32, (u32)n, p->buf_ring_depth);
+ }
+ 
+@@ -700,7 +935,7 @@ static u32 zte_woe_133_drain_tkpla(struct zte_woe_dev *w)
+ 
+ 	dma_rmb();
+ 	ring = (struct zte_woe_tkpla_entry_8b *)((u8 *)w->ddr_virt +
+-						 ZTE_WOE_TKPLA_DDR_OFFSET);
++						 w->tkpla_off);
+ 	while (rdp != wrp && budget--) {
+ 		u16 tok = le16_to_cpu(READ_ONCE(ring[rdp].token_id));
+ 		u8 cnt = READ_ONCE(ring[rdp].buf_cnt) & 0x1fU;
+@@ -727,10 +962,12 @@ static u32 zte_woe_133_drain_tkpla(struct zte_woe_dev *w)
+ 			goto next_entry;
+ 		}
+ 
++		u32 buf_sz = zte_woe_tx_buf_size(w);
++
+ 		pool_pa = lower_32_bits(p->ddr_phys + ZTE_WOE_TX_BUF_POOL_OFFSET);
+-		pool_bytes = zte_woe_port_buf_count(p) * ZTE_WOE_TX_BUF_SIZE;
++		pool_bytes = zte_woe_port_buf_count(p) * buf_sz;
+ 		if (unlikely(pa < pool_pa || (pa - pool_pa) >= pool_bytes ||
+-			     ((pa - pool_pa) & (ZTE_WOE_TX_BUF_SIZE - 1U)))) {
++			     ((pa - pool_pa) % buf_sz))) {
+ 			atomic64_inc(&w->tkpla_err_count);
+ 			goto next_entry;
+ 		}
+@@ -849,7 +1086,7 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+ 
+ 	if (zte_woe_is_132(w)) {
+ 		__le32 *buf_ring = (__le32 *)((u8 *)p->ddr_virt +
+-					      ZTE_WOE_TX_BUFRING_OFFSET);
++					      p->buf_ring_off);
+ 		__le16 *tok_ring = (__le16 *)((u8 *)p->ddr_virt +
+ 					      ZTE_WOE_TX_TOKRING_OFFSET);
+ 
+@@ -875,7 +1112,7 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+ 		dma_wmb();
+ 
+ 		zte_woe_writel(p, ZX132_WOE_TX_BUF_RING_BASE,
+-			       lower_32_bits(p->ddr_phys + ZTE_WOE_TX_BUFRING_OFFSET));
++			       lower_32_bits(p->ddr_phys + p->buf_ring_off));
+ 		zte_woe_writel(p, ZX132_WOE_TX_BUF_RING_WR, p->buf_ring_wr);
+ 		zte_woe_writel(p, ZX132_WOE_TX_BUF_RING_DEPTH, p->buf_ring_depth);
+ 
+@@ -887,14 +1124,15 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+ 		u32 band = zte_woe_133_band(p->woe_id);
+ 		void __iomem *idm = zte_woe_idm_base();
+ 		__be32 *buf_ring = (__be32 *)((u8 *)p->ddr_virt +
+-					      ZTE_WOE_TX_BUFRING_OFFSET);
++					      p->buf_ring_off);
+ 		__be16 *tok_ring = (__be16 *)((u8 *)p->ddr_virt +
+ 					      ZTE_WOE_TX_TOKRING_OFFSET);
+ 		u32 depth_field, nbuf = zte_woe_port_buf_count(p);
++		u32 buf_sz = zte_woe_tx_buf_size(w);
+ 
+ 		/* BP depth is a 4096 multiple; only nbuf slots carry a buffer */
+ 		for (i = 0; i < nbuf; i++)
+-			buf_ring[i] = cpu_to_be32(pool_pa + i * ZTE_WOE_TX_BUF_SIZE);
++			buf_ring[i] = cpu_to_be32(pool_pa + i * buf_sz);
+ 		for (; i < p->buf_ring_depth; i++)
+ 			buf_ring[i] = 0;
+ 		p->buf_ring_wr = nbuf - 1U;
+@@ -918,11 +1156,11 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+ 				       ((p->buf_ring_depth >> 12) - 1U) : 0U) << 21;
+ 			writel((bp_depth_val & ~GENMASK(31, 21)) | depth_field,
+ 			       idm + ZX133_IDM_WOE_BP_DEPTH(band));
+-			writel(lower_32_bits(p->ddr_phys + ZTE_WOE_TX_BUFRING_OFFSET),
++			writel(lower_32_bits(p->ddr_phys + p->buf_ring_off),
+ 			       idm + ZX133_IDM_WOE_BP_BASE(band));
+-			writel(ZTE_WOE_TX_BUF_SIZE,
++			writel(buf_sz,
+ 			       idm + ZX133_IDM_WOE_BP_MAX_LEN(band));
+-			writel(ZTE_WOE_TX_BUF_SIZE,
++			writel(buf_sz,
+ 			       idm + ZX133_IDM_WOE_BP_FILL_MAX_LEN);
+ 			writel(p->buf_ring_wr,
+ 			       idm + ZX133_IDM_WOE_BP_WR_PTR(band));
+@@ -1592,6 +1830,20 @@ bool zte_woe_available(void)
+ }
+ EXPORT_SYMBOL_GPL(zte_woe_available);
+ 
++/*
++ * The board asks for PPU overlay Variant C (MT7993 connac3 RX).
++ * mt7996e arms WOE only then: Variant A's RX path is for the MT7916. Read
++ * from DT at probe, like zte_woe_available(), because the PPU image itself
++ * is loaded later, when the NPPT netdev opens.
++ */
++bool zte_woe_rx_connac3(void)
++{
++	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
++
++	return w && w->rx_connac3;
++}
++EXPORT_SYMBOL_GPL(zte_woe_rx_connac3);
++
+ bool zte_woe_any_enabled(void)
+ {
+ 	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
+@@ -1648,7 +1900,7 @@ int zte_woe_get_ring_info(u32 woe_id, struct zte_woe_ring_info *info)
+ 	info->cpu_ring_depth = zte_woe_cpu_depth(p);
+ 	info->token_start = p->token_start;
+ 	info->token_count = p->token_count;
+-	info->tx_buf_size = ZTE_WOE_TX_BUF_SIZE;
++	info->tx_buf_size = zte_woe_tx_buf_size(w);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(zte_woe_get_ring_info);
+@@ -2083,7 +2335,7 @@ int zte_woe_tx_free_batch(u32 woe_id, const u16 *tokens, unsigned int count,
+ 
+ 	if (count && zte_woe_is_132(w)) {
+ 		__le32 *buf_ring = (__le32 *)((u8 *)p->ddr_virt +
+-					      ZTE_WOE_TX_BUFRING_OFFSET);
++					      p->buf_ring_off);
+ 		__le16 *tok_ring = (__le16 *)((u8 *)p->ddr_virt +
+ 					      ZTE_WOE_TX_TOKRING_OFFSET);
+ 
+@@ -2134,7 +2386,7 @@ int zte_woe_tx_free_batch(u32 woe_id, const u16 *tokens, unsigned int count,
+ 		u32 band = zte_woe_133_band(woe_id);
+ 		void __iomem *idm = zte_woe_idm_base();
+ 		__be32 *buf_ring = (__be32 *)((u8 *)p->ddr_virt +
+-					      ZTE_WOE_TX_BUFRING_OFFSET);
++					      p->buf_ring_off);
+ 		__be16 *tok_ring = (__be16 *)((u8 *)p->ddr_virt +
+ 					      ZTE_WOE_TX_TOKRING_OFFSET);
+ 		bool bp_dirty = false;
+@@ -2270,15 +2522,14 @@ static int zte_woe_ensure_port_dma_locked(struct zte_woe_dev *w,
+ 			memset(w->ddr_virt, 0, w->ddr_size);
+ 			w->ports[0].ddr_virt = w->ddr_virt;
+ 			if (w->soc->num_ports > 1 &&
+-			    w->ddr_size >= zte_woe_slice_off(zte_woe_is_132(w), 1U) +
+-					   zte_woe_slice_size(zte_woe_is_132(w), 1U))
++			    w->ddr_size >= zte_woe_dev_slice_off(w, 1U) +
++					   zte_woe_dev_slice_size(w, 1U))
+ 				w->ports[1].ddr_virt =
+ 					(u8 *)w->ddr_virt +
+-					zte_woe_slice_off(zte_woe_is_132(w), 1U);
++					zte_woe_dev_slice_off(w, 1U);
+ 		}
+ 		return (p->ddr_virt &&
+-			p->ddr_size >= zte_woe_slice_size(zte_woe_is_132(w),
+-							  p->woe_id)) ?
++			p->ddr_size >= zte_woe_dev_slice_size(w, p->woe_id)) ?
+ 		       0 : -ENOMEM;
+ 	}
+ 
+@@ -2354,11 +2605,16 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+ 			p->cpu_ring_depth = woe_id ? ZTE_WOE_7916_CPU_RING_BAND1 :
+ 						     ZTE_WOE_7916_CPU_RING_BAND0;
+ 		}
++		if (w->dt_layout) {
++			/* DT band layout (G100P stock), any Wi-Fi chip */
++			p->token_start = w->dt_tok_start[woe_id];
++			tok_depth = w->dt_tok_count[woe_id];
++		}
+ 		nbuf = p->ddr_size > ZTE_WOE_TX_BUF_POOL_OFFSET ?
+ 		       (u32)((p->ddr_size - ZTE_WOE_TX_BUF_POOL_OFFSET) /
+-			     ZTE_WOE_TX_BUF_SIZE) : 0U;
++			     zte_woe_tx_buf_size(w)) : 0U;
+ 		buf_depth = round_up(max(nbuf, 1U), 4096U);
+-		if (nbuf < tok_depth || buf_depth > ZTE_WOE_TX_BUFRING_MAX) {
++		if (nbuf < tok_depth || buf_depth > ZTE_WOE_TX_BUFRING_HI_MAX) {
+ 			dev_err(w->dev,
+ 				"WOE%u slice holds %u buffers for %u tokens (BP depth %u)\n",
+ 				woe_id, nbuf, tok_depth, buf_depth);
+@@ -2399,6 +2655,9 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+ 
+ 	p->tx_ring_depth = tx_depth;
+ 	p->buf_ring_depth = buf_depth;
++	p->buf_ring_off = (!zte_woe_is_132(w) &&
++			   buf_depth > ZTE_WOE_TX_BUFRING_MAX) ?
++			  ZTE_WOE_TX_BUFRING_HI_OFFSET : ZTE_WOE_TX_BUFRING_OFFSET;
+ 	p->tok_ring_depth = tok_depth;
+ 	p->token_count = tok_depth;
+ 	p->rx_ring_depth = rx_depth;
+@@ -2461,6 +2720,7 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+ 		u32 v;
+ 
+ 		zte_woe_133_program_mt7916_fmt(w);
++		zte_woe_133_tcf_activate_locked(w);
+ 		zte_woe_seed_tx_rings_locked(p);
+ 
+ 		writel(base_pa + zte_woe_tx_txd_off(p),
+@@ -2600,6 +2860,9 @@ int woe_enable(u32 woe_id, u32 enable)
+ 		bool any_still_on = false;
+ 		unsigned int i;
+ 
++		if (enable && w->tcf_pending && !READ_ONCE(w->tcf_active))
++			zte_woe_133_tcf_activate_locked(w);
++
+ 		WRITE_ONCE(p->enabled, !!enable);
+ 		for (i = 0; i < w->soc->num_ports; i++) {
+ 			if (READ_ONCE(w->ports[i].enabled))
+@@ -4162,6 +4425,37 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+ 			   readl(w->base + ZX133_WOE_RX_THROW_INT_STA),
+ 			   READ_ONCE(w->last_133_rx_stray),
+ 			   (long long)atomic64_read(&w->tkpla_err_count));
++		seq_printf(s, "layout=%s tx_buf_size=%u tkpla_off=%#llx tcf_off=%#llx+%#zx reorder_off=%#llx\n",
++			   w->dt_layout ? "dt" : "builtin",
++			   zte_woe_tx_buf_size(w),
++			   (unsigned long long)w->tkpla_off,
++			   (unsigned long long)w->tcf_off,
++			   w->tcf_size,
++			   (unsigned long long)w->reorder_off);
++		{
++			struct zte_woe_tcf_status tst;
++			void __iomem *nppt = zx279133_wifi_get_nppt_base();
++			u32 nppt_ext = nppt ?
++				(readl(nppt + ZX133_NPPT_GLB_EXTEND_MODE) & 1U) : 0U;
++			u32 woe_qmode = !!(readl(w->base + ZX133_WOE_TX_MODE_EN) & BIT(2));
++
++			zte_woe_get_tcf_status(&tst);
++			seq_printf(s,
++				   "tcf: mode=%s req=%u active=%u pool=%pa+%#zx hi=%u lo=%u nppt_ext=%u woe_qmode=%u b0_qids=%u/%u b1_qids=%u/%u alloc=%llu free=%llu ovf=%llu nonempty=%llu tid_wr=%llu err=%llu\n",
++				   tst.active ? "tcf" : "ext",
++				   tst.requested ? 1U : 0U,
++				   tst.active ? 1U : 0U,
++				   &tst.pool_pa, tst.pool_size,
++				   tst.hi_thd, tst.lo_thd,
++				   nppt_ext, woe_qmode,
++				   tst.b0_active_qids, ZX133_TCF_B0_STA_COUNT,
++				   tst.b1_active_qids, ZX133_TCF_B1_STA_COUNT,
++				   tst.qid_allocs, tst.qid_frees,
++				   tst.qid_overflows, tst.retire_nonempty,
++				   tst.tid_writes, tst.hw_errors);
++			if (tst.active)
++				zx279133_wifi_tcf_dump_pending(s);
++		}
+ 	}
+ 	for (i = 0; i < w->soc->num_ports; i++) {
+ 		struct zte_woe_port_ctx *p = &w->ports[i];
+@@ -4187,10 +4481,11 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+ 			   (long long)atomic64_read(&p->tx_bad_didx));
+ 		if (p->initialized)
+ 			seq_printf(s,
+-				   "  tx_bp: depth=%u bufs=%u tok_ring=%u tokens=%u cpu_ring=%u\n",
++				   "  tx_bp: depth=%u bufs=%u tok_ring=%u tokens=%u..%u cpu_ring=%u bp_off=%#x\n",
+ 				   p->buf_ring_depth, zte_woe_port_buf_count(p),
+-				   p->tok_ring_depth, p->token_count,
+-				   zte_woe_cpu_depth(p));
++				   p->tok_ring_depth, p->token_start,
++				   p->token_start + p->token_count - 1U,
++				   zte_woe_cpu_depth(p), p->buf_ring_off);
+ 		if (smp_load_acquire(&p->rx_slab.active)) {
+ 			seq_printf(s,
+ 				   "  rx_slab: chunks=%u slots=%u avail=%u pa=%#x..%#x pop=%lld rec=%lld dup=%lld unk=%lld empty=%lld\n",
+@@ -4225,6 +4520,105 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+ DEFINE_SHOW_ATTRIBUTE(zx279133_woe_debugfs);
+ #endif
+ 
++/* ZX279133: band tokens/buffers from DT; validated, else the built-in layout */
++static void zte_woe_parse_dt_layout(struct zte_woe_dev *w,
++				    const struct device_node *np)
++{
++	u32 tok[2 * ZTE_WOE_MAX_PORTS], nbuf[ZTE_WOE_MAX_PORTS];
++	u32 tx_buf_sz = ZTE_WOE_TX_BUF_SIZE, dt_buf_sz = 0;
++	u32 n = w->soc->num_ports, i;
++	bool want_tcf = of_property_read_bool(np, "zte,woe-tcf-queue-mode");
++	resource_size_t off = 0, tcf_off = 0, reorder_off;
++	size_t tcf_size = 0;
++
++	if (n > ZTE_WOE_MAX_PORTS ||
++	    of_property_read_u32_array(np, "zte,woe-band-tokens", tok, 2 * n) ||
++	    of_property_read_u32_array(np, "zte,woe-band-buffers", nbuf, n))
++		return;
++
++	if (!of_property_read_u32(np, "zte,woe-tx-buf-size", &dt_buf_sz)) {
++		if (dt_buf_sz < ZTE_WOE_TX_BUF_SIZE_MIN ||
++		    dt_buf_sz > ZTE_WOE_TX_BUF_SIZE ||
++		    (dt_buf_sz & 63U)) {
++			dev_err(w->dev,
++				"invalid zte,woe-tx-buf-size=%u (expected %u..%u, 64B aligned)\n",
++				dt_buf_sz, ZTE_WOE_TX_BUF_SIZE_MIN,
++				ZTE_WOE_TX_BUF_SIZE);
++			goto bad;
++		}
++		tx_buf_sz = dt_buf_sz;
++	}
++
++	for (i = 0; i < n; i++) {
++		u32 start = tok[2 * i], cnt = tok[2 * i + 1];
++
++		if (start < ZTE_WOE_CPU_RING_DEPTH || !cnt ||
++		    cnt > ZTE_WOE_MAX_TOKENS_PER_PORT ||
++		    start + cnt > ZTE_WOE_DT_TOKEN_END ||
++		    (i && start < tok[2 * i - 2] + tok[2 * i - 1]) ||
++		    nbuf[i] < cnt ||
++		    round_up(nbuf[i], 4096U) > ZTE_WOE_TX_BUFRING_HI_MAX)
++			goto bad;
++		w->dt_tok_start[i] = start;
++		w->dt_tok_count[i] = cnt;
++		w->dt_slice_off[i] = off;
++		w->dt_slice_size[i] = ALIGN(ZTE_WOE_TX_BUF_POOL_OFFSET +
++					    (size_t)nbuf[i] * tx_buf_sz,
++					    ZTE_WOE_DT_SLICE_ALIGN);
++		off += w->dt_slice_size[i];
++	}
++	if (off + ZTE_WOE_TKPLA_DDR_SIZE >= w->ddr_size)
++		goto bad;
++
++	reorder_off = off + ZTE_WOE_TKPLA_DDR_SIZE;
++	if (want_tcf) {
++		tcf_off = ALIGN(reorder_off, ZTE_WOE_DT_SLICE_ALIGN);
++		tcf_size = ZX133_TCF_POOL_RESERVE;
++		if (tcf_off + tcf_size >= w->ddr_size ||
++		    upper_32_bits(w->ddr_phys + tcf_off + tcf_size - 1ULL)) {
++			dev_err(w->dev,
++				"woe_ddr TCF pool (%#llx+%#zx) does not fit %zu MiB woe_ddr, keeping EXT mode\n",
++				(unsigned long long)tcf_off, tcf_size,
++				w->ddr_size >> 20);
++			want_tcf = false;
++			tcf_off = 0;
++			tcf_size = 0;
++		} else {
++			reorder_off = tcf_off + tcf_size;
++		}
++	}
++
++	w->tx_buf_size = tx_buf_sz;
++	w->tkpla_off = off;
++	w->tcf_off = tcf_off;
++	w->tcf_size = tcf_size;
++	w->tcf_dt_requested = want_tcf;
++	w->reorder_off = reorder_off;
++	w->dt_layout = true;
++	for (i = 0; i < n; i++)
++		dev_info(w->dev,
++			 "woe_ddr band%u: tokens %u..%u, %u x %uB buffers, slice %#llx+%#zx (DT)\n",
++			 i, w->dt_tok_start[i],
++			 w->dt_tok_start[i] + w->dt_tok_count[i] - 1U, nbuf[i],
++			 tx_buf_sz, (unsigned long long)w->dt_slice_off[i],
++			 w->dt_slice_size[i]);
++	if (want_tcf)
++		dev_info(w->dev,
++			 "woe_ddr tkpla %#llx, tcf %#llx+%#zx, reorder %#llx..%#zx (DT)\n",
++			 (unsigned long long)w->tkpla_off,
++			 (unsigned long long)w->tcf_off, w->tcf_size,
++			 (unsigned long long)w->reorder_off, w->ddr_size);
++	else
++		dev_info(w->dev, "woe_ddr tkpla %#llx, reorder %#llx..%#zx (DT)\n",
++			 (unsigned long long)w->tkpla_off,
++			 (unsigned long long)w->reorder_off, w->ddr_size);
++	return;
++bad:
++	dev_err(w->dev,
++		"zte,woe-band-tokens/-buffers do not fit %zu MiB woe_ddr, using the built-in layout\n",
++		w->ddr_size >> 20);
++}
++
+ static int zx279133_woe_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -4233,6 +4627,7 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+ 	struct reserved_mem *rmem;
+ 	struct zte_woe_dev *w;
+ 	struct resource *res;
++	bool rx_connac3;
+ 	unsigned int i;
+ 
+ 	soc = of_device_get_match_data(dev);
+@@ -4245,6 +4640,8 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+ 		bool ext_desc_32b = nppt_np &&
+ 			of_property_read_bool(nppt_np, "zte,woe-ext-desc-32b");
+ 
++		rx_connac3 = nppt_np && !soc->is_zx279132 &&
++			of_property_read_bool(nppt_np, "zte,woe-rx-connac3");
+ 		of_node_put(nppt_np);
+ 		if (ext_desc_32b)
+ 			return -ENODEV;
+@@ -4256,6 +4653,7 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+ 
+ 	w->dev = dev;
+ 	w->soc = soc;
++	w->rx_connac3 = rx_connac3;
+ 	mutex_init(&w->lock);
+ 	spin_lock_init(&w->tkpla_lock);
+ 	spin_lock_init(&w->hw_reg_lock);
+@@ -4302,6 +4700,11 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+ 	} else {
+ 		w->has_reserved_ddr = false;
+ 	}
++	w->tx_buf_size = ZTE_WOE_TX_BUF_SIZE;
++	w->tkpla_off = ZTE_WOE_TKPLA_DDR_OFFSET;
++	w->reorder_off = ZTE_WOE_REORDER_DDR_OFFSET;
++	if (!soc->is_zx279132 && w->has_reserved_ddr)
++		zte_woe_parse_dt_layout(w, dev->of_node);
+ 
+ 	if (!soc->is_zx279132) {
+ 		w->shared_tx_irq = platform_get_irq_optional(pdev, 0);
+@@ -4332,13 +4735,11 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+ 		}
+ 
+ 		if (w->has_reserved_ddr) {
+-			resource_size_t off =
+-				zte_woe_slice_off(soc->is_zx279132, i);
++			resource_size_t off = zte_woe_dev_slice_off(w, i);
+ 
+ 			p->ddr_phys = w->ddr_phys + min(off, w->ddr_size);
+ 			p->ddr_size = (w->ddr_size > off) ?
+-				min_t(size_t,
+-				      zte_woe_slice_size(soc->is_zx279132, i),
++				min_t(size_t, zte_woe_dev_slice_size(w, i),
+ 				      w->ddr_size - off) : 0;
+ 		}
+ 	}
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -1330,6 +1330,7 @@ struct zx279133_eth {
+ 	bool multi_port_mode;
+ 	bool has_hw_woe;
+ 	bool woe_ext_desc_32b;
++	bool woe_rx_connac3;	/* MT7993 connac3 RX overlay (Variant C) */
+ 	bool zx201_tagging;
+ 	bool companion_miniolt;
+ 	bool companion_fttr;
+@@ -1649,15 +1650,24 @@ struct zx279133_eth {
+ 	u32 wifi_red_saved[3];
+ 	bool wifi_reorder_enabled;
+ 	u32 wifi_reorder_max_baids;
++	bool wifi_tcf_active;
+ 	spinlock_t wifi_sta_lock;
+ 	spinlock_t wifi_reorder_lock;
+ 	DECLARE_BITMAP(wifi_sta_slot_used, ZX279133_WIFI_MAX_STA_SLOTS);
+ 	DECLARE_BITMAP(wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);
++	DECLARE_BITMAP(wifi_tcf_qid_used, ZX133_TCF_QIDS);
+ 	DECLARE_HASHTABLE(wifi_sta_by_mac, 8);
+ 	struct zx279133_wifi_sta_entry wifi_stas[ZX279133_WIFI_MAX_WCIDS];
+ 	struct zx279133_wifi_ba_entry wifi_bas[ZTE_WOE_REORDER_MAX_BAIDS];
+ 	atomic64_t wifi_zcam_inplace;
+ 	atomic64_t wifi_zcam_retries;
++	atomic64_t wifi_tcf_qid_allocs;
++	atomic64_t wifi_tcf_qid_frees;
++	atomic64_t wifi_tcf_qid_overflows;
++	atomic64_t wifi_tcf_retire_nonempty;
++	atomic64_t wifi_tcf_tid_writes;
++	atomic64_t wifi_tcf_hw_errors;
++	atomic64_t wifi_ps_q11_switches;
+ 	zte_wifi_rx_trap_cb_t __rcu wifi_rx_trap_cb;
+ 	void *wifi_rx_trap_priv;
+ 	spinlock_t wifi_rx_rls_lock[ZX279133_WIFI_MAX_RLS_RINGS];
+--- a/include/linux/zte_woe.h
++++ b/include/linux/zte_woe.h
+@@ -186,6 +186,8 @@
+ #define ZX133_WOE_TX_SER_MODE		0x474cU
+ #define ZX133_WOE_TX_PTR_CLR_RDY	0x4750U
+ #define ZX133_WOE_TX_RING_EN		0x4754U /* [5:0]=dmad, [11:6]=txd, [14:12]=cpu_dmad */
++#define ZX133_WOE_TCF_DESCRD_BASE(s)	(0x4880U + 0x04U * (s)) /* s=0..14 */
++#define ZX133_WOE_TCF_DESCRD_CFG(p)	(0x48bcU + 0x04U * (p)) /* p=0..7 (2 secs/word) */
+ #define ZX133_WOE_EXT_QUE_MAP0		0x48dcU /* R0..R2 -> TM Q391..393 (9b/ring) */
+ #define ZX133_WOE_EXT_QUE_MAP1		0x48e0U /* R3..R5 -> TM Q394..396 (9b/ring) */
+ #define ZX133_WOE_EXT_QUE_THD_CFG	0x48e4U /* [3:0] EXT queue base delta */
+@@ -253,7 +255,29 @@
+ #define ZX133_NPPT_WOE_TX_RING_MAP	0x000194U /* 2b per TX ring at shift 4*r */
+ #define ZX133_NPPT_WOE_TX_BAND_DROP	0x000198U /* BIT(b): drop band TX during SER */
+ #define ZX133_SPA_WOE_RING2BAND_SEL	0x008decU /* 2b per RX ring at shift 2*r */
+-#define ZX133_WSCH_SPEND_BYTE		0x02c440U /* [15:8]: woe_spend_byte (0 for EXT) */
++#define ZX133_QMG_TCF_BASE(s)		(0x024188U + 0x04U * (s)) /* s=0..14 */
++#define ZX133_QMG_TCF_CFG(p)		(0x0241c4U + 0x04U * (p)) /* p=0..7 (2 secs/word) */
++#define ZX133_WSCH_SPEND_BYTE		0x02c440U /* [15:8]: woe_spend_byte (0 for EXT/TCF) */
++#define ZX133_WOE_SCH_IND_CMD		0x02c814U /* [8:0]=qid [22]=ram1 [27]=rd */
++#define ZX133_WOE_SCH_IND_DONE		0x02c818U /* BIT(0)=done */
++#define ZX133_WOE_SCH_IND_DATA		0x02c81cU
++#define ZX133_WOE_SCH_SPEND_BYTE	0x02c824U /* [5:0]: spend byte (0) */
++#define ZX133_WOE_SCH_DEQ_THD(p)	(0x02c840U + 0x04U * (p)) /* p=0..7 (tpl 0..14; 15=SER) */
++#define ZX133_WOE_SCH_RING_MAP(g)	(0x02c868U + 0x04U * (g)) /* g=0..5 (45 groups x 8q) */
++#define ZX133_WOE_SCH_SEQ_END(p)	(0x02c880U + 0x04U * (p)) /* p=0..6 (sec 0..13) */
++#define ZX133_WOE_SCH_TIMER_UNIT(p)	(0x02c8c0U + 0x04U * (p)) /* p=0..1 (units 0..3) */
++#define ZX133_WOE_SCH_TIMER_SEL		0x02c8c8U /* [29:0]: 2b/sec timer unit sel */
++#define ZX133_WOE_SCH_TIMER_THD(w)	(0x02c8ccU + 0x04U * (w)) /* w=0..3 transposed s%4,s/4 */
++
++/* ZX279133 TCF queue pool geometry (stock G100P woe_global_cfg.dat) */
++#define ZX133_TCF_QIDS			384U
++#define ZX133_TCF_POOL_RESERVE		0x01200000U /* 18 MiB carveout (>16.84 MiB exact) */
++#define ZX133_TCF_B0_SHARED_QID		24U
++#define ZX133_TCF_B0_STA_BASE		25U
++#define ZX133_TCF_B0_STA_COUNT		39U /* 25..63 */
++#define ZX133_TCF_B1_SHARED_QID		64U
++#define ZX133_TCF_B1_STA_BASE		65U
++#define ZX133_TCF_B1_STA_COUNT		127U /* 65..191 */
+ #define ZX133_IDM_WOE_BP_DEPTH(b)	(0x0440U + 0x04U * (b)) /* [31:21]=(depth>>12)-1 */
+ #define ZX133_IDM_WOE_BP_BASE(b)	(0x044cU + 0x04U * (b))
+ #define ZX133_IDM_WOE_BP_MAX_LEN(b)	(0x0458U + 0x04U * (b))
+@@ -451,8 +475,29 @@ struct zte_woe_wifi_ops {
+ 	void (*notify_rx_ready)(void *priv, u32 woe_id);
+ };
+ 
++struct zte_woe_tcf_status {
++	bool requested;
++	bool active;
++	phys_addr_t pool_pa;
++	size_t pool_size;
++	u32 tx_buf_size;
++	u32 hi_thd;
++	u32 lo_thd;
++	u16 b0_active_qids;
++	u16 b1_active_qids;
++	u64 qid_allocs;
++	u64 qid_frees;
++	u64 qid_overflows;
++	u64 retire_nonempty;
++	u64 tid_writes;
++	u64 hw_errors;
++};
++
+ bool zte_woe_available(void);
++bool zte_woe_rx_connac3(void);
+ bool zte_woe_any_enabled(void);
++bool zte_woe_tcf_is_active(void);
++int zte_woe_get_tcf_status(struct zte_woe_tcf_status *st);
+ int zte_woe_get_ring_info(u32 woe_id, struct zte_woe_ring_info *info);
+ int zte_woe_register_wifi_ops(u32 woe_id, const struct zte_woe_wifi_ops *ops,
+ 			      void *priv);
+@@ -530,6 +575,9 @@ int zte_wifi_register_rx_recycle_cb(u32 woe_id, zte_wifi_rx_recycle_cb_t cb,
+ void zte_wifi_unregister_rx_recycle_cb(u32 woe_id);
+ void zte_wifi_poll_rx_recycle(u32 woe_id);
+ bool zte_wifi_sta_is_hw_active(const u8 *mac, unsigned long max_age_jiffies);
++/* Experimental default-OFF PS->IDM Q11 punt hook (not in stock np.ko) */
++bool zte_wifi_ps_q11_punt_enabled(void);
++int zte_wifi_vport_set_ps_punt(u8 vport, bool asleep);
+ 
+ /* OEM ZTE/MTK mt_wifi WOE symbol compatibility exports */
+ int woeSetTxWrPtrAddr(u32 woe_id, u32 pci_cidx_pa);
