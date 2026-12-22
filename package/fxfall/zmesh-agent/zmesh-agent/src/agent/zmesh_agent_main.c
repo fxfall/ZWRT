@@ -324,7 +324,9 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 	signal(SIGPIPE, SIG_IGN);
-	signal(SIGCHLD, SIG_IGN);
+	/* Keep SIGCHLD default so synchronous waitpid()/pclose() never fail with ECHILD;
+	 * detached background spawns use double-fork + immediate waitpid() instead. */
+	signal(SIGCHLD, SIG_DFL);
 
 	if (fc->state != ZMESH_FTTR_ST_YIELDED)
 		broadcast_onboarding_burst(ag, net, true);

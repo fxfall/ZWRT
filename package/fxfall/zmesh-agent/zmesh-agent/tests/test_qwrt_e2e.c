@@ -580,6 +580,31 @@ static void test_e2e_live_l2_and_udp_dual_mode(void)
 		assert(strstr(read_rel("/tmp/cmd.log"), "cfg80211tool ath0 delmac aa:bb:cc:dd:ee:01") != NULL);
 	}
 
+	/* 5b. Split-band band_mask isolation on QWRT: 5G-only intent must not clobber 2.4G */
+	{
+		struct zmesh_intent_ir in5g;
+		char log_buf[128] = "";
+
+		memset(&in5g, 0, sizeof(in5g));
+		in5g.tx_id = 77U;
+		in5g.band_mask = 0x02U; /* 5G only */
+		(void)snprintf(in5g.ssid, sizeof(in5g.ssid), "QWRT-5G-Split");
+		(void)snprintf(in5g.passphrase, sizeof(in5g.passphrase), "SplitPass5G!");
+		in5g.akm_mask = ZMESH_AKM_PSK2_SAE;
+		in5g.roam_11k = true;
+		in5g.roam_11v = true;
+		assert(zmesh_agent_apply_intent(ag, &in5g, log_buf, sizeof(log_buf)) == ZMESH_OK);
+		assert(zmesh_agent_confirm_2pc(ag, 77U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+		/* ath0 (5G) gets QWRT-5G-Split, ath1 (2.4G) retains previous SSID */
+		assert(strstr(read_rel("/var/run/hostapd-ath0.conf"), "ssid=QWRT-5G-Split") != NULL);
+		assert(strstr(read_rel("/var/run/hostapd-ath1.conf"), "ssid=QWRT-5G-Split") == NULL);
+
+		/* 6G-only intent on 2.4G+5G twin returns ZMESH_ERR_NOENT without arming deadman */
+		in5g.tx_id = 78U;
+		in5g.band_mask = 0x04U; /* 6G only */
+		assert(zmesh_agent_apply_intent(ag, &in5g, log_buf, sizeof(log_buf)) == ZMESH_ERR_NOENT);
+	}
+
 	/* 6. Atomic status.json dump verification */
 	assert(zmesh_agent_write_status_file(ag, g_status_buf, sizeof(g_status_buf)) == ZMESH_OK);
 	assert(strstr(read_rel("/tmp/zmesh-agent/status.json"), "\"backend\":\"qwrt\"") != NULL);

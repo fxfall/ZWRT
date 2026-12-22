@@ -616,6 +616,26 @@ static void check_peer_ext_upgrade(struct zmesh_agent_ctx *ag,
 	}
 }
 
+static void record_applied_intent(struct zmesh_agent_ctx *ag,
+				  const struct zmesh_intent_ir *intent)
+{
+	size_t b;
+
+	ag->current_intent = *intent;
+	if (intent->band_mask == 0U) {
+		for (b = 0U; b < 3U; ++b)
+			ag->band_intent_valid[b] = false;
+		return;
+	}
+	for (b = 0U; b < 3U; ++b) {
+		if ((intent->band_mask & (uint8_t)(1U << b)) != 0U) {
+			ag->band_intents[b] = *intent;
+			ag->band_intents[b].band_mask = (uint8_t)(1U << b);
+			ag->band_intent_valid[b] = true;
+		}
+	}
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
@@ -679,7 +699,7 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 		}
 
 		log_buf[0] = '\0';
-		ag->current_intent = intent;
+		record_applied_intent(ag, &intent);
 		arc = zmesh_agent_apply_intent(ag, &intent, log_buf, sizeof(log_buf));
 		if (arc != ZMESH_OK)
 			ag->pending_2pc_armed = false;
@@ -797,6 +817,17 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 		if (p_ft && zmesh_ext_parse_ft_config(p_ft, ft_len, &ftc) == ZMESH_OK) {
 			bool changed = (ag->current_intent.roam_11r != ftc.enable) ||
 				       (ag->current_intent.mdid != ftc.mdid);
+			bool has_per_band = false;
+			size_t b;
+
+			for (b = 0U; b < 3U; ++b) {
+				if (!ag->band_intent_valid[b])
+					continue;
+				has_per_band = true;
+				if (ag->band_intents[b].roam_11r != ftc.enable ||
+				    ag->band_intents[b].mdid != ftc.mdid)
+					changed = true;
+			}
 			if (ag->pending_2pc_armed) {
 				char old_cbuf[64] = "";
 				(void)zmesh_agent_confirm_2pc(ag, ag->pending_tx_id,
@@ -805,18 +836,40 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 			}
 			ag->current_intent.roam_11r = ftc.enable;
 			ag->current_intent.mdid     = ftc.mdid;
+			for (b = 0U; b < 3U; ++b) {
+				if (ag->band_intent_valid[b]) {
+					ag->band_intents[b].roam_11r = ftc.enable;
+					ag->band_intents[b].mdid     = ftc.mdid;
+				}
+			}
 			if (changed && ag->configured && ag->current_intent.ssid[0]) {
-				char cbuf[64] = "";
 				/* The names and keys applied here are the ones we had */
 				bool was_new = ag->controller_new, was_due = ag->config_due;
 
-				ag->current_intent.tx_id++;
-				log_buf[0] = '\0';
-				if (zmesh_agent_apply_intent(ag, &ag->current_intent,
-							     log_buf, sizeof(log_buf)) == ZMESH_OK) {
-					/* Immediately disarm 2PC deadman on standalone FT toggle */
-					(void)zmesh_agent_confirm_2pc(ag, ag->current_intent.tx_id,
-								      cbuf, sizeof(cbuf));
+				if (has_per_band) {
+					for (b = 0U; b < 3U; ++b) {
+						char cbuf[64] = "";
+						if (!ag->band_intent_valid[b] ||
+						    !ag->band_intents[b].ssid[0])
+							continue;
+						ag->band_intents[b].tx_id = ++ag->current_intent.tx_id;
+						log_buf[0] = '\0';
+						if (zmesh_agent_apply_intent(ag, &ag->band_intents[b],
+									     log_buf, sizeof(log_buf)) == ZMESH_OK) {
+							(void)zmesh_agent_confirm_2pc(ag, ag->band_intents[b].tx_id,
+										      cbuf, sizeof(cbuf));
+						}
+					}
+				} else {
+					char cbuf[64] = "";
+					ag->current_intent.tx_id++;
+					log_buf[0] = '\0';
+					if (zmesh_agent_apply_intent(ag, &ag->current_intent,
+								     log_buf, sizeof(log_buf)) == ZMESH_OK) {
+						/* Immediately disarm 2PC deadman on standalone FT toggle */
+						(void)zmesh_agent_confirm_2pc(ag, ag->current_intent.tx_id,
+									      cbuf, sizeof(cbuf));
+					}
 				}
 				ag->controller_new = was_new;
 				ag->config_due     = was_due;
@@ -1056,7 +1109,7 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 					intent.mdid = ag->current_intent.mdid;
 			}
 			intent.tx_id = (uint32_t)(++ag->wsc_completed);
-			ag->current_intent = intent;
+			record_applied_intent(ag, &intent);
 			ag->wsc_inflight_until_ms = 0ULL;
 			ag->pending_2pc_armed = true;
 			ag->pending_tx_id = intent.tx_id;

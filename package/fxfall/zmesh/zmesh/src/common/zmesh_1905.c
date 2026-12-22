@@ -1100,7 +1100,9 @@ bool zmesh_1905_parse_sta_link_metrics(const uint8_t *val, size_t len,
 	if (!val || !out || len < 7U)
 		return false;
 	nbss = val[6];
-	if (nbss == 0U || len < 26U)
+	if (nbss == 0U || len < 7U + (size_t)nbss * 19U)
+		return false;
+	if (zmesh_mac_is_zero(val) || !zmesh_is_verified_unicast_bssid(val + 7U))
 		return false;
 
 	memset(out, 0, sizeof(*out));
@@ -2618,15 +2620,26 @@ int8_t zmesh_rcpi_to_dbm(uint8_t rcpi)
 	return zmesh_sanitize_rssi_dbm(dbm, 0);
 }
 
+/*
+ * Standard EasyMesh R2 TLV 0xC8 (Associated STA Extended Link Metrics, Multi-AP 17.2.62):
+ *   6B STA MAC + 1B num_bssid + N * (6B BSSID + 4B LastDataDLRate + 4B LastDataULRate + 8B Util)
+ * Rejects non-matching lengths (e.g. 34B TLV 0xA2 Associated STA Traffic Stats) and bogus BSSIDs.
+ */
 bool zmesh_1905_parse_ext_sta_link_metrics(const uint8_t *val, size_t len,
 					   uint8_t sta_mac_out[6],
 					   uint8_t bssid_out[6],
 					   uint16_t *dl_mbps_out,
 					   uint16_t *ul_mbps_out)
 {
+	uint8_t nbss;
 	uint32_t dl_kbps, ul_kbps, dl_m, ul_m;
 
-	if (!val || len < 7U || val[6] == 0U || len < 29U)
+	if (!val || len < 29U)
+		return false;
+	nbss = val[6];
+	if (nbss == 0U || len != 7U + (size_t)nbss * 22U)
+		return false;
+	if (zmesh_mac_is_zero(val) || !zmesh_is_verified_unicast_bssid(val + 7U))
 		return false;
 	if (sta_mac_out)
 		memcpy(sta_mac_out, val, 6U);

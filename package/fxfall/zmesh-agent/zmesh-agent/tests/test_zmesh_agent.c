@@ -603,6 +603,93 @@ static void test_needs_search(void)
 	printf("[PASS] Search until the pinned controller has sent a config\n");
 }
 
+static struct zmesh_intent_ir g_split_seen[4];
+static size_t g_split_seen_cnt = 0U;
+
+static zmesh_err_t split_mock_apply(const struct zmesh_intent_ir *in,
+				    char *log_buf, size_t log_sz)
+{
+	if (g_split_seen_cnt < 4U)
+		g_split_seen[g_split_seen_cnt++] = *in;
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz, "split-ok:%s", in->ssid);
+	return ZMESH_OK;
+}
+
+static zmesh_err_t split_mock_confirm(uint32_t tx_id, char *log_buf, size_t log_sz)
+{
+	(void)tx_id;
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz, "split-confirm");
+	return ZMESH_OK;
+}
+
+static void test_split_band_ft_reapply(void)
+{
+	struct zmesh_agent_ctx *ag = calloc(1U, sizeof(*ag));
+	struct zmesh_agent_backend_ops ops;
+	const uint8_t ctrl_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x66 };
+	const uint8_t nonce[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	struct zmesh_cmdu_writer w;
+	struct zmesh_ext_ft_config_msg ftc;
+	uint8_t cmdu[512], reply[512];
+	size_t clen = 0U, rlen = 0U;
+	const uint8_t psk[] = "zmesh-split-ft-psk";
+
+	assert(ag != NULL);
+	ops = g_mock_backend;
+	ops.name = "split-mock";
+	ops.apply_intent = split_mock_apply;
+	ops.confirm_2pc = split_mock_confirm;
+
+	g_split_seen_cnt = 0U;
+	memset(g_split_seen, 0, sizeof(g_split_seen));
+
+	zmesh_agent_init(ag, "br-lan", "/tmp");
+	zmesh_agent_set_psk(ag, psk, sizeof(psk) - 1U);
+	assert(zmesh_agent_register_backend(ag, &ops) == ZMESH_OK);
+
+	/* Seed per-band intents (as populated by per-band WSC M2) */
+	ag->configured = true;
+	ag->band_intent_valid[0] = true;
+	ag->band_intents[0].band_mask = 0x01U;
+	(void)snprintf(ag->band_intents[0].ssid, sizeof(ag->band_intents[0].ssid), "Home-2G");
+	(void)snprintf(ag->band_intents[0].passphrase, sizeof(ag->band_intents[0].passphrase), "Pass2G12345");
+	ag->band_intents[0].akm_mask = ZMESH_AKM_PSK2_SAE;
+	ag->band_intents[0].mdid = 0x5A4DU;
+
+	ag->band_intent_valid[1] = true;
+	ag->band_intents[1].band_mask = 0x02U;
+	(void)snprintf(ag->band_intents[1].ssid, sizeof(ag->band_intents[1].ssid), "Home-5G");
+	(void)snprintf(ag->band_intents[1].passphrase, sizeof(ag->band_intents[1].passphrase), "Pass5G12345");
+	ag->band_intents[1].akm_mask = ZMESH_AKM_PSK2_SAE;
+	ag->band_intents[1].mdid = 0x5A4DU;
+	ag->current_intent = ag->band_intents[1];
+
+	/* Standalone 0x0B FT toggle must re-apply BOTH 2.4G and 5G with distinct SSIDs */
+	memset(&ftc, 0, sizeof(ftc));
+	ftc.enable = true;
+	ftc.mdid = 0x1234U;
+	zmesh_cmdu_init(&w, cmdu, sizeof(cmdu), ZMESH_CMDU_VENDOR_SPECIFIC,
+			103U, ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_ft_config(&w, &ftc, 0U) == ZMESH_OK);
+	assert(zmesh_ext_sign_cmdu(&w, psk, sizeof(psk) - 1U, 3U, nonce) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &clen) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl_mac, cmdu, clen,
+				       reply, sizeof(reply), &rlen) == ZMESH_OK);
+
+	assert(g_split_seen_cnt == 2U);
+	assert(g_split_seen[0].band_mask == 0x01U);
+	assert(strcmp(g_split_seen[0].ssid, "Home-2G") == 0);
+	assert(g_split_seen[0].roam_11r && g_split_seen[0].mdid == 0x1234U);
+	assert(g_split_seen[1].band_mask == 0x02U);
+	assert(strcmp(g_split_seen[1].ssid, "Home-5G") == 0);
+	assert(g_split_seen[1].roam_11r && g_split_seen[1].mdid == 0x1234U);
+
+	free(ag);
+	printf("[PASS] Split-band per-band intent tracking across 0x0B FT toggle\n");
+}
+
 int main(void)
 {
 	test_zero_backend_base();
@@ -613,6 +700,7 @@ int main(void)
 #ifndef ZMESH_NO_WSC
 	test_renew_one_wsc();
 #endif
+	test_split_band_ft_reapply();
 	printf("[PASS] All zmesh-agent tests passed!\n");
 	return 0;
 }
