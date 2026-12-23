@@ -432,16 +432,26 @@ const methods = {
 			 * Non-blocking service transition (R9: never block rpcd uloop or
 			 * rely solely on ubus reload when zte-fttrd is stopped by default).
 			 */
-			const svc_cmd = p.enabled ?
-				'(/etc/init.d/zte-fttrd reload >/dev/null 2>&1) &' :
-				'(/etc/init.d/zte-fttrd stop >/dev/null 2>&1) &';
+			const init_cmd = '/etc/init.d/zte-fttrd ' + (p.enabled ? 'reload' : 'stop');
 			/*
-			 * FTTR switched on or off: run reload_config first. It tells the
-			 * other services that follow zte_fttr and records the new state,
-			 * or a later uci change back plus reload_config goes unnoticed.
+			 * FTTR switched on or off: the other services that follow
+			 * zte_fttr have to hear of it, and reload_config has to record
+			 * the new state, or a later uci change back goes unnoticed.
+			 * zte-fttrd then reloads through its own trigger, so do not call
+			 * its init script as well. The event is for the case that
+			 * reload_config sees no difference to the state it recorded last;
+			 * procd merges it with the one from reload_config. Only a
+			 * zte-fttrd that is not registered in procd, and so has no
+			 * trigger, still needs the init script.
 			 */
-			system(['/bin/sh', '-c', switched ?
-				'(/sbin/reload_config >/dev/null 2>&1; ' + substr(svc_cmd, 1) : svc_cmd]);
+			if (switched) {
+				const svc = bus_call('service', 'list', { name: 'zte-fttrd' });
+				system(['/bin/sh', '-c', '(/sbin/reload_config; ' +
+					`ubus call service event '{"type":"config.change","data":{"package":"zte_fttr"}}'` +
+					(svc?.['zte-fttrd'] ? '' : '; ' + init_cmd) + ') >/dev/null 2>&1 &']);
+			} else {
+				system(['/bin/sh', '-c', `(${init_cmd}) >/dev/null 2>&1 &`]);
+			}
 			return { ok: true };
 		}
 	},
