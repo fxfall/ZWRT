@@ -20,6 +20,15 @@ static struct ubus_context *g_ubus;
 static struct uloop_fd g_omci_ufd;
 static struct uloop_timeout g_poll_timer;
 
+/* Repeats OMCI requests that went unanswered while a slave is provisioned */
+static void prov_timer_cb(struct uloop_timeout *t)
+{
+	if (omci_olt_provision_tick(&g_ctx))
+		uloop_timeout_set(t, 250);
+}
+
+static struct uloop_timeout g_prov_timer = { .cb = prov_timer_cb };
+
 static void write_sysfs_str(const char *path, const char *val)
 {
 	int fd = open(path, O_WRONLY | O_CLOEXEC);
@@ -30,15 +39,143 @@ static void write_sysfs_str(const char *path, const char *val)
 	close(fd);
 }
 
+#define FTTR_UP_HW		"/sys/class/net/fttr0/device/fttr_up_hw"
+#define FTTR_UP_HW_ACTIVE	"/sys/class/net/fttr0/device/fttr_up_hw_active"
+#define FTTR_UP_HW_CHECK_S	60
+
+static int fttr_up_hw_write(bool on)
+{
+	int fd = open(FTTR_UP_HW, O_WRONLY | O_CLOEXEC);
+	int err = 0;
+
+	if (fd < 0)
+		return errno;
+	if (write(fd, on ? "1\n" : "0\n", 2) < 0)
+		err = errno;
+	close(fd);
+	return err;
+}
+
+/* Is upstream from the slave ONUs on the NPU right now? */
+static bool fttr_up_hw_active(void)
+{
+	int fd = open(FTTR_UP_HW_ACTIVE, O_RDONLY | O_CLOEXEC);
+	char c = '0';
+
+	if (fd < 0)
+		return false;
+	if (read(fd, &c, 1) != 1)
+		c = '0';
+	close(fd);
+	return c == '1';
+}
+
+static const char *fttr_up_hw_error(int err)
+{
+	switch (err) {
+	case 0:
+		return "inactive";
+	case EOPNOTSUPP:
+		return "unsupported";
+	case ENETDOWN:
+		return "fttr0_down";
+	case EBUSY:
+		return "client_isolate";
+	case ENOENT:
+		return "no_driver";
+	default:
+		return strerror(err);
+	}
+}
+
+/*
+ * Known unicast from the slave ONUs is forwarded by the NPU, not the CPU. The
+ * driver takes 1 without an error only when that is really so; it keeps the
+ * request, and while it is not so the write is repeated to learn why.
+ */
+static void fttr_sync_hw_upstream(struct fttr_ctx *ctx, bool force)
+{
+	bool on = ctx->cfg.hw_upstream;
+	int64_t now = fttr_mono_sec();
+	int err;
+
+	if (!force && ctx->sysfs_synced && on == ctx->last_hw_upstream) {
+		if (!on || now < ctx->hw_upstream_next)
+			return;
+		if (fttr_up_hw_active()) {
+			ctx->hw_upstream_err = 0;
+			ctx->hw_upstream_next = now + FTTR_UP_HW_CHECK_S;
+			return;
+		}
+	}
+	err = fttr_up_hw_write(on);
+	if (on && err && err != ctx->hw_upstream_err)
+		fprintf(stderr, "zte-fttrd: hw_upstream is on but not active (%s); upstream stays on the CPU\n",
+			fttr_up_hw_error(err));
+	ctx->hw_upstream_err = err;
+	ctx->last_hw_upstream = on;
+	ctx->hw_upstream_next = now + FTTR_UP_HW_CHECK_S;
+}
+
+#define FTTR_MC_UC_SYSFS	"/sys/class/net/fttr0/brport/multicast_to_unicast"
+
+/*
+ * The stock G1615 bridge learns a multicast group only while its own
+ * configuration has a bridged WAN (cspd set_brige_wan_exist() sets the flag
+ * sub_handle_report() in its kernel checks). As an FTTR slave it has none: it
+ * forwards the report but learns nothing, and br_multicast_ipv4_rcv() then
+ * drops every frame to a multicast MAC, except for 224.0.0.x and a few fixed
+ * groups. A frame to the client's own MAC passes as plain unicast.
+ */
+static bool fttr_onu_drops_mcast(const struct fttr_onu *o)
+{
+	return !strcmp(o->model, "G1615");
+}
+
+/*
+ * Send multicast to each listener's MAC on fttr0. The bridge does so for
+ * groups in its MDB, that is with snooping on and a querier, which the IPTV
+ * proxy brings along. Compared every time: the flag is lost when fttr0
+ * leaves the bridge.
+ */
+static void fttr_sync_mcast_uc(struct fttr_ctx *ctx, bool need)
+{
+	FILE *f;
+	int cur = EOF;
+
+	if (ctx->cfg.mcast_unicast != FTTR_MC_UC_AUTO)
+		need = ctx->cfg.mcast_unicast == FTTR_MC_UC_ON;
+	if (need != ctx->mcast_uc)
+		fprintf(stderr, "zte-fttrd: multicast to the slaves goes %s\n",
+			need ? "to each listener's MAC" : "out as multicast");
+	/* Off: only undo what this daemon set */
+	if (need || ctx->mcast_uc) {
+		f = fopen(FTTR_MC_UC_SYSFS, "r");
+		if (f) {
+			cur = fgetc(f);
+			fclose(f);
+		}
+		if (cur != EOF && (cur == '1') != need)
+			write_sysfs_str(FTTR_MC_UC_SYSFS, need ? "1\n" : "0\n");
+	}
+	ctx->mcast_uc = need;
+}
+
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 {
 	uint32_t mask = 0;
+	bool mc_uc = false;
 	char buf[24];
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
-		if (ctx->onus[i].present && ctx->onus[i].online && !ctx->onus[i].blocked)
+		if (fttr_onu_service_open(ctx, &ctx->onus[i])) {
 			mask |= (1U << (ctx->onus[i].onu_id & 0x1fU));
+			if (fttr_onu_drops_mcast(&ctx->onus[i]))
+				mc_uc = true;
+		}
 	}
+	fttr_sync_mcast_uc(ctx, mc_uc);
+	fttr_sync_hw_upstream(ctx, force);
 
 	if (!force && ctx->sysfs_synced &&
 	    mask == ctx->last_onu_mask &&
@@ -112,11 +249,15 @@ static void load_uci_config(struct fttr_ctx *ctx)
 {
 	struct uci_context *u = uci_alloc_context();
 	struct uci_package *pkg = NULL;
+	struct fttr_loid_opts lo = { 0 };
+	const char *lerr;
 
 	ctx->cfg.enabled = false;
 	ctx->cfg.auto_auth = true;
 	ctx->cfg.hairpin = true;
+	ctx->cfg.mcast_unicast = FTTR_MC_UC_AUTO;
 	ctx->cfg.rogue_detect = true;
+	ctx->cfg.hw_upstream = true;
 	ctx->cfg.guaranteed_mbps = 100;
 	ctx->cfg.max_mbps = 2400;
 	ctx->cfg.iptv_vlan = 0;
@@ -137,6 +278,13 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.auto_auth = strcmp(v, "whitelist") != 0;
 				if ((v = uci_lookup_option_string(u, s, "hairpin")))
 					ctx->cfg.hairpin = atoi(v) != 0;
+				if ((v = uci_lookup_option_string(u, s, "hw_upstream")))
+					ctx->cfg.hw_upstream = atoi(v) != 0;
+				if ((v = uci_lookup_option_string(u, s, "mcast_unicast")))
+					ctx->cfg.mcast_unicast =
+						!strcmp(v, "1") ? FTTR_MC_UC_ON :
+						!strcmp(v, "0") ? FTTR_MC_UC_OFF :
+								  FTTR_MC_UC_AUTO;
 				if ((v = uci_lookup_option_string(u, s, "rogue_detect")))
 					ctx->cfg.rogue_detect = atoi(v) != 0;
 				if ((v = uci_lookup_option_string(u, s, "guaranteed_mbps")))
@@ -145,6 +293,18 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.max_mbps = (uint32_t)atoi(v);
 				if ((v = uci_lookup_option_string(u, s, "iptv_vlan")))
 					ctx->cfg.iptv_vlan = (uint16_t)atoi(v);
+				/* Only the global section counts; the strings live
+				 * until the context is freed below.
+				 */
+				if (strcmp(s->e.name, "global") == 0) {
+					lo.auth = uci_lookup_option_string(u, s, "loid_auth");
+					lo.me = uci_lookup_option_string(u, s, "loid_me");
+					lo.profile = uci_lookup_option_string(u, s, "loid_profile");
+					lo.loid = uci_lookup_option_string(u, s, "loid");
+					lo.password = uci_lookup_option_string(u, s, "loid_password");
+					lo.dup_check = uci_lookup_option_string(u, s, "loid_dup_check");
+					lo.retry_sec = uci_lookup_option_string(u, s, "loid_retry_sec");
+				}
 				if ((v = uci_lookup_option_string(u, s, "onu_optical_fix")))
 					ctx->cfg.onu_optical_fix = atoi(v) != 0;
 			} else if (strcmp(s->type, "onu") == 0) {
@@ -176,6 +336,11 @@ static void load_uci_config(struct fttr_ctx *ctx)
 			}
 		}
 	}
+	/* The password is never logged */
+	lerr = fttr_loid_parse_cfg(&ctx->cfg, &lo);
+	if (lerr)
+		fprintf(stderr, "zte-fttrd: LOID settings invalid (%s): new slaves keep the OMCC only\n",
+			lerr);
 	uci_free_context(u);
 }
 
@@ -186,6 +351,7 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	static struct blob_buf b;
 	uint32_t online_cnt = 0;
 	int64_t mono_now = fttr_mono_sec();
+	bool up_hw = fttr_up_hw_active();
 
 	(void)obj;
 	(void)method;
@@ -220,7 +386,17 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_double(&b, "olt_vcc_v", g_ctx.bosa.vcc_v);
 	blobmsg_add_u8(&b, "rogue_alarm", g_ctx.rogue_alarm);
 	blobmsg_add_u32(&b, "rogue_slot", (uint32_t)g_ctx.rogue_slot);
+	/* LOID settings in effect; never the LOID or the password themselves */
+	blobmsg_add_string(&b, "loid_auth", fttr_loid_mode_name(g_ctx.cfg.loid_mode));
+	blobmsg_add_u8(&b, "loid_invalid", g_ctx.cfg.loid_invalid);
+	/* Multicast goes to each listener's MAC (a G1615 is in service) */
+	blobmsg_add_u8(&b, "mcast_unicast", g_ctx.mcast_uc);
 	blobmsg_add_u8(&b, "onu_optical_fix", g_ctx.cfg.onu_optical_fix);
+	blobmsg_add_u8(&b, "hw_upstream", g_ctx.cfg.hw_upstream);
+	blobmsg_add_u8(&b, "hw_upstream_active", up_hw);
+	if (g_ctx.cfg.hw_upstream && !up_hw)
+		blobmsg_add_string(&b, "hw_upstream_error",
+				   fttr_up_hw_error(g_ctx.hw_upstream_err));
 
 	void *arr = blobmsg_open_array(&b, "onus");
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -255,6 +431,17 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		}
 		blobmsg_add_u32(&b, "data_gem", o->data_gem);
 		blobmsg_add_u32(&b, "uptime_s", up_s);
+		blobmsg_add_string(&b, "auth_state", fttr_auth_state_name(o->auth_state));
+		blobmsg_add_u32(&b, "auth_status", o->auth_status);
+		blobmsg_add_string(&b, "auth_me", fttr_loid_me_name(o->auth_me));
+		blobmsg_add_string(&b, "loid", o->loid);	/* printable part only */
+		blobmsg_add_u32(&b, "auth_attempts", o->auth_attempts);
+		blobmsg_add_u32(&b, "auth_rejects", o->auth_rejects);
+		blobmsg_add_u32(&b, "auth_retry_s",
+				(o->online && o->auth_state == FTTR_AUTH_REJECTED &&
+				 o->auth_retry_mono > mono_now) ?
+				(uint32_t)(o->auth_retry_mono - mono_now) : 0U);
+		blobmsg_add_u8(&b, "service_open", fttr_onu_service_open(&g_ctx, o));
 		void *uarr = blobmsg_open_array(&b, "unis");
 		for (int p = 0; p < o->uni_count && p < FTTR_MAX_UNIS; p++) {
 			void *ut = blobmsg_open_table(&b, NULL);
@@ -360,6 +547,11 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 	} else if (strcmp(cmd, "unisolate_onu") == 0 && onu_id >= 0) {
 		g_ctx.rogue_alarm = false;
 		rc = zx201_olt_isolate_onu(&g_ctx, (uint8_t)onu_id, false);
+	} else if (strcmp(cmd, "reauth") == 0) {
+		/* No onu_id (or -1): every slave */
+		rc = g_ctx.hw_ready ? zx201_olt_reauth(&g_ctx, onu_id) : -ENODEV;
+		if (!g_prov_timer.pending)
+			uloop_timeout_set(&g_prov_timer, 250);
 	} else {
 		rc = -EINVAL;
 	}
@@ -375,12 +567,17 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 			    struct blob_attr *msg)
 {
 	static struct blob_buf b;
+	struct fttr_cfg old = g_ctx.cfg;
 
 	(void)obj;
 	(void)method;
 	(void)msg;
 	load_uci_config(&g_ctx);
 	cancel_pending_relight();
+	/* Slaves admitted under other LOID rules register again */
+	if (!fttr_loid_policy_equal(&old, &g_ctx.cfg) && g_ctx.hw_ready && g_ctx.cfg.enabled)
+		zx201_olt_auth_policy_changed(&g_ctx);
+	fttr_secure_zero(&old, sizeof(old));
 	g_ctx.idle_ticks = 0;
 	if (!g_ctx.cfg.enabled) {
 		for (int i = 0; i < FTTR_MAX_ONUS; i++)
@@ -424,15 +621,6 @@ static void omci_fd_cb(struct uloop_fd *u, unsigned int events)
 	if (events & ULOOP_READ)
 		omci_olt_handle_rx(&g_ctx);
 }
-
-/* Repeats OMCI requests that went unanswered while a slave is provisioned */
-static void prov_timer_cb(struct uloop_timeout *t)
-{
-	if (omci_olt_provision_tick(&g_ctx))
-		uloop_timeout_set(t, 250);
-}
-
-static struct uloop_timeout g_prov_timer = { .cb = prov_timer_cb };
 
 static void poll_timer_cb(struct uloop_timeout *t)
 {
@@ -555,6 +743,8 @@ int main(int argc, char **argv)
 	(void)zx201_olt_set_laser(&g_ctx, false);
 	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
+	g_ctx.cfg.mcast_unicast = FTTR_MC_UC_AUTO;
+	fttr_sync_mcast_uc(&g_ctx, false);
 	if (g_ubus)
 		ubus_free(g_ubus);
 	omci_olt_close(&g_ctx);

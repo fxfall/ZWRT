@@ -923,6 +923,7 @@ static void reset_on_pon_mode_change(struct zte_pond_ctx *ctx, uint32_t new_mode
 	ctx->last_onu_id = 0xffffU;
 	ctx->auth_status = -1;
 	ctx->auth_status_dirty = false;
+	ctx->olt_is_zwrt_fttr = false;
 	if (had_dp && ctx->pon_fd >= 0) {
 		struct zte_pon_datapath dp;
 
@@ -1099,6 +1100,8 @@ static bool sync_kernel_state(struct zte_pond_ctx *ctx)
 			ctx->last_onu_id = info.onu_id;
 			ctx->auth_status = -1;
 			ctx->auth_status_dirty = false;
+			/* A new session: carrier LOID until OLT-G says otherwise */
+			ctx->olt_is_zwrt_fttr = false;
 			zte_omci_mib_reset(ctx);
 			snprintf(ctx->backend_state, sizeof(ctx->backend_state), "provisioning");
 			zte_pond_log_event_prio(ctx, LOG_NOTICE, "state",
@@ -1116,6 +1119,7 @@ static bool sync_kernel_state(struct zte_pond_ctx *ctx)
 			ctx->active_gem_id = 0;
 			ctx->auth_status = -1;
 			ctx->auth_status_dirty = false;
+			ctx->olt_is_zwrt_fttr = false;
 			zte_omci_mib_reset(ctx);
 			snprintf(ctx->backend_state, sizeof(ctx->backend_state), "waiting_o5");
 			push_datapath_to_kernel(ctx);
@@ -1136,24 +1140,37 @@ static bool sync_kernel_state(struct zte_pond_ctx *ctx)
 }
 
 /*
- * The OLT asked for a reboot of the ONU-G. All it needs is the ONU gone and
- * back with a fresh OMCI session, so only the PON link is registered again:
- * the LAN side and the rest of the system keep running.
+ * The OLT asked for a reboot: OMCI Reboot of the ONU-G, or CTC ResetONU on
+ * EPON. All it needs is the ONU gone and back with a fresh OMCI or OAM
+ * session, so only the PON link is registered again (on EPON the kernel drops
+ * the LLID and soft-resets the MAC): the LAN side and the rest of the system
+ * keep running.
  */
 static void run_olt_reboot(struct zte_pond_ctx *ctx, uint64_t now_ms)
 {
 	struct zte_pon_config rcfg;
+	const char *type;
+	bool pending, epon;
 
+	/*
+	 * REREGISTER would undo a "laser off" given in the meantime. The sync
+	 * also drops the request when its session is already over; without the
+	 * live state (no device, GET_INFO failed) the link is left alone.
+	 */
+	pending = sync_kernel_state(ctx) && ctx->olt_reboot_due_ms != 0U;
 	ctx->olt_reboot_due_ms = 0;
-	if (ctx->pon_fd < 0)
+	if (!pending)
 		return;
-	/* REREGISTER would undo a "laser off" given in the meantime */
-	if (!sync_kernel_state(ctx))
+	/*
+	 * An EPON OLT may restart OAM discovery right after ResetONU, which
+	 * clears channel_available: there the MPCP registration counts.
+	 */
+	epon = zte_mode_is_epon(ctx->cfg.pon_mode);
+	if (epon ? ctx->last_onu_state < 5U : !ctx->channel_available)
 		return;
-	if (!ctx->channel_available || zte_mode_is_epon(ctx->cfg.pon_mode))
-		return;
+	type = epon ? "oam" : "omci";
 	if (!zte_olt_reboot_allowed(&ctx->olt_reboot_guard, now_ms)) {
-		zte_pond_log_event_prio(ctx, LOG_WARNING, "omci",
+		zte_pond_log_event_prio(ctx, LOG_WARNING, type,
 					"Reboot from the OLT not carried out: %u already within %u min",
 					ZTE_OLT_REBOOT_MAX,
 					(unsigned int)(ZTE_OLT_REBOOT_WINDOW_MS / 60000ULL));
@@ -1162,12 +1179,12 @@ static void run_olt_reboot(struct zte_pond_ctx *ctx, uint64_t now_ms)
 	memset(&rcfg, 0, sizeof(rcfg));
 	rcfg.flags = ZTE_PON_CFG_F_REREGISTER;
 	if (ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_CONFIG, &rcfg) < 0) {
-		zte_pond_log_event_prio(ctx, LOG_ERR, "omci",
+		zte_pond_log_event_prio(ctx, LOG_ERR, type,
 					"Reboot from the OLT: re-registration failed: %s",
 					strerror(errno));
 		return;
 	}
-	zte_pond_log_event_prio(ctx, LOG_NOTICE, "omci",
+	zte_pond_log_event_prio(ctx, LOG_NOTICE, type,
 				"Reboot from the OLT: registering the PON link again");
 	/* Leave the old session even if ranging is quicker than our next poll */
 	sync_kernel_state(ctx);
