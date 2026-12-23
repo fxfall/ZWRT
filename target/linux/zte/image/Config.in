@@ -94,7 +94,6 @@ config ZTE_ZX279133_ROUTER_SQM_DEPS
 	default y if DEFAULT_npu-qos
 	select PACKAGE_npu-qos
 	select PACKAGE_sqm-npu-policy
-	select PACKAGE_luci-app-zte-sqm if PACKAGE_luci-mod-admin-full
 
 config ZTE_ZX279133_ONU_PON_DEPS
 	bool
@@ -103,7 +102,6 @@ config ZTE_ZX279133_ONU_PON_DEPS
 	select PACKAGE_kmod-zte-direct-ge
 	select PACKAGE_kmod-zte-npu-pon
 	select PACKAGE_zte-pon-tools
-	select PACKAGE_luci-app-zte-pon if PACKAGE_luci-mod-admin-full
 	select PACKAGE_ubi-utils
 	select PACKAGE_nand-utils
 
