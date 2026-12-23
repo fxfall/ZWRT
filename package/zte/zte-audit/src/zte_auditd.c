@@ -4804,6 +4804,14 @@ int main(int argc, char **argv)
 
 			return zaudit_cli_rpc("export", lim, snc, unt);
 		}
+
+		/* Never start a second daemon */
+		bool help = !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help");
+
+		fprintf(help ? stdout : stderr,
+			"Usage: zte-auditd [--status | --disable | --metrics |"
+			" --export [limit [since [until]]]]\n");
+		return help ? 0 : 2;
 	}
 
 	signal(SIGPIPE, SIG_IGN);

@@ -1708,6 +1708,13 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) {
 			printf("zte-pond %s\n", ZTE_POND_VERSION);
 			return 0;
+		} else {
+			bool help = !strcmp(argv[i], "-h") || !strcmp(argv[i], "--help");
+
+			/* Never start a second daemon on the live modem */
+			fprintf(help ? stdout : stderr,
+				"Usage: zte-pond [-c <config>] [-d <dev>] [-s <sock>] [-v] | --ctl <command>\n");
+			return help ? 0 : 2;
 		}
 	}
 
