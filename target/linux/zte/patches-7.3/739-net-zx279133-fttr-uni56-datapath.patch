@@ -1919,7 +1919,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
-@@ -0,0 +1,2170 @@
+@@ -0,0 +1,2210 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 <-> ZX279201 companion FTTR downlink datapath (fttr0 / UNI 56):
@@ -3669,6 +3669,45 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +}
 +static DEVICE_ATTR_RO(fttr_up_hw_active);
 +
++/*
++ * GEM port for the hardware multicast copies to UNI 56 (zfp-fttr-mcgem):
++ * 0 keeps them on the broadcast GEM 0x0ffe; otherwise a multicast GEM the
++ * mini-OLT has provisioned on its ONUs, 0x0ffd (ZWRT) or 0x0fff (stock).
++ */
++static ssize_t fttr_mc_gem_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++
++	if (!eth)
++		return -ENODEV;
++	return sysfs_emit(buf, "0x%03x active=0x%03x\n",
++			  READ_ONCE(eth->fttr_mc_gem),
++			  READ_ONCE(eth->fttr_mcgem_active));
++}
++
++static ssize_t fttr_mc_gem_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct zx279133_eth *eth = zx279133_fttr_eth_from_dev(dev);
++	u16 gem;
++	int ret;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!eth)
++		return -ENODEV;
++	ret = kstrtou16(buf, 0, &gem);
++	if (ret)
++		return ret;
++	if (gem && gem != ZX279133_ZX201_FTTR_MC_GEM && gem != 0x0fffU)
++		return -EINVAL;
++	ret = zx279133_fttr_mc_gem_set(eth, gem);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(fttr_mc_gem);
++
 +static ssize_t fttr_client_isolate_show(struct device *dev,
 +					struct device_attribute *attr,
 +					char *buf)
@@ -3841,6 +3880,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	&dev_attr_fttr_prio.attr,
 +	&dev_attr_fttr_up_hw.attr,
 +	&dev_attr_fttr_up_hw_active.attr,
++	&dev_attr_fttr_mc_gem.attr,
 +	&dev_attr_fttr_client_isolate.attr,
 +	&dev_attr_fttr_isolate_stats.attr,
 +	&dev_attr_fttr_onu_mask.attr,

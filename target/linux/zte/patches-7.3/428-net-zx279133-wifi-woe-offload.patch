@@ -18,7 +18,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 ---
 --- a/include/linux/if_bridge.h
 +++ b/include/linux/if_bridge.h
-@@ -223,6 +223,8 @@
+@@ -232,6 +232,8 @@
  struct net_device *br_fdb_find_port(const struct net_device *br_dev,
  				    const unsigned char *addr,
  				    __u16 vid);
@@ -27,7 +27,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  void br_fdb_clear_offload(const struct net_device *dev, u16 vid);
  bool br_port_flag_is_set(const struct net_device *dev, unsigned long flag);
  u8 br_port_get_stp_state(const struct net_device *dev);
-@@ -267,6 +269,13 @@
+@@ -278,6 +280,13 @@
  	return NULL;
  }
  
