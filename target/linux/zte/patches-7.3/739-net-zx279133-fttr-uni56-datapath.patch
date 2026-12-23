@@ -1919,7 +1919,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
-@@ -0,0 +1,2210 @@
+@@ -0,0 +1,2305 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 <-> ZX279201 companion FTTR downlink datapath (fttr0 / UNI 56):
@@ -2583,6 +2583,98 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	zx279133_fttr_learn_one(eth, sa, vid, gemport);
 +	if (vid != 0)
 +		zx279133_fttr_learn_one(eth, sa, 0, gemport);
++}
++
++/*
++ * Echo filter for a bridged PON port. An OLT that floods a frame on a
++ * broadcast GEM port also sends it back to the ONU it came from. The bridge
++ * then sees its own address as source on the PON port, or moves the entry of
++ * a LAN or Wi-Fi client to the PON port, and the client is cut off.
++ *
++ * The TX path notes the source MAC of each group addressed frame, the RX path
++ * drops a group addressed frame from such a source for the next 100 ms.
++ */
++static struct zx279133_pon_echo_entry *
++zx279133_pon_echo_bucket(struct zx279133_eth *eth, const u8 *sa)
++{
++	u32 bkt = jhash_2words(get_unaligned_be32(sa),
++			       get_unaligned_be16(sa + 4), 0) %
++		  ZX279133_PON_ECHO_BUCKETS;
++
++	return eth->pon_echo[bkt];
++}
++
++void zx279133_pon_echo_note_tx(struct zx279133_eth *eth,
++			       const struct net_device *pon_ndev,
++			       const struct sk_buff *skb)
++{
++	struct zx279133_pon_echo_entry *bkt, *e = NULL;
++	const u8 *sa;
++	unsigned int i;
++
++	if (!netif_is_bridge_port(pon_ndev) || skb_headlen(skb) < ETH_HLEN ||
++	    !is_multicast_ether_addr(skb->data))
++		return;
++	sa = skb->data + ETH_ALEN;
++	if (!is_valid_ether_addr(sa))
++		return;
++
++	bkt = zx279133_pon_echo_bucket(eth, sa);
++	spin_lock_bh(&eth->pon_echo_lock);
++	/* the entry of this source, else a free one, else the oldest */
++	for (i = 0; i < ZX279133_PON_ECHO_WAYS; i++) {
++		if (bkt[i].valid && ether_addr_equal(bkt[i].addr, sa)) {
++			e = &bkt[i];
++			break;
++		}
++		if (!e || (e->valid && (!bkt[i].valid ||
++					time_before(bkt[i].ts, e->ts))))
++			e = &bkt[i];
++	}
++	ether_addr_copy(e->addr, sa);
++	e->ts = jiffies;
++	e->valid = true;
++	spin_unlock_bh(&eth->pon_echo_lock);
++}
++
++bool zx279133_pon_echo_drop_rx(struct zx279133_eth *eth,
++			       struct net_device *pon_ndev,
++			       const struct sk_buff *skb)
++{
++	struct zx279133_pon_echo_entry *bkt;
++	const u8 *da, *sa;
++	unsigned int i;
++	bool echo;
++
++	if (!netif_is_bridge_port(pon_ndev) || skb_headlen(skb) < ETH_HLEN)
++		return false;
++	da = skb->data;
++	sa = skb->data + ETH_ALEN;
++	/* STP has to see its own BPDUs to find a loop. */
++	if (!is_valid_ether_addr(sa) || is_link_local_ether_addr(da))
++		return false;
++
++	/* Nobody else may send with an address of this device. */
++	rcu_read_lock();
++	echo = zx279133_fttr_is_local_mac_rcu(eth, pon_ndev, sa);
++	rcu_read_unlock();
++
++	if (!echo && is_multicast_ether_addr(da)) {
++		bkt = zx279133_pon_echo_bucket(eth, sa);
++		spin_lock_bh(&eth->pon_echo_lock);
++		for (i = 0; i < ZX279133_PON_ECHO_WAYS; i++) {
++			if (bkt[i].valid && ether_addr_equal(bkt[i].addr, sa) &&
++			    !time_after(jiffies, bkt[i].ts +
++					ZX279133_PON_ECHO_WINDOW)) {
++				echo = true;
++				break;
++			}
++		}
++		spin_unlock_bh(&eth->pon_echo_lock);
++	}
++	if (unlikely(echo))
++		atomic64_inc(&eth->pon_echo_drops);
++	return echo;
 +}
 +
 +/*
@@ -3911,7 +4003,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	rcu_read_unlock();
 +
 +	seq_printf(s,
-+		   "enabled=%u zfp_fttr=%u uni=%u sdt=0x0c(sel=%u) in_pc=%u tx_pc=%u..%u learned=%u zcam=%u hairpin=%u isolate=%u onu_mask=0x%08x zcam_fail=%llu up_hw=%u/%u gem_tail=%u/%u rx_no_gem=%llu rx_gem_meta0=%llu fdb_max=%u fdb_full=%llu hp=%u l2hp_hooked=%u l2hp_armed=%u hp_isolate=%u omci_sp=%u\n",
++		   "enabled=%u zfp_fttr=%u uni=%u sdt=0x0c(sel=%u) in_pc=%u tx_pc=%u..%u learned=%u zcam=%u hairpin=%u isolate=%u onu_mask=0x%08x zcam_fail=%llu up_hw=%u/%u gem_tail=%u/%u rx_no_gem=%llu rx_gem_meta0=%llu fdb_max=%u fdb_full=%llu hp=%u l2hp_hooked=%u l2hp_armed=%u hp_isolate=%u omci_sp=%u pon_echo_drops=%llu\n",
 +		   READ_ONCE(eth->fttr_enabled) ? 1U : 0U,
 +		   READ_ONCE(eth->zfp_fttr_active) ? 1U : 0U,
 +		   ZX279133_ZX201_FTTR_UNI_PORT, eth->miniolt_hash_table_id,
@@ -3934,7 +4026,8 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +		   zx279133_fttr_l2hp_hooked(eth) ? 1U : 0U,
 +		   READ_ONCE(eth->fttr_l2hp_armed) ? 1U : 0U,
 +		   READ_ONCE(eth->fttr_hp_isolate) ? 1U : 0U,
-+		   READ_ONCE(eth->fttr_omci_sp) ? 1U : 0U);
++		   READ_ONCE(eth->fttr_omci_sp) ? 1U : 0U,
++		   (unsigned long long)atomic64_read(&eth->pon_echo_drops));
 +	return 0;
 +}
 +DEFINE_SHOW_ATTRIBUTE(zx279133_fttr_debugfs);
@@ -4035,6 +4128,8 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	atomic64_set(&eth->fttr_rx_no_gem, 0);
 +	atomic64_set(&eth->fttr_rx_gem_meta0, 0);
 +	atomic64_set(&eth->fttr_zcam_fail, 0);
++	spin_lock_init(&eth->pon_echo_lock);
++	atomic64_set(&eth->pon_echo_drops, 0);
 +
 +	return devm_add_action_or_reset(eth->dev, zx279133_fttr_cleanup, eth);
 +}
