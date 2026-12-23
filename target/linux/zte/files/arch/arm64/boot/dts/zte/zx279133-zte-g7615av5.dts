@@ -63,6 +63,7 @@
 #include <dt-bindings/input/input.h>
 
 #include "zx279133-xgpon-onu.dtsi"
+#include "zx279133-zte-g7615av5-thermal.dtsi"
 
 / {
 	model = "ZTE ZXHN G7615AV5";

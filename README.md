@@ -21,7 +21,7 @@
 | **NPU 硬件转发** | `zx279133-eth`（19000000.ethernet） | 4-way DDR 流表 + Cuckoo Hash + 硬件老化；与 WOE Wi-Fi 卸载、ZX279201 UNI56/57 卸载共存 |
 | **硬件加解密** | BTTL SEC + TRNG（`zx279133-ipsec`） | 200 MHz，24 种算法 + `hw-aes-gcm-sg-zc`；PD1..PD3 被原厂 TrustZone 锁定，自动降级为 `1Q-Mux(PD0)` 复用模式（cached arena / 0-IRQ PD0-mux / NIC SG-GSO） |
 | **PON / FTTR** | GN28L95 (XG-PON) + GN25L95 (GPON) / UX3326 (FTTR) | 纯二级路由场景默认关闭光发射（`npu-pon disable_tx=1`，`pon.main.enabled=0`，`zte_fttr.enabled=0`）；底层 `zte-fttrd` 与内核支持保留，Lite 镜像不装其 LuCI 页面 |
-| **温控 / LED** | `zx279133-pvt` / `leds-zx279133-sr` | 无风扇被动散热（未配置 thermal trip points）；16-bit 串行移位寄存器前面板 LED |
+| **温控 / LED** | `zx279133-pvt` / `leds-zx279133-sr` | 无风扇被动散热；板级 thermal trips：85°C CPU 降频、100°C critical 关机；16-bit 串行移位寄存器前面板 LED |
 | **物理按键** | `gpio-keys` | `reset`（gpio1.9）、`wps`（gpio2.15）、`wlan`（gpio3.0）；长按 reset 5 秒全灯闪烁并恢复出厂 |
 
 ---
@@ -154,7 +154,6 @@ target/linux/zte/zx279133/base-files/etc/uci-defaults/
 | `mt7915e 0001:01:00.0: eeprom load fail, use default bin` | DTS 未写 `mediatek,eeprom-file`，驱动回退默认路径，而 `86_zte_wlan_caldata` 已将其软链到真实出厂校准文件 `/tmp/zte-wlan/mt7916_eeprom.bin` |
 | `zx279133-ipsec ... dedicated PD1..PD3 unavailable; multiplexed ... onto shared PD0` | 原厂 SecBoot/TrustZone 锁定副队列，驱动自动复用 PD0（`1Q-Mux`） |
 | `eth0 (uninitialized): fixed link full duplex 10000Mbps not recognised` | Linux `phylink` 解析 10G `fixed-link` 的常规日志噪音，随后正常以 `10Gbps/Full` 拉起 |
-| `thermal_sys: No trip points found for temperature-sensor@10e70000` | 无风扇设计，`soc-thermal` 仅用于温度读取，未定义温控 trip point |
 | `i2c i2c-1: Not I2C compliant: can't read SCL` | 辅助 GPON 光模块总线 `i2c-gpon-bob` 使用 `i2c-gpio,scl-output-only`（匹配原厂焊盘） |
 | `hostapd: ACS: Survey for freq xxxx is missing noise floor` | 上游 `mt7915e` 在部分信道不上报底噪的常见现象，不影响 ACS 选道 |
 

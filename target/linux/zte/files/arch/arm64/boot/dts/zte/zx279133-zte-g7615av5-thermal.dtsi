@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Thermal protection for ZTE ZXHN G7615AV5 (ZX279133 + MT7916, fanless).
+ *
+ * The PVT block exposes the die temperature as hwmon; add the board trips
+ * that the generic soc-thermal zone in zx279133-xgpon-onu.dtsi lacks:
+ *   - 85 C passive: throttle the shared cpufreq policy via CPU cooling
+ *   - 100 C critical: emergency poweroff
+ */
+#include <dt-bindings/thermal/thermal.h>
+
+/ {
+	cpus {
+		g7615_cpu0: cpu@0 {
+			#cooling-cells = <2>;
+		};
+
+		g7615_cpu1: cpu@1 {
+			#cooling-cells = <2>;
+		};
+	};
+
+	thermal-zones {
+		soc-thermal {
+			polling-delay = <1000>;
+			polling-delay-passive = <1000>;
+
+			trips {
+				cpu_alert: trip-point0 {
+					temperature = <85000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				cpu_crit: trip-point1 {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				cpu-cooling {
+					trip = <&cpu_alert>;
+					cooling-device = <&g7615_cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
