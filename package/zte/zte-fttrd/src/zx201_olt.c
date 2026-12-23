@@ -1394,6 +1394,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			if (!o || o->blocked || (!ctx->cfg.auto_auth && !o->whitelisted))
 				continue;
 
+			o->enable_sn_left = 0;
 			o->last_seen_mono = mono_now;
 			/* Repeated answers to the same SN_Request need one Assign_ONU-ID */
 			if (o->state == ONU_STATE_O4_RANGING && o->assign_mono == mono_now)
@@ -1535,6 +1536,29 @@ static uint8_t zx201_discovery_t3(const struct fttr_ctx *ctx, bool *mixed)
 	return t3 ? t3 : FTTR_T3_RANGED;
 }
 
+/*
+ * A slave let in again that has not answered since may have missed the message
+ * (dark, fibre out). One that missed the 0xff before it is still in O5 and
+ * ignores SN_Request, so Deactivate_ONU-ID goes along; in O7 it does nothing.
+ * Bound retries so a permanently unplugged slave does not flood PLOAMd forever.
+ */
+static void zx201_repeat_enable_sn(struct fttr_ctx *ctx)
+{
+	static const uint8_t none[10];
+
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+		uint8_t msg[10] = { 0x00U };
+
+		if (!o->present || o->blocked || o->online || !o->enable_sn_left)
+			continue;
+		o->enable_sn_left--;
+		memcpy(msg + 1, o->raw_sn, 8);
+		zx201_send_ploamd_repeat(ctx, 0xffU, 0x06U, msg, 3);
+		zx201_send_ploamd_repeat(ctx, o->onu_id, 0x05U, none, 3);
+	}
+}
+
 bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 {
 	uint32_t rogue = 0, ploam_cnt = 0;
@@ -1598,6 +1622,8 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		static const uint8_t overhead[10] = {
 			0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00
 		};
+
+		zx201_repeat_enable_sn(ctx);
 		zx201_send_ploamd_repeat(ctx, 0xffU, 0x01U, overhead, 3);
 		zx201_send_burst_length(ctx, 0xffU, t3);
 		for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -1681,7 +1707,10 @@ int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)
 		zx201_parse_gpon_sn(o->sn, o->raw_sn);
 	memcpy(msg + 1, o->raw_sn, 8);
 
+	bool was_blocked = o->blocked;
+
 	o->blocked = isolate;
+	o->enable_sn_left = (!isolate && was_blocked && !o->online) ? 120U : 0U;
 	if (isolate) {
 		o->online = false;
 		o->online_since_mono = 0;
@@ -1691,6 +1720,7 @@ int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)
 		o->state = ONU_STATE_OFFLINE;
 	}
 	fttr_sync_datapath_sysfs(ctx, false);
+	zx201_send_ploamd_repeat(ctx, 0xffU, 0x06U, msg, 2);
 	return zx201_send_ploamd(ctx, 0xffU, 0x06U, msg);
 }
 

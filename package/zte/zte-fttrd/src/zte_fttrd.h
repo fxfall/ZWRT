@@ -194,6 +194,7 @@ struct fttr_onu {
 	bool online;
 	bool whitelisted;
 	bool blocked;
+	uint16_t enable_sn_left;	/* unisolated, not heard since: bounded repeat count */
 	uint8_t onu_id;
 	enum fttr_onu_state state;
 	uint8_t raw_sn[8];
