@@ -3,7 +3,7 @@
  * Host test: a slave whose upstream hardly gets through while another one is
  * in service. Runs zx201_olt.c and omci_olt.c against a small model of the
  * mini-OLT and two slaves, with its own clock:
- *   cc -std=gnu11 -Wall -Wextra -I../src test_rereg.c ../src/loid_auth.c
+ *   cc -std=gnu11 -Wall -Wextra -I../src test_rereg.c ../src/loid_auth.c ../src/zx201_dba.c
  */
 #include <arpa/inet.h>
 #include <assert.h>

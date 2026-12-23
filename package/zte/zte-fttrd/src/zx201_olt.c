@@ -148,7 +148,10 @@ static int zx201_set_gem_dest(struct fttr_ctx *ctx, uint16_t gem_port, uint8_t d
 static int zx201_urx_read(struct fttr_ctx *ctx, uint32_t mem_id, uint32_t addr,
 			  uint32_t *val);
 
-static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id);
+static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id, bool *ready);
+static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id);
+static void zx201_dba_leftover(struct fttr_ctx *ctx);
+static int zx201_dba_static_start(struct fttr_ctx *ctx, uint32_t id);
 
 static int zx201_send_ploamd_checked(struct fttr_ctx *ctx, uint8_t onu_id,
 				     uint8_t msg_id, const uint8_t payload[10],
@@ -594,7 +597,7 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 			zx201_urx_read(ctx, ZX201_URX_MEM_TCONT, 0x00fdU, &v2) == 0 &&
 			(v2 & 0x1ffU) == 0U;
 		if (!ctx->urx_ind_ok)
-			fprintf(stderr, "zte-fttrd: URX indirect read failed (0x%08x 0x%08x), drift control off\n",
+			fprintf(stderr, "zte-fttrd: URX indirect read failed (0x%08x 0x%08x), drift control and burst counts off\n",
 				v1, v2);
 	}
 
@@ -620,13 +623,19 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	if (zx201_write_checked(ctx, ZX201_REG_MOPC_EN, 1U, id, "mopc_en") < 0)
 		goto fail_wedge;
 
-	/* This daemon writes the bandwidth map itself, so stop the hardware DBA
-	 * clock (factory SetDbaMode(3): DbaClockDisable). While it runs, the chip
-	 * keeps replacing the steady map with its own empty one.
+	/* Upstream bandwidth: the stock hardware SR-DBA (dba_mode 'hw'), or
+	 * the CPU-written map. zx201_dba_start() returns 1 when it falls back.
 	 */
-	if (zx201_dba_init_maps(ctx, id) < 0 ||
-	    zx201_write_checked(ctx, ZX201_REG_DBA_PLOAM_CTRL, 0x00000011U, id, "dba_ploam_ctrl") < 0 ||
-	    zx201_write_checked(ctx, ZX201_REG_DBA_TMCTRL, 0x00020000U, id, "dba_tmctrl_off") < 0)
+	ctx->chip_id = id;
+	ctx->dba_hw = false;
+	ctx->dba_reason = FTTR_DBA_R_CONFIG;
+	if (ctx->cfg.dba_mode == FTTR_DBA_HW) {
+		int drc = zx201_dba_start(ctx, id);
+
+		if (drc < 0)
+			goto fail_wedge;
+	}
+	if (!ctx->dba_hw && zx201_dba_static_start(ctx, id) < 0)
 		goto fail_wedge;
 
 	/* Broadcast Upstream_Overhead (0x01) + Extended_Burst_Length (0x14).
@@ -800,6 +809,9 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on)
 	}
 
 	ctx->laser_on = on;
+	/* hw DBA watchdog: the slaves lose the downstream, not their grants */
+	if (!on)
+		ctx->dba_dark = true;
 	if (on) {
 		zx201_lease_arm(ctx);
 	} else if (rc < 0) {
@@ -1016,6 +1028,9 @@ static int zx201_dba_commit_bwmap(struct fttr_ctx *ctx,
 
 	if (count <= 0)
 		return -EINVAL;
+	/* hw DBA: the engine writes the banks itself */
+	if (ctx->dba_hw)
+		return -EBUSY;
 
 	/* Take CPU ownership of GPON TDMDBA BWmap (tdmdba_bwm_req: 0x030aca BIT1=req_bwm) */
 	(void)zx201_reg_write(ctx, ZX201_REG_DBA_CPU_CTRL, 0x00000002U);
@@ -1063,9 +1078,13 @@ release:
 	return rc;
 }
 
-/* Factory BwMapInitToHW: idle map in both banks, both played without a count */
-static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id)
+/* Factory BwMapInitToHW: idle map in both banks, both played without a count.
+ * *ready (may be NULL): cbardy_g came up; stock returns Err 3 without it.
+ */
+static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id, bool *ready)
 {
+	bool rdy;
+
 	const struct zx201_bwm_entry idle =
 		zx201_make_bwm(0x0fffU, 0, 0,
 			       ZX201_BWM_EMPTY_ACCESS | ZX201_BWM_END_OF_FRM |
@@ -1083,7 +1102,10 @@ static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id)
 	if (zx201_write_checked(ctx, ZX201_REG_DBA_CYCMAPA_G, 0U, id, "dba_cycmapa_g") < 0 ||
 	    zx201_write_checked(ctx, ZX201_REG_DBA_CYCMAPB_G, 0U, id, "dba_cycmapb_g") < 0)
 		return -EIO;
-	if (!zx201_dba_wait(ctx, ZX201_REG_DBA_CBAC, 1U << 16, 1U << 16))
+	rdy = zx201_dba_wait(ctx, ZX201_REG_DBA_CBAC, 1U << 16, 1U << 16);
+	if (ready)
+		*ready = rdy;
+	if (!rdy)
 		fprintf(stderr, "zte-fttrd: BWmap engine not ready, enabling anyway\n");
 	if (zx201_write_checked(ctx, ZX201_REG_DBA_CBAC, 0x00010001U, id, "dba_cbac_on") < 0 ||
 	    zx201_write_checked(ctx, ZX201_REG_DBA_CPU_CTRL, 0U, id, "dba_force_off") < 0)
@@ -1091,7 +1113,7 @@ static int zx201_dba_init_maps(struct fttr_ctx *ctx, uint32_t id)
 	return 0;
 }
 
-static void zx201_dba_rebuild_steady_map(struct fttr_ctx *ctx)
+static void zx201_dba_static_map(struct fttr_ctx *ctx)
 {
 	struct zx201_bwm_entry map[FTTR_MAX_ONUS * 2 + 2];
 	int online_slots[FTTR_MAX_ONUS];
@@ -1154,6 +1176,1077 @@ static void zx201_dba_rebuild_steady_map(struct fttr_ctx *ctx)
 	(void)zx201_dba_commit_bwmap(ctx, map, idx, 0);
 }
 
+/*
+ * Hardware SR-DBA (dba_mode 'hw'), as the stock mini-OLT runs it: the DBA
+ * engine builds every bandwidth map itself from the T-CONT table (zx201_dba.c)
+ * and the DBRu reports. The CPU writes the table only when a slave comes,
+ * goes or changes (stock DbaControlTaskFunc writes only a changed shadow);
+ * there is no periodic grant calculation. Discovery and ranging windows go
+ * through SN memory (stock RangingWriteMapToHWBySnMem @0x20ffb0 always takes
+ * that path), so the engine is never stopped for them.
+ *
+ * Stock never leaves hw DBA once it runs. Going back to 'static' at run time
+ * (zx201_dba_fallback) is ours: it stops the clock (stock
+ * Sub_DbaManagerDisable @0x21ef08 does only that), puts back the registers
+ * the hw start changed and writes the static map.
+ */
+#ifndef ZX201_DBA_SAVE
+#define ZX201_DBA_SAVE		"/var/run/zte-fttrd.dba-hw.orig"
+#endif
+#ifndef ZX201_DBA_GUARD
+#define ZX201_DBA_GUARD		"/etc/zte_fttr.hw_dba.arming"
+#endif
+
+/* What the hw start changes, kept from before it (tmpfs: a reboot resets the
+ * chip too) so that 'static' after it is 'static' from a clean chip.
+ */
+static const uint32_t zx201_dba_saved_regs[] = {
+	ZX201_REG_DBA_ACCESS1, ZX201_REG_DBA_ACCESS2, ZX201_REG_DBA_OCFG,
+	ZX201_REG_DBA_ASC_CFG, ZX201_REG_DBA_SU_CFG1, ZX201_REG_DBA_SU_CFG2,
+	ZX201_REG_DBA_SU_CFG3, ZX201_REG_DBA_BR_CFG0, ZX201_REG_DBA_BR_CFG1,
+	ZX201_REG_DBA_NEW_HEADER, ZX201_REG_DBA_SYM_GPON_CFG,
+	ZX201_REG_DBA_PLOAM_CTRL, ZX201_REG_DBA_TCONT_EN,
+};
+#define ZX201_DBA_NSAVED	(sizeof(zx201_dba_saved_regs) / sizeof(zx201_dba_saved_regs[0]))
+
+/* Read by the poll in hw mode for ubus status (direct registers only) */
+static const struct {
+	uint32_t reg;
+	const char *name;
+} zx201_dba_regs[13] = {
+	{ ZX201_REG_DBA_TMCTRL, "tmctrl" },
+	{ ZX201_REG_DBA_CBAC, "cbac" },
+	{ ZX201_REG_DBA_SU_CFG1, "su_cfg1" },
+	{ ZX201_REG_DBA_NEW_HEADER, "new_header" },
+	{ ZX201_REG_DBA_OCFG, "ocfg" },
+	{ ZX201_REG_DBA_EOM_EOF_CNT, "eom_eof_cnt" },
+	{ ZX201_REG_DBA_SWITCH_REQ_ACK, "switch_req_ack" },
+	{ ZX201_REG_DBA_CTRL_STA1, "ctrl_sta1" },
+	{ ZX201_REG_DBA_CTRL_STA2, "ctrl_sta2" },
+	{ ZX201_REG_DBA_ASC_STA3, "asc_sta3" },
+	{ ZX201_REG_DBA_SU_ALARM, "su_alarm" },
+	{ ZX201_REG_DBA_SU_DBG2, "su_dbg2" },
+	{ ZX201_REG_DBA_BR_STA1, "br_sta1" },
+};
+#define ZX201_DBA_REG_EOM	5U
+
+const char *zx201_dba_reg_name(unsigned int i)
+{
+	return i < 13U ? zx201_dba_regs[i].name : "";
+}
+
+uint32_t zx201_dba_reg_addr(unsigned int i)
+{
+	return i < 13U ? zx201_dba_regs[i].reg : 0U;
+}
+
+const char *zx201_dba_reason_name(uint8_t reason)
+{
+	switch (reason) {
+	case FTTR_DBA_R_CONFIG: return "config";
+	case FTTR_DBA_R_GUARD: return "start_guard";
+	case FTTR_DBA_R_CBARDY: return "bwmap_not_ready";
+	case FTTR_DBA_R_INIT: return "start_failed";
+	case FTTR_DBA_R_NO_GRANTS: return "no_grants";
+	case FTTR_DBA_R_NO_GRANTS_PROV: return "no_grants_provisional";
+	case FTTR_DBA_R_SN_WINDOW: return "sn_window_stuck";
+	case FTTR_DBA_R_TABLE: return "table_write_timeout";
+	case FTTR_DBA_R_STALLED: return "engine_stalled";
+	case FTTR_DBA_R_MANUAL: return "manual";
+	default: return "";
+	}
+}
+
+static uint16_t zx201_dba_slot_alloc(unsigned int slot)
+{
+	return slot < FTTR_MAX_ONUS ? (uint16_t)slot :
+	       (uint16_t)(0x100U + slot - FTTR_MAX_ONUS);
+}
+
+/* Read-modify-write of the bits in mask */
+static int zx201_rmw(struct fttr_ctx *ctx, uint32_t reg, uint32_t mask, uint32_t val)
+{
+	uint32_t cur = 0;
+
+	if (zx201_reg_read(ctx, reg, &cur) < 0)
+		return -EIO;
+	return zx201_reg_write(ctx, reg, (cur & ~mask) | (val & mask));
+}
+
+static bool zx201_dba_ind_done(struct fttr_ctx *ctx)
+{
+	uint32_t sta = 0;
+
+	for (int i = 0; i < 200; i++) {
+		if (zx201_reg_read(ctx, ZX201_REG_DBA_BWMST, &sta) == 0 && (sta & 1U))
+			return true;
+		usleep(20);
+	}
+	return false;
+}
+
+/* tcont_cfg_ram entry. Stock fpp_ponmac_ind_write @0x18f468: cmd first, then
+ * the highest word down to dat0, whose write starts the access.
+ */
+static int zx201_dba_tbl_write(struct fttr_ctx *ctx, uint16_t alloc,
+			       const uint32_t w[FTTR_DBA_WORDS])
+{
+	if (zx201_reg_write(ctx, ZX201_REG_DBA_BWMCMD,
+			    (ZX201_DBA_MEM_TCONT_CFG << 20) | alloc) < 0)
+		return -EIO;
+	for (unsigned int i = FTTR_DBA_WORDS; i-- > 0;) {
+		if (zx201_reg_write(ctx, ZX201_REG_DBA_BWMDAT(i), w[i]) < 0)
+			return -EIO;
+	}
+	return zx201_dba_ind_done(ctx) ? 0 : -ETIMEDOUT;
+}
+
+/* tcont_dynamic_table: BIT3 alloc_en, [1:0] burstprofile */
+static int zx201_dba_dyn_write(struct fttr_ctx *ctx, uint16_t alloc, uint32_t val)
+{
+	return zx201_ind_write1(ctx, ZX201_REG_DBA_BWMCMD, ZX201_REG_DBA_BWMST,
+				ZX201_REG_DBA_BWMDAT0, ZX201_DBA_MEM_TCONT_DYN,
+				alloc, val);
+}
+
+static bool zx201_dba_load_saved(uint32_t v[ZX201_DBA_NSAVED])
+{
+	FILE *f = fopen(ZX201_DBA_SAVE, "r");
+	unsigned int n = 0, x;
+
+	if (!f)
+		return false;
+	while (n < ZX201_DBA_NSAVED && fscanf(f, "%x", &x) == 1)
+		v[n++] = x;
+	fclose(f);
+	return n == ZX201_DBA_NSAVED;
+}
+
+/* Before the first hw write; kept until a static start or fallback used it */
+static bool zx201_dba_save(struct fttr_ctx *ctx)
+{
+	static const char tmp[] = ZX201_DBA_SAVE ".tmp";
+	uint32_t v[ZX201_DBA_NSAVED];
+	FILE *f;
+	bool ok = true;
+
+	if (zx201_dba_load_saved(v))
+		return true;
+	for (unsigned int i = 0; i < ZX201_DBA_NSAVED; i++) {
+		if (zx201_reg_read(ctx, zx201_dba_saved_regs[i], &v[i]) < 0)
+			return false;
+	}
+	f = fopen(tmp, "w");
+	if (!f)
+		return false;
+	for (unsigned int i = 0; i < ZX201_DBA_NSAVED; i++)
+		ok = fprintf(f, "%08x\n", v[i]) > 0 && ok;
+	ok = fclose(f) == 0 && ok;
+	if (!ok || rename(tmp, ZX201_DBA_SAVE) != 0) {
+		unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Start guard: written before the hw start, removed once it has finished
+ * (or fell back cleanly). Found at the next start, the earlier one never got
+ * there (SPI wedge, crash, reboot); after FTTR_DBA_GUARD_MAX of them the
+ * daemon keeps 'static' until the FTTR settings are saved again.
+ */
+static unsigned int zx201_dba_guard_read(void)
+{
+	FILE *f = fopen(ZX201_DBA_GUARD, "r");
+	unsigned int n = 0;
+
+	if (!f)
+		return 0;
+	if (fscanf(f, "starts=%u", &n) != 1)
+		n = FTTR_DBA_GUARD_MAX;	/* unreadable: count it as full */
+	fclose(f);
+	return n;
+}
+
+static bool zx201_dba_guard_write(unsigned int n)
+{
+	static const char tmp[] = ZX201_DBA_GUARD ".tmp";
+	FILE *f = fopen(tmp, "w");
+	bool ok;
+
+	if (!f)
+		return false;
+	ok = fprintf(f, "starts=%u\n", n) > 0;
+	ok = fflush(f) == 0 && ok;
+	ok = fsync(fileno(f)) == 0 && ok;
+	ok = fclose(f) == 0 && ok;
+	if (!ok || rename(tmp, ZX201_DBA_GUARD) != 0) {
+		unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+void zx201_dba_guard_reset(void)
+{
+	unlink(ZX201_DBA_GUARD);
+}
+
+static void zx201_dba_forget(struct fttr_ctx *ctx)
+{
+	memset(ctx->dba_en, 0, sizeof(ctx->dba_en));
+	memset(ctx->dba_written, 0, sizeof(ctx->dba_written));
+	memset(ctx->dba_shadow, 0, sizeof(ctx->dba_shadow));
+	memset(&ctx->dba_table, 0, sizeof(ctx->dba_table));
+	ctx->dba_table.gap_head = FTTR_DBA_NONE;
+	ctx->dba_table.new_head = FTTR_DBA_NONE;
+	ctx->dba_gap_head = FTTR_DBA_NONE;
+	ctx->dba_new_head = FTTR_DBA_NONE;
+	ctx->dba_gap_num = 0;
+	ctx->dba_regs_valid = false;
+	ctx->dba_eom_have = false;
+	ctx->dba_eom_seen = false;
+	ctx->dba_eom_still = 0;
+	ctx->dba_tbl_fail_streak = 0;
+	ctx->dba_sn_fail_streak = 0;
+	ctx->dba_fresh_strikes = 0;
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+
+		o->dba_omcc_mono = 0;
+		o->dba_alive = false;
+		o->dba_wd_logged = false;
+		o->dba_wd_hold = false;
+		o->dba_wd_struck = false;
+		o->dba_alive_mono = 0;
+		o->dba_ctr_valid = false;
+	}
+}
+
+/* The registers of the hw start that differ from the copy written back;
+ * returns how many
+ */
+static unsigned int zx201_dba_restore_saved(struct fttr_ctx *ctx,
+					    const uint32_t v[ZX201_DBA_NSAVED])
+{
+	unsigned int n = 0;
+
+	for (unsigned int i = 0; i < ZX201_DBA_NSAVED; i++) {
+		uint32_t cur = 0;
+
+		if (zx201_reg_read(ctx, zx201_dba_saved_regs[i], &cur) == 0 &&
+		    cur == v[i])
+			continue;
+		(void)zx201_reg_write(ctx, zx201_dba_saved_regs[i], v[i]);
+		n++;
+	}
+	return n;
+}
+
+/*
+ * The engine off: no T-CONT is granted from the table any more, then the
+ * clock stops (0x00020000, as the static start writes it) and the registers
+ * of the hw start go back to what they were. all: every Alloc-ID this daemon
+ * uses, for a state left by an earlier run.
+ */
+static void zx201_dba_teardown(struct fttr_ctx *ctx, bool all)
+{
+	uint32_t v[ZX201_DBA_NSAVED];
+
+	for (unsigned int s = 0; s < FTTR_DBA_SLOTS; s++) {
+		if (all || ctx->dba_en[s])
+			(void)zx201_dba_dyn_write(ctx, zx201_dba_slot_alloc(s), 0U);
+	}
+	(void)zx201_reg_write(ctx, ZX201_REG_DBA_TMCTRL, 0x00020000U);
+	if (zx201_dba_load_saved(v)) {
+		(void)zx201_dba_restore_saved(ctx, v);
+		unlink(ZX201_DBA_SAVE);
+	} else {
+		/* No copy (should not happen): at least the T-CONT function off */
+		(void)zx201_rmw(ctx, ZX201_REG_DBA_TCONT_EN, 1U, 0U);
+	}
+	zx201_dba_forget(ctx);
+}
+
+/*
+ * Static start. Touches nothing without the register copy of a hw start.
+ * With it and the T-CONT function still on, a hw run of this daemon left the
+ * engine on (procd respawn after a crash does not reset the mini-OLT): all
+ * off. With the function off, either the mini-OLT was power cycled since
+ * (every register as the copy has it, nothing to do) or a hw start stopped
+ * before it switched the function on, with some registers already changed:
+ * those go back to the copy.
+ */
+static void zx201_dba_leftover(struct fttr_ctx *ctx)
+{
+	uint32_t ten = 0;
+
+	if (access(ZX201_DBA_SAVE, F_OK) != 0)
+		return;
+	if (zx201_reg_read(ctx, ZX201_REG_DBA_TCONT_EN, &ten) == 0 && !(ten & 1U)) {
+		uint32_t v[ZX201_DBA_NSAVED];
+		unsigned int n = 0;
+
+		if (zx201_dba_load_saved(v))
+			n = zx201_dba_restore_saved(ctx, v);
+		if (n)
+			fprintf(stderr, "zte-fttrd: hardware DBA start left unfinished, %u DBA registers put back for the static map\n",
+				n);
+		unlink(ZX201_DBA_SAVE);
+		return;
+	}
+	fprintf(stderr, "zte-fttrd: hardware DBA left on by an earlier run, switching it off for the static map\n");
+	zx201_dba_teardown(ctx, true);
+}
+
+/*
+ * static: this daemon writes the bandwidth map itself, so the hardware DBA
+ * clock stays off (what stock Sub_DbaManagerDisable does; stock itself
+ * never runs without it). While it runs, the chip keeps replacing the
+ * steady map with its own. The daemon start and a re-arm that did not get
+ * hw DBA going (zx201_dba_rearm) end here.
+ */
+static int zx201_dba_static_start(struct fttr_ctx *ctx, uint32_t id)
+{
+	zx201_dba_leftover(ctx);
+	if (zx201_dba_init_maps(ctx, id, NULL) < 0 ||
+	    zx201_write_checked(ctx, ZX201_REG_DBA_PLOAM_CTRL, 0x00000011U, id, "dba_ploam_ctrl") < 0 ||
+	    zx201_write_checked(ctx, ZX201_REG_DBA_TMCTRL, 0x00020000U, id, "dba_tmctrl_off") < 0)
+		return -EIO;
+	return 0;
+}
+
+/*
+ * Stock Sub_DbaManagerEnable @0x21ed00, after Sub_InitDbaManagerByLink:
+ * DbaSetDefaultCfg, Drv_Tcont_FuncSet(1), BwMapInitToHW, DbaClockEnable,
+ * Drv_CbaModeSet(1). Registers that stock writes field by field over what it
+ * read are written the same way here. plo_byte1_g/g2 stay as
+ * zx201_urx_apply_rate() set them: stock writes them in DbaSetDefaultCfg only
+ * on some chip types, and here they belong to the receiver profile.
+ * Returns 0 with hw DBA running, 1 when it fell back to static (the caller
+ * then runs the static start), < 0 on an SPI wedge.
+ */
+static int zx201_dba_start(struct fttr_ctx *ctx, uint32_t id)
+{
+	const unsigned int starts = zx201_dba_guard_read();
+	const int64_t t0 = fttr_mono_ms();
+	unsigned int dyn_fail = 0;
+	uint32_t tm = 0;
+	bool ready = false;
+	int rc;
+
+	zx201_dba_forget(ctx);
+	if (starts >= FTTR_DBA_GUARD_MAX) {
+		fprintf(stderr, "zte-fttrd: hardware DBA: the last %u starts did not finish (%s), static map; saving the FTTR settings lets the next start try again\n",
+			starts, ZX201_DBA_GUARD);
+		ctx->dba_reason = FTTR_DBA_R_GUARD;
+		return 1;
+	}
+	if (!zx201_dba_guard_write(starts + 1U))
+		fprintf(stderr, "zte-fttrd: hardware DBA: cannot write %s, starting without the start guard\n",
+			ZX201_DBA_GUARD);
+	/* A fallback has to be able to put everything back */
+	if (!zx201_dba_save(ctx)) {
+		fprintf(stderr, "zte-fttrd: hardware DBA: cannot keep the DBA registers in %s, static map\n",
+			ZX201_DBA_SAVE);
+		ctx->dba_reason = FTTR_DBA_R_INIT;
+		zx201_dba_guard_reset();
+		return 1;
+	}
+
+	/* Sub_InitDbaManagerByLink: SetSnInsertMode(0) changes only sn_insert;
+	 * AvailableUsBwSet then sets tcont_sleft0 / tcont_sleft1 to the values
+	 * Dba_UsBwInit_Gpon computes (FTTR_DBA_SLEFT0/1), each by itself.
+	 * DbaSetDefaultCfg sets sleft_allocen, bmax_breaken stays as read.
+	 */
+	rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_SU_CFG3, (1U << 20) | 0xfffffU,
+			       FTTR_DBA_SLEFT1, id, "dba_su_cfg3");
+	if (!rc)
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_SU_CFG2, (1U << 20) | 0xfffffU,
+				       (1U << 20) | FTTR_DBA_SLEFT0, id, "dba_su_cfg2");
+	/* Drv_Tdmdba_SetDefaultCfg @0x26a4f8 with BwManagerConfigInit_Gpon */
+	if (!rc)
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_ACCESS1, (0x7ffU << 11) | (0x3ffU << 1),
+				       (FTTR_DBA_BURST_GAP << 11) | (FTTR_DBA_MAX_ACCESS << 1),
+				       id, "dba_access1");
+	if (!rc)
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_ACCESS2, 0xff0000ffU,
+				       (FTTR_DBA_FEC_LEN << 24) | FTTR_DBA_MIN_ACCESS,
+				       id, "dba_access2");
+	if (!rc)
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_ASC_CFG, (0x3ffffU << 6) | 0x3fU,
+				       (FTTR_FRAME_BYTES << 6) | FTTR_DBA_FRAMES_PER_MAP,
+				       id, "dba_asc_cfg");
+	/* be/na_rnd; gap_head empty until the first T-CONT */
+	if (!rc)
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_SU_CFG1, (0x1fffU << 8) | 0xffU,
+				       (FTTR_DBA_NONE << 8) | (FTTR_DBA_RND << 4) | FTTR_DBA_RND,
+				       id, "dba_su_cfg1");
+	/* br_cfg0 fact 1 (cfg+0x29) and br_cfg1 cfg_br1_coef1 3 (cfg+0x28),
+	 * the fields stock writes; both are also the reset values
+	 */
+	if (!rc)
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_BR_CFG0, 0xfU, 1U, id, "dba_br_cfg0");
+	if (!rc)
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_BR_CFG1, 0x7U << 6, 3U << 6,
+				       id, "dba_br_cfg1");
+	/* sym_gpon_cfg: stock passes 0, symmetric slaves or not (@0x26b0ac) */
+	if (!rc)
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_SYM_GPON_CFG, 0x3U, 0U, id, "dba_sym_gpon_cfg");
+	/* ploam_ctrl {queue_status 0, ploam_en 0, time 3} (@0x26b1e4) */
+	if (!rc)
+		rc = zx201_write_checked(ctx, ZX201_REG_DBA_PLOAM_CTRL, 0x00000003U, id, "dba_ploam_ctrl");
+	/* cpu_ctrl requests cleared (@0x26b2a8), empty chains */
+	if (!rc)
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_CPU_CTRL, 0x17U, 0U, id, "dba_cpu_ctrl");
+	if (!rc)
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_OCFG, 0x1fffU, 0U, id, "dba_ocfg");
+	if (!rc)
+		rc = zx201_rmw_checked(ctx, ZX201_REG_DBA_NEW_HEADER, 0x1fffU, FTTR_DBA_NONE,
+				       id, "dba_new_header");
+	if (rc < 0)
+		return rc;
+
+	/* Sub_InitDbaTcontDynamicRam: every T-CONT off, before the T-CONT
+	 * function is switched on
+	 */
+	for (uint32_t a = 0; a < ZX201_DBA_TCONT_TABLE_SIZE; a++)
+		dyn_fail += zx201_dba_dyn_write(ctx, (uint16_t)a, 0U) < 0;
+	/* Drv_Tcont_FuncSet(1): tcont_func_en, the rest as read */
+	if (zx201_rmw_checked(ctx, ZX201_REG_DBA_TCONT_EN, 1U, 1U, id, "dba_tcont_en") < 0)
+		return -EIO;
+	/* BwMapInitToHW */
+	if (zx201_dba_init_maps(ctx, id, &ready) < 0)
+		return -EIO;
+	if (!ready || dyn_fail) {
+		fprintf(stderr, "zte-fttrd: hardware DBA not started (%s), static map\n",
+			!ready ? "BWmap engine never ready, stock gives up there too" :
+			"T-CONT table not writable");
+		zx201_dba_teardown(ctx, true);
+		ctx->dba_reason = !ready ? FTTR_DBA_R_CBARDY : FTTR_DBA_R_INIT;
+		zx201_dba_guard_reset();
+		return 1;
+	}
+	/* DbaClockEnable (Drv_G_DbaClockStart @0x269d28): tmren 0, then 1.
+	 * Stock set_tdmdba_tmctrl @0x270a20 writes the whole register with
+	 * timer_cnt 0 and tmrsel as read, so 0x00000001 here too, not the
+	 * timer_cnt 1 a static start or fallback leaves (0x00020000).
+	 */
+	if (zx201_reg_read(ctx, ZX201_REG_DBA_TMCTRL, &tm) < 0)
+		return -EIO;
+	tm &= 2U;
+	if (zx201_write_checked(ctx, ZX201_REG_DBA_TMCTRL, tm, id, "dba_tmren_0") < 0 ||
+	    zx201_write_checked(ctx, ZX201_REG_DBA_TMCTRL, tm | 1U, id, "dba_tmren_1") < 0 ||
+	    /* Drv_CbaModeSet(1) */
+	    zx201_rmw_checked(ctx, ZX201_REG_DBA_CBAC, 1U, 1U, id, "dba_cbae") < 0)
+		return -EIO;
+
+	ctx->dba_hw = true;
+	ctx->dba_active = true;	/* discovery runs on the normal pace */
+	ctx->dba_reason = FTTR_DBA_R_NONE;
+	zx201_dba_guard_reset();
+	fprintf(stderr, "zte-fttrd: hardware DBA on (stock SR-DBA: sleft %u/%u, burst gap 0x%x, OMCC %u bytes/map, data fix %u ass %u B/s, max %u Mb/s; guaranteed_mbps %u max_mbps %u; %lld ms)\n",
+		FTTR_DBA_SLEFT0, FTTR_DBA_SLEFT1, FTTR_DBA_BURST_GAP, FTTR_DBA_OMCC_UNITS,
+		FTTR_DBA_FIX_BPS, FTTR_DBA_ASS_BPS, FTTR_DBA_MAX_MBPS,
+		ctx->cfg.guaranteed_mbps, ctx->cfg.max_mbps, (long long)(fttr_mono_ms() - t0));
+	if (!ctx->urx_2x)
+		fprintf(stderr, "zte-fttrd: hardware DBA on a native 1.244G receiver: its %u byte preamble all but fills the %u bytes between bursts\n",
+			FTTR_T3_NATIVE, FTTR_DBA_BURST_GAP);
+	if (!ctx->urx_ind_ok)
+		fprintf(stderr, "zte-fttrd: hardware DBA watchdog judges by PLOAMu and OMCI only (no burst counts without the URX indirect read)\n");
+	return 0;
+}
+
+/* Back to the static map, at run time. Slaves in O5 stay online, but the
+ * watchdog judges newly ranged slaves only by registrations that never got
+ * through (FTTR_DBA_FRESH_STRIKES), so those were dropped before it came to
+ * this. FTTR_DBA_R_NO_GRANTS_PROV (established slaves silent together) is
+ * provisional: the caller sets dba_provisional, zx201_dba_provisional()
+ * confirms it or re-arms hw DBA. Every other reason is final until the
+ * daemon starts again.
+ */
+static void zx201_dba_fallback(struct fttr_ctx *ctx, uint8_t reason)
+{
+	if (!ctx->dba_hw)
+		return;
+	fprintf(stderr, "zte-fttrd: hardware DBA off (%s), back to the static map\n",
+		zx201_dba_reason_name(reason));
+	zx201_dba_teardown(ctx, false);
+	ctx->dba_hw = false;
+	ctx->dba_reason = reason;
+	ctx->dba_provisional = false;
+	ctx->dba_test_block = false;
+	if (ctx->dba_fallbacks < UINT32_MAX)
+		ctx->dba_fallbacks++;
+	/* The static start, then the map of the slaves online */
+	(void)zx201_dba_init_maps(ctx, ctx->chip_id, NULL);
+	(void)zx201_write_checked(ctx, ZX201_REG_DBA_PLOAM_CTRL, 0x00000011U, ctx->chip_id, "dba_ploam_ctrl");
+	(void)zx201_write_checked(ctx, ZX201_REG_DBA_TMCTRL, 0x00020000U, ctx->chip_id, "dba_tmctrl_off");
+	/* Bursts per frame differ between the two: start the BIP watch over */
+	ctx->bip_watch_valid = false;
+	zx201_dba_static_map(ctx);
+}
+
+/*
+ * Bring the T-CONT table in line with the slaves in O5. Only entries that
+ * differ from what was written go out, inside one tbl_req window (stock
+ * TcontTableWriteToHwDrvNonTdm @0x2197b0: OptStart, OptWait, per entry
+ * ChangeSetToHw, FecChangeSetToHw, TcontStateCtrl, then the chain heads and
+ * the number of entries, OptFinish). A T-CONT that goes is switched off at
+ * once, outside the window; its entry is only unlinked.
+ */
+static int zx201_dba_sync(struct fttr_ctx *ctx)
+{
+	struct fttr_dba_in in[FTTR_MAX_ONUS];
+	struct fttr_dba_table t;
+	bool want[FTTR_DBA_SLOTS] = { false };
+	const int64_t now = fttr_mono_sec();
+	unsigned int n_in = 0;
+	bool change = false;
+	int rc = 0;
+
+	if (!ctx->dba_hw)
+		return 0;
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		const struct fttr_onu *o = &ctx->onus[i];
+
+		if (!o->present || !o->online || o->blocked) {
+			/* The next registration starts the watchdog afresh */
+			ctx->onus[i].dba_omcc_mono = 0;
+			ctx->onus[i].dba_alive = false;
+			ctx->onus[i].dba_wd_logged = false;
+			ctx->onus[i].dba_wd_hold = false;
+			ctx->onus[i].dba_wd_struck = false;
+			ctx->onus[i].dba_alive_mono = 0;
+			continue;
+		}
+		in[n_in].onu_id = o->onu_id;
+		in[n_in].rate = FTTR_RATE_GPON;
+		in[n_in].data = fttr_onu_service_open(ctx, o);
+		n_in++;
+	}
+	fttr_dba_build(in, n_in, ctx->cfg.guaranteed_mbps, ctx->cfg.max_mbps, &t);
+	for (unsigned int k = 0; k < t.n; k++)
+		want[t.e[k].slot] = true;
+
+	for (unsigned int s = 0; s < FTTR_DBA_SLOTS; s++) {
+		if (ctx->dba_en[s] && (!want[s] || ctx->dba_test_block)) {
+			(void)zx201_dba_dyn_write(ctx, zx201_dba_slot_alloc(s), 0U);
+			ctx->dba_en[s] = false;
+		}
+	}
+	for (unsigned int k = 0; k < t.n; k++) {
+		const struct fttr_dba_entry *e = &t.e[k];
+
+		if (!ctx->dba_written[e->slot] ||
+		    memcmp(ctx->dba_shadow[e->slot], e->w, sizeof(e->w)) ||
+		    (!ctx->dba_en[e->slot] && !ctx->dba_test_block))
+			change = true;
+	}
+	if (t.gap_head != ctx->dba_gap_head || t.new_head != ctx->dba_new_head ||
+	    t.n != ctx->dba_gap_num)
+		change = true;
+	if (!change)
+		return 0;
+
+	if (zx201_rmw(ctx, ZX201_REG_DBA_CPU_CTRL, ZX201_DBA_CPU_TBL_REQ, ZX201_DBA_CPU_TBL_REQ) < 0 ||
+	    !zx201_dba_wait(ctx, ZX201_REG_DBA_CHS, ZX201_DBA_CHS_TBL_ACK, ZX201_DBA_CHS_TBL_ACK)) {
+		(void)zx201_rmw(ctx, ZX201_REG_DBA_CPU_CTRL, ZX201_DBA_CPU_TBL_REQ, 0U);
+		if (ctx->dba_tbl_timeouts < UINT32_MAX)
+			ctx->dba_tbl_timeouts++;
+		if (++ctx->dba_tbl_fail_streak >= FTTR_DBA_TBL_FAIL_MAX) {
+			zx201_dba_fallback(ctx, FTTR_DBA_R_TABLE);
+			return -ETIMEDOUT;
+		}
+		fprintf(stderr, "zte-fttrd: hardware DBA: no tbl_ack, T-CONT table not written (%u/%u)\n",
+			ctx->dba_tbl_fail_streak, FTTR_DBA_TBL_FAIL_MAX);
+		return -ETIMEDOUT;
+	}
+	/* From the end of the chain: every link points at an entry written */
+	for (unsigned int k = t.n; k-- > 0 && !rc;) {
+		const struct fttr_dba_entry *e = &t.e[k];
+		const unsigned int s = e->slot;
+
+		if (!ctx->dba_written[s] || memcmp(ctx->dba_shadow[s], e->w, sizeof(e->w))) {
+			rc = zx201_dba_tbl_write(ctx, e->alloc, e->w);
+			if (rc)
+				break;
+			memcpy(ctx->dba_shadow[s], e->w, sizeof(e->w));
+			ctx->dba_written[s] = true;
+		}
+		/* The OMCC of this registration is in the table from now on */
+		if (s < FTTR_MAX_ONUS && !ctx->onus[s].dba_omcc_mono)
+			ctx->onus[s].dba_omcc_mono = now;
+		if (ctx->dba_en[s] || ctx->dba_test_block)
+			continue;
+		/* FecChangeSetToHw (burst profile 0), TcontStateCtrl (enable) */
+		rc = zx201_dba_dyn_write(ctx, e->alloc, 0U);
+		if (!rc)
+			rc = zx201_dba_dyn_write(ctx, e->alloc, ZX201_DBA_ALLOC_EN);
+		if (!rc)
+			ctx->dba_en[s] = true;
+	}
+	/* TcontCfgFreshParamSet: new chain head, gap chain head, entries */
+	if (!rc)
+		rc = zx201_rmw(ctx, ZX201_REG_DBA_NEW_HEADER, 0x1fffU, t.new_head);
+	if (!rc)
+		rc = zx201_rmw(ctx, ZX201_REG_DBA_SU_CFG1, 0x1fffU << 8, (uint32_t)t.gap_head << 8);
+	if (!rc)
+		rc = zx201_rmw(ctx, ZX201_REG_DBA_OCFG, 0x1fffU, t.n);
+	(void)zx201_rmw(ctx, ZX201_REG_DBA_CPU_CTRL, ZX201_DBA_CPU_TBL_REQ, 0U);
+	if (rc) {
+		/* Whatever is in the chip now, the next sync writes it all */
+		memset(ctx->dba_written, 0, sizeof(ctx->dba_written));
+		ctx->dba_gap_num = 0xffffU;
+		if (ctx->dba_tbl_timeouts < UINT32_MAX)
+			ctx->dba_tbl_timeouts++;
+		if (++ctx->dba_tbl_fail_streak >= FTTR_DBA_TBL_FAIL_MAX)
+			zx201_dba_fallback(ctx, FTTR_DBA_R_TABLE);
+		return rc;
+	}
+	ctx->dba_gap_head = t.gap_head;
+	ctx->dba_new_head = t.new_head;
+	ctx->dba_gap_num = (uint16_t)t.n;
+	ctx->dba_table = t;
+	ctx->dba_tbl_fail_streak = 0;
+	if (ctx->dba_tbl_writes < UINT32_MAX)
+		ctx->dba_tbl_writes++;
+	if (t.ass_scaled)
+		fprintf(stderr, "zte-fttrd: hardware DBA: guaranteed_mbps %u x %u slaves is more than the upstream holds, assured scaled down\n",
+			ctx->cfg.guaranteed_mbps, n_in);
+	return 0;
+}
+
+/*
+ * A discovery or ranging window through SN memory (stock
+ * Sub_RangingWriteMapToHWBySnMem @0x20f798): wait until the engine took the
+ * one before (Drv_SnMemCfgOptWait), write the entries, then dba_cpu_ctrl
+ * with the last entry index and one play (Drv_DbaCpuCtrlSet @0x22c898). The
+ * engine inserts it into its next map and clears sn_start.
+ */
+static void zx201_dba_sn_window(struct fttr_ctx *ctx, const struct zx201_bwm_entry *e,
+				unsigned int n)
+{
+	uint32_t cc = 0;
+
+	if (!zx201_dba_wait(ctx, ZX201_REG_DBA_CPU_CTRL, ZX201_DBA_CPU_SN_START, 0U))
+		fprintf(stderr, "zte-fttrd: hardware DBA: previous SN window still pending\n");
+	for (unsigned int i = 0; i < n; i++) {
+		if (zx201_ind_write2(ctx, ZX201_REG_DBA_BWMCMD, ZX201_REG_DBA_BWMST,
+				     ZX201_REG_DBA_BWMDAT0, ZX201_REG_DBA_BWMDAT1,
+				     ZX201_DBA_MEM_SN, i, e[i].hi, e[i].lo) < 0)
+			goto stuck;
+	}
+	if (zx201_reg_read(ctx, ZX201_REG_DBA_CPU_CTRL, &cc) < 0)
+		goto stuck;
+	cc &= ~((0xfffU << 11) | (0x3fU << 5));
+	cc |= (1U << 11) | ((n - 1U) << 5) | ZX201_DBA_CPU_SN_START;
+	if (zx201_reg_write(ctx, ZX201_REG_DBA_CPU_CTRL, cc) < 0)
+		goto stuck;
+	if (ctx->dba_sn_windows < UINT32_MAX)
+		ctx->dba_sn_windows++;
+	if (zx201_dba_wait(ctx, ZX201_REG_DBA_CPU_CTRL, ZX201_DBA_CPU_SN_START, 0U)) {
+		ctx->dba_sn_fail_streak = 0;
+		return;
+	}
+stuck:
+	if (ctx->dba_sn_timeouts < UINT32_MAX)
+		ctx->dba_sn_timeouts++;
+	if (++ctx->dba_sn_fail_streak >= FTTR_DBA_SN_FAIL_MAX)
+		zx201_dba_fallback(ctx, FTTR_DBA_R_SN_WINDOW);
+}
+
+/*
+ * Watchdog, once per poll after the burst counts. Falls back only on
+ * evidence that no slave gets grants, never because one went quiet: a slave
+ * that showed life after its OMCC T-CONT was written and then fell silent may
+ * have been unplugged (it stays in O5 until FTTR_ONU_STALE_SEC).
+ * Evidence is either
+ *  - newly ranged slaves that have shown no life at all since their OMCC
+ *    T-CONT was written, while no other slave is heard: one strike per
+ *    registration (dba.fresh_strikes), FTTR_DBA_FRESH_STRIKES of them with
+ *    no slave heard in between fall back, for good (no_grants). Several
+ *    slaves never heard at once add up at once (a master start with three
+ *    of them ranging falls back on the first judgement, two need one more).
+ *    One such registration alone may be a receive problem of that slave
+ *    (phase, EqD): it is dropped and ranges again. Established slaves that
+ *    are silent too do not make it more: they may just have been unplugged
+ *    (a lone slave that never gets through for good still falls back on the
+ *    third, as the hw DBA cannot be told apart from it then); or
+ *  - two or more established slaves that all fell silent together. They may
+ *    as well have lost power together or the master's fibre may have been
+ *    pulled, so this fallback is provisional (no_grants_provisional, see
+ *    zx201_dba_provisional): fast, as an engine that stopped granting must
+ *    not cost a long outage, but undone if no slave is heard under static.
+ *    Not if a slave that is not judged was heard well after them (more
+ *    than FTTR_DBA_WD_SPREAD_SEC): a slave whose silence proves nothing
+ *    (bursts not counted and not asked over OMCI every poll: no
+ *    URX counts, LOID pending or rejected) still shows grants when it is
+ *    heard, so the others were unplugged. Heard within that of them, it
+ *    may have fallen silent with them (OMCI is stamped as it comes, bursts
+ *    at the poll): judged once it has been silent FTTR_DBA_WD_SEC too.
+ * Life is a counted burst (the poll's burst_det_delta, which needs the URX
+ * indirect read) or a PLOAMu or OMCI frame (last_seen_mono, which needs
+ * neither). Each slave is judged over FTTR_DBA_WD_SEC only when its bursts
+ * are counted (in this O5, or it is newly ranged), else over
+ * FTTR_DBA_WD_NOBURST_SEC, and then only if it is asked over OMCI every poll.
+ * Slaves that were online while the laser was off are judged only once
+ * heard after it.
+ */
+static void zx201_dba_watchdog(struct fttr_ctx *ctx, int64_t now)
+{
+	struct fttr_onu *fresh = NULL;
+	struct fttr_onu *due[FTTR_MAX_ONUS];
+	unsigned int n_est = 0, n_alive = 0, n_due = 0;
+	int64_t lo = INT64_MAX, hi = 0, unj = 0;
+
+	if (!ctx->dba_hw || ctx->relight_pending || !ctx->laser_on)
+		return;
+	/* The laser was off (relight, relock, laser_off, reload) since the
+	 * last look: the slaves online then lost the downstream and may have
+	 * to register again. Judge them only once heard after it.
+	 */
+	if (ctx->dba_dark) {
+		ctx->dba_dark = false;
+		ctx->dba_lit_mono = now;
+		for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+			if (ctx->onus[i].online && ctx->onus[i].dba_omcc_mono)
+				ctx->onus[i].dba_wd_hold = true;
+		}
+	}
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+		/* Bursts counted for it in this O5: its counter works */
+		const bool counted = ctx->urx_ind_ok && o->burst_valid && o->burst_det_o5;
+		int64_t wd, t = 0;
+
+		if (!o->present || !o->online || o->blocked || !o->dba_omcc_mono)
+			continue;
+		if (o->burst_valid && o->burst_det_delta)
+			t = now;
+		if (o->last_seen_mono > o->dba_omcc_mono && o->last_seen_mono > t)
+			t = o->last_seen_mono;
+		if (o->dba_wd_hold) {
+			if (t <= ctx->dba_lit_mono)
+				continue;
+			o->dba_wd_hold = false;
+		}
+		if (t) {
+			o->dba_alive = true;
+			if (t > o->dba_alive_mono) {
+				/* Heard anew: grants get through */
+				ctx->dba_fresh_strikes = 0;
+				o->dba_alive_mono = t;
+			}
+		}
+		if (!o->dba_alive) {
+			wd = ctx->urx_ind_ok ?
+			     FTTR_DBA_WD_SEC : FTTR_DBA_WD_NOBURST_SEC;
+			if (now - o->dba_omcc_mono >= wd) {
+				fresh = o;
+				if (!o->dba_wd_struck)
+					due[n_due++] = o;
+			}
+			continue;
+		}
+		if (!counted && !fttr_onu_service_open(ctx, o)) {
+			/* Not judged: silent proves nothing, heard is heard */
+			if (o->dba_alive_mono > unj)
+				unj = o->dba_alive_mono;
+			continue;
+		}
+		wd = counted ? FTTR_DBA_WD_SEC : FTTR_DBA_WD_NOBURST_SEC;
+		n_est++;
+		if (now - o->dba_alive_mono < wd)
+			n_alive++;
+		if (o->dba_alive_mono < lo)
+			lo = o->dba_alive_mono;
+		if (o->dba_alive_mono > hi)
+			hi = o->dba_alive_mono;
+	}
+	if (n_alive) {
+		if (fresh && !fresh->dba_wd_logged) {
+			fresh->dba_wd_logged = true;
+			fprintf(stderr, "zte-fttrd: onu=%u SN=%s nothing from it since its T-CONT was written, but other slaves get through: not the DBA\n",
+				fresh->onu_id, fresh->sn);
+		}
+		return;
+	}
+	if (n_due) {
+		/* No other slave heard (any established ones are silent too):
+		 * one strike per registration, so several slaves never heard
+		 * at once (a master start with all of them ranging) add up at
+		 * once
+		 */
+		for (unsigned int k = 0; k < n_due; k++) {
+			due[k]->dba_wd_struck = true;
+			if (ctx->dba_fresh_strikes < UINT8_MAX)
+				ctx->dba_fresh_strikes++;
+		}
+		fresh = due[n_due - 1];
+		if (ctx->dba_fresh_strikes >= FTTR_DBA_FRESH_STRIKES) {
+			fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written (%u slave(s) in this check, %u established, silent), registration %u in a row that never got through\n",
+				fresh->onu_id, fresh->sn, (long long)(now - fresh->dba_omcc_mono),
+				n_due, n_est, ctx->dba_fresh_strikes);
+			zx201_dba_fallback(ctx, FTTR_DBA_R_NO_GRANTS);
+			return;
+		}
+		fprintf(stderr, "zte-fttrd: hardware DBA watchdog: onu=%u SN=%s sent nothing in %llds after its T-CONT was written and no other slave is heard (%s; %u/%u registrations in a row): left to register again\n",
+			fresh->onu_id, fresh->sn, (long long)(now - fresh->dba_omcc_mono),
+			n_est ? "the established ones are silent too, maybe unplugged" :
+			"no established slave to compare with",
+			ctx->dba_fresh_strikes, FTTR_DBA_FRESH_STRIKES);
+	}
+	if (n_est >= 2U && hi - lo <= FTTR_DBA_WD_SPREAD_SEC) {
+		if (unj > hi + FTTR_DBA_WD_SPREAD_SEC) {
+			/* Grants went on after they fell silent */
+			if (ctx->dba_wd_unj_hi != hi) {
+				ctx->dba_wd_unj_hi = hi;
+				fprintf(stderr, "zte-fttrd: hardware DBA watchdog: all %u judged slaves fell silent together, but a slave not judged was heard %llds after them: unplugged, not the DBA\n",
+					n_est, (long long)(unj - hi));
+			}
+			return;
+		}
+		/* Heard just after them: silent with them, or heard again soon */
+		if (unj > hi && now - unj < FTTR_DBA_WD_SEC)
+			return;
+		if (ctx->dba_rearms >= FTTR_DBA_REARM_MAX) {
+			fprintf(stderr, "zte-fttrd: hardware DBA watchdog: all %u slaves fell silent together, %u re-arms used: static until restart\n",
+				n_est, ctx->dba_rearms);
+			zx201_dba_fallback(ctx, FTTR_DBA_R_NO_GRANTS);
+			return;
+		}
+		fprintf(stderr, "zte-fttrd: hardware DBA watchdog: all %u slaves fell silent together (or lost power, or the fibre): static for now, hw again unless a slave is heard within %llds\n",
+			n_est, (long long)FTTR_DBA_CONFIRM_SEC);
+		zx201_dba_fallback(ctx, FTTR_DBA_R_NO_GRANTS_PROV);
+		ctx->dba_provisional = true;
+		ctx->dba_rearm_wait_logged = false;
+		ctx->dba_prov_mono = now;
+	}
+}
+
+/*
+ * hw DBA again after a provisional fallback that no slave confirmed,
+ * through the same start as the daemon's (zx201_dba_start): the start
+ * guard counts it like any start and is cleared again once it finished,
+ * the register copy is taken anew (teardown removed the last one). Only
+ * when no slave is online or registering: the caller checks it, at the end
+ * of a poll, so no discovery or ranging window is open either. If the start
+ * does not get hw DBA going, the static start follows and static stays (for
+ * good: the start says why). Returning 1 (engine not ready, table, guard)
+ * that is what the daemon start does too; returning < 0 (a checked write
+ * did not stick) the daemon start gives up with the laser off, the re-arm
+ * goes on static instead (start_failed), the start guard left counted
+ * until a reload or the next start.
+ */
+static void zx201_dba_rearm(struct fttr_ctx *ctx, int64_t now)
+{
+	int drc;
+
+	ctx->dba_provisional = false;
+	if (ctx->dba_rearms < UINT32_MAX)
+		ctx->dba_rearms++;
+	fprintf(stderr, "zte-fttrd: hardware DBA: no slave heard in %llds since the no_grants_provisional fallback, they were gone, not the grants: hardware DBA again (re-arm %u/%u)\n",
+		(long long)(now - ctx->dba_prov_mono), ctx->dba_rearms, FTTR_DBA_REARM_MAX);
+	drc = zx201_dba_start(ctx, ctx->chip_id);
+	if (!drc) {
+		/* Bursts per frame differ between the two: start the BIP watch over */
+		ctx->bip_watch_valid = false;
+		return;
+	}
+	if (drc < 0) {
+		/* Stopped half way: the start guard stays counted, the
+		 * register copy puts back what it changed
+		 */
+		fprintf(stderr, "zte-fttrd: hardware DBA re-arm failed (%d), static map\n", drc);
+		ctx->dba_reason = FTTR_DBA_R_INIT;
+	}
+	ctx->dba_hw = false;
+	(void)zx201_dba_static_start(ctx, ctx->chip_id);
+	ctx->bip_watch_valid = false;
+	zx201_dba_static_map(ctx);
+}
+
+/*
+ * After a no_grants_provisional fallback, once per poll (static mode, with
+ * the laser on). A slave heard under the static map since then, after it
+ * reached O5 (a ranging answer alone does not count: ranging windows need no
+ * grants), confirms it: no_grants, static until the daemon starts again.
+ * Power back within the window looks the same, so that confirms it too.
+ * Otherwise, FTTR_DBA_CONFIRM_SEC after it, the slaves were gone: re-arm
+ * as soon as no slave is online or registering. The laser off in between
+ * starts the window over, the slaves could not answer then.
+ */
+static void zx201_dba_provisional(struct fttr_ctx *ctx, int64_t now)
+{
+	const char *busy = NULL;
+
+	if (!ctx->dba_provisional || ctx->dba_hw)
+		return;
+	if (ctx->dba_dark) {
+		ctx->dba_dark = false;
+		ctx->dba_prov_mono = now;
+	}
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		const struct fttr_onu *o = &ctx->onus[i];
+		int64_t t = 0;
+
+		if (!o->present || o->blocked)
+			continue;
+		if (o->online) {
+			if (o->burst_valid && o->burst_det_delta)
+				t = now;
+			if (o->last_seen_mono > t)
+				t = o->last_seen_mono;
+			if (t > ctx->dba_prov_mono && t > o->online_since_mono) {
+				ctx->dba_provisional = false;
+				ctx->dba_reason = FTTR_DBA_R_NO_GRANTS;
+				fprintf(stderr, "zte-fttrd: hardware DBA: onu=%u SN=%s heard under the static map %llds after the no_grants_provisional fallback: confirmed, static until restart\n",
+					o->onu_id, o->sn, (long long)(now - ctx->dba_prov_mono));
+				return;
+			}
+			busy = "online";
+		} else if (o->state == ONU_STATE_O4_RANGING && !busy) {
+			/* The only state of a slave registering but not online
+			 * (an FTTR reload with enabled 0 leaves O5 / OMCI
+			 * synced behind without online)
+			 */
+			busy = "ranging";
+		}
+	}
+	if (now - ctx->dba_prov_mono < FTTR_DBA_CONFIRM_SEC)
+		return;
+	if (ctx->relight_pending || !ctx->laser_on)
+		busy = "laser restart";
+	if (busy) {
+		if (!ctx->dba_rearm_wait_logged) {
+			ctx->dba_rearm_wait_logged = true;
+			fprintf(stderr, "zte-fttrd: hardware DBA: re-arm due, waiting (a slave %s)\n",
+				busy);
+		}
+		return;
+	}
+	zx201_dba_rearm(ctx, now);
+}
+
+/*
+ * Seconds left of the confirmation window after a no_grants_provisional
+ * fallback (0 when none is open, or it ran out and the re-arm waits). With
+ * the laser off the window does not run: the first poll with it on again
+ * starts it over (zx201_dba_provisional), so the whole window is left.
+ */
+int64_t zx201_dba_confirm_left(const struct fttr_ctx *ctx, int64_t now)
+{
+	int64_t left;
+
+	if (!ctx->dba_provisional)
+		return 0;
+	if (ctx->dba_dark || !ctx->laser_on || !ctx->cfg.enabled)
+		return FTTR_DBA_CONFIRM_SEC;
+	left = FTTR_DBA_CONFIRM_SEC - (now - ctx->dba_prov_mono);
+	return left > 0 ? left : 0;
+}
+
+/* Poll, hw mode: table retry, global registers, per-T-CONT counters, the
+ * map counter and the watchdog. In static mode only the provisional
+ * fallback, which may start hw mode again.
+ */
+static void zx201_dba_poll(struct fttr_ctx *ctx, int64_t now)
+{
+	bool ok = true;
+
+	zx201_dba_provisional(ctx, now);
+	if (!ctx->dba_hw)
+		return;
+	(void)zx201_dba_sync(ctx);
+	if (!ctx->dba_hw)
+		return;
+	for (unsigned int i = 0; i < 13U; i++)
+		ok = zx201_reg_read(ctx, zx201_dba_regs[i].reg, &ctx->dba_regs[i]) == 0 && ok;
+	ctx->dba_regs_valid = ok;
+	/* The engine sends a map every 500 us. Only once the counter has been
+	 * seen moving does a counter standing still count as a stall.
+	 */
+	if (ok && ctx->laser_on) {
+		const uint32_t v = ctx->dba_regs[ZX201_DBA_REG_EOM];
+
+		if (ctx->dba_eom_have && v != ctx->dba_eom_last) {
+			ctx->dba_eom_seen = true;
+			ctx->dba_eom_still = 0;
+		} else if (ctx->dba_eom_have && ctx->dba_eom_seen &&
+			   ++ctx->dba_eom_still >= FTTR_DBA_EOM_STILL_MAX) {
+			zx201_dba_fallback(ctx, FTTR_DBA_R_STALLED);
+			return;
+		}
+		ctx->dba_eom_last = v;
+		ctx->dba_eom_have = true;
+	}
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+		const uint32_t base = (uint32_t)o->onu_id * ZX201_URX_ONU_INFO_WORDS;
+		const uint16_t al[2] = { o->onu_id, o->alloc_id };
+
+		if (!o->present || !o->online || o->blocked)
+			continue;
+		/* Raw values, for ubus only */
+		o->dba_ctr_valid = ctx->urx_ind_ok &&
+			zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_DBRU_VLD, &o->dba_vld_dbru) == 0 &&
+			zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_DBRU_ERR, &o->dba_err_dbru) == 0;
+		for (int k = 0; k < 2 && o->dba_ctr_valid; k++) {
+			o->dba_ctr_valid =
+				zx201_urx_read(ctx, ZX201_URX_MEM_TCONT_STAT, al[k] * 2U, &o->dba_pl[k]) == 0 &&
+				zx201_urx_read(ctx, ZX201_URX_MEM_TCONT_STAT, al[k] * 2U + 1U, &o->dba_idle[k]) == 0 &&
+				zx201_urx_read(ctx, ZX201_URX_MEM_DBRU, al[k], &o->dba_dbru[k]) == 0;
+		}
+	}
+	zx201_dba_watchdog(ctx, now);
+}
+
+/* ubus reload: guaranteed_mbps / max_mbps may have changed */
+void zx201_dba_cfg_changed(struct fttr_ctx *ctx)
+{
+	if (ctx->hw_ready && ctx->dba_hw)
+		(void)zx201_dba_sync(ctx);
+}
+
+/* ubus action dba_static: back to the static map now, until a restart.
+ * After a provisional fallback: static for good, no re-arm.
+ */
+int zx201_dba_manual_static(struct fttr_ctx *ctx)
+{
+	if (ctx->hw_ready && !ctx->dba_hw && ctx->dba_provisional) {
+		ctx->dba_provisional = false;
+		ctx->dba_reason = FTTR_DBA_R_MANUAL;
+		fprintf(stderr, "zte-fttrd: hardware DBA: provisional fallback kept by hand, static until restart\n");
+		return 0;
+	}
+	if (!ctx->hw_ready || !ctx->dba_hw)
+		return -EALREADY;
+	zx201_dba_fallback(ctx, FTTR_DBA_R_MANUAL);
+	return 0;
+}
+
+/* ubus action dba_test_block (test only): every T-CONT switched off and kept
+ * off, as if the engine gave no grants, until the watchdog falls back
+ */
+int zx201_dba_test_block(struct fttr_ctx *ctx)
+{
+	if (!ctx->hw_ready || !ctx->dba_hw)
+		return -EALREADY;
+	fprintf(stderr, "zte-fttrd: hardware DBA: test, every T-CONT switched off until the watchdog falls back\n");
+	ctx->dba_test_block = true;
+	(void)zx201_dba_sync(ctx);
+	return 0;
+}
+
+static void zx201_dba_rebuild_steady_map(struct fttr_ctx *ctx)
+{
+	if (ctx->dba_hw)
+		(void)zx201_dba_sync(ctx);
+	else
+		zx201_dba_static_map(ctx);
+}
+
 /* alt: listen with the second reset lead; ONUs in O5 may lose a few frames */
 static void zx201_dba_open_quiet_window(struct fttr_ctx *ctx, uint16_t alloc_id,
 					bool is_sn, bool alt)
@@ -1185,6 +2278,20 @@ static void zx201_dba_open_quiet_window(struct fttr_ctx *ctx, uint16_t alloc_id,
 	qwin[3] = zx201_make_bwm(0x00ffU, 14214, 19400,
 				 ZX201_BWM_LAST_OF_BURST | ZX201_BWM_RANG_WIN |
 				 ZX201_BWM_END_OF_FRM | ZX201_BWM_END_OF_MAP);
+	/* hw DBA: the same window through SN memory, played once in the
+	 * engine's next map (stock sendnum 1; it runs in every discovery round)
+	 */
+	if (ctx->dba_hw) {
+		if (alt)
+			zx201_urx_set_lead(ctx, ZX201_LEAD_ALT);
+		zx201_dba_sn_window(ctx, qwin, 4U);
+		/* The answer comes about 1.1 ms after the engine took it */
+		usleep(FTTR_DBA_SN_LEAD_US);
+		if (alt)
+			zx201_urx_set_lead(ctx, ZX201_LEAD_LEGACY);
+		usleep(3500);
+		return;
+	}
 	/* The chip falls back to the steady map by itself after these cycles */
 	if (alt)
 		zx201_urx_set_lead(ctx, ZX201_LEAD_ALT);
@@ -1285,6 +2392,9 @@ static uint32_t zx201_upstream_errors(struct fttr_ctx *ctx, uint32_t ms)
 
 	want = (frm[1] - frm[0]) * n;
 	got = ((sop[1] >> 16) - (sop[0] >> 16)) & 0xffffU;
+	/* hw DBA grants by demand; only the OMCC grant of every map is sure */
+	if (ctx->dba_hw)
+		want /= FTTR_DBA_FRAMES_PER_MAP;
 	lost = (want > got + 2U * n) ? want - got : 0U;
 	return lost * FTTR_LOST_BURST_WEIGHT + ((bip[1] - bip[0]) & 0xffffffU);
 }
@@ -1452,6 +2562,52 @@ static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o,
 	return true;
 }
 
+/*
+ * URX onu_info word 0x0c, [31:16]=burst_detect [15:0]=burst_lost. It clears on
+ * read, so every reader goes through here and leaves the count for the poll.
+ */
+static int zx201_onu_burst_read(struct fttr_ctx *ctx, struct fttr_onu *o, uint32_t *raw)
+{
+	uint32_t base = (uint32_t)o->onu_id * ZX201_URX_ONU_INFO_WORDS;
+	uint32_t v = 0;
+
+	if (!ctx->urx_ind_ok ||
+	    zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BURST, &v) < 0)
+		return -EIO;
+	o->burst_det_pend += v >> 16;
+	if (raw)
+		*raw = v;
+	return 0;
+}
+
+/* Registered: count from here on, drop what ranging left */
+static void zx201_onu_burst_reset(struct fttr_ctx *ctx, struct fttr_onu *o)
+{
+	if (ctx->dba_hw)
+		(void)zx201_onu_burst_read(ctx, o, NULL);
+	o->burst_valid = false;
+	o->burst_det_pend = 0;
+	o->burst_det_delta = 0;
+	o->burst_det_o5 = 0;
+}
+
+/* Once per poll, before zx201_dba_poll(), whose watchdog uses the counts */
+static void zx201_burst_tick(struct fttr_ctx *ctx)
+{
+	if (!ctx->dba_hw && !ctx->dba_provisional)
+		return;
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+
+		if (!o->present || !o->online || o->blocked)
+			continue;
+		o->burst_valid = zx201_onu_burst_read(ctx, o, NULL) == 0;
+		o->burst_det_delta = o->burst_valid ? o->burst_det_pend : 0U;
+		o->burst_det_pend = 0;
+		o->burst_det_o5 += o->burst_det_delta;
+	}
+}
+
 /* Monitor mode: everything raw, for the live tests */
 static void zx201_drift_dump(struct fttr_ctx *ctx, struct fttr_onu *o,
 			     uint32_t pos, uint32_t neg)
@@ -1460,7 +2616,7 @@ static void zx201_drift_dump(struct fttr_ctx *ctx, struct fttr_onu *o,
 	uint32_t dow = 0, burst = 0, bip = 0, alm = 0;
 
 	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_DRIFT_DOW, &dow);
-	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BURST, &burst);
+	(void)zx201_onu_burst_read(ctx, o, &burst);
 	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_INFO, base + ZX201_URX_INFO_BIP, &bip);
 	(void)zx201_urx_read(ctx, ZX201_URX_MEM_ONU_ALARM, o->onu_id, &alm);
 	fprintf(stderr, "zte-fttrd: drift onu=%u t=%lld pos=0x%08x neg=0x%08x dow=0x%08x burst=0x%08x bip=%u alm=0x%02x eqd=%u\n",
@@ -1674,6 +2830,8 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now,
 	delta = (bip - ctx->bip_watch_prev) & 0xffffffU;
 	frm_delta = frm - ctx->bip_watch_prev_frm;
 	want = frm_delta * online;
+	if (ctx->dba_hw)
+		want /= FTTR_DBA_FRAMES_PER_MAP;
 	got = ((sop >> 16) - (ctx->bip_watch_prev_sop >> 16)) & 0xffffU;
 	ctx->bip_watch_prev = bip;
 	ctx->bip_watch_prev_sop = sop;
@@ -1681,7 +2839,9 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now,
 	ctx->bip_watch_last_delta = delta;
 	ctx->bip_watch_total += delta;
 
-	/* Hardly a burst from the ONU(s): gone/unplugged, not marginal clock phase */
+	/* Hardly a burst from the ONU(s): gone/unplugged, not marginal clock
+	 * phase. hw DBA: against the one OMCC grant per map it always gives.
+	 */
 	if (frm_delta < 0x10000U && want > 0U && want < 0xe000U &&
 	    got <= want / 8U) {
 		ctx->us_bad_ticks = 0;
@@ -1946,6 +3106,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			o->drift_both = 0;
 			o->drift_read_ms = 0;
 			o->drift_capped = false;
+			zx201_onu_burst_reset(ctx, o);
 			zx201_send_burst_length(ctx, o->onu_id, o->t3_ranged);
 			zx201_send_ranging_time(ctx, o);
 
@@ -2318,6 +3479,8 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		(void)omci_olt_poll_onu_telemetry(ctx, o);
 	}
 
+	zx201_burst_tick(ctx);
+	zx201_dba_poll(ctx, mono_now);
 	zx201_watch_upstream(ctx, mono_now, &mask_changed);
 
 	if (mask_changed)
@@ -2430,6 +3593,8 @@ int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)
 	} else {
 		o->state = ONU_STATE_OFFLINE;
 	}
+	/* hw DBA: its T-CONTs off now (static keeps its grant until a rebuild) */
+	(void)zx201_dba_sync(ctx);
 	fttr_sync_datapath_sysfs(ctx, false);
 	zx201_send_ploamd_repeat(ctx, 0xffU, 0x06U, msg, 2);
 	return zx201_send_ploamd(ctx, 0xffU, 0x06U, msg);
@@ -2446,6 +3611,7 @@ int zx201_olt_reboot_onu(struct fttr_ctx *ctx, uint8_t onu_id)
 	ctx->onus[onu_id].online_since_mono = 0;
 	ctx->onus[onu_id].state = ONU_STATE_OFFLINE;
 	fttr_flush_onu_datapath(onu_id);
+	(void)zx201_dba_sync(ctx);
 	fttr_sync_datapath_sysfs(ctx, false);
 	return zx201_send_ploamd(ctx, onu_id, 0x05U, msg);
 }

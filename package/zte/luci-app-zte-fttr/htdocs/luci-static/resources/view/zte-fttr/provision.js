@@ -34,8 +34,36 @@ return view.extend({
 			E('option', { 'value': 'auto', 'selected': cfg.auth_mode !== 'whitelist' ? 'selected' : null }, '自动准入（即插即用自动测距上线）'),
 			E('option', { 'value': 'whitelist', 'selected': cfg.auth_mode === 'whitelist' ? 'selected' : null }, '严格 SN 白名单准入')
 		]);
-		var gMbps = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '10', 'max': '2488', 'value': String(cfg.guaranteed_mbps || 100) });
-		var mMbps = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '50', 'max': '2488', 'value': String(cfg.max_mbps || 2400) });
+		/* 0 = 原厂默认值，必须原样保留（不能用 || 兜底） */
+		var mbpsVal = function(v) { return (v === null || v === undefined || v === '') ? '0' : String(v); };
+		var mbpsOut = function(el) { var v = String(el.value).trim(); return v === '' ? 0 : Number(v); };
+		var dbaMode = (cfg.dba_mode === 'hw') ? 'hw' : 'static';
+		var dbaSel = E('select', { 'class': 'zfttr-select' }, [
+			E('option', { 'value': 'hw', 'selected': dbaMode === 'hw' ? 'selected' : null }, '硬件 DBA（原厂方式，按从光猫上报的需求分配）'),
+			E('option', { 'value': 'static', 'selected': dbaMode === 'static' ? 'selected' : null }, '静态平分（每帧固定平分给各从光猫，默认）')
+		]);
+		var gMbps = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '0', 'max': '2488', 'value': mbpsVal(cfg.guaranteed_mbps), 'placeholder': '0 = 原厂默认' });
+		var mMbps = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '0', 'max': '2488', 'value': mbpsVal(cfg.max_mbps), 'placeholder': '0 = 原厂默认' });
+		var dbaReasons = {
+			'config': '配置为静态平分',
+			'start_guard': '前几次以硬件 DBA 启动都没有完成，保存一次配置后再试',
+			'bwmap_not_ready': '带宽图引擎未就绪',
+			'start_failed': '硬件 DBA 启动失败',
+			'no_grants': '没有从光猫能发上行',
+			'no_grants_provisional': '在线从光猫同时静默（暂定：约 1 分钟内没有从光猫回来就重新启用硬件 DBA）',
+			'sn_window_stuck': '注册窗口发不出去',
+			'table_write_timeout': 'T-CONT 表写入无应答',
+			'engine_stalled': '带宽图引擎停止',
+			'manual': '手动切换'
+		};
+		var dbaActive = olt.dba_mode_active === 'hw' ? '硬件 DBA' :
+			olt.dba_mode_active === 'static' ? '静态平分' : '未运行';
+		var dbaReason = (olt.dba_mode_active === 'static' && olt.dba_fallback_reason) ?
+			(dbaReasons[olt.dba_fallback_reason] || olt.dba_fallback_reason) : '';
+		var dbaStatus = E('span', { 'style': 'font-size:12.5px;color:var(--zfttr-muted);' }, [
+			'当前生效：' + dbaActive + (dbaReason ? '（' + dbaReason + '）' : '') +
+			((olt.dba_fallbacks > 0) ? '，运行中已回退 ' + olt.dba_fallbacks + ' 次' : '')
+		]);
 		var iptvVid = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '0', 'max': '4094', 'value': String(cfg.iptv_vlan || 0) });
 
 		/* LOID 认证 */
@@ -151,9 +179,10 @@ return view.extend({
 						])
 					]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫准入认证模式'), authSel ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '单节点保证上行带宽 (Mbps)'), gMbps ]),
-					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '共享峰值带宽上限 (Mbps)'), mMbps ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '透传 IPTV 组播 VLAN (0=关闭)'), iptvVid ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '上行带宽分配（DBA，修改后重启 FTTR 服务）'), E('div', {}, [ dbaSel, E('br'), dbaStatus ]) ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '每个从光猫保证上行带宽 (Mbps，仅硬件 DBA，0 = 原厂 1.6)'), gMbps ]),
+					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '每个从光猫上行带宽上限 (Mbps，仅硬件 DBA，0 = 原厂 1230)'), mMbps ]),
 					E('div', { 'class': 'zfttr-actions' }, [
 						E('button', {
 							'type': 'button',
@@ -169,15 +198,17 @@ return view.extend({
 									rogue_detect: rgInput.checked,
 									onu_optical_fix: ofInput.checked,
 									auth_mode: authSel.value,
-									guaranteed_mbps: Number(gMbps.value),
-									max_mbps: Number(mMbps.value),
+									dba_mode: dbaSel.value,
+									guaranteed_mbps: mbpsOut(gMbps),
+									max_mbps: mbpsOut(mMbps),
 									iptv_vlan: Number(iptvVid.value)
 								}).then(function(res) {
 									if (btn) btn.disabled = false;
 									if (res && res.ok === false)
 										ui.addTimeLimitedNotification(null, E('p', {}, [res.error || '配置保存失败']), 4500, 'danger');
 									else {
-										ui.addTimeLimitedNotification(null, E('p', {}, ['FTTR 全局业务配置已保存']), 3000, 'notice');
+										ui.addTimeLimitedNotification(null, E('p', {}, [(res && res.restarted) ?
+											'设置已更改，FTTR 服务正在重启，从光猫会重新注册' : 'FTTR 全局业务配置已保存']), 3000, 'notice');
 										/* zte-fttrd reloads in the background; show the path it ends up with */
 										window.setTimeout(function() { self.reloadView(container); }, 3000);
 									}

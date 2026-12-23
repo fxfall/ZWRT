@@ -129,6 +129,26 @@ const LOID_AUTH_MODES = [ 'legacy', 'loid', 'loid_pw', 'accept_any' ];
 const LOID_MES = [ 'auto', 'ctc_65530', 'itu_256' ];
 const LOID_PROFILES = [ 'ct_fttr', 'custom' ];
 
+/* zte_fttr.global.dba_mode: 'hw' (stock hardware DBA) or 'static' (the default) */
+function dba_mode_of(v) {
+	return (v == 'hw') ? 'hw' : 'static';
+}
+
+/*
+ * guaranteed_mbps / max_mbps: 0 is the stock value, so 0 has to stay 0 (no
+ * `||` defaults). Unset or empty is 0 too. null: not a whole number 0..2488.
+ */
+const DBA_MBPS_MAX = 2488;
+function dba_mbps(v) {
+	if (v == null || v == '')
+		return 0;
+	const s = trim('' + v);
+	if (!match(s, /^[0-9]{1,4}$/))
+		return null;
+	const n = +s;
+	return (n <= DBA_MBPS_MAX) ? n : null;
+}
+
 function valid_vlan(v) {
 	const n = +v;
 	if (n == 0)
@@ -234,8 +254,9 @@ const methods = {
 				hairpin: g.hairpin != '0',
 				hw_upstream: g.hw_upstream != '0',
 				rogue_detect: g.rogue_detect != '0',
-				guaranteed_mbps: +(g.guaranteed_mbps || 100),
-				max_mbps: +(g.max_mbps || 2400),
+				dba_mode: dba_mode_of(g.dba_mode),
+				guaranteed_mbps: dba_mbps(g.guaranteed_mbps) ?? 0,
+				max_mbps: dba_mbps(g.max_mbps) ?? 0,
 				iptv_vlan: +(g.iptv_vlan || 0),
 				/* LOID authentication; the password itself never leaves here */
 				loid_auth: (g.loid_auth in LOID_AUTH_MODES) ? g.loid_auth : (g.loid_auth ? 'invalid' : 'legacy'),
@@ -362,7 +383,11 @@ const methods = {
 					/* null: zte-fttrd is not running, nothing is known */
 					hw_upstream_active: (daemon?.hw_upstream_active != null) ? !!daemon.hw_upstream_active : null,
 					hw_upstream_error: daemon?.hw_upstream_error ? clean_ascii(daemon.hw_upstream_error, 48) : null,
-					online_count: daemon?.online_count || 0
+					online_count: daemon?.online_count || 0,
+					/* Upstream bandwidth allocation in effect */
+					dba_mode_active: (daemon?.dba_mode_active in [ 'hw', 'static', 'none' ]) ? daemon.dba_mode_active : null,
+					dba_fallback_reason: clean_ascii(daemon?.dba_fallback_reason || '', 32),
+					dba_fallbacks: +(daemon?.dba?.fallbacks || 0)
 				},
 				onus: onus
 			};
@@ -376,15 +401,24 @@ const methods = {
 			if (!valid_vlan(p.iptv_vlan ?? 0))
 				return { ok: false, error: 'IPTV VLAN 无效（范围 1..4094，且禁止使用系统保留 VID 59..62）' };
 
-			const g_mbps = +(p.guaranteed_mbps ?? 100);
-			const m_mbps = +(p.max_mbps ?? 2400);
-			if (g_mbps < 10 || m_mbps > 2488 || g_mbps > m_mbps)
-				return { ok: false, error: 'DBA 带宽范围无效（10..2488 Mbps，且保证带宽不得大于峰值带宽）' };
+			/* Left out of the payload: kept as configured */
+			const g_mbps = (p.guaranteed_mbps != null) ? dba_mbps(p.guaranteed_mbps) : -1;
+			const m_mbps = (p.max_mbps != null) ? dba_mbps(p.max_mbps) : -1;
+			if (g_mbps == null || m_mbps == null ||
+			    (g_mbps > 0 && m_mbps > 0 && g_mbps > m_mbps))
+				return { ok: false, error: 'DBA 带宽无效（0..2488 Mbps 的整数，0 为原厂默认；两者都不为 0 时保证带宽不得大于最大带宽）' };
+			if (p.dba_mode != null && p.dba_mode != 'hw' && p.dba_mode != 'static')
+				return { ok: false, error: 'DBA 模式无效' };
 
 			const uci = cursor();
 			uci.load('zte_fttr');
 			if (!uci.get('zte_fttr', 'global'))
 				uci.set('zte_fttr', 'global', 'fttr');
+			/* dba_mode is read at start: zte-fttrd refuses to reload a
+			 * change, and its init script then restarts it
+			 */
+			const old_dba = dba_mode_of(uci.get('zte_fttr', 'global', 'dba_mode'));
+			const new_dba = (p.dba_mode != null) ? p.dba_mode : old_dba;
 
 			uci.set('zte_fttr', 'global', 'enabled', p.enabled ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'auth_mode', (p.auth_mode == 'whitelist') ? 'whitelist' : 'auto');
@@ -395,8 +429,11 @@ const methods = {
 			uci.set('zte_fttr', 'global', 'rogue_detect', p.rogue_detect ? '1' : '0');
 			if (p.onu_optical_fix != null)
 				uci.set('zte_fttr', 'global', 'onu_optical_fix', p.onu_optical_fix ? '1' : '0');
-			uci.set('zte_fttr', 'global', 'guaranteed_mbps', '' + g_mbps);
-			uci.set('zte_fttr', 'global', 'max_mbps', '' + m_mbps);
+			uci.set('zte_fttr', 'global', 'dba_mode', new_dba);
+			if (g_mbps >= 0)
+				uci.set('zte_fttr', 'global', 'guaranteed_mbps', '' + g_mbps);
+			if (m_mbps >= 0)
+				uci.set('zte_fttr', 'global', 'max_mbps', '' + m_mbps);
 			uci.set('zte_fttr', 'global', 'iptv_vlan', '' + (+(p.iptv_vlan ?? 0)));
 			uci.commit('zte_fttr');
 
@@ -434,7 +471,7 @@ const methods = {
 				'(/etc/init.d/zte-fttrd reload >/dev/null 2>&1) &' :
 				'(/etc/init.d/zte-fttrd stop >/dev/null 2>&1) &';
 			system(['/bin/sh', '-c', svc_cmd]);
-			return { ok: true };
+			return { ok: true, restarted: !!p.enabled && new_dba != old_dba };
 		}
 	},
 
