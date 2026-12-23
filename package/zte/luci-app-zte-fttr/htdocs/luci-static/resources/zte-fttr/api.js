@@ -107,6 +107,13 @@ var callSetGlobal = rpc.declare({
 	expect: { '': {} }
 });
 
+var callSetLoid = rpc.declare({
+	object: 'luci.zte_fttr',
+	method: 'set_loid',
+	params: ['payload'],
+	expect: { '': {} }
+});
+
 var callSaveOnu = rpc.declare({
 	object: 'luci.zte_fttr',
 	method: 'save_onu',
@@ -175,6 +182,32 @@ function opticalStroke(dbm, online, blocked) {
 	if (n >= -25.0) return 'var(--zfttr-ok)';
 	if (n >= -28.0) return 'var(--zfttr-warn)';
 	return 'var(--zfttr-err)';
+}
+
+/* Which path upstream from the slaves takes now, not which one was asked for */
+var upstreamErrors = {
+	'unsupported': '当前 RX hash 布局不支持',
+	'fttr0_down': 'fttr0 未启用或未 UP',
+	'client_isolate': '客户端隔离已开启',
+	'no_driver': '驱动不支持',
+	'inactive': '驱动已停用'
+};
+
+function upstreamPath(data) {
+	var cfg = (data && data.config) || {};
+	var olt = (data && data.olt) || {};
+
+	if (olt.hw_upstream_active == null)
+		return { tone: 'muted', text: '未知（服务未运行）' };
+	if (olt.hw_upstream_active)
+		return { tone: 'ok', text: 'NPU 硬件转发' };
+	if (cfg.hw_upstream === true)
+		return {
+			tone: 'warn',
+			text: '已开启但未生效，仍走 CPU（' +
+				(upstreamErrors[olt.hw_upstream_error] || olt.hw_upstream_error || '原因未知') + '）'
+		};
+	return { tone: 'muted', text: 'CPU 转发' };
 }
 
 function pill(tone, text) {
@@ -367,7 +400,7 @@ function confirmModal(title, message, confirmLabel, onConfirm, onCancel) {
 		}
 	}, confirmLabel || '确认');
 
-	ui.showModal(title || '操作确认', [
+	ui.showModal([ title || '操作确认' ], [
 		E('div', { 'class': 'zfttr-modal' }, [
 			errEl,
 			E('p', { 'style': 'margin:0 0 14px;white-space:pre-line;line-height:1.55;' }, [ message || '' ]),
@@ -383,12 +416,14 @@ return baseclass.extend({
 	ensureCss: ensureCss,
 	getDashboard: getDashboard,
 	setGlobal: callSetGlobal,
+	setLoid: callSetLoid,
 	saveOnu: callSaveOnu,
 	deleteOnu: callDeleteOnu,
 	oltAction: callOltAction,
 	fmtDbm: fmtDbm,
 	fmtBytes: fmtBytes,
 	pill: pill,
+	upstreamPath: upstreamPath,
 	opticalFixMark: opticalFixMark,
 	confirmModal: confirmModal,
 	renderTopologySvg: renderTopologySvg

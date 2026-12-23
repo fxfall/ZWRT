@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-fttrd
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=16
+PKG_RELEASE:=21
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
 
@@ -38,6 +38,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/ux3326s.c \
 		$(PKG_BUILD_DIR)/zx201_olt.c \
 		$(PKG_BUILD_DIR)/omci_olt.c \
+		$(PKG_BUILD_DIR)/loid_auth.c \
 		$(TARGET_LDFLAGS) -lubox -lubus -luci -lblobmsg_json \
 		-o $(PKG_BUILD_DIR)/zte-fttrd
 endef
