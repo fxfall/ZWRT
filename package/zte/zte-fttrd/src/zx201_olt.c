@@ -623,13 +623,15 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	if (zx201_write_checked(ctx, ZX201_REG_MOPC_EN, 1U, id, "mopc_en") < 0)
 		goto fail_wedge;
 
-	/* Upstream bandwidth: the stock hardware SR-DBA (dba_mode 'hw'), or
-	 * the CPU-written map. zx201_dba_start() returns 1 when it falls back.
+	/* Upstream bandwidth: the stock hardware SR-DBA, or the CPU-written
+	 * map. zx201_dba_start() returns 1 when it falls back.
 	 */
 	ctx->chip_id = id;
 	ctx->dba_hw = false;
-	ctx->dba_reason = FTTR_DBA_R_CONFIG;
-	if (ctx->cfg.dba_mode == FTTR_DBA_HW) {
+	ctx->dba_reason = ctx->cfg.dba_mode == FTTR_DBA_STATIC ?
+			  FTTR_DBA_R_CONFIG : FTTR_DBA_R_NATIVE;
+	if (ctx->cfg.dba_mode == FTTR_DBA_HW ||
+	    (ctx->cfg.dba_mode == FTTR_DBA_AUTO && ctx->urx_2x)) {
 		int drc = zx201_dba_start(ctx, id);
 
 		if (drc < 0)
@@ -1244,6 +1246,7 @@ const char *zx201_dba_reason_name(uint8_t reason)
 {
 	switch (reason) {
 	case FTTR_DBA_R_CONFIG: return "config";
+	case FTTR_DBA_R_NATIVE: return "native_rx";
 	case FTTR_DBA_R_GUARD: return "start_guard";
 	case FTTR_DBA_R_CBARDY: return "bwmap_not_ready";
 	case FTTR_DBA_R_INIT: return "start_failed";

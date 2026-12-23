@@ -129,9 +129,9 @@ const LOID_AUTH_MODES = [ 'legacy', 'loid', 'loid_pw', 'accept_any' ];
 const LOID_MES = [ 'auto', 'ctc_65530', 'itu_256' ];
 const LOID_PROFILES = [ 'ct_fttr', 'custom' ];
 
-/* zte_fttr.global.dba_mode: 'hw' (stock hardware DBA) or 'static' (the default) */
+/* zte_fttr.global.dba_mode: 'hw' (stock hardware DBA), 'static' or 'auto' */
 function dba_mode_of(v) {
-	return (v == 'hw') ? 'hw' : 'static';
+	return (v == 'hw' || v == 'static') ? v : 'auto';
 }
 
 /*
@@ -407,7 +407,7 @@ const methods = {
 			if (g_mbps == null || m_mbps == null ||
 			    (g_mbps > 0 && m_mbps > 0 && g_mbps > m_mbps))
 				return { ok: false, error: 'DBA 带宽无效（0..2488 Mbps 的整数，0 为原厂默认；两者都不为 0 时保证带宽不得大于最大带宽）' };
-			if (p.dba_mode != null && p.dba_mode != 'hw' && p.dba_mode != 'static')
+			if (p.dba_mode != null && p.dba_mode != dba_mode_of(p.dba_mode))
 				return { ok: false, error: 'DBA 模式无效' };
 
 			const uci = cursor();

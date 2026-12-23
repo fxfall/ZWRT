@@ -644,13 +644,15 @@ enum fttr_drift_mode {
 /* zte_fttr.global.dba_mode */
 enum fttr_dba_mode {
 	FTTR_DBA_HW = 0,	/* stock: ZX201 hardware SR-DBA */
-	FTTR_DBA_STATIC,	/* CPU-written even split of every frame (default) */
+	FTTR_DBA_STATIC,	/* CPU-written even split of every frame */
+	FTTR_DBA_AUTO,		/* default: hw with the 2x receiver, static with a native one */
 };
 
 /* Why hw DBA is not (or no longer) in effect */
 enum fttr_dba_reason {
 	FTTR_DBA_R_NONE = 0,
 	FTTR_DBA_R_CONFIG,	/* dba_mode 'static' */
+	FTTR_DBA_R_NATIVE,	/* dba_mode 'auto' with a native 1.244G receiver */
 	FTTR_DBA_R_GUARD,	/* earlier hw starts did not finish */
 	FTTR_DBA_R_CBARDY,	/* BWmap engine never ready (stock: Err 3) */
 	FTTR_DBA_R_INIT,	/* register access failed during the hw start */

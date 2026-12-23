@@ -279,7 +279,7 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.drift_interval_ms = FTTR_DRIFT_INTERVAL_MS;
 	ctx->cfg.urx_profile = FTTR_URX_AUTO;
 	/* hw DBA; 0 = the stock value (zte_fttr.config, rpcd and LuCI agree) */
-	ctx->cfg.dba_mode = FTTR_DBA_STATIC;
+	ctx->cfg.dba_mode = FTTR_DBA_AUTO;
 	ctx->cfg.guaranteed_mbps = 0;
 	ctx->cfg.max_mbps = 0;
 	ctx->cfg.iptv_vlan = 0;
@@ -334,8 +334,9 @@ static void load_uci_config(struct fttr_ctx *ctx)
 							       strcmp(v, "legacy") == 0 ? FTTR_URX_LEGACY :
 							       FTTR_URX_AUTO;
 				if ((v = uci_lookup_option_string(u, s, "dba_mode")))
-					ctx->cfg.dba_mode = strcmp(v, "hw") == 0 ?
-							    FTTR_DBA_HW : FTTR_DBA_STATIC;
+					ctx->cfg.dba_mode = strcmp(v, "hw") == 0 ? FTTR_DBA_HW :
+							    strcmp(v, "static") == 0 ? FTTR_DBA_STATIC :
+							    FTTR_DBA_AUTO;
 				if ((v = uci_lookup_option_string(u, s, "guaranteed_mbps")) &&
 				    !parse_u32(v, &ctx->cfg.guaranteed_mbps))
 					fprintf(stderr, "zte-fttrd: uci guaranteed_mbps '%s' ignored\n", v);
@@ -400,7 +401,8 @@ static void fttr_status_dba(struct blob_buf *b)
 {
 	void *t;
 
-	blobmsg_add_string(b, "dba_mode", g_ctx.cfg.dba_mode == FTTR_DBA_STATIC ? "static" : "hw");
+	blobmsg_add_string(b, "dba_mode", g_ctx.cfg.dba_mode == FTTR_DBA_STATIC ? "static" :
+			   g_ctx.cfg.dba_mode == FTTR_DBA_HW ? "hw" : "auto");
 	blobmsg_add_string(b, "dba_mode_active", !g_ctx.hw_ready ? "none" :
 			   g_ctx.dba_hw ? "hw" : "static");
 	blobmsg_add_string(b, "dba_fallback_reason",
