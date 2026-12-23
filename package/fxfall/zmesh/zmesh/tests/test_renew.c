@@ -448,6 +448,44 @@ static void test_not_asked(void)
 	printf("[PASS] Renew again: gate, pairing, role, other protocols, unbind\n");
 }
 
+/* The untouched profile is an open "ZMesh": no agent may get it */
+static void test_profile_unset(void)
+{
+	struct zmeshd_state *st = new_state();
+	uint64_t t = zmesh_mono_ms(), before;
+	char resp[512];
+
+	(void)snprintf(st->intent.ssid, sizeof(st->intent.ssid), "ZMesh");
+	st->intent.passphrase[0] = '\0';
+	renew_profile_loaded(st);
+	enroll(st, 0x71U);
+	hear(st, 0x71U, true);
+
+	/* The node is known, but its M1 gets no answer */
+	send_m1(st, 0x71U, 0x71U);
+	assert(st->node_count == 1U && st->wsc_handshakes == 0U);
+	assert(st->node_renew[0].bands == 0U);
+	send_m1_rf(st, 0x71U, 0x71U, ZMESH_RENEW_2G, true);
+	assert(st->wsc_handshakes == 0U);
+	/* A sync sends the two multicast Renews and the FT state, no intent */
+	before = st->net.tx_frames + st->net.tx_errors;
+	rpc_handle_sync(st, "{}", resp, sizeof(resp));
+	assert(st->net.tx_frames + st->net.tx_errors == before + 3U);
+	assert(run(st, &t, 600000U, 0x71U) == 0U);
+
+	/* A profile is set: asked, and answered from now on */
+	write_conf("{\"ssid\": \"Home\", \"passphrase\": \"pass-2g-1234\"}");
+	rpc_handle_reload(st, resp, sizeof(resp));
+	assert(run(st, &t, 10500U, 0x71U) == 1U);
+	send_m1(st, 0x71U, 0x71U);
+	assert(st->wsc_handshakes == 1U && st->node_renew[0].bands == ZMESH_RENEW_BANDS);
+	before = st->net.tx_frames + st->net.tx_errors;
+	rpc_handle_sync(st, "{}", resp, sizeof(resp));
+	assert(st->net.tx_frames + st->net.tx_errors == before + 4U);
+	state_done(st);
+	printf("[PASS] Untouched profile: no M2, no intent; asked again once it is set\n");
+}
+
 int main(void)
 {
 	(void)snprintf(g_dir, sizeof(g_dir), "/tmp/zmesh-renew.%d", (int)getpid());
@@ -459,6 +497,7 @@ int main(void)
 	test_zte_bands();
 	test_other_agents();
 	test_not_asked();
+	test_profile_unset();
 	(void)unlink(g_conf);
 	(void)rmdir(g_dir);
 	printf("test_renew: all passed\n");
