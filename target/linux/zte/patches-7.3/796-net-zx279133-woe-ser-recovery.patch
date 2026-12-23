@@ -19,7 +19,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
 
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -3029,7 +3029,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+@@ -3030,7 +3030,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
  	irq_set_affinity_and_hint(eth->irqs[3],
  				  cpumask_of(cpumask_local_spread(0, dev_to_node(dev))));
  	irq_set_affinity_and_hint(eth->irqs[4],
@@ -30,7 +30,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  	ret = devm_add_action_or_reset(dev, zx279133_rx_affinity_clear, eth);
  	if (ret)
  		return ret;
-@@ -3119,6 +3121,12 @@ static struct platform_driver zx279133_eth_driver = {
+@@ -3120,6 +3122,12 @@ static struct platform_driver zx279133_eth_driver = {
  	.driver = {
  		.name = "zx279133-eth",
  		.of_match_table = zx279133_eth_of_match,
@@ -142,7 +142,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  	eth->wifi_red_relaxed = false;
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -264,6 +264,40 @@ void zx279133_wifi_tcf_set_active(bool active)
+@@ -359,6 +359,40 @@ void zx279133_wifi_tcf_set_active(bool active)
  	rcu_read_unlock();
  }
  
@@ -934,7 +934,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  };
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1647,7 +1647,8 @@ struct zx279133_eth {
+@@ -1796,7 +1796,8 @@ struct zx279133_eth {
  	bool wifi_woe_hw_active;
  	bool wifi_woe_ppu_armed;
  	bool wifi_red_relaxed;

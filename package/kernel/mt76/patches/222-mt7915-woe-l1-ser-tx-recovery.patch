@@ -421,7 +421,7 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
  
  			if (kept)
  				dev_warn(dev->mt76.dev,
-@@ -3893,6 +4036,11 @@ static int mt7915_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -3869,6 +4012,11 @@ static int mt7915_woe_debugfs_show(struct seq_file *s, void *unused)
  		seq_printf(s, "band%u: woe%u en=%u tokens=%u..%u (%u)\n", i,
  			   b->woe_id, READ_ONCE(b->enabled), b->token_start,
  			   b->token_end, b->token_end - b->token_start + 1U);
@@ -433,7 +433,7 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
  	}
  	return 0;
  }
-@@ -4238,7 +4386,11 @@ void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
+@@ -4214,7 +4362,11 @@ void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
  		zte_woe_ba_bar_ssn_update(wcid, (u8)vport, tid, ssn);
  }
  
@@ -446,7 +446,7 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
  void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev)
  {
  	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
-@@ -4247,22 +4399,35 @@ void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev)
+@@ -4223,22 +4375,35 @@ void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev)
  	if (!ctx || !READ_ONCE(ctx->active))
  		return;
  	WRITE_ONCE(ctx->ser_in_progress, true);
@@ -492,7 +492,7 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
  	}
  }
  
-@@ -4303,10 +4468,17 @@ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
+@@ -4279,10 +4444,17 @@ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
  		mt7915_woe_band_sg_reset(b);
  		skb_queue_purge(&b->punt_q);
  		zte_woe_rx_slab_poll_recycle(i);
@@ -512,7 +512,7 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
  		b->rx_ring_wr = 0;
  		{
  			unsigned long flags;
-@@ -4318,11 +4490,18 @@ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
+@@ -4294,11 +4466,18 @@ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
  			spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
  			b->stall_ticks = 0;
  			b->stall_have_prev = false;
@@ -531,7 +531,7 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
  	}
  }
  
-@@ -4352,6 +4531,7 @@ void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev)
+@@ -4328,6 +4507,7 @@ void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev)
  			mt7915_woe_op_tx_sync_idx(mdev, b->tx_q);
  		woe_set_ser_mode(i, 0U);
  	}

@@ -104,7 +104,7 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
  void mt7915_zte_woe_refresh_sta_active(struct mt7915_phy *phy,
  				       struct ieee80211_sta *sta,
  				       struct mt76_wcid *wcid)
-@@ -3671,6 +3691,35 @@ out:
+@@ -3647,6 +3667,35 @@ out:
  }
  DEFINE_SHOW_STORE_ATTRIBUTE(mt7915_woe_reo_debugfs);
  
@@ -140,7 +140,7 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
  void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
  {
  	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
-@@ -3680,6 +3729,8 @@ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
+@@ -3656,6 +3705,8 @@ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
  	/* removed in mt7915_zte_woe_exit() before ctx is freed */
  	ctx->reo_dbg = debugfs_create_file("zte_woe_reorder", 0600, dir, dev,
  					   &mt7915_woe_reo_debugfs_fops);

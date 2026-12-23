@@ -37,7 +37,7 @@ Subject: [PATCH] mt7915: woe: do not remove debugfs files after wiphy unregister
  	ctx->reo_dbg = NULL;
  	cancel_delayed_work_sync(&ctx->reo_work);
  	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
-@@ -3799,7 +3804,7 @@ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
+@@ -3775,7 +3780,7 @@ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
  
  	if (!dir || !ctx || ctx->reo_dbg)
  		return;

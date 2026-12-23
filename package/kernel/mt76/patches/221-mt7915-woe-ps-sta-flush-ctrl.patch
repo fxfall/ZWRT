@@ -173,7 +173,7 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
  void mt7915_zte_woe_note_tx_drop(struct mt7915_dev *dev, u32 pkts, bool no_sta)
  {
  	struct mt7915_zte_woe_ctx *ctx;
-@@ -3798,6 +3898,83 @@ static int mt7915_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -3774,6 +3874,83 @@ static int mt7915_woe_debugfs_show(struct seq_file *s, void *unused)
  }
  DEFINE_SHOW_ATTRIBUTE(mt7915_woe_debugfs);
  
@@ -257,7 +257,7 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
  void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
  {
  	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
-@@ -3809,6 +3986,8 @@ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
+@@ -3785,6 +3962,8 @@ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
  					   &mt7915_woe_reo_debugfs_fops);
  	ctx->woe_dbg = debugfs_create_file("zte_woe", 0400, dir, dev,
  					   &mt7915_woe_debugfs_fops);
