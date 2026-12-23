@@ -15,6 +15,10 @@
 
 define Device/zte_g7615av5
   $(Device/zte-xgpon-onu-nand-ubi)
+  DEVICE_PACKAGES := $(filter-out \
+	luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
+	luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
+	luci-theme-design,$(DEVICE_PACKAGES))
   DEVICE_VENDOR := ZTE
   DEVICE_MODEL := ZXHN G7615AV5
   DEVICE_DTS := zx279133-zte-g7615av5
@@ -27,9 +31,7 @@ define Device/zte_g7615av5
 	wpad-openssl \
 	zte-wlan-caldata \
 	zte-fttrd \
-	zte-meshd \
-	luci-app-zte-fttr \
-	luci-app-zte-mesh
+	zte-meshd
   SUPPORTED_DEVICES := zte,g7615av5 zte,zxhn-g7615av5
 endef
 TARGET_DEVICES += zte_g7615av5
