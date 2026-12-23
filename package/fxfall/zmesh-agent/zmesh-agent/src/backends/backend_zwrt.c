@@ -32,6 +32,8 @@ struct zwrt_radio_cfg {
 	uint8_t channel;
 	uint16_t bw_mhz;
 	bool    disabled;
+	bool    has_sub;     /* "option radio": one of several radios of one wiphy */
+	uint8_t sub;
 };
 
 struct zwrt_iface_cfg {
@@ -60,7 +62,7 @@ static struct zwrt_radio_cfg g_radios[ZMESH_MAX_RADIOS];
 static struct zwrt_iface_cfg g_ifaces[ZWRT_MAX_IFACES];
 static char g_file_buf[16384];
 static char g_out_buf[16384];
-static char g_sta_dump_buf[16384];
+static char g_sta_dump_buf[65536]; /* iw prints up to 2 KB per station */
 static struct zmesh_radio_ir g_sta_radios[ZMESH_MAX_RADIOS];
 
 void zmesh_zwrt_set_work_dir(const char *work_dir)
@@ -249,6 +251,10 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 				r->bw_mhz = htmode_to_bw(rest);
 			} else if (strcmp(tok2, "disabled") == 0) {
 				r->disabled = (strcmp(rest, "1") == 0);
+			} else if (strcmp(tok2, "radio") == 0) {
+				/* "-1" is the whole wiphy, as without the option */
+				r->has_sub = (rest[0] >= '0' && rest[0] <= '9' && rest[1] == '\0');
+				r->sub = r->has_sub ? (uint8_t)(rest[0] - '0') : 0U;
 			}
 		} else if (cur_kind == 2 && ic > 0U) {
 			struct zwrt_iface_cfg *vi = &g_ifaces[ic - 1U];
@@ -311,6 +317,7 @@ static zmesh_err_t zwrt_probe_radios(struct zmesh_radio_ir *radios, size_t max_r
 {
 	size_t n_rad = 0U, n_if = 0U, i, j, out_n = 0U;
 	char path[256], model_buf[64];
+	uint8_t ap_mac[6];
 
 	if (!radios || !count_out || max_radios == 0U)
 		return ZMESH_ERR_INVAL;
@@ -330,10 +337,24 @@ static zmesh_err_t zwrt_probe_radios(struct zmesh_radio_ir *radios, size_t max_r
 		dst->txpower_dbm = 20;
 		dst->dialect = ZMESH_DIALECT_NL80211;
 		(void)snprintf(dst->phy_name, sizeof(dst->phy_name), "phy%zu", i);
-		(void)snprintf(dst->ifname, sizeof(dst->ifname), "phy%zu-ap0", i);
+		/* As mac80211.sh names them; MT7993: phy0.0-ap0, phy0.1-ap0 */
+		if (g_radios[i].has_sub)
+			(void)snprintf(dst->ifname, sizeof(dst->ifname), "phy0.%u-ap0",
+				       (unsigned)g_radios[i].sub);
+		else
+			(void)snprintf(dst->ifname, sizeof(dst->ifname), "phy%zu-ap0", i);
 		(void)snprintf(dst->ctrl_dir, sizeof(dst->ctrl_dir), "/var/run/hostapd");
 		if (lookup_phy_mac(i, dst->ruid))
 			memcpy(dst->bssid, dst->ruid, 6U);
+		/*
+		 * The AP's own address, the one its client reports carry: zmeshd drops
+		 * a BSSID that no radio of the node has.
+		 */
+		(void)snprintf(path, sizeof(path), "%.95s/sys/class/net/%.15s/address",
+			       g_root_prefix, dst->ifname);
+		if (read_small_file(path, model_buf, sizeof(model_buf)) &&
+		    zmesh_parse_mac(model_buf, ap_mac) && !zmesh_mac_is_zero(ap_mac))
+			memcpy(dst->bssid, ap_mac, 6U);
 
 		for (j = 0U; j < n_if; ++j) {
 			if (strcmp(g_ifaces[j].device, g_radios[i].uci_name) == 0 &&
@@ -552,6 +573,8 @@ static size_t zwrt_parse_iw_station_dump(char *buf,
 		while (*p == ' ' || *p == '\t')
 			p++;
 		if (strncmp(p, "Station ", 8U) == 0) {
+			char mac_s[18];
+
 			if (have_cur && auth_ok && assoc_ok && count < max_out)
 				out[count++] = cur;
 			have_cur = false;
@@ -559,7 +582,9 @@ static size_t zwrt_parse_iw_station_dump(char *buf,
 			assoc_ok = true;
 			have_avg = false;
 			memset(&cur, 0, sizeof(cur));
-			if (zmesh_parse_mac(p + 8U, cur.mac)) {
+			/* "Station aa:bb:cc:dd:ee:ff (on phy0-ap0)" */
+			(void)snprintf(mac_s, sizeof(mac_s), "%.17s", p + 8U);
+			if (zmesh_parse_mac(mac_s, cur.mac)) {
 				memcpy(cur.bssid, bssid, 6U);
 				(void)snprintf(cur.ifname, sizeof(cur.ifname), "%.15s", ifname);
 				cur.band = band;
