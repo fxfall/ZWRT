@@ -460,6 +460,17 @@ static void test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(const char 
 	assert(fc.state == ZMESH_FTTR_ST_ADOPTED);
 	(void)snprintf(p, sizeof(p), "%s/etc/zte-mesh-net-pending", root);
 	assert(access(p, F_OK) != 0);
+	assert(fc.probe_rx_ctrl_cnt == 0U);
+
+	/* pon leaves br-lan later: no adoption on the old Controller reply */
+	close(sv[1]);
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/br-lan/brif/pon", root);
+	(void)rmdir(p);
+	assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+	zmesh_fttr_adopt_attach_probe_fd(&fc, sv[0], local_mac);
+	zmesh_fttr_adopt_tick(&fc, &ag, 19000ULL, &reopen);
+	assert(fc.state == ZMESH_FTTR_ST_PROBING_L3);
+	assert(fc.probe_rx_ctrl_cnt == 0U);
 
 	close(sv[1]);
 	zmesh_fttr_adopt_close(&fc);
@@ -636,6 +647,9 @@ static void test_t5_fttr_hardening_and_slave_yield_fix(const char *root)
 	/* pon: fttr_slave as before the adoption, never the whole file */
 	assert(strstr(script, "pon.main.fttr_slave=\"${PON_FS:-0}\"") != NULL);
 	assert(strstr(script, "zmesh zte_mesh; do") != NULL);
+	/* the rescue LAN gets its WAN back, the adoption had switched it off */
+	assert(strstr(script, "uci -q delete network.wan.auto") != NULL);
+	assert(strstr(script, "uci -q delete network.wan6.auto") != NULL);
 	assert(zmesh_fttr_unbind(&fc));
 	assert(fc.state == ZMESH_FTTR_ST_YIELDED);
 	zmesh_fttr_adopt_close(&fc);

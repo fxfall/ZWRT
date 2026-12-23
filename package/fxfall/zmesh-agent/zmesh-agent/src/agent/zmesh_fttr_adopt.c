@@ -1280,6 +1280,8 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 		"  uci set network.lan.proto='static'; "
 		"  uci set network.lan.ipaddr='192.168.1.1'; "
 		"  uci set network.lan.netmask='255.255.255.0'; "
+		"  uci -q get network.wan >/dev/null && uci -q delete network.wan.auto; "
+		"  uci -q get network.wan6 >/dev/null && uci -q delete network.wan6.auto; "
 		"  uci set dhcp.lan.ignore='0'; "
 		"  uci set dhcp.lan.dhcpv4='server'; "
 		"  uci set dhcp.lan.dhcpv6='server'; "
@@ -1468,6 +1470,8 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 		    has_valid_bridge_ipv4(fc)) {
 			(void)unlink(pend);
 			fc->state = ZMESH_FTTR_ST_ADOPTED;
+			/* A later un-bridge must earn a fresh Controller reply */
+			fc->probe_rx_ctrl_cnt = 0U;
 			(void)snprintf(fc->last_reason, sizeof(fc->last_reason),
 				       "2pc confirmed: DHCPv4 + Controller pinned");
 			if (fc->verbose)
@@ -1495,6 +1499,7 @@ void zmesh_fttr_adopt_tick(struct zmesh_fttr_adopt_ctx *fc,
 		ensure_cascade_stp(fc);
 		if (!ag->gpon_sn[0])
 			zmesh_fttr_populate_sn(fc, ag);
+		fc->probe_rx_ctrl_cnt = 0U;
 		if (fc->state != ZMESH_FTTR_ST_ADOPTED) {
 			fc->state = ZMESH_FTTR_ST_ADOPTED;
 			(void)snprintf(fc->last_reason, sizeof(fc->last_reason),
