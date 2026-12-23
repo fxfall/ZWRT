@@ -544,6 +544,22 @@ static void t_station_event(void)
 	CHECK(num("clients") == 0 && n_drops == 3);
 }
 
+/* No image is streamed to a slave that does not tell its model */
+static void t_upgrade_model(void)
+{
+	static const char up[] = "{\"op\":\"upgrade\",\"mac\":\"00:11:22:33:44:aa\","
+				 "\"path\":\"/nonexistent\",\"confirm\":\"upgrade\"}";
+
+	CHECK(post("{\"rpcMethod\":\"Post\",\"parameter\":{\"CmdType\":"
+		   "\"ROOMPON_SLAVE_REPORT_BR0_ADDRESS\",\"SN\":\"ZTEGFAKE0001\","
+		   "\"BR0_Address\":\"127.0.0.2\",\"MAC\":\"0011223344AA\"}}") == 0);
+	call(up);
+	CHECK(num("status") != 0 && strstr(resp, "did not tell its model"));
+	CHECK(post(BR0) == 0);
+	call(up);
+	CHECK(num("status") != 0 && !strstr(resp, "did not tell its model"));
+}
+
 /* 23003 has no authentication: reports far past the stock size are not kept */
 static void t_oversized(void)
 {
@@ -853,6 +869,7 @@ int main(void)
 	t_state_mode();
 	t_station_edges();
 	t_station_event();
+	t_upgrade_model();
 	t_oversized();
 	t_tickets();
 	t_unbind();
