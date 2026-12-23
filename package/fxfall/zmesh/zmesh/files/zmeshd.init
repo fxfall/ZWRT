@@ -319,6 +319,9 @@ seed_enroll_file() {
 	local efile="${state_dir}/enrolled"
 	local tmp="${efile}.seed.$$"
 
+	# ${tmp}.in below goes into it already
+	mkdir -p "$state_dir"
+	chmod 700 "$state_dir" 2>/dev/null || true
 	(
 		config_load zmesh 2>/dev/null || exit 0
 		_z_node() { local _a; config_get _a "$1" al_mac ''; [ -n "$_a" ] && printf '%s\n' "$_a"; }
@@ -332,8 +335,6 @@ seed_enroll_file() {
 		) >> "${tmp}.in" 2>/dev/null || true
 	fi
 	[ -s "${tmp}.in" ] || { rm -f "${tmp}.in"; return 0; }
-	mkdir -p "$state_dir"
-	chmod 700 "$state_dir" 2>/dev/null || true
 	(
 		umask 077
 		{
