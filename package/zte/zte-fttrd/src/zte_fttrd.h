@@ -32,6 +32,10 @@
 /* Type 3 preamble in bytes (Extended_Burst_Length): before and after ranging */
 #define FTTR_T3_PRERANGED	0x28U
 #define FTTR_T3_RANGED		0x20U
+/* The native 1.244G receiver (G7615V2) locks with a longer one, both before and
+ * after ranging. With guard time and delimiter it still fits FTTR_BURST_GAP.
+ */
+#define FTTR_T3_NATIVE		0x77U
 /* Bits added to the calculated EqD when the receiver oversamples twice: it moves
  * bursts that would sit on the edge between two samples.
  */

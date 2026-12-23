@@ -310,6 +310,14 @@ static bool zx201_verify_read_path(struct fttr_ctx *ctx, uint32_t first_id)
 #define ZX201_LEAD_STEADY	0x40U
 #define ZX201_LEAD_ALT		0x18U
 
+/* Type 3 preamble before or after ranging, in bytes */
+static uint8_t zx201_t3_default(const struct fttr_ctx *ctx, bool ranged)
+{
+	if (!ctx->urx_2x)
+		return FTTR_T3_NATIVE;
+	return ranged ? FTTR_T3_RANGED : FTTR_T3_PRERANGED;
+}
+
 static void zx201_urx_set_lead(struct fttr_ctx *ctx, uint32_t lead)
 {
 	if (ctx->urx_2x)
@@ -327,11 +335,22 @@ static void zx201_urx_set_lead(struct fttr_ctx *ctx, uint32_t lead)
  * (fpp_dev_init + Drv_G_LinkCfgSet + Drv_Tdmdba_SetDefaultCfg). bit_order_en
  * (0x03004a BIT8) is left alone: this daemon reverses bits in rxcfg instead.
  *
- * Boards whose SerDes runs the 1.244G profile keep the previous window/reset
- * settings, so the choice follows the SerDes and not the board name.
+ * A SerDes that runs the 1.244G profile (G7615V2) needs another set. With the
+ * window and reset values used there before, a slave reached O5 but none of its
+ * bursts was received after that. The choice follows the SerDes, not the board.
  */
 static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
 {
+	/* Values and order found by notCoder001 on a G7615V2 (#323) */
+	static const struct {
+		uint32_t reg, val;
+		const char *name;
+	} native[] = {
+		{ ZX201_REG_URX_WIN_CFG, 0x3f173019U, "wincfg" },
+		{ ZX201_REG_URX_OPT_RSTCFG, 0x000d0034U, "opt_rstcfg" },
+		{ ZX201_REG_URX_BCDR_RSTCFG, 0x0000142fU, "bcdr_rstcfg" },
+		{ ZX201_REG_URX_PONRST, 0x142ca637U, "ponrst" },
+	};
 	static const struct {
 		uint32_t reg, val;
 		const char *name;
@@ -345,26 +364,32 @@ static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
 		{ ZX201_REG_DBA_PLO_BYTE_G2, 0x56014700U, "plo_byte_g2" },
 		{ ZX201_REG_DBA_PLO_BYTE_G, 0x31013100U, "plo_byte_g" },
 	};
-	uint32_t rate = 0, sel = 0;
+	uint32_t rate = 0, sel = 0, pon201 = 0;
 
 	if (zx201_reg_read(ctx, ZX201_REG_PON_SERDES_RATE, &rate) < 0)
 		return -EIO;
 
 	ctx->urx_2x = !(rate & (1U << 25));
-	if (!ctx->urx_2x) {
-		fprintf(stderr, "zte-fttrd: upstream RX 1.244G native (serdes=0x%08x)\n",
-			rate);
-		if (zx201_write_checked(ctx, ZX201_REG_URX_WIN_CFG, 0x2f29ffffU, id, "wincfg") < 0 ||
-		    zx201_write_checked(ctx, ZX201_REG_URX_PONRST, 0x90228300U, id, "ponrst") < 0)
-			return -EIO;
-		return 0;
-	}
 
 	if (zx201_reg_read(ctx, ZX201_REG_GREG_XGPON_SEL, &sel) < 0)
 		return -EIO;
 	sel |= (1U << 11) | (1U << 10);
 	if (zx201_write_checked(ctx, ZX201_REG_GREG_XGPON_SEL, sel, id, "xgpon_sel") < 0)
 		return -EIO;
+	if (!ctx->urx_2x) {
+		for (size_t i = 0; i < sizeof(native) / sizeof(native[0]); i++) {
+			if (zx201_write_checked(ctx, native[i].reg, native[i].val,
+						id, native[i].name) < 0)
+				return -EIO;
+		}
+		if (zx201_reg_read(ctx, ZX201_REG_URX_PON_201, &pon201) < 0 ||
+		    zx201_write_checked(ctx, ZX201_REG_URX_PON_201, pon201 | (1U << 18),
+					id, "pon_201") < 0)
+			return -EIO;
+		fprintf(stderr, "zte-fttrd: upstream RX 1.244G native (serdes=0x%08x)\n",
+			rate);
+		return 0;
+	}
 	for (size_t i = 0; i < sizeof(oversampled) / sizeof(oversampled[0]); i++) {
 		if (zx201_write_checked(ctx, oversampled[i].reg, oversampled[i].val,
 					id, oversampled[i].name) < 0)
@@ -508,7 +533,9 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	static const uint8_t overhead[10] = {
 		0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00
 	};
-	const uint8_t ext_burst[10] = { FTTR_T3_PRERANGED, FTTR_T3_RANGED };
+	const uint8_t ext_burst[10] = {
+		zx201_t3_default(ctx, false), zx201_t3_default(ctx, true)
+	};
 
 	if (zx201_send_ploamd_checked(ctx, 0xffU, 0x01U, overhead, id) < 0 ||
 	    zx201_send_ploamd_checked(ctx, 0xffU, 0x14U, ext_burst, id) < 0)
@@ -1089,7 +1116,7 @@ static void zx201_send_ranging_time(struct fttr_ctx *ctx, const struct fttr_onu 
 
 static void zx201_send_burst_length(struct fttr_ctx *ctx, uint8_t onu_id, uint8_t t3)
 {
-	const uint8_t pl[10] = { FTTR_T3_PRERANGED, t3 };
+	const uint8_t pl[10] = { zx201_t3_default(ctx, false), t3 };
 
 	zx201_send_ploamd_repeat(ctx, onu_id, 0x14U, pl, 3);
 }
@@ -1520,7 +1547,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 
 			/* 1. Extended_Burst_Length (0x14) and Ranging_Time (0x04) */
 			o->eqd_adj = ctx->urx_2x ? FTTR_EQD_ADJ_2X : 0U;
-			o->t3_ranged = FTTR_T3_RANGED;
+			o->t3_ranged = zx201_t3_default(ctx, true);
 			zx201_send_burst_length(ctx, o->onu_id, o->t3_ranged);
 			zx201_send_ranging_time(ctx, o);
 
@@ -1623,7 +1650,7 @@ static uint8_t zx201_discovery_t3(const struct fttr_ctx *ctx, bool *mixed)
 			*mixed = true;
 		t3 = o->t3_ranged;
 	}
-	return t3 ? t3 : FTTR_T3_RANGED;
+	return t3 ? t3 : zx201_t3_default(ctx, true);
 }
 
 /*
