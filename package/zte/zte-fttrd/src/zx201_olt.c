@@ -1531,6 +1531,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			 * it has passed.
 			 */
 			fttr_onu_auth_reset(ctx, o);
+			omci_olt_onu_forget(o);
 			bool svc = fttr_onu_service_open(ctx, o);
 
 			/* 2. Configure_Port-ID (msg_id=0x0e): activate OMCC GEM = onu_id */
@@ -1597,6 +1598,7 @@ static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->state = ONU_STATE_OFFLINE;
 	o->online_since_mono = 0;
 	fttr_onu_auth_reset(ctx, o);
+	omci_olt_onu_forget(o);
 	(void)zx201_set_tcont_entry(ctx, o->alloc_id, o->onu_id, false);
 	(void)zx201_set_gem_dest(ctx, o->omci_gem, 0U);
 	(void)zx201_set_gem_dest(ctx, o->data_gem, 0U);
@@ -1903,6 +1905,7 @@ int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)
 		o->online = false;
 		o->online_since_mono = 0;
 		o->state = ONU_STATE_ROGUE_ISOLATED;
+		omci_olt_onu_forget(o);
 		fttr_flush_onu_datapath(onu_id);
 	} else {
 		o->state = ONU_STATE_OFFLINE;
@@ -1922,6 +1925,7 @@ int zx201_olt_reboot_onu(struct fttr_ctx *ctx, uint8_t onu_id)
 	ctx->onus[onu_id].online = false;
 	ctx->onus[onu_id].online_since_mono = 0;
 	ctx->onus[onu_id].state = ONU_STATE_OFFLINE;
+	omci_olt_onu_forget(&ctx->onus[onu_id]);
 	fttr_flush_onu_datapath(onu_id);
 	fttr_sync_datapath_sysfs(ctx, false);
 	return zx201_send_ploamd(ctx, onu_id, 0x05U, msg);

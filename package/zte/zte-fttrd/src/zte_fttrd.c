@@ -263,6 +263,9 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.iptv_vlan = 0;
 	/* Not in a config kept from an older release: on */
 	ctx->cfg.onu_optical_fix = true;
+	/* No 'mgmt' section (a config kept from an older release): off */
+	ctx->cfg.mgmt_enabled = false;
+	ctx->cfg.mgmt_vid = FTTR_MGMT_VID_DEF;
 
 	if (!u)
 		return;
@@ -307,6 +310,26 @@ static void load_uci_config(struct fttr_ctx *ctx)
 				}
 				if ((v = uci_lookup_option_string(u, s, "onu_optical_fix")))
 					ctx->cfg.onu_optical_fix = atoi(v) != 0;
+			} else if (strcmp(s->type, "mgmt") == 0 &&
+				   strcmp(s->e.name, "mgmt") == 0) {
+				const char *v;
+				char *end = NULL;
+				unsigned long n;
+
+				if ((v = uci_lookup_option_string(u, s, "enabled")))
+					ctx->cfg.mgmt_enabled = !strcmp(v, "1");
+				/* Decimal, as zte-fttr-mgmt reads it. 59..62 are the
+				 * internal DSA VIDs.
+				 */
+				if ((v = uci_lookup_option_string(u, s, "vid")) && v[0]) {
+					errno = 0;
+					n = strtoul(v, &end, 10);
+					if (v[0] >= '0' && v[0] <= '9' && !errno && end && !*end &&
+					    n >= 2UL && n <= 4094UL && (n < 59UL || n > 62UL))
+						ctx->cfg.mgmt_vid = (uint16_t)n;
+					else
+						fprintf(stderr, "zte-fttrd: uci mgmt vid '%s' ignored (2..4094, not 59..62)\n", v);
+				}
 			} else if (strcmp(s->type, "onu") == 0) {
 				const char *sn = uci_lookup_option_string(u, s, "sn");
 				if (!sn || strlen(sn) < 8)
@@ -442,6 +465,22 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 				 o->auth_retry_mono > mono_now) ?
 				(uint32_t)(o->auth_retry_mono - mono_now) : 0U);
 		blobmsg_add_u8(&b, "service_open", fttr_onu_service_open(&g_ctx, o));
+		/* ZWRT marker probe; the MAC is that of the slave's PON netdev */
+		blobmsg_add_u8(&b, "zwrt", o->omci_zwrt_known && o->omci_zwrt_last);
+		if (o->omci_zwrt_known && o->omci_zwrt_last) {
+			static const uint8_t no_mac[6];
+			const uint8_t *m = o->omci_zwrt_last_mac;
+
+			blobmsg_add_u32(&b, "mgmt_caps", o->omci_zwrt_last_caps);
+			if (memcmp(m, no_mac, sizeof(no_mac))) {
+				char mac[18];
+
+				snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x",
+					 m[0], m[1], m[2], m[3], m[4], m[5]);
+				blobmsg_add_string(&b, "mgmt_mac", mac);
+			}
+		}
+		blobmsg_add_string(&b, "mgmt_state", omci_olt_mgmt_state_name(&g_ctx, o));
 		void *uarr = blobmsg_open_array(&b, "unis");
 		for (int p = 0; p < o->uni_count && p < FTTR_MAX_UNIS; p++) {
 			void *ut = blobmsg_open_table(&b, NULL);
@@ -568,6 +607,7 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 {
 	static struct blob_buf b;
 	struct fttr_cfg old = g_ctx.cfg;
+	bool mgmt_changed;
 
 	(void)obj;
 	(void)method;
@@ -577,6 +617,8 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 	/* Slaves admitted under other LOID rules register again */
 	if (!fttr_loid_policy_equal(&old, &g_ctx.cfg) && g_ctx.hw_ready && g_ctx.cfg.enabled)
 		zx201_olt_auth_policy_changed(&g_ctx);
+	mgmt_changed = old.mgmt_enabled != g_ctx.cfg.mgmt_enabled ||
+		       old.mgmt_vid != g_ctx.cfg.mgmt_vid;
 	fttr_secure_zero(&old, sizeof(old));
 	g_ctx.idle_ticks = 0;
 	if (!g_ctx.cfg.enabled) {
@@ -587,6 +629,9 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 	for (int i = 0; i < FTTR_MAX_ONUS; i++)
 		omci_olt_optical_apply(&g_ctx, &g_ctx.onus[i]);
 	fttr_sync_datapath_sysfs(&g_ctx, true);
+	/* Provisioned slaves get the new management VLAN MEs (MIB reset) */
+	if (mgmt_changed && g_ctx.hw_ready && g_ctx.cfg.enabled)
+		omci_olt_mgmt_changed(&g_ctx);
 	/* The new config decides what a UX3326S back from an I2C fault does */
 	if (g_ctx.bosa.i2c_fault)
 		g_ctx.bosa.i2c_fault_lit = g_ctx.cfg.enabled;
