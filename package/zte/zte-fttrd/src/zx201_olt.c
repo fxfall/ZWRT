@@ -132,6 +132,16 @@ static int zx201_write_checked(struct fttr_ctx *ctx, uint32_t reg, uint32_t val,
 	return 0;
 }
 
+static int zx201_rmw_checked(struct fttr_ctx *ctx, uint32_t reg, uint32_t mask,
+			     uint32_t val, uint32_t id, const char *name)
+{
+	uint32_t cur = 0;
+
+	if (zx201_reg_read(ctx, reg, &cur) < 0)
+		return -EIO;
+	return zx201_write_checked(ctx, reg, (cur & ~mask) | (val & mask), id, name);
+}
+
 static int zx201_set_tcont_entry(struct fttr_ctx *ctx, uint16_t alloc_id,
 				 uint8_t onu_id, bool enable);
 static int zx201_set_gem_dest(struct fttr_ctx *ctx, uint16_t gem_port, uint8_t dest);
@@ -299,23 +309,44 @@ static bool zx201_verify_read_path(struct fttr_ctx *ctx, uint32_t first_id)
 }
 
 /*
- * With 2x oversampling, whether a burst is read without errors depends on the
- * phase the ONU clock happened to lock with, and on where the clock recovery
- * reset falls: LEAD bytes ahead of StartTime, either in the dark gap or inside
- * the preamble. No single value suits every phase. Discovery tries a second one;
- * for ONUs in O5 the value is fixed and zx201_tune_onu() moves the preamble and
- * the burst instead, which works per ONU.
+ * With 2x oversampling the stock Drv_G_LinkCfgSet keeps a fixed BCDR reset
+ * lead of 0x2e bytes, which matches bcdr_rstcfg 0x142e. The 'legacy' profile
+ * has a lead of 0x40 and tries 0x18 in every other discovery window.
  */
 #define ZX201_PONRST_2X(lead)	(0xa6009939U | ((uint32_t)(lead) << 16))
-#define ZX201_LEAD_STEADY	0x40U
+#define ZX201_LEAD_STOCK	0x2eU
+#define ZX201_LEAD_LEGACY	0x40U
 #define ZX201_LEAD_ALT		0x18U
+
+/* The 2x receiver runs with the stock setup */
+static bool zx201_urx_stock(const struct fttr_ctx *ctx)
+{
+	return ctx->urx_2x && ctx->urx_prof == FTTR_URX_STOCK;
+}
 
 /* Type 3 preamble before or after ranging, in bytes */
 static uint8_t zx201_t3_default(const struct fttr_ctx *ctx, bool ranged)
 {
 	if (!ctx->urx_2x)
 		return FTTR_T3_NATIVE;
+	if (!zx201_urx_stock(ctx))
+		return ranged ? FTTR_T3_RANGED_LEGACY : FTTR_T3_PRERANGED_LEGACY;
 	return ranged ? FTTR_T3_RANGED : FTTR_T3_PRERANGED;
+}
+
+/* ITU-T G.984.3 Upstream_Overhead: [0]=guard(0x20), [1]=type1(0), [2]=type2(0),
+ * [3]=type3_pat(0xaa), [4..6]=delimiter(0xab,0x59,0x83), [7]=flags (stock 0x20,
+ * E=1 pre-assigned delay), [8..9]=pre_eqd(0).
+ */
+static void zx201_upstream_overhead(const struct fttr_ctx *ctx, uint8_t pl[10])
+{
+	static const uint8_t uo[10] = {
+		0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00
+	};
+
+	memcpy(pl, uo, sizeof(uo));
+	if (zx201_urx_stock(ctx))
+		pl[7] = 0x20;
 }
 
 static void zx201_urx_set_lead(struct fttr_ctx *ctx, uint32_t lead)
@@ -326,37 +357,99 @@ static void zx201_urx_set_lead(struct fttr_ctx *ctx, uint32_t lead)
 }
 
 /*
- * A slave ONU transmits at 1.244G, but the ZX279201A PON SerDes profile
- * (mode_gpon_syn_cfg_201) samples the upstream at 2.488G. The GPON MAC then has
- * to decimate by two, otherwise every burst arrives with doubled bits, no
- * PLOAMu passes its CRC and the slave stays in O3.
- *
- * These are the values the factory driver programs in that SerDes mode
- * (fpp_dev_init + Drv_G_LinkCfgSet + Drv_Tdmdba_SetDefaultCfg). bit_order_en
- * (0x03004a BIT8) is left alone: this daemon reverses bits in rxcfg instead.
- *
- * A SerDes that runs the 1.244G profile (G7615V2) needs another set. With the
- * window and reset values used there before, a slave reached O5 but none of its
- * bursts was received after that. The choice follows the SerDes, not the board.
+ * Which receiver this board has: the choice follows the SerDes, not the board
+ * name. uci urx_profile picks between the two setups of the 2x one.
  */
-static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
+static int zx201_urx_detect(struct fttr_ctx *ctx, uint32_t *rate)
+{
+	if (zx201_reg_read(ctx, ZX201_REG_PON_SERDES_RATE, rate) < 0)
+		return -EIO;
+	ctx->urx_2x = !(*rate & (1U << 25));
+	ctx->urx_prof = !ctx->urx_2x ? FTTR_URX_AUTO :
+			ctx->cfg.urx_profile == FTTR_URX_LEGACY ? FTTR_URX_LEGACY :
+			FTTR_URX_STOCK;
+	return 0;
+}
+
+struct zx201_reg_set {
+	uint32_t reg, val;
+	const char *name;
+};
+
+static int zx201_write_set(struct fttr_ctx *ctx, uint32_t id,
+			   const struct zx201_reg_set *set, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (zx201_write_checked(ctx, set[i].reg, set[i].val, id, set[i].name) < 0)
+			return -EIO;
+	}
+	return 0;
+}
+
+/* A SerDes that runs the 1.244G profile (G7615V2) */
+static int zx201_urx_apply_native(struct fttr_ctx *ctx, uint32_t id, uint32_t rate)
 {
 	/* Values and order found by notCoder001 on a G7615V2 (#323) */
-	static const struct {
-		uint32_t reg, val;
-		const char *name;
-	} native[] = {
+	static const struct zx201_reg_set native[] = {
 		{ ZX201_REG_URX_WIN_CFG, 0x3f173019U, "wincfg" },
 		{ ZX201_REG_URX_OPT_RSTCFG, 0x000d0034U, "opt_rstcfg" },
 		{ ZX201_REG_URX_BCDR_RSTCFG, 0x0000142fU, "bcdr_rstcfg" },
 		{ ZX201_REG_URX_PONRST, 0x142ca637U, "ponrst" },
 	};
-	static const struct {
-		uint32_t reg, val;
-		const char *name;
-	} oversampled[] = {
+
+	if (zx201_rmw_checked(ctx, ZX201_REG_GREG_XGPON_SEL, 3U << 10, 3U << 10,
+			      id, "xgpon_sel") < 0 ||
+	    zx201_write_set(ctx, id, native, sizeof(native) / sizeof(native[0])) < 0 ||
+	    zx201_rmw_checked(ctx, ZX201_REG_URX_PON_201, 1U << 18, 1U << 18,
+			      id, "pon_201") < 0)
+		return -EIO;
+	fprintf(stderr, "zte-fttrd: upstream RX 1.244G native (serdes=0x%08x)\n", rate);
+	return 0;
+}
+
+/*
+ * A slave ONU transmits at 1.244G, but the ZX279201A PON SerDes profile
+ * (mode_gpon_syn_cfg_201) samples the upstream at 2.488G. The GPON MAC then has
+ * to decimate by two, otherwise every burst arrives with doubled bits, no
+ * PLOAMu passes its CRC and the slave stays in O3.
+ *
+ * 'stock' has the values and the order of the factory driver in that SerDes
+ * mode (fpp_dev_init + Drv_G_LinkCfgSet + Drv_Tdmdba_SetDefaultCfg): it
+ * reverses the bits with bit_order_en (0x03004a BIT8) and keeps PLOAMu with a
+ * CRC error out of the FIFO. 'legacy' reverses them in rxcfg (hw_init) and
+ * also writes back what an earlier 'stock' run changed here, except alarmcfg,
+ * pon_power BIT30 and aes_sm4_sel, which only a reset of the chip undoes.
+ */
+static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id, uint32_t rate)
+{
+	static const struct zx201_reg_set stock1[] = {
+		{ ZX201_REG_GREG_XGPON_SEL, 0x00000f54U, "xgpon_sel" },
+		{ ZX201_REG_URX_DEL_CFG1, 0x2fab5983U, "delcfg1" },
+		{ ZX201_REG_URX_ALARMCFG, 0x00000344U, "alarmcfg" },
+		{ ZX201_REG_URX_PLM_CRC_FIL_EN, 1U, "plm_crc_fil_en" },
+		{ ZX201_REG_URX_RXCFG, 0x0000010cU, "rxcfg" },
+		{ ZX201_REG_URX_NBCDR, 0x00010400U, "nbcdr" },
 		{ ZX201_REG_URX_WIN_CFG, 0x301d211dU, "wincfg" },
-		{ ZX201_REG_URX_PONRST, ZX201_PONRST_2X(ZX201_LEAD_STEADY), "ponrst" },
+		{ ZX201_REG_URX_PONRST, ZX201_PONRST_2X(ZX201_LEAD_STOCK), "ponrst" },
+	};
+	static const struct zx201_reg_set stock2[] = {
+		{ ZX201_REG_URX_OPT_RSTCFG, 0x000d0039U, "opt_rstcfg" },
+		{ ZX201_REG_URX_BCDR_RSTCFG, 0x0000142eU, "bcdr_rstcfg" },
+		{ ZX201_REG_URX_BCDR_SETCFG, 0x00001430U, "bcdr_setcfg" },
+		/* Latched again after the BCDR settings, as stock */
+		{ ZX201_REG_URX_PONRST, ZX201_PONRST_2X(ZX201_LEAD_STOCK), "ponrst" },
+		{ ZX201_REG_URX_PON_201, 0x07fd07ffU, "pon_201" },
+		{ ZX201_REG_URX_AES_SM4, 0U, "aes_sm4" },
+		{ ZX201_REG_DBA_PLO_BYTE_G, 0x31013100U, "plo_byte_g" },
+		{ ZX201_REG_DBA_PLO_BYTE_G2, 0x51014200U, "plo_byte_g2" },
+	};
+	static const struct zx201_reg_set legacy[] = {
+		{ ZX201_REG_GREG_XGPON_SEL, 0x02000e54U, "xgpon_sel" },
+		{ ZX201_REG_URX_PLM_CRC_FIL_EN, 0U, "plm_crc_fil_en" },
+		{ ZX201_REG_URX_DEL_CFG1, 0x0fab5983U, "delcfg1" },
+		{ ZX201_REG_URX_NBCDR, 0x00010404U, "nbcdr" },
+		{ ZX201_REG_URX_WIN_CFG, 0x301d211dU, "wincfg" },
+		{ ZX201_REG_URX_PONRST, ZX201_PONRST_2X(ZX201_LEAD_LEGACY), "ponrst" },
 		{ ZX201_REG_URX_OPT_RSTCFG, 0x000d0039U, "opt_rstcfg" },
 		{ ZX201_REG_URX_BCDR_RSTCFG, 0x0000142eU, "bcdr_rstcfg" },
 		{ ZX201_REG_URX_BCDR_SETCFG, 0x00001430U, "bcdr_setcfg" },
@@ -364,46 +457,28 @@ static int zx201_urx_apply_rate(struct fttr_ctx *ctx, uint32_t id)
 		{ ZX201_REG_DBA_PLO_BYTE_G2, 0x56014700U, "plo_byte_g2" },
 		{ ZX201_REG_DBA_PLO_BYTE_G, 0x31013100U, "plo_byte_g" },
 	};
-	uint32_t rate = 0, sel = 0, pon201 = 0;
+	const bool stock = zx201_urx_stock(ctx);
 
-	if (zx201_reg_read(ctx, ZX201_REG_PON_SERDES_RATE, &rate) < 0)
-		return -EIO;
-
-	ctx->urx_2x = !(rate & (1U << 25));
-
-	if (zx201_reg_read(ctx, ZX201_REG_GREG_XGPON_SEL, &sel) < 0)
-		return -EIO;
-	sel |= (1U << 11) | (1U << 10);
-	if (zx201_write_checked(ctx, ZX201_REG_GREG_XGPON_SEL, sel, id, "xgpon_sel") < 0)
-		return -EIO;
-	if (!ctx->urx_2x) {
-		for (size_t i = 0; i < sizeof(native) / sizeof(native[0]); i++) {
-			if (zx201_write_checked(ctx, native[i].reg, native[i].val,
-						id, native[i].name) < 0)
-				return -EIO;
-		}
-		if (zx201_reg_read(ctx, ZX201_REG_URX_PON_201, &pon201) < 0 ||
-		    zx201_write_checked(ctx, ZX201_REG_URX_PON_201, pon201 | (1U << 18),
-					id, "pon_201") < 0)
+	if (!ctx->urx_2x)
+		return zx201_urx_apply_native(ctx, id, rate);
+	if (stock) {
+		if (zx201_write_set(ctx, id, stock1, sizeof(stock1) / sizeof(stock1[0])) < 0 ||
+		    zx201_rmw_checked(ctx, ZX201_REG_RSSI_TRIG, 1U << 30, 1U << 30,
+				      id, "pon_power") < 0 ||
+		    zx201_write_set(ctx, id, stock2, sizeof(stock2) / sizeof(stock2[0])) < 0)
 			return -EIO;
-		fprintf(stderr, "zte-fttrd: upstream RX 1.244G native (serdes=0x%08x)\n",
-			rate);
-		return 0;
+	} else if (zx201_write_set(ctx, id, legacy, sizeof(legacy) / sizeof(legacy[0])) < 0) {
+		return -EIO;
 	}
-	for (size_t i = 0; i < sizeof(oversampled) / sizeof(oversampled[0]); i++) {
-		if (zx201_write_checked(ctx, oversampled[i].reg, oversampled[i].val,
-					id, oversampled[i].name) < 0)
-			return -EIO;
-	}
-	fprintf(stderr, "zte-fttrd: upstream RX 1.244G, 2x oversampled (serdes=0x%08x xgpon_sel=0x%08x)\n",
-		rate, sel);
+	fprintf(stderr, "zte-fttrd: upstream RX 1.244G, 2x oversampled (serdes=0x%08x, %s setup)\n",
+		rate, stock ? "stock" : "legacy");
 	return 0;
 }
 
 int zx201_olt_hw_init(struct fttr_ctx *ctx)
 {
 	uint32_t id = 0, link = 0, urx_init = 0, pon_pll = 0;
-	uint32_t id_after = 0, link_after = 0;
+	uint32_t id_after = 0, link_after = 0, rate = 0;
 
 	ctx->hw_ready = false;
 	if (ctx->periph_fd >= 0) {
@@ -456,8 +531,16 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 		goto fail_wedge;
 	}
 
+	if (zx201_urx_detect(ctx, &rate) < 0)
+		goto fail_wedge;
+
+	/* opt_ctrl_cfg: stock non-TDM GPON has 0x08 (tdm_opt_sel=1, polarity bits
+	 * 0). 0x0b inverts the burst reset and RSSI polarity of the BOSA; it stays
+	 * for 'legacy' and for the native receiver, which was only tested with it.
+	 */
 	if (zx201_write_checked(ctx, ZX201_REG_GIANT_FRAME_EN, 1U, id, "giant_frame_en") < 0 ||
-	    zx201_write_checked(ctx, ZX201_REG_OPT_CTRL_CFG, 0x0000000bU, id, "opt_ctrl_cfg") < 0 ||
+	    zx201_write_checked(ctx, ZX201_REG_OPT_CTRL_CFG, zx201_urx_stock(ctx) ? 0x08U : 0x0bU,
+				id, "opt_ctrl_cfg") < 0 ||
 	    zx201_write_checked(ctx, ZX201_REG_DTX_PSYNC_CFG, 0xb6ab31e0U, id, "psync_cfg") < 0)
 		goto fail_wedge;
 
@@ -479,14 +562,16 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 
 	/* GPON upstream delimiter (0x030223 delcfg: [31:29]=1 bit error allowed, as
 	 * stock G7615V2 does; some receive phases always get one bit wrong),
-	 * GURX bit order (rxcfg BIT7=1), rate-dependent window/BCDR reset, and
+	 * GURX bit order (rxcfg BIT7=1; the stock setup reverses the bits elsewhere
+	 * and has its own rxcfg), rate-dependent window/BCDR reset, and
 	 * greg_rogue_cfg0=0 so sd_test_en (BIT31) does not hijack OPT_SD during
 	 * GPON registration.
 	 */
 	if (zx201_write_checked(ctx, ZX201_REG_URX_TRDIS, FTTR_TEQD_FRAMES, id, "trdis") < 0 ||
-	    zx201_write_checked(ctx, ZX201_REG_URX_RXCFG, 0x000010eeU, id, "rxcfg") < 0 ||
+	    (!zx201_urx_stock(ctx) &&
+	     zx201_write_checked(ctx, ZX201_REG_URX_RXCFG, 0x000010eeU, id, "rxcfg") < 0) ||
 	    zx201_write_checked(ctx, ZX201_REG_URX_DEL_CFG0, 0x2fab5983U, id, "delcfg") < 0 ||
-	    zx201_urx_apply_rate(ctx, id) < 0 ||
+	    zx201_urx_apply_rate(ctx, id, rate) < 0 ||
 	    zx201_write_checked(ctx, ZX201_REG_ROGUE_CFG0, 0x00000000U, id, "rogue_cfg0") < 0)
 		goto fail_wedge;
 
@@ -524,19 +609,16 @@ int zx201_olt_hw_init(struct fttr_ctx *ctx)
 	    zx201_write_checked(ctx, ZX201_REG_DBA_TMCTRL, 0x00020000U, id, "dba_tmctrl_off") < 0)
 		goto fail_wedge;
 
-	/* Broadcast ITU-T G.984.3 Upstream_Overhead (0x01) + Extended_Burst_Length (0x14):
-	 * [0]=guard(0x20), [1]=type1(0), [2]=type2(0), [3]=type3_pat(0xaa),
-	 * [4..6]=delimiter(0xab,0x59,0x83), [7]=flags(0), [8..9]=pre_eqd(0).
+	/* Broadcast Upstream_Overhead (0x01) + Extended_Burst_Length (0x14).
 	 * Extended_Burst_Length MUST follow Upstream_Overhead: the type 3 preamble
 	 * gives the UX3326 TIA and the ZX279201 BCDR time to settle.
 	 */
-	static const uint8_t overhead[10] = {
-		0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00
-	};
+	uint8_t overhead[10];
 	const uint8_t ext_burst[10] = {
 		zx201_t3_default(ctx, false), zx201_t3_default(ctx, true)
 	};
 
+	zx201_upstream_overhead(ctx, overhead);
 	if (zx201_send_ploamd_checked(ctx, 0xffU, 0x01U, overhead, id) < 0 ||
 	    zx201_send_ploamd_checked(ctx, 0xffU, 0x14U, ext_burst, id) < 0)
 		goto fail_wedge;
@@ -1039,6 +1121,10 @@ static void zx201_dba_open_quiet_window(struct fttr_ctx *ctx, uint16_t alloc_id,
 			   ZX201_BWM_PLOAM_EN |
 			   (is_sn ? ZX201_BWM_SN_ACCESS : ZX201_BWM_RANG_ACCESS);
 
+	/* Only the legacy 2x setup has a second lead */
+	if (ctx->urx_prof != FTTR_URX_LEGACY)
+		alt = false;
+
 	qwin[0] = zx201_make_bwm(0x00ffU, 30, 19439,
 				 ZX201_BWM_FIRST_OF_BURST | ZX201_BWM_RANG_WIN |
 				 ZX201_BWM_END_OF_FRM);
@@ -1053,7 +1139,7 @@ static void zx201_dba_open_quiet_window(struct fttr_ctx *ctx, uint16_t alloc_id,
 	(void)zx201_dba_commit_bwmap(ctx, qwin, 4, FTTR_QWIN_CYCLES);
 	usleep(FTTR_QWIN_CYCLES * 250U + 500U);
 	if (alt)
-		zx201_urx_set_lead(ctx, ZX201_LEAD_STEADY);
+		zx201_urx_set_lead(ctx, ZX201_LEAD_LEGACY);
 	/* Allow ONU random delay (0..48us) + round-trip + PLOAMu FIFO latch */
 	usleep(3500);
 }
@@ -1160,9 +1246,9 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 	static const struct {
 		uint8_t t3, adj;
 	} set[] = {
-		{ FTTR_T3_RANGED, FTTR_EQD_ADJ_2X },
-		{ 0x40U, 1U }, { 0x38U, 1U }, { 0x40U, 0U }, { 0x60U, 2U },
-		{ 0x50U, 1U }, { 0x18U, 1U }, { 0x70U, 2U },
+		{ FTTR_T3_RANGED, 0U }, { FTTR_T3_RANGED, FTTR_EQD_ADJ_2X },
+		{ 0x20U, 1U }, { 0x40U, 1U }, { 0x38U, 1U }, { 0x40U, 0U },
+		{ 0x60U, 2U }, { 0x50U, 1U }, { 0x18U, 1U }, { 0x70U, 2U },
 	};
 	uint32_t before, best;
 	uint8_t t3, adj;
@@ -1180,7 +1266,9 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 	best = before;
 	t3 = o->t3_ranged;
 	adj = o->eqd_adj;
-	for (size_t i = 0; i < sizeof(set) / sizeof(set[0]) && best; i++) {
+	/* The first two are for the stock setup */
+	for (size_t i = zx201_urx_stock(ctx) ? 0 : 2;
+	     i < sizeof(set) / sizeof(set[0]) && best; i++) {
 		uint32_t err;
 
 		if (ctx->lease_lost)
@@ -1748,10 +1836,9 @@ static void zx201_discover_gpon(struct fttr_ctx *ctx, uint8_t t3,
 				bool *active, bool *has_ranging,
 				unsigned int *round_garbled, bool *decoded)
 {
-	static const uint8_t overhead[10] = {
-		0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00
-	};
+	uint8_t overhead[10];
 
+	zx201_upstream_overhead(ctx, overhead);
 	zx201_send_ploamd_repeat(ctx, 0xffU, 0x01U, overhead, 3);
 	zx201_send_burst_length(ctx, 0xffU, t3);
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -1764,12 +1851,22 @@ static void zx201_discover_gpon(struct fttr_ctx *ctx, uint8_t t3,
 	int tries = *garbled ? 6 : zx201_online_count(ctx) ? 1 : 2;
 
 	for (int n = 0; n < tries && !*has_ranging && !ctx->relight_pending; n++) {
+		uint32_t err0 = 0, err1 = 0;
+		const bool have_err0 = zx201_urx_stock(ctx) &&
+				       zx201_reg_read(ctx, ZX201_REG_PLOAMU_ERR, &err0) == 0;
+
 		*garbled = 0;
 		zx201_dba_open_quiet_window(ctx, 0x00feU, true, n & 1);
 		if (zx201_drain_ploamu(ctx, mask_changed, garbled)) {
 			*active = true;
 			*decoded = true;
 		}
+		/* The stock setup keeps CRC-error PLOAMu out of the FIFO: count
+		 * them in plm_crc_err_cnt, zx201_garbled_relight() needs them
+		 */
+		if (have_err0 &&
+		    zx201_reg_read(ctx, ZX201_REG_PLOAMU_ERR, &err1) == 0)
+			*garbled = (err1 - err0) & 0xffffU;
 		if (ctx->relight_pending)
 			break;
 		zx201_dba_rebuild_steady_map(ctx);

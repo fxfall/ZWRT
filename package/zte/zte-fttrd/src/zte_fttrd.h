@@ -29,9 +29,14 @@
  */
 #define FTTR_BURST_GAP		0x90U
 #define FTTR_QWIN_CYCLES	4U	/* quiet windows played per discovery, 250 us each */
-/* Type 3 preamble in bytes (Extended_Burst_Length): before and after ranging */
-#define FTTR_T3_PRERANGED	0x28U
-#define FTTR_T3_RANGED		0x20U
+/* Type 3 preamble in bytes (Extended_Burst_Length): before and after ranging.
+ * With the 2x receiver as stock GPON; the older pair goes with urx_profile
+ * 'legacy'.
+ */
+#define FTTR_T3_PRERANGED	0x77U
+#define FTTR_T3_RANGED		0x11U
+#define FTTR_T3_PRERANGED_LEGACY	0x28U
+#define FTTR_T3_RANGED_LEGACY	0x20U
 /* The native 1.244G receiver (G7615V2) locks with a longer one, both before and
  * after ranging. With guard time and delimiter it still fits FTTR_BURST_GAP.
  */
@@ -135,13 +140,16 @@ enum fttr_lease_state {
 #define ZX201_REG_ROGUE_CFG0		0x030055U /* greg_rogue_cfg0 */
 #define ZX201_REG_ROGUE_RESULT		0x030058U /* greg_rogue_result */
 #define ZX201_REG_GIANT_FRAME_EN	0x030064U /* giant_frame_en */
-#define ZX201_REG_OPT_CTRL_CFG		0x030065U /* opt_ctrl_cfg: BIT3=tdm_opt_sel, BIT2=opt_txdis_pol */
+#define ZX201_REG_OPT_CTRL_CFG		0x030065U /* opt_ctrl_cfg: BIT3=tdm_opt_sel, BIT2=opt_txdis_pol, BIT1=opt_larst_pol, BIT0=opt_rssi_pol */
 #define ZX201_REG_URX_IND_CMD		0x030205U /* urx_ind_cmd: [28]=rw(0=WR,1=RD),[27:20]=mem_id,[19:0]=addr */
 #define ZX201_REG_URX_IND_STA		0x030206U /* urx_ind_sta: BIT0=indirect_access_done */
 #define ZX201_REG_URX_IND_DATA0		0x030207U /* urx_ind_data0 */
 #define ZX201_REG_URX_TRDIS		0x030220U /* logic distance: [31:16]=bytes, [3:0]=frames */
 #define ZX201_REG_URX_RXCFG		0x030221U /* rxcfg: BIT7=rx_bit_order_cfg */
+#define ZX201_REG_URX_ALARMCFG		0x030222U /* alarmcfg: [10:8]=sd_th, [7:4]=sf_th, [3:0]=lof_th */
 #define ZX201_REG_URX_DEL_CFG0		0x030223U /* delcfg (mod=5 raw=0x1088c) */
+#define ZX201_REG_URX_DEL_CFG1		0x03020cU /* delcfg1: delerr1 */
+#define ZX201_REG_URX_NBCDR		0x03028bU /* nbcdr: bcdr_wait */
 #define ZX201_REG_URX_WIN_CFG		0x030224U /* wincfg (mod=5 raw=0x10890) */
 #define ZX201_REG_URX_PONRST		0x030225U /* ponrst: BCDR reset timing/polarity, [23:16]=lead in bytes */
 #define ZX201_REG_UPPPFDT0		0x030226U /* GPON GURX PLOAMu data0: onu_id|msg_id|d0|d1 */
@@ -152,6 +160,7 @@ enum fttr_lease_state {
 #define ZX201_REG_UPPPFDT5		0x03022bU /* GPON GURX PLOAMu info2: [4:0]=ind */
 #define ZX201_REG_UPPPFDTS		0x03022cU /* GPON GURX PLOAMu FIFO status/ack: BIT0=updts */
 #define ZX201_REG_RSSI_TRIG		0x03022dU /* pon_power (mod=5 raw=0x108b4) */
+#define ZX201_REG_URX_PLM_CRC_FIL_EN	0x03022fU /* plm_crc_fil_en: BIT0 drops CRC-error PLOAMu from FIFO */
 #define ZX201_REG_PLOAMU_ERR		0x030233U /* plm_crc_err_cnt */
 #define ZX201_REG_PLOAMU_OK		0x030234U /* plm_crc_ok_cnt */
 #define ZX201_REG_URX_INIT_DONE		0x030236U /* urx_init_done: BIT0=urxr, BIT1=udbr */
@@ -163,6 +172,7 @@ enum fttr_lease_state {
 #define ZX201_REG_URX_OPT_RSTCFG	0x030290U /* [31:16]=snrg_len, [9:0]=urx_opt_pretm */
 #define ZX201_REG_URX_BCDR_RSTCFG	0x030291U /* BCDR hard reset pol/wid/pretm */
 #define ZX201_REG_URX_BCDR_SETCFG	0x030292U /* BCDR hard set pol/wid/pretm */
+#define ZX201_REG_URX_AES_SM4		0x0302bcU /* aes_sm4_sel: 0=AES */
 #define ZX201_REG_DTX_TX_CFG		0x030400U /* dtx_tx_cfg: BIT5=bit_order, BIT4=aesen, BIT2=scren, BIT1=txen, BIT0=pondis_soft */
 #define ZX201_REG_DTX_SUPERCNT		0x030401U /* dtx_supercnt: 125us GTC downstream frame counter */
 #define ZX201_REG_DTX_TX_STA		0x030403U /* dtx_tx_sta: GPON DTX status */
@@ -416,6 +426,7 @@ struct fttr_cfg {
 	bool hw_upstream;
 	uint8_t mcast_unicast;	/* enum fttr_mc_uc_mode */
 	bool rogue_detect;
+	uint8_t urx_profile;	/* enum fttr_urx_profile */
 	uint32_t guaranteed_mbps;
 	uint32_t max_mbps;
 	uint16_t iptv_vlan;
@@ -432,6 +443,13 @@ struct fttr_cfg {
 	uint8_t loid[FTTR_LOID_LEN];	/* in effect, NUL padded */
 	uint8_t loid_pw[FTTR_LOID_PW_LEN];
 	bool onu_optical_fix;	/* correct ANI-G levels of vendors known to send dBuW (default on) */
+};
+
+/* Setup of the 2x receiver, see zx201_urx_apply_rate() */
+enum fttr_urx_profile {
+	FTTR_URX_AUTO = 0,	/* in cfg: stock; in effect: not a 2x receiver */
+	FTTR_URX_LEGACY,
+	FTTR_URX_STOCK,
 };
 
 struct fttr_ctx {
@@ -476,6 +494,7 @@ struct fttr_ctx {
 	int lease_err;
 	bool lease_lost;
 	uint32_t lease_forced;
+	uint8_t urx_prof;	/* enum fttr_urx_profile, in effect */
 	uint8_t garbled_streak;	/* discovery rounds with only garbled SN answers */
 	uint8_t garbled_relights;	/* laser restarts for them since the last O5 */
 	uint32_t garbled_relight_total;

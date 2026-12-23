@@ -299,6 +299,7 @@ static void start(uint8_t loid_mode, unsigned int bad)
 	ctx.hw_ready = true;
 	ctx.laser_on = true;
 	ctx.urx_2x = true;
+	ctx.urx_prof = FTTR_URX_STOCK;
 	sl[0].here = true;
 	run(100, false);
 	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED);

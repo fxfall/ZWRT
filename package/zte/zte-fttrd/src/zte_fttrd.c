@@ -260,6 +260,7 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.hw_upstream = true;
 	ctx->cfg.guaranteed_mbps = 100;
 	ctx->cfg.max_mbps = 2400;
+	ctx->cfg.urx_profile = FTTR_URX_AUTO;
 	ctx->cfg.iptv_vlan = 0;
 	/* Not in a config kept from an older release: on */
 	ctx->cfg.onu_optical_fix = true;
@@ -291,6 +292,11 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.guaranteed_mbps = (uint32_t)atoi(v);
 				if ((v = uci_lookup_option_string(u, s, "max_mbps")))
 					ctx->cfg.max_mbps = (uint32_t)atoi(v);
+				/* Read at start only: it shapes the receiver setup */
+				if ((v = uci_lookup_option_string(u, s, "urx_profile")))
+					ctx->cfg.urx_profile = strcmp(v, "stock") == 0 ? FTTR_URX_STOCK :
+							       strcmp(v, "legacy") == 0 ? FTTR_URX_LEGACY :
+							       FTTR_URX_AUTO;
 				if ((v = uci_lookup_option_string(u, s, "iptv_vlan")))
 					ctx->cfg.iptv_vlan = (uint16_t)atoi(v);
 				/* Only the global section counts; the strings live
@@ -363,6 +369,9 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&b, "bip_last_delta", g_ctx.bip_watch_last_delta);
 	blobmsg_add_u32(&b, "relocks", g_ctx.relocks);
 	blobmsg_add_u32(&b, "garbled_relights", g_ctx.garbled_relight_total);
+	blobmsg_add_string(&b, "urx_profile", !g_ctx.hw_ready ? "none" :
+			   !g_ctx.urx_2x ? "native" :
+			   g_ctx.urx_prof == FTTR_URX_STOCK ? "stock" : "legacy");
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
 	blobmsg_add_string(&b, "laser_guard", zx201_laser_lease_name(&g_ctx));
 	blobmsg_add_u32(&b, "laser_lease_ms",
@@ -577,11 +586,15 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 {
 	static struct blob_buf b;
 	struct fttr_cfg old = g_ctx.cfg;
+	bool restart;
 
 	(void)obj;
 	(void)method;
 	(void)msg;
 	load_uci_config(&g_ctx);
+	/* Read at start only: keep the value this process started with */
+	restart = g_ctx.cfg.enabled && g_ctx.cfg.urx_profile != old.urx_profile;
+	g_ctx.cfg.urx_profile = old.urx_profile;
 	cancel_pending_relight();
 	/* Slaves admitted under other LOID rules register again */
 	if (!fttr_loid_policy_equal(&old, &g_ctx.cfg) && g_ctx.hw_ready && g_ctx.cfg.enabled)
@@ -610,6 +623,11 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 			zx201_olt_relock_reset(&g_ctx);
 	}
 	uloop_timeout_set(&g_poll_timer, 500);
+	/* The rest is in effect; the init script restarts on this answer */
+	if (restart) {
+		fprintf(stderr, "zte-fttrd: receiver setup changed, a restart is needed\n");
+		return UBUS_STATUS_NOT_SUPPORTED;
+	}
 
 	blob_buf_init(&b, 0);
 	blobmsg_add_u8(&b, "ok", true);
