@@ -85,10 +85,10 @@ struct zmesh_qwrt_state {
 	bool                         dry_run;
 	bool                         persist_uci;
 	uint16_t                     deadman_override;
-	bool                         has_applied;
 	uint32_t                     active_tx_id;
 	uint32_t                     unix_seq;
-	struct zmesh_intent_ir       last_intent;
+	struct zmesh_intent_ir       last_band[3];  /* applied config of 2.4G, 5G, 6G */
+	uint8_t                      last_bands;    /* which of them are set */
 	int                          frozen_pids[QWRT_MAX_FROZEN];
 	size_t                       frozen_count;
 	/* Zero-initialized .bss scratch buffers keep .data < 1 KB & stack frames <= 1,280 B */
@@ -157,7 +157,7 @@ void zmesh_qwrt_set_sysroot(const char *sysroot)
 {
 	(void)snprintf(g_qwrt.sysroot, sizeof(g_qwrt.sysroot), "%s",
 		       sysroot ? sysroot : "");
-	g_qwrt.has_applied = false;
+	g_qwrt.last_bands = 0U;
 	g_qwrt.mtk_slot_count = 0U;
 }
 
@@ -2555,6 +2555,60 @@ apply_mtk_radio_intent(const struct zmesh_qwrt_board_info *bi,
 	return ZMESH_OK;
 }
 
+static uint8_t intent_bands(const struct zmesh_intent_ir *intent)
+{
+	uint8_t bands = intent->band_mask & 0x07U;
+
+	return bands ? bands : 0x07U;
+}
+
+/*
+ * Does every band of the intent have this config already? Compared per band:
+ * the same config comes for one band, for 2.4G and 5G (WSC M2) or for all.
+ */
+static bool intent_is_applied(const struct zmesh_intent_ir *intent, uint8_t akm)
+{
+	uint8_t bands = intent_bands(intent);
+	size_t b;
+
+	if ((g_qwrt.last_bands & bands) != bands)
+		return false;
+	for (b = 0U; b < 3U; ++b) {
+		const struct zmesh_intent_ir *l = &g_qwrt.last_band[b];
+
+		if ((bands & (1U << b)) == 0U)
+			continue;
+		if (strcmp(l->ssid, intent->ssid) != 0 ||
+		    strcmp(l->passphrase, intent->passphrase) != 0 ||
+		    l->akm_mask != akm ||
+		    l->channel_2g != intent->channel_2g ||
+		    l->channel_5g != intent->channel_5g ||
+		    l->roam_11k != intent->roam_11k ||
+		    l->roam_11v != intent->roam_11v ||
+		    l->roam_11r != intent->roam_11r ||
+		    l->mdid != intent->mdid)
+			return false;
+	}
+	return true;
+}
+
+static zmesh_err_t qwrt_confirm_2pc(uint32_t tx_id, char *log_buf, size_t log_sz);
+static zmesh_err_t qwrt_rollback(uint32_t tx_id, char *log_buf, size_t log_sz);
+
+/*
+ * A radio failed after @updated others got the new config. Go back now and not
+ * when the dead-man timer runs out: by then the agent may have asked again and
+ * applied the config, and the timer would undo that.
+ */
+static zmesh_err_t apply_failed(uint32_t tx_id, size_t updated)
+{
+	if (updated > 0U)
+		(void)qwrt_rollback(tx_id, NULL, 0U);
+	else
+		(void)qwrt_confirm_2pc(tx_id, NULL, 0U); /* nothing changed: only end the timer */
+	return ZMESH_ERR_IO;
+}
+
 static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				     char *log_buf, size_t log_sz)
 {
@@ -2588,17 +2642,7 @@ static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 		}
 	}
 
-	if (g_qwrt.has_applied && !g_qwrt.dry_run &&
-	    strcmp(g_qwrt.last_intent.ssid, intent->ssid) == 0 &&
-	    strcmp(g_qwrt.last_intent.passphrase, intent->passphrase) == 0 &&
-	    g_qwrt.last_intent.akm_mask == akm &&
-	    g_qwrt.last_intent.band_mask == intent->band_mask &&
-	    g_qwrt.last_intent.channel_2g == intent->channel_2g &&
-	    g_qwrt.last_intent.channel_5g == intent->channel_5g &&
-	    g_qwrt.last_intent.roam_11k == intent->roam_11k &&
-	    g_qwrt.last_intent.roam_11v == intent->roam_11v &&
-	    g_qwrt.last_intent.roam_11r == intent->roam_11r &&
-	    g_qwrt.last_intent.mdid == intent->mdid) {
+	if (!g_qwrt.dry_run && intent_is_applied(intent, akm)) {
 		if (log_buf && log_sz > 0U)
 			(void)snprintf(log_buf, log_sz, "qwrt intent unchanged (idempotent skip)");
 		return ZMESH_OK;
@@ -2667,7 +2711,7 @@ static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 
 		if (is_mtk_dialect(r->dialect)) {
 			if (apply_mtk_radio_intent(bi, r, intent, akm, want_ch, do_csa) != ZMESH_OK)
-				return ZMESH_ERR_IO;
+				return apply_failed(tx_id, updated);
 			persist_qwrt_uci_vif(r, intent);
 			updated++;
 			continue;
@@ -2686,7 +2730,7 @@ static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				continue;
 
 			if (rewrite_hostapd_conf(conf_abs, r, intent, want_ch) != ZMESH_OK)
-				return ZMESH_ERR_IO;
+				return apply_failed(tx_id, updated);
 
 			(void)exec_qca_set(ctl_tool, r->ifname, "wds", "1");
 			(void)exec_qca_set(ctl_tool, r->ifname, "rrm", intent->roam_11k ? "1" : "0");
@@ -2720,9 +2764,13 @@ static zmesh_err_t qwrt_apply_intent(const struct zmesh_intent_ir *intent,
 		exec_uci_op("commit", "wireless");
 
 	if (!g_qwrt.dry_run && updated > 0U) {
-		g_qwrt.last_intent = *intent;
-		g_qwrt.last_intent.akm_mask = akm;
-		g_qwrt.has_applied = true;
+		for (i = 0U; i < 3U; ++i) {
+			if ((intent_bands(intent) & (1U << i)) == 0U)
+				continue;
+			g_qwrt.last_band[i] = *intent;
+			g_qwrt.last_band[i].akm_mask = akm;
+		}
+		g_qwrt.last_bands |= intent_bands(intent);
 	}
 
 	if (log_buf && log_sz > 0U) {
@@ -2792,7 +2840,7 @@ static zmesh_err_t qwrt_rollback(uint32_t tx_id, char *log_buf, size_t log_sz)
 	char tx_dir[160], restore_sh[200];
 	int ec = 0;
 
-	g_qwrt.has_applied = false;
+	g_qwrt.last_bands = 0U;
 	if (!resolve_tx_dir(tx_id, tx_dir)) {
 		if (log_buf && log_sz > 0U)
 			(void)snprintf(log_buf, log_sz, "qwrt no snapshot for tx=%u",

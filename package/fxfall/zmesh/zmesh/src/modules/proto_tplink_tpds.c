@@ -50,8 +50,13 @@
 
 #define TP_CAPS_BASE \
 	(ZMESH_CAP_UPGRADE | ZMESH_CAP_STEER | ZMESH_CAP_KICK)
+/* ZMESH_CAP_REBOOT is deliberately not advertised: a TPDS reboot makes
+ * the TL-7DR6430 drop out of its agent/bridge state (it comes back as a
+ * standalone router with its own 192.168.1.0/24 DHCP) and it must be
+ * factory-reset and re-paired.  Do not offer that action until the agent
+ * state is durable across a node reboot. */
 #define TP_CAPS_READY \
-	(ZMESH_CAP_LED | ZMESH_CAP_REBOOT | ZMESH_CAP_RADIO_OVERRIDE | \
+	(ZMESH_CAP_LED | ZMESH_CAP_RADIO_OVERRIDE | \
 	 ZMESH_CAP_UPGRADE | ZMESH_CAP_STEER | ZMESH_CAP_KICK | ZMESH_CAP_PORTS)
 
 static const uint8_t TPDS_OUI[3] = { 0x00U, 0x0AU, 0xEBU };
@@ -4574,9 +4579,10 @@ static zmesh_err_t tplink_exec_action(const struct zmesh_mod_host_api *host,
 		return ZMESH_OK;
 	}
 	case ZMESH_ACT_REBOOT:
-		return (tp_send_passthrough_ds(host, peer->src_mac, "reboot",
-					       "{\"method\":\"do\",\"system\":{\"reboot\":null}}") >= 0)
-		       ? ZMESH_OK : ZMESH_ERR_IO;
+		/* TP-Link TPDS reboot loses the agent/bridge state and requires a
+		 * factory reset + re-pair.  Refuse until re-enrollment after boot is
+		 * implemented, even if the action is requested directly. */
+		return ZMESH_ERR_UNSUPPORTED;
 
 	case ZMESH_ACT_TXPOWER: {
 		int lv;
