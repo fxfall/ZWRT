@@ -59,6 +59,13 @@
 			default-state = "off";
 		};
 
+		led-los {
+			function = "los";
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&gpio4 0 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
 		led-usb1 {
 			function = "usb1";
 			color = <LED_COLOR_ID_GREEN>;
