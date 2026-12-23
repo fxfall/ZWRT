@@ -473,6 +473,9 @@ static void test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(const char 
 	(void)snprintf(p, sizeof(p), "%s/etc/config/network", root);
 	write_text(p, "config interface 'lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n");
 
+	(void)snprintf(p, sizeof(p), "%s/etc/config/pon", root);
+	write_text(p, "config pon 'main'\n\toption fttr_slave '0'\n");
+
 	pid = start_mock_pond(sock,
 			      "{\"olt_vendor_id\":\"ZTEG\",\"olt_equipment_id\":\"ZWRT-FTTR\"}\n",
 			      "{\"service_ready\":true,\"count\":2}\n");
@@ -490,8 +493,13 @@ static void test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(const char 
 	/* Simulate modified network config while unconfirmed */
 	(void)snprintf(p, sizeof(p), "%s/etc/config/network", root);
 	write_text(p, "config interface 'lan'\n\toption proto 'dhcp'\n\toption fttr_slave '1'\n");
+	(void)snprintf(p, sizeof(p), "%s/etc/config/pon", root);
+	write_text(p, "config pon 'main'\n\toption fttr_slave '1'\n");
 	/* Wait 2s for 1s detached setsid dead-man watchdog to auto-rollback */
 	(void)sleep(2U);
+	assert(file_contains(p, "option fttr_slave '0'"));
+	(void)unlink(p);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/network", root);
 	assert(file_contains(p, "option ipaddr '192.168.1.1'"));
 	(void)snprintf(p, sizeof(p), "%s/etc/zte-mesh-net-pending", root);
 	assert(access(p, F_OK) != 0);
@@ -506,7 +514,7 @@ static void test_t5_fttr_hardening_and_slave_yield_fix(const char *root)
 {
 	struct zmesh_fttr_adopt_ctx fc;
 	struct zmesh_fttr_l1_info l1;
-	char p[256], reason[96], script[2048], tok[64];
+	char p[256], reason[96], script[3072], tok[64];
 	char sock[96];
 	pid_t pid;
 
@@ -625,6 +633,9 @@ static void test_t5_fttr_hardening_and_slave_yield_fix(const char *root)
 	assert(strstr(script, "user_disabled='1'") != NULL);
 	assert(strstr(script, "sleep 1; /etc/init.d/dnsmasq restart") != NULL);
 	assert(strstr(script, "zmesh.global.role='controller'") == NULL);
+	/* pon: fttr_slave as before the adoption, never the whole file */
+	assert(strstr(script, "pon.main.fttr_slave=\"${PON_FS:-0}\"") != NULL);
+	assert(strstr(script, "zmesh zte_mesh; do") != NULL);
 	assert(zmesh_fttr_unbind(&fc));
 	assert(fc.state == ZMESH_FTTR_ST_YIELDED);
 	zmesh_fttr_adopt_close(&fc);

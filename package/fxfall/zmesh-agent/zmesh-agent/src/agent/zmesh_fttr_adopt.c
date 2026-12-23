@@ -783,13 +783,15 @@ static int run_sh_cmd(const char *cmd)
 static __attribute__((noinline)) void backup_net_configs(const struct zmesh_fttr_adopt_ctx *fc)
 {
 	static const char *const files[] = {
-		"network", "dhcp", "firewall", "wireless", "zmesh", "zte_mesh"
+		"network", "dhcp", "firewall", "wireless", "zmesh", "zte_mesh", "pon"
 	};
 	char dir[140], src[160], dst[160];
 	size_t i;
 
 	mk_path(fc, dir, sizeof(dir), "/etc/zmesh-adopt-backup");
-	(void)mkdir(dir, 0755);
+	/* 0700: the copies hold the Wi-Fi keys and the LOID password */
+	(void)mkdir(dir, 0700);
+	(void)chmod(dir, 0700);
 	for (i = 0U; i < sizeof(files) / sizeof(files[0]); ++i) {
 		(void)snprintf(src, sizeof(src), "%.95s/etc/config/%s",
 			       fc->root_prefix, files[i]);
@@ -815,7 +817,7 @@ static __attribute__((noinline)) void spawn_fttr_net_deadman(const struct zmesh_
 		return;
 	if (pid == 0) {
 		static const char *const files[] = {
-			"network", "dhcp", "firewall", "wireless", "zmesh", "zte_mesh"
+			"network", "dhcp", "firewall", "wireless", "zmesh", "zte_mesh", "pon"
 		};
 		size_t i;
 		pid_t grand;
@@ -837,7 +839,8 @@ static __attribute__((noinline)) void spawn_fttr_net_deadman(const struct zmesh_
 			}
 			(void)unlink(pend);
 			if (fc->root_prefix[0] == '\0') {
-				(void)run_sh_cmd("/etc/init.d/dnsmasq restart; /etc/init.d/network reload");
+				(void)run_sh_cmd("/etc/init.d/dnsmasq restart; /etc/init.d/network reload; "
+						 "/usr/bin/zte-pondctl reload");
 			}
 		}
 		_exit(0);
@@ -888,6 +891,7 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 {
 	char pend[256];
 	FILE *fp;
+	int sh_len;
 
 	if (fc->dry_run) {
 		(void)snprintf(fc->last_reason, sizeof(fc->last_reason),
@@ -918,15 +922,17 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 	 * 1. Disable local dhcp.lan server & RA/NDP + disable wan/wan6 auto
 	 * 2. Dynamically locate <bridge> @device[N], append <pon>, enable STP if cascade=1
 	 * 3. Switch network.lan to proto=dhcp + fttr_slave=1 (remove static ipaddr)
+	 *    and pon.main.fttr_slave=1 (zte-pond then reports the FTTR LOID to a
+	 *    ZWRT master that checks it; uci commit alone does not tell zte-pond)
 	 * 4. Commit UCI, restart dnsmasq FIRST, then reload network, set pon prio=16
 	 */
 	{
-		static char g_adopt_sh[2048];
+		static char g_adopt_sh[3072];
 		const char *br = is_safe_ifname(fc->bridge) ? fc->bridge : "br-lan";
 		const char *pon = is_safe_ifname(fc->pon_ifname) ? fc->pon_ifname : "pon";
 		int cascade = zmesh_fttr_cascade_enabled(fc) ? 1 : 0;
 
-		(void)snprintf(g_adopt_sh, sizeof(g_adopt_sh),
+		sh_len = snprintf(g_adopt_sh, sizeof(g_adopt_sh),
 			"BR='%s'; PON='%s'; CASCADE=%d;"
 			"uci set dhcp.lan.ignore='1';"
 			"uci set dhcp.lan.dhcpv4='disabled';"
@@ -956,6 +962,10 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 			"uci -q delete network.lan.netmask;"
 			"uci set network.lan.fttr_slave='1';"
 			"uci commit dhcp && uci commit network;"
+			"if [ -f /etc/config/pon ]; then "
+			"uci -q set pon.main.fttr_slave='1' && uci commit pon;"
+			"/usr/bin/zte-pondctl reload >/dev/null 2>&1 & "
+			"fi;"
 			"/etc/init.d/dnsmasq restart;"
 			"/etc/init.d/network reload;"
 			"sleep 1;"
@@ -964,6 +974,8 @@ static bool execute_atomic_fttr_adoption(struct zmesh_fttr_adopt_ctx *fc)
 			"[ -w \"/sys/class/net/$PON/brport/priority\" ] && "
 			"  echo 16 > \"/sys/class/net/$PON/brport/priority\" || true",
 			br, pon, cascade);
+		if (sh_len <= 0 || (size_t)sh_len >= sizeof(g_adopt_sh))
+			return false;
 		(void)run_sh_cmd(g_adopt_sh);
 	}
 	return true;
@@ -1018,6 +1030,8 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 	 * 2. Restore pre-adoption UCI backups if present (preserving original role/LAN config).
 	 * 3. Strip <pon> from <bridge> ports & clear fttr_slave markers; fallback to
 	 *    192.168.1.1 + DHCP server if LAN would otherwise remain DHCP-only slave.
+	 *    Of the pon backup only fttr_slave is put back (0 without a backup): the
+	 *    SN and LOID may have been changed since the adoption.
 	 * 4. Commit dhcp/network first, then zmesh with user_disabled=1 LAST (prevents
 	 *    procd zmesh reload trigger from racing mid-unbind while ensuring agent yields).
 	 * 5. Detach <pon> from <bridge> and run dnsmasq/network/zmeshd reload in a
@@ -1026,12 +1040,14 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 	n = snprintf(buf, cap,
 		"BR='%s'; PON='%s';"
 		"rm -f /etc/zte-mesh-net-pending;"
-		"HAD_BAK=0;"
+		"HAD_BAK=0; PON_FS=;"
 		"if [ -d /etc/zmesh-adopt-backup ]; then "
 		"  for f in network dhcp firewall wireless zmesh zte_mesh; do "
 		"    [ -f \"/etc/zmesh-adopt-backup/$f\" ] && "
 		"      cp -f \"/etc/zmesh-adopt-backup/$f\" \"/etc/config/$f\" && HAD_BAK=1; "
 		"  done; "
+		"  [ -f /etc/zmesh-adopt-backup/pon ] && "
+		"    PON_FS=$(uci -q -c /etc/zmesh-adopt-backup get pon.main.fttr_slave); "
 		"  rm -rf /etc/zmesh-adopt-backup; "
 		"fi;"
 		"for i in 0 1 2 3 4 5; do "
@@ -1056,6 +1072,10 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 		"fi;"
 		"uci commit dhcp 2>/dev/null || true;"
 		"uci commit network 2>/dev/null || true;"
+		"if [ -f /etc/config/pon ]; then "
+		"  uci -q set pon.main.fttr_slave=\"${PON_FS:-0}\" && uci commit pon; "
+		"  /usr/bin/zte-pondctl reload >/dev/null 2>&1 & "
+		"fi;"
 		"if [ -f /etc/config/zmesh ]; then "
 		"  uci -q delete zmesh.global.fttr_slave 2>/dev/null || true; "
 		"  uci set zmesh.global.user_disabled='1'; "
@@ -1075,7 +1095,7 @@ bool zmesh_fttr_unbind_script(const struct zmesh_fttr_adopt_ctx *fc,
 
 bool zmesh_fttr_unbind(struct zmesh_fttr_adopt_ctx *fc)
 {
-	static char g_unbind_sh[2048];
+	static char g_unbind_sh[3072];
 
 	if (!fc)
 		return false;
