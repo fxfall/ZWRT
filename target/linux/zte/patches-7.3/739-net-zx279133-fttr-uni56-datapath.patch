@@ -1919,7 +1919,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-fttr.c
-@@ -0,0 +1,2018 @@
+@@ -0,0 +1,2021 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 <-> ZX279201 companion FTTR downlink datapath (fttr0 / UNI 56):
@@ -3474,6 +3474,9 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	if (en != prev) {
 +		(void)zx279133_fttr_up_hw_sync(eth);
 +		zx279133_qos_companion_pace(eth);
++		/* Move routed lan1 flows onto, or off, the shared Q0. */
++		if (eth->zx201_tagging && eth->companion_fttr)
++			zx279133_flow_offload_resync(eth);
 +		zx279133_nppt_wan_port_sync(eth);
 +		if (en && !READ_ONCE(eth->fttr_stopping))
 +			schedule_work(&eth->fttr_zcam_work);

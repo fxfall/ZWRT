@@ -55,7 +55,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
 +#endif /* _ZX279133_MCAST_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-mcast.c
-@@ -0,0 +1,1312 @@
+@@ -0,0 +1,1313 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * ZX279133 / ZX279132 native L2 bridge multicast NPU hardware offload (Route 2A).
@@ -76,8 +76,9 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
 + *   - Control / link-local groups, local host joins (host_joined or dev->mc for
 + *     zte-iptv-msd / udpxy), IGMPv3/MLDv2 source-filtered groups, bridges with
 + *     downstream multicast routers, bridges with igmp_snooping=0, and groups
-+ *     with non-wired or ZX279201 companion (56/57) ports cleanly miss SDT 0x0a/0x0b
-+ *     and fall back to the Linux bridge on CPU.
++ *     with non-wired ports cleanly miss SDT 0x0a/0x0b and fall back to the Linux
++ *     bridge on CPU. The ZX279201 companion ports (56/57) are targets: their
++ *     copies leave through the zfp-x2g5 / zfp-fttr encapsulation.
 + */
 +
 +#include <linux/delay.h>
@@ -965,7 +966,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
 +			if (zx279133_mcast_classify_netdev(eth, pdev, &hw_port,
 +							   &is_wan, &is_pon,
 +							   &base_dev)) {
-+				/* Non-wired (Wi-Fi / USB / ZX279201 56/57 / veth): fallback */
++				/* Non-wired (Wi-Fi / USB / veth): fallback */
 +				bad = true;
 +				break;
 +			}
