@@ -260,6 +260,9 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->cfg.hw_upstream = true;
 	ctx->cfg.guaranteed_mbps = 100;
 	ctx->cfg.max_mbps = 2400;
+	ctx->cfg.drift_mode = FTTR_DRIFT_AUTO;
+	ctx->cfg.drift_limit = FTTR_DRIFT_LIMIT;
+	ctx->cfg.drift_interval_ms = FTTR_DRIFT_INTERVAL_MS;
 	ctx->cfg.urx_profile = FTTR_URX_AUTO;
 	ctx->cfg.iptv_vlan = 0;
 	/* Not in a config kept from an older release: on */
@@ -292,6 +295,25 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.guaranteed_mbps = (uint32_t)atoi(v);
 				if ((v = uci_lookup_option_string(u, s, "max_mbps")))
 					ctx->cfg.max_mbps = (uint32_t)atoi(v);
+				/* Stock names; its Verify allows limit <= 16 and
+				 * interval >= 100 ms. The step is limit / 2, so >= 2.
+				 */
+				if ((v = uci_lookup_option_string(u, s, "drift_control")))
+					ctx->cfg.drift_mode = strcmp(v, "auto") == 0 ? FTTR_DRIFT_AUTO :
+							      strcmp(v, "monitor") == 0 ? FTTR_DRIFT_MONITOR :
+							      atoi(v) ? FTTR_DRIFT_ON : FTTR_DRIFT_OFF;
+				if ((v = uci_lookup_option_string(u, s, "drift_control_limit"))) {
+					int n = atoi(v);
+
+					if (n >= 2 && n <= 16)
+						ctx->cfg.drift_limit = (uint8_t)n;
+				}
+				if ((v = uci_lookup_option_string(u, s, "drift_control_interval"))) {
+					int n = atoi(v);
+
+					if (n >= 100 && n <= 10000)
+						ctx->cfg.drift_interval_ms = (uint16_t)n;
+				}
 				/* Read at start only: it shapes the receiver setup */
 				if ((v = uci_lookup_option_string(u, s, "urx_profile")))
 					ctx->cfg.urx_profile = strcmp(v, "stock") == 0 ? FTTR_URX_STOCK :
@@ -369,6 +391,10 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&b, "bip_last_delta", g_ctx.bip_watch_last_delta);
 	blobmsg_add_u32(&b, "relocks", g_ctx.relocks);
 	blobmsg_add_u32(&b, "garbled_relights", g_ctx.garbled_relight_total);
+	blobmsg_add_string(&b, "drift_control",
+			   g_ctx.hw_ready && !g_ctx.urx_ind_ok ? "unavailable" :
+			   fttr_drift_mode(&g_ctx) == FTTR_DRIFT_ON ? "on" :
+			   fttr_drift_mode(&g_ctx) == FTTR_DRIFT_MONITOR ? "monitor" : "off");
 	blobmsg_add_string(&b, "urx_profile", !g_ctx.hw_ready ? "none" :
 			   !g_ctx.urx_2x ? "native" :
 			   g_ctx.urx_prof == FTTR_URX_STOCK ? "stock" : "legacy");
@@ -430,6 +456,15 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_u8(&b, "whitelisted", o->whitelisted);
 		blobmsg_add_string(&b, "state", onu_state_name(o->state));
 		blobmsg_add_double(&b, "distance_m", o->distance_m);
+		blobmsg_add_u32(&b, "eqd_bits", o->eqd_bits + o->eqd_adj);
+		blobmsg_add_u32(&b, "eqd_adj", o->eqd_adj);
+		blobmsg_add_u32(&b, "drift_net_bits", (uint32_t)o->drift_net);
+		blobmsg_add_u32(&b, "drift_steps", o->drift_steps);
+		blobmsg_add_u32(&b, "drift_no_dowi", o->drift_no_dowi);
+		blobmsg_add_u32(&b, "drift_both", o->drift_both);
+		blobmsg_add_u32(&b, "drift_avg_pos", o->drift_avg_pos);
+		blobmsg_add_u32(&b, "drift_avg_neg", o->drift_avg_neg);
+		blobmsg_add_u8(&b, "dowi", o->drift_dowi);
 		blobmsg_add_double(&b, "olt_rx_dbm", o->olt_rx_dbm);
 		blobmsg_add_double(&b, "onu_rx_dbm", o->onu_rx_dbm);
 		blobmsg_add_double(&b, "onu_tx_dbm", o->onu_tx_dbm);
@@ -474,12 +509,14 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 enum {
 	ACT_ONU_ID,
 	ACT_CMD,
+	ACT_VALUE,
 	__ACT_MAX,
 };
 
 static const struct blobmsg_policy act_policy[__ACT_MAX] = {
 	[ACT_ONU_ID] = { .name = "onu_id", .type = BLOBMSG_TYPE_INT32 },
 	[ACT_CMD]    = { .name = "cmd",    .type = BLOBMSG_TYPE_STRING },
+	[ACT_VALUE]  = { .name = "value",  .type = BLOBMSG_TYPE_INT32 },
 };
 
 static struct uloop_timeout g_relight_timer;
@@ -570,6 +607,11 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 		rc = g_ctx.hw_ready ? zx201_olt_reauth(&g_ctx, onu_id) : -ENODEV;
 		if (!g_prov_timer.pending)
 			uloop_timeout_set(&g_prov_timer, 250);
+	} else if (strcmp(cmd, "eqd_nudge") == 0 && onu_id >= 0 && tb[ACT_VALUE]) {
+		/* Test only: shift one burst by +-32 bits at most */
+		rc = g_ctx.hw_ready ?
+		     zx201_olt_eqd_nudge(&g_ctx, onu_id, (int)(int32_t)blobmsg_get_u32(tb[ACT_VALUE])) :
+		     -ENODEV;
 	} else {
 		rc = -EINVAL;
 	}
@@ -656,6 +698,19 @@ static void omci_fd_cb(struct uloop_fd *u, unsigned int events)
 	if (events & ULOOP_READ)
 		omci_olt_handle_rx(&g_ctx);
 }
+
+/* Stock restarts its one-shot drift timer at the end of every pass */
+static void drift_timer_cb(struct uloop_timeout *t)
+{
+	bool run = g_ctx.cfg.enabled && g_ctx.laser_on &&
+		   fttr_drift_mode(&g_ctx) != FTTR_DRIFT_OFF;
+
+	if (run)
+		zx201_olt_drift_tick(&g_ctx);
+	uloop_timeout_set(t, run ? (int)g_ctx.cfg.drift_interval_ms : 1000);
+}
+
+static struct uloop_timeout g_drift_timer = { .cb = drift_timer_cb };
 
 static void poll_timer_cb(struct uloop_timeout *t)
 {
@@ -867,6 +922,7 @@ int main(int argc, char **argv)
 	g_poll_timer.cb = poll_timer_cb;
 	uloop_timeout_set(&g_poll_timer, 1000);
 	uloop_timeout_set(&g_lease_timer, FTTR_LASER_LEASE_FEED_MS);
+	uloop_timeout_set(&g_drift_timer, 1000);
 	uloop_run();
 
 	cancel_pending_relight();
