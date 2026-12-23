@@ -860,6 +860,21 @@ static int find_node_idx(const struct zmeshd_state *st, const uint8_t al_mac[6])
 	return -1;
 }
 
+/*
+ * Forget what FT state node idx was last sent. zmeshd_reconcile_ft_state()
+ * only sends FT_CONFIG when the wanted state differs from this cache, so it
+ * must be cleared whenever the node may have lost the FT settings: a WSC M2
+ * (an agent that reboots or re-enrols applies the M2 with 11r off, as M2 has
+ * no 11r attribute), an agent dropping offline, or a fresh slot.
+ */
+static void ft_push_forget(struct zmeshd_state *st, size_t idx)
+{
+	if (!st || idx >= ZMESH_MAX_NODES)
+		return;
+	st->node_ft_pushed[idx] = -1;
+	st->node_ft_mdid[idx]   = 0U;
+}
+
 static int find_node_idx_by_host(const struct zmeshd_state *st, const char *host_str)
 {
 	size_t i;
@@ -1214,6 +1229,7 @@ static int upsert_node_idx(struct zmeshd_state *st,
 	st->nodes[st->node_count].last_seen_ms = zmesh_mono_ms();
 	st->node_client_cnt[st->node_count] = 0U;
 	memset(&st->node_renew[st->node_count], 0, sizeof(st->node_renew[0]));
+	ft_push_forget(st, st->node_count);
 	if (is_new_out)
 		*is_new_out = true;
 	return (int)(st->node_count++);
@@ -1490,6 +1506,7 @@ static struct zmesh_node_ir *host_find_or_add_node(void *host_ctx,
 	nd->last_seen_ms = zmesh_mono_ms();
 	st->node_client_cnt[st->node_count] = 0U;
 	memset(&st->node_renew[st->node_count], 0, sizeof(st->node_renew[0]));
+	ft_push_forget(st, st->node_count);
 	st->node_count++;
 	return nd;
 }
@@ -3462,6 +3479,13 @@ static void age_nodes(struct zmeshd_state *st, uint64_t now_ms)
 		    now_ms > st->nodes[i].last_seen_ms &&
 		    now_ms - st->nodes[i].last_seen_ms > ZMESH_NODE_TIMEOUT_MS) {
 			st->nodes[i].online = false;
+			/*
+			 * An OpenWrt node keeps its settings in UCI. Sending FT
+			 * again would write the whole Wi-Fi profile there and
+			 * restart its Wi-Fi.
+			 */
+			if (strcmp(st->nodes[i].proto_id, "owrt_ubus") != 0)
+				ft_push_forget(st, i);
 		}
 	}
 }
@@ -3971,9 +3995,9 @@ static void renew_note_m2(struct zmeshd_state *st, int idx, uint8_t bands)
 }
 
 /*
- * An M2 for @bands went out to node widx: count it and ask for the topology.
- * Whether the M2 arrived is not known: asking again after a lost one is up to
- * the agent.
+ * An M2 for @bands went out to node widx: count it, send FT again (the agent
+ * applies the M2 with 11r off) and ask for the topology. Whether the M2
+ * arrived is not known: asking again after a lost one is up to the agent.
  */
 static void wsc_m2_sent(struct zmeshd_state *st, const uint8_t src_mac[6], int widx,
 			uint8_t bands)
@@ -3987,6 +4011,8 @@ static void wsc_m2_sent(struct zmeshd_state *st, const uint8_t src_mac[6], int w
 	if (sidx >= 0 && widx != sidx)
 		renew_note_m2(st, widx, ZMESH_RENEW_BANDS);
 	renew_note_m2(st, sidx >= 0 ? sidx : widx, bands);
+	if (widx >= 0)
+		ft_push_forget(st, (size_t)widx);
 	if (zmesh_1905_build_topo_query(txbuf, sizeof(st->tx_frag_buf),
 					&txlen, ++st->mid_seq) == ZMESH_OK)
 		(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
