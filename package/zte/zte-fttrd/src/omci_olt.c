@@ -535,6 +535,10 @@ static void omci_auth_finish(struct fttr_ctx *ctx, struct fttr_onu *onu,
 {
 	onu->prov_phase = OMCI_PROV_IDLE;
 	onu->auth_status = status;
+	if (ok || !onu->auth_lost)
+		onu->omci_timeouts = 0U;
+	else if (onu->omci_timeouts < 255U)
+		onu->omci_timeouts++;
 	if (ok) {
 		onu->auth_state = FTTR_AUTH_OK;
 		onu->auth_backoff = ctx->cfg.loid_retry_sec;
@@ -542,7 +546,6 @@ static void omci_auth_finish(struct fttr_ctx *ctx, struct fttr_onu *onu,
 			onu->onu_id, onu->sn, onu->loid, fttr_loid_me_name(onu->auth_me));
 		zx201_olt_open_service(ctx, onu);
 		onu->prov_tries = 0U;
-		onu->omci_timeouts = 0U;
 		onu->omci_loss = 0U;
 		onu->sync_unanswered = 0U;
 		(void)omci_olt_provision_onu(ctx, onu);
@@ -686,6 +689,7 @@ static void omci_auth_timeout(struct fttr_ctx *ctx, struct fttr_onu *onu)
 {
 	fprintf(stderr, "zte-fttrd: onu=%u SN=%s no answer to LOID authentication (phase %u)\n",
 		onu->onu_id, onu->sn, onu->prov_phase);
+	onu->auth_lost = true;
 	switch (onu->prov_phase) {
 	case OMCI_PROV_AUTH_LOID:
 		omci_auth_next_me(ctx, onu);
@@ -718,6 +722,7 @@ void omci_olt_auth_start(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	onu->auth_status = 0U;
 	onu->auth_me = FTTR_LOID_ME_AUTO;
 	onu->auth_unsupp = 0U;
+	onu->auth_lost = false;
 	onu->auth_set_val = 0U;
 	onu->auth_loid_ok = false;
 	onu->auth_pw_ok = false;

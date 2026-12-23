@@ -50,8 +50,20 @@
 #define FTTR_RELOCK_CLEAN_SEC	60LL
 #define FTTR_RELOCK_MIN_SEC	30LL
 #define FTTR_RELOCK_MAX_SEC	600LL
+/*
+ * Relock backoff is waived for this long after a fresh link-up (first O5 with
+ * no slave online that is not the return of a relocked one): 1-2 relocks in
+ * the first seconds are normal on the bench and must not wait 30-120 s.
+ * Every relock inside the window carries it on from that relock. A slave
+ * back within FTTR_RELOCK_REJOIN_SEC of a relock is that relock's return.
+ * FTTR_MAX_RELOCKS still caps them; a link-up renews that budget only once
+ * the backoff (relock_wait) of the last relock has run out.
+ */
+#define FTTR_RELOCK_BRINGUP_SEC	60LL
+#define FTTR_RELOCK_REJOIN_SEC	60LL
 #define FTTR_LOST_BURST_WEIGHT	8U	/* BIP errors a lost burst counts for */
 #define FTTR_MAX_RELOCKS	3U
+#define FTTR_MAX_RELOCKS_BRINGUP	5U
 #define FTTR_RELOCK_MS		300U
 /*
  * A slave in O5 that hardly gets through: its OMCI runs time out, and requests
@@ -68,6 +80,15 @@
 #define FTTR_REREG_MIN_SEC	60LL
 #define FTTR_REREG_MAX		5U
 #define FTTR_REREG_HOLD_SEC	30LL	/* meanwhile no relock of the one in service */
+/*
+ * Discovery windows (about 6 s apart while answers come in garbled) in which
+ * every SN answer failed its CRC and none decoded, before the laser restarts.
+ * One such window also happens on a clean start, two never did on the bench.
+ */
+#define FTTR_GARBLED_ROUNDS	2U
+#define FTTR_GARBLED_GAP_SEC	15LL	/* least time between two restarts */
+#define FTTR_GARBLED_FAST	4U	/* restarts that far apart, then FTTR_GARBLED_GAP_MAX */
+#define FTTR_GARBLED_GAP_MAX	60LL
 #define FTTR_TUNE_MIN_SEC	30LL
 #define FTTR_TUNE_MAX_SEC	600LL
 
@@ -301,6 +322,7 @@ struct fttr_onu {
 	uint8_t omci_timeouts;	/* OMCI runs in a row that ended in a timeout, this O5 */
 	uint8_t omci_loss;	/* recent lost tries of requests it answers, see fttr_omci_answered() */
 	uint8_t sync_unanswered;	/* ME 2 polls since its last answer to one */
+	bool auth_lost;		/* a request of this LOID check timed out */
 	uint8_t reregs;		/* registered again for that since it was provisioned */
 	int64_t rereg_mono;	/* the last time */
 	/* LOID authentication; until it succeeds only the OMCC is open */
@@ -444,6 +466,7 @@ struct fttr_ctx {
 	uint8_t relocks;	/* laser restarts in a row without a clean signal */
 	int64_t relock_mono;	/* last relock timestamp */
 	int64_t relock_wait;	/* exponential backoff between relocks */
+	int64_t bringup_mono;	/* fresh link-up: backoff waived for FTTR_RELOCK_BRINGUP_SEC */
 	int64_t rereg_mono;	/* last time a slave was made to register again */
 	bool relight_pending;	/* non-blocking relock/recovery laser-off window */
 	int64_t tune_mono;	/* last run of the receiver tuning */
@@ -453,6 +476,10 @@ struct fttr_ctx {
 	int lease_err;
 	bool lease_lost;
 	uint32_t lease_forced;
+	uint8_t garbled_streak;	/* discovery rounds with only garbled SN answers */
+	uint8_t garbled_relights;	/* laser restarts for them since the last O5 */
+	uint32_t garbled_relight_total;
+	int64_t garbled_relight_mono;
 	struct fttr_cfg cfg;
 	struct ux3326_ctx bosa;
 	struct fttr_onu onus[FTTR_MAX_ONUS];
@@ -503,6 +530,7 @@ const char *fttr_auth_state_name(uint8_t st);
 const char *fttr_auth_status_name(uint8_t st);
 void fttr_secure_zero(void *p, unsigned int len);
 void fttr_onu_auth_reset(const struct fttr_ctx *ctx, struct fttr_onu *o);
+void fttr_loid_released(struct fttr_ctx *ctx, const struct fttr_onu *gone);
 
 /* ux3326.c */
 int ux3326_init(struct fttr_ctx *ctx);
@@ -533,6 +561,7 @@ void zx201_laser_lease_feed(struct fttr_ctx *ctx);
 void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx);
 void zx201_olt_drop_onus(struct fttr_ctx *ctx);
 void zx201_olt_relight_complete(struct fttr_ctx *ctx);
+void zx201_olt_relock_reset(struct fttr_ctx *ctx);
 const char *zx201_laser_lease_name(const struct fttr_ctx *ctx);
 bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx);
 int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate);

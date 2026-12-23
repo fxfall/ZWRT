@@ -1214,7 +1214,33 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 
 static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o);
 
-/* Another slave carries traffic: the laser has to stay on */
+/*
+ * A fresh start of the laser: forget the relock and retune history of the old
+ * link, so its backoff cannot hold up the first recovery. Called where the
+ * laser comes on from dark other than through a relock (ubus, reload, lease
+ * recovery, UX3326S reload). The first O5 after it opens the bring-up window.
+ */
+void zx201_olt_relock_reset(struct fttr_ctx *ctx)
+{
+	ctx->relocks = 0;
+	ctx->relock_mono = 0;
+	ctx->relock_wait = 0;
+	ctx->bringup_mono = 0;
+	ctx->tune_mono = 0;
+	ctx->tune_wait = 0;
+}
+
+static bool zx201_relock_bringup(const struct fttr_ctx *ctx, int64_t mono_now)
+{
+	return ctx->bringup_mono > 0 &&
+	       mono_now - ctx->bringup_mono < FTTR_RELOCK_BRINGUP_SEC;
+}
+
+/*
+ * Another slave carries traffic (service open, ONU_STATE_OMCI_SYNCED): the
+ * laser has to stay on. Lets multi-slave bring-up relock when multiple
+ * slaves enter dirty O5 failing OMCI, while never cutting off a healthy slave.
+ */
 static bool zx201_other_onu_in_service(const struct fttr_ctx *ctx, const struct fttr_onu *o)
 {
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
@@ -1228,22 +1254,27 @@ static bool zx201_other_onu_in_service(const struct fttr_ctx *ctx, const struct 
 
 /*
  * No setting is clean. Losing the downstream makes the ONU lock again, most
- * likely with a better phase. Only done when no other ONU would be cut off.
+ * likely with a better phase. Allowed whenever no OTHER ONU is already healthy
+ * (ONU_STATE_OMCI_SYNCED).
  * Uses non-blocking uloop timer (fttr_schedule_relight) instead of usleep().
  */
 static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o,
 			 int64_t mono_now, bool check_backoff)
 {
 	int64_t wait;
+	bool bringup = zx201_relock_bringup(ctx, mono_now);
+	uint8_t max_relocks = bringup ? FTTR_MAX_RELOCKS_BRINGUP : FTTR_MAX_RELOCKS;
+	int online = zx201_online_count(ctx);
 
-	if (zx201_online_count(ctx) != 1 || ctx->relocks >= FTTR_MAX_RELOCKS ||
-	    ctx->relight_pending)
+	if (online <= 0 || zx201_other_onu_in_service(ctx, o) ||
+	    (o->state == ONU_STATE_OMCI_SYNCED && online > 1) ||
+	    ctx->relocks >= max_relocks || ctx->relight_pending)
 		return false;
 	/* In service, and alone only while another slave ranges again */
 	if (o->state == ONU_STATE_OMCI_SYNCED && ctx->rereg_mono > 0 &&
 	    mono_now - ctx->rereg_mono < FTTR_REREG_HOLD_SEC)
 		return false;
-	if (check_backoff && ctx->relock_mono > 0 &&
+	if (check_backoff && !bringup && ctx->relock_mono > 0 &&
 	    mono_now - ctx->relock_mono < ctx->relock_wait)
 		return false;
 	ctx->relocks++;
@@ -1254,9 +1285,25 @@ static bool zx201_relock(struct fttr_ctx *ctx, struct fttr_onu *o,
 	if (wait > FTTR_RELOCK_MAX_SEC)
 		wait = FTTR_RELOCK_MAX_SEC;
 	ctx->relock_wait = wait;
-	fprintf(stderr, "zte-fttrd: onu=%u SN=%s no clean receiver setting, restarting laser (%u/%u, next backoff %llds)\n",
-		o->onu_id, o->sn, ctx->relocks, FTTR_MAX_RELOCKS, (long long)wait);
-	zx201_onu_offline(ctx, o);
+	/* A bring-up relock carries the window on from now: the slave comes
+	 * back as a rejoin, which does not open it again, and the next relock
+	 * of the same bring-up chain must not wait out the backoff either.
+	 * FTTR_MAX_RELOCKS_BRINGUP still bounds the chain.
+	 */
+	if (bringup)
+		ctx->bringup_mono = mono_now;
+	fprintf(stderr, "zte-fttrd: onu=%u SN=%s no clean receiver setting, restarting laser (%u/%u, next backoff %llds%s)\n",
+		o->onu_id, o->sn, ctx->relocks, max_relocks, (long long)wait,
+		bringup ? ", waived during bring-up" : "");
+	/* Drop all non-synced online and ranging ONUs cleanly before laser off
+	 * so a second dirty ONU cannot immediately double-charge ctx->relocks.
+	 */
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o2 = &ctx->onus[i];
+
+		if (o2->present && (o2->online || o2->state == ONU_STATE_O4_RANGING))
+			zx201_onu_offline(ctx, o2);
+	}
 	(void)zx201_olt_set_laser(ctx, false);
 	ctx->relight_pending = true;
 	fttr_schedule_relight(ctx, (int)FTTR_RELOCK_MS);
@@ -1268,6 +1315,8 @@ void zx201_olt_relight_complete(struct fttr_ctx *ctx)
 	if (!ctx->relight_pending)
 		return;
 	ctx->relight_pending = false;
+	/* A new lock: garbled rounds from before it do not count */
+	ctx->garbled_streak = 0;
 	if (!ctx->hw_ready || !ctx->cfg.enabled || !ctx->bosa.calibrated)
 		return;
 	(void)zx201_olt_set_laser(ctx, true);
@@ -1291,6 +1340,8 @@ void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx)
 	if (!relight || !ctx->hw_ready || !ctx->cfg.enabled || !ctx->bosa.calibrated)
 		return;
 	fprintf(stderr, "zte-fttrd: switching the 1490nm laser on again\n");
+	/* Every slave registers again: a fresh start, not a relock */
+	zx201_olt_relock_reset(ctx);
 	ctx->relight_pending = true;
 	fttr_schedule_relight(ctx, (int)FTTR_RELOCK_MS);
 }
@@ -1299,13 +1350,15 @@ void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx)
  * Continuous 100%-duty-cycle BIP counter delta monitor with burst-loss guard
  * and exponential relock backoff.
  */
-static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
+static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now,
+				 bool *mask_changed)
 {
 	uint32_t online = (uint32_t)zx201_online_count(ctx);
 	uint32_t bip = 0, sop = 0, frm = 0, delta;
 	uint32_t frm_delta, want, got;
-	struct fttr_onu *single = NULL;
+	struct fttr_onu *relock_onu = NULL;
 	int64_t clean_need;
+	bool any_healthy = false;
 	bool ok = true;
 
 	if (!ctx->urx_2x || !online || ctx->relight_pending) {
@@ -1366,20 +1419,37 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 		return;
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
-		if (ctx->onus[i].online) {
-			single = &ctx->onus[i];
-			break;
+		struct fttr_onu *o = &ctx->onus[i];
+
+		if (!o->present || !o->online || o->blocked)
+			continue;
+		if (o->state == ONU_STATE_OMCI_SYNCED)
+			any_healthy = true;
+		else if (!relock_onu)
+			relock_onu = o;
+	}
+	if (online == 1U && !relock_onu) {
+		for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+			struct fttr_onu *o = &ctx->onus[i];
+
+			if (o->present && o->online && !o->blocked) {
+				relock_onu = o;
+				break;
+			}
 		}
 	}
+	const bool can_relock = relock_onu && (online == 1U || !any_healthy);
 
 	/* Recurring errors soon after a runtime retune indicate a bad sub-bit
-	 * clock phase: relock (subject to exponential backoff) for a single ONU.
+	 * clock phase: relock (subject to exponential backoff) when no other
+	 * ONU is already healthy (OMCI synced).
 	 */
-	if (online == 1U && single && ctx->tune_mono > 0 &&
+	if (can_relock && ctx->tune_mono > 0 &&
 	    (mono_now - ctx->tune_mono) <= FTTR_RELOCK_CLEAN_SEC) {
 		fprintf(stderr, "zte-fttrd: onu=%u SN=%s BIP errors recurred (%u) after retune, relocking\n",
-			single->onu_id, single->sn, delta);
-		if (zx201_relock(ctx, single, mono_now, true)) {
+			relock_onu->onu_id, relock_onu->sn, delta);
+		if (zx201_relock(ctx, relock_onu, mono_now, true)) {
+			*mask_changed = true;
 			ctx->bip_watch_valid = false;
 			ctx->us_bad_ticks = 0;
 			ctx->tune_mono = mono_now;
@@ -1397,9 +1467,11 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now)
 	ctx->bip_watch_valid = false;
 	ctx->us_bad_ticks = 0;
 	ctx->tune_mono = mono_now;
-	if (!ok && online == 1U && single &&
-	    zx201_relock(ctx, single, mono_now, true))
+	if (!ok && can_relock &&
+	    zx201_relock(ctx, relock_onu, mono_now, true)) {
+		*mask_changed = true;
 		return;
+	}
 	ctx->tune_wait = ok ? FTTR_TUNE_MIN_SEC : ctx->tune_wait * 2;
 	if (ctx->tune_wait < FTTR_TUNE_MIN_SEC)
 		ctx->tune_wait = FTTR_TUNE_MIN_SEC;
@@ -1540,6 +1612,23 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			o->distance_m = (eqd < FTTR_EQD_AT_ZERO_M) ?
 					((double)(FTTR_EQD_AT_ZERO_M - eqd) * 0.0804) : 0.0;
 			o->last_seen_mono = mono_now;
+			/* First slave of a fresh link-up, not a relocked one
+			 * coming back: relocks in the next
+			 * FTTR_RELOCK_BRINGUP_SEC skip the backoff. The
+			 * FTTR_MAX_RELOCKS budget is renewed too, but only
+			 * once the backoff of the last relock has run out:
+			 * relock_wait is kept, so a slave that keeps dropping
+			 * out by itself gets a new budget at most every
+			 * 30, 60, ... 600 s, never a relock storm.
+			 */
+			if (!zx201_online_count(ctx) &&
+			    (ctx->relock_mono <= 0 ||
+			     mono_now - ctx->relock_mono > FTTR_RELOCK_REJOIN_SEC)) {
+				ctx->bringup_mono = mono_now;
+				if (ctx->relocks > 0 &&
+				    mono_now - ctx->relock_mono >= ctx->relock_wait)
+					ctx->relocks = 0;
+			}
 			if (!o->online)
 				o->online_since_mono = mono_now;
 			o->online = true;
@@ -1653,6 +1742,111 @@ static uint8_t zx201_discovery_t3(const struct fttr_ctx *ctx, bool *mixed)
 	return t3 ? t3 : zx201_t3_default(ctx, true);
 }
 
+/* Worktype 0: G.984 ONUs (UO/EBL to 0xff, SN grant Alloc-ID 0xfe) */
+static void zx201_discover_gpon(struct fttr_ctx *ctx, uint8_t t3,
+				unsigned int *garbled, bool *mask_changed,
+				bool *active, bool *has_ranging,
+				unsigned int *round_garbled, bool *decoded)
+{
+	static const uint8_t overhead[10] = {
+		0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00
+	};
+
+	zx201_send_ploamd_repeat(ctx, 0xffU, 0x01U, overhead, 3);
+	zx201_send_burst_length(ctx, 0xffU, t3);
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		const struct fttr_onu *o = &ctx->onus[i];
+
+		if (o->online && o->t3_ranged != t3)
+			zx201_send_burst_length(ctx, o->onu_id, o->t3_ranged);
+	}
+	/* The second reset lead is for an ONU that does not get through */
+	int tries = *garbled ? 6 : zx201_online_count(ctx) ? 1 : 2;
+
+	for (int n = 0; n < tries && !*has_ranging && !ctx->relight_pending; n++) {
+		*garbled = 0;
+		zx201_dba_open_quiet_window(ctx, 0x00feU, true, n & 1);
+		if (zx201_drain_ploamu(ctx, mask_changed, garbled)) {
+			*active = true;
+			*decoded = true;
+		}
+		if (ctx->relight_pending)
+			break;
+		zx201_dba_rebuild_steady_map(ctx);
+		*round_garbled += *garbled;
+		if (*garbled)
+			tries = 6;
+		for (int i = 0; i < FTTR_MAX_ONUS; i++)
+			*has_ranging |= ctx->onus[i].present &&
+					ctx->onus[i].state == ONU_STATE_O4_RANGING;
+	}
+}
+
+/*
+ * An ONU whose SN answers all arrive with a CRC error: the receiver sees every
+ * burst and its delimiter, but each answer has the same few bits wrong, the
+ * last 0 before a rising edge, burst after burst. The phase the ONU locked to
+ * at this start does not suit the 2x sampling. No receiver setting helped on
+ * the bench, nor a broadcast Deactivate_ONU-ID that moved the burst; the ONU
+ * stays like this for up to minutes. Losing the downstream makes it lock
+ * again, and that cured it. As zx201_relock(), only when no ONU is online,
+ * and the same way: laser off now, back on from the relight timer
+ * (fttr_schedule_relight) after FTTR_RELOCK_MS, so the daemon never blocks.
+ * Polling waits while relight_pending is set. The relock budget and
+ * bring-up window are left alone: the slave that reaches O5 afterwards is a
+ * fresh link-up, or a relock's return if one ran in the last
+ * FTTR_RELOCK_REJOIN_SEC, as for any other start.
+ * The new lock may be bad too (about one in three on the bench), so it
+ * repeats: a few times quickly, then once a minute.
+ * Stock firmware filters CRC errors in the receiver and has nothing for this.
+ */
+static void zx201_garbled_relight(struct fttr_ctx *ctx, unsigned int garbled,
+				  bool decoded, bool has_ranging)
+{
+	int64_t mono_now = fttr_mono_sec();
+	int64_t gap;
+
+	/* A native 1.244G receiver has no such 2x sampling phase */
+	if (!ctx->urx_2x)
+		return;
+	if (zx201_online_count(ctx)) {
+		ctx->garbled_streak = 0;
+		ctx->garbled_relights = 0;
+		return;
+	}
+	/* Dark or a restart under way (also a ubus rescan meanwhile): no
+	 * answers to judge. relight_complete() clears the streak.
+	 */
+	if (ctx->relight_pending || !ctx->laser_on)
+		return;
+	/* A decoded answer that fails later in ranging keeps the count */
+	if (has_ranging || decoded)
+		return;
+	if (!garbled) {
+		ctx->garbled_streak = 0;
+		return;
+	}
+	if (ctx->garbled_streak < 0xffU)
+		ctx->garbled_streak++;
+	if (ctx->garbled_streak < FTTR_GARBLED_ROUNDS)
+		return;
+	gap = !ctx->garbled_relights ? 0 :
+	      ctx->garbled_relights < FTTR_GARBLED_FAST ? FTTR_GARBLED_GAP_SEC :
+	      FTTR_GARBLED_GAP_MAX;
+	if (mono_now - ctx->garbled_relight_mono < gap)
+		return;
+	if (ctx->garbled_relights < 0xffU)
+		ctx->garbled_relights++;
+	ctx->garbled_relight_total++;
+	ctx->garbled_relight_mono = mono_now;
+	fprintf(stderr, "zte-fttrd: SN answers garbled for %u rounds, none decoded, restarting laser (%u)\n",
+		ctx->garbled_streak, ctx->garbled_relights);
+	ctx->garbled_streak = 0;
+	(void)zx201_olt_set_laser(ctx, false);
+	ctx->relight_pending = true;
+	fttr_schedule_relight(ctx, (int)FTTR_RELOCK_MS);
+}
+
 /*
  * A slave let in again that has not answered since may have missed the message
  * (dark, fibre out). One that missed the 0xff before it is still in O5 and
@@ -1707,7 +1901,7 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 
 	/* 3. Process any ONUs waiting in O4 (Ranging) */
 	bool has_ranging = false;
-	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+	for (int i = 0; i < FTTR_MAX_ONUS && !ctx->relight_pending; i++) {
 		struct fttr_onu *o = &ctx->onus[i];
 		if (!o->present || o->blocked || o->state != ONU_STATE_O4_RANGING)
 			continue;
@@ -1721,9 +1915,11 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		}
 		has_ranging = true;
 		active = true;
-		for (int n = 0; n < 2 && o->state == ONU_STATE_O4_RANGING; n++) {
+		for (int n = 0; n < 2 && o->state == ONU_STATE_O4_RANGING && !ctx->relight_pending; n++) {
 			zx201_dba_open_quiet_window(ctx, o->onu_id, false, n & 1);
 			(void)zx201_drain_ploamu(ctx, &mask_changed, &garbled);
+			if (ctx->relight_pending)
+				break;
 			zx201_dba_rebuild_steady_map(ctx);
 		}
 	}
@@ -1734,36 +1930,15 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 	bool mixed_t3;
 	uint8_t t3 = zx201_discovery_t3(ctx, &mixed_t3);
 
-	if (!has_ranging &&
+	if (!has_ranging && !ctx->relight_pending &&
 	    (ctx->poll_tick % (mixed_t3 ? 15U : 3U) == 1U || !ctx->dba_active)) {
-		static const uint8_t overhead[10] = {
-			0x20, 0x00, 0x00, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00
-		};
+		unsigned int round_garbled = 0;
+		bool decoded = false;
 
 		zx201_repeat_enable_sn(ctx);
-		zx201_send_ploamd_repeat(ctx, 0xffU, 0x01U, overhead, 3);
-		zx201_send_burst_length(ctx, 0xffU, t3);
-		for (int i = 0; i < FTTR_MAX_ONUS; i++) {
-			const struct fttr_onu *o = &ctx->onus[i];
-
-			if (o->online && o->t3_ranged != t3)
-				zx201_send_burst_length(ctx, o->onu_id, o->t3_ranged);
-		}
-		/* The second reset lead is for an ONU that does not get through */
-		int tries = garbled ? 6 : zx201_online_count(ctx) ? 1 : 2;
-
-		for (int n = 0; n < tries && !has_ranging; n++) {
-			garbled = 0;
-			zx201_dba_open_quiet_window(ctx, 0x00feU, true, n & 1);
-			if (zx201_drain_ploamu(ctx, &mask_changed, &garbled))
-				active = true;
-			zx201_dba_rebuild_steady_map(ctx);
-			if (garbled)
-				tries = 6;
-			for (int i = 0; i < FTTR_MAX_ONUS; i++)
-				has_ranging |= ctx->onus[i].present &&
-					       ctx->onus[i].state == ONU_STATE_O4_RANGING;
-		}
+		zx201_discover_gpon(ctx, t3, &garbled, &mask_changed, &active,
+				    &has_ranging, &round_garbled, &decoded);
+		zx201_garbled_relight(ctx, round_garbled, decoded, has_ranging);
 	}
 
 	/* 5. Monitor verified upstream PLOAM CRC-OK counter (0x030234) */
@@ -1772,7 +1947,7 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		active = true;
 
 	/* 6. Age out silent ONUs using monotonic clock & sample live burst RSSI */
-	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+	for (int i = 0; i < FTTR_MAX_ONUS && !ctx->relight_pending; i++) {
 		struct fttr_onu *o = &ctx->onus[i];
 		if (!o->present || !o->online)
 			continue;
@@ -1780,6 +1955,7 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		    (mono_now - o->last_seen_mono) > FTTR_ONU_STALE_SEC) {
 			fprintf(stderr, "zte-fttrd: onu=%u SN=%s silent for %llds, offline\n",
 				o->onu_id, o->sn, (long long)FTTR_ONU_STALE_SEC);
+			fttr_loid_released(ctx, o);
 			zx201_onu_offline(ctx, o);
 			mask_changed = true;
 			continue;
@@ -1823,7 +1999,7 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		(void)omci_olt_poll_onu_telemetry(ctx, o);
 	}
 
-	zx201_watch_upstream(ctx, mono_now);
+	zx201_watch_upstream(ctx, mono_now, &mask_changed);
 
 	if (mask_changed)
 		fttr_sync_datapath_sysfs(ctx, false);
@@ -1927,6 +2103,7 @@ int zx201_olt_isolate_onu(struct fttr_ctx *ctx, uint8_t onu_id, bool isolate)
 	o->blocked = isolate;
 	o->enable_sn_left = (!isolate && was_blocked && !o->online) ? 120U : 0U;
 	if (isolate) {
+		fttr_loid_released(ctx, o);
 		o->online = false;
 		o->online_since_mono = 0;
 		o->state = ONU_STATE_ROGUE_ISOLATED;

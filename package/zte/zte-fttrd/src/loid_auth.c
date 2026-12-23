@@ -345,6 +345,29 @@ void fttr_onu_auth_reset(const struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->prov_resends = 0U;
 }
 
+/*
+ * gone, which may hold a LOID, is out of service: slaves refused because that
+ * LOID was in use (status 4) are asked again at the next poll instead of
+ * waiting out their back-off. To be called before fttr_onu_auth_reset() wipes
+ * the LOID. Not for a slave that is only made to range again: it would lose
+ * its LOID to the other one.
+ */
+void fttr_loid_released(struct fttr_ctx *ctx, const struct fttr_onu *gone)
+{
+	if (!gone->auth_loid_ok || gone->auth_state == FTTR_AUTH_REJECTED)
+		return;
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx->onus[i];
+
+		if (o == gone || !o->present || !o->online ||
+		    o->auth_state != FTTR_AUTH_REJECTED || o->auth_status != 4U ||
+		    memcmp(o->auth_loid, gone->auth_loid, FTTR_LOID_LEN) != 0)
+			continue;
+		o->auth_backoff = ctx->cfg.loid_retry_sec;
+		o->auth_retry_mono = 0;
+	}
+}
+
 const char *fttr_loid_mode_name(uint8_t mode)
 {
 	switch (mode) {

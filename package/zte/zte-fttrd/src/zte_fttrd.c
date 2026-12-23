@@ -362,6 +362,7 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&b, "bip_errors", g_ctx.bip_watch_total);
 	blobmsg_add_u32(&b, "bip_last_delta", g_ctx.bip_watch_last_delta);
 	blobmsg_add_u32(&b, "relocks", g_ctx.relocks);
+	blobmsg_add_u32(&b, "garbled_relights", g_ctx.garbled_relight_total);
 	blobmsg_add_u8(&b, "laser_on", g_ctx.laser_on);
 	blobmsg_add_string(&b, "laser_guard", zx201_laser_lease_name(&g_ctx));
 	blobmsg_add_u32(&b, "laser_lease_ms",
@@ -484,6 +485,8 @@ static void relight_timer_cb(struct uloop_timeout *t)
 {
 	(void)t;
 	zx201_olt_relight_complete(&g_ctx);
+	/* Discovery at the fast pace again, so the slave is back in seconds */
+	g_ctx.idle_ticks = 0;
 	fttr_sync_datapath_sysfs(&g_ctx, true);
 	uloop_timeout_set(&g_poll_timer, 500);
 }
@@ -501,6 +504,7 @@ static void lease_timer_cb(struct uloop_timeout *t)
 	zx201_laser_lease_feed(&g_ctx);
 	if (g_ctx.lease_lost) {
 		zx201_olt_laser_lease_lost(&g_ctx);
+		g_ctx.idle_ticks = 0;
 		fttr_sync_datapath_sysfs(&g_ctx, true);
 	}
 	uloop_timeout_set(t, FTTR_LASER_LEASE_FEED_MS);
@@ -524,6 +528,8 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 
 	g_ctx.idle_ticks = 0;
 	if (strcmp(cmd, "laser_on") == 0) {
+		bool was_lit = g_ctx.laser_on;
+
 		cancel_pending_relight();
 		/* A UX3326S in an I2C fault cannot be lit now: light it when
 		 * it comes back instead of dropping the request.
@@ -531,6 +537,9 @@ static int ubus_fttr_action(struct ubus_context *ctx, struct ubus_object *obj,
 		if (g_ctx.bosa.i2c_fault)
 			g_ctx.bosa.i2c_fault_lit = true;
 		rc = zx201_olt_set_laser(&g_ctx, g_ctx.bosa.calibrated);
+		/* Lit from dark: a fresh start, as in ubus_fttr_reload() */
+		if (!was_lit && g_ctx.laser_on)
+			zx201_olt_relock_reset(&g_ctx);
 		uloop_timeout_set(&g_poll_timer, 500);
 	} else if (strcmp(cmd, "laser_off") == 0) {
 		cancel_pending_relight();
@@ -590,8 +599,16 @@ static int ubus_fttr_reload(struct ubus_context *ctx, struct ubus_object *obj,
 	/* The new config decides what a UX3326S back from an I2C fault does */
 	if (g_ctx.bosa.i2c_fault)
 		g_ctx.bosa.i2c_fault_lit = g_ctx.cfg.enabled;
-	if (g_ctx.hw_ready)
+	if (g_ctx.hw_ready) {
+		bool was_lit = g_ctx.laser_on;
+
 		(void)zx201_olt_set_laser(&g_ctx, g_ctx.cfg.enabled && g_ctx.bosa.calibrated);
+		/* Lit again from dark (or a pending relight cancelled above): a
+		 * fresh start, the relock backoff of the old link does not apply.
+		 */
+		if (!was_lit && g_ctx.laser_on)
+			zx201_olt_relock_reset(&g_ctx);
+	}
 	uloop_timeout_set(&g_poll_timer, 500);
 
 	blob_buf_init(&b, 0);
@@ -663,10 +680,100 @@ static void poll_timer_cb(struct uloop_timeout *t)
 	uloop_timeout_set(t, next_ms);
 }
 
+/*
+ * First check of a downstream BOSA with the laser held off (TX_DIS): reset,
+ * identify, load the calibration and read DDM the way the daemon would, then
+ * put the BOSA back into reset. Refuses while the daemon runs.
+ */
+static int fttr_bob_check(void)
+{
+	struct ubus_context *u = ubus_connect(NULL);
+	struct ux3326_ctx *b = &g_ctx.bosa;
+	uint32_t txdis = 0, oid = 0;
+	bool ok;
+	int rc;
+
+	if (u) {
+		bool running = ubus_lookup_id(u, "zte.fttr", &oid) == 0;
+
+		ubus_free(u);
+		if (running) {
+			fprintf(stderr, "zte-fttrd is running; stop it first (/etc/init.d/zte-fttrd stop)\n");
+			return 1;
+		}
+	}
+	memset(&g_ctx, 0, sizeof(g_ctx));
+	g_ctx.omci_sock = -1;
+	g_ctx.bosa.i2c_fd = -1;
+	g_ctx.bosa.last_lut_idx = -1;
+	g_ctx.rogue_slot = -1;
+	g_ctx.periph_fd = open("/dev/peripheral", O_RDWR | O_CLOEXEC);
+	if (g_ctx.periph_fd < 0) {
+		fprintf(stderr, "zte-fttrd: open /dev/peripheral failed: %s\n", strerror(errno));
+		return 1;
+	}
+	if (zx201_reg_read(&g_ctx, ZX201_REG_TX_DIS, &txdis) != 0 || !(txdis & 1U)) {
+		fprintf(stderr, "zte-fttrd: laser not off (0x004400=0x%08x); stop zte-fttrd first\n",
+			txdis);
+		close(g_ctx.periph_fd);
+		return 1;
+	}
+	(void)zx201_olt_set_laser(&g_ctx, false);
+
+	rc = ux3326_init(&g_ctx);
+	ux3326_poll_ddm_and_lut(&g_ctx);
+	ok = rc == 0 && b->calibrated &&
+	     (b->chip != FTTR_BOB_UX3326S ||
+	      (b->id_ok && !b->cal_rejected && b->verify_errors == 0));
+
+	printf("=== Downstream BOSA check (laser held off) ===\n");
+	printf("  chip        = %s (DT zte,fttr-bob)\n", ux3326_chip_name(b->chip));
+	printf("  i2c_bus     = %d\n", b->i2c_bus);
+	if (b->chip == FTTR_BOB_UX3326S)
+		printf("  chip_id     = %s\n", b->id_ok ? "UX3326S" : "no answer or mismatch");
+	printf("  cal_file    = %s (%s)\n", ux3326_cal_file_name(b),
+	       b->cal_loaded ? b->cal_src : "not found");
+	if (b->cal_loaded)
+		printf("  cal_crc32   = 0x%08x\n", b->cal_crc32);
+	if (b->chip == FTTR_BOB_UX3326S && b->cal_loaded && b->cal_rejected)
+		printf("  cal_problem = %s\n", ux3326s_cal_problem(b));
+	printf("  calibrated  = %s (rc=%d)\n", b->calibrated ? "yes" : "no", rc);
+	if (b->chip == FTTR_BOB_UX3326S)
+		printf("  verify      = %u bytes read back different (page 0x80 / lower page)\n",
+		       b->verify_errors);
+	printf("  ddm         = temp=%.2f C vcc=%.3f V bias=%.2f mA tx=%.2f dBm\n",
+	       b->temp_c, b->vcc_v, b->bias_ma, b->tx_power_dbm);
+	txdis = 0;
+	(void)zx201_reg_read(&g_ctx, ZX201_REG_TX_DIS, &txdis);
+	printf("  tx_dis      = %u (1 = laser off)\n", txdis & 1U);
+	printf("  result      = %s\n", ok ? "ready, the laser may be enabled" :
+	       (rc == 0 && b->calibrated) ?
+	       "loaded, but some bytes read back different: check the log before enabling" :
+	       "NOT ready, keep the laser off");
+
+	ux3326_close(&g_ctx);
+	(void)zx201_olt_set_laser(&g_ctx, false);
+	(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
+	close(g_ctx.periph_fd);
+	return ok ? 0 : 1;
+}
+
+static void fttr_usage(FILE *f)
+{
+	fprintf(f, "Usage: zte-fttrd [--stop-hw | --bob-check | --diag | --reg <addr> [<value>] | --help]\n"
+		   "Without arguments: run the daemon (started by /etc/init.d/zte-fttrd)\n");
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && strcmp(argv[1], "--help") == 0) {
+		fttr_usage(stdout);
+		return 0;
+	}
 	if (argc > 1 && strcmp(argv[1], "--stop-hw") == 0)
 		return fttr_stop_hw_only();
+	if (argc > 1 && strcmp(argv[1], "--bob-check") == 0)
+		return fttr_bob_check();
 	if (argc > 1 && strcmp(argv[1], "--diag") == 0) {
 		int r1 = zx201_olt_diag();
 		int r2 = ux3326_diag();
@@ -692,6 +799,13 @@ int main(int argc, char **argv)
 		printf("R 0x%06x = 0x%08x (rc=%d)\n", addr, rv, rrc);
 		close(tmp.periph_fd);
 		return rrc == 0 ? 0 : 1;
+	}
+	/* Never fall through: a second daemon would fight the running one for
+	 * the mini-OLT.
+	 */
+	if (argc > 1) {
+		fttr_usage(stderr);
+		return 2;
 	}
 
 	memset(&g_ctx, 0, sizeof(g_ctx));
