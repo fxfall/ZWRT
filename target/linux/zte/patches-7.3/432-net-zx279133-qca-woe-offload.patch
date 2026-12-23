@@ -3361,7 +3361,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	struct notifier_block wifi_switchdev_nb;
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -1972,6 +1972,9 @@
+@@ -1980,6 +1980,9 @@
  	ret = zx279133_wanid_debugfs_init(eth);
  	if (ret)
  		return ret;

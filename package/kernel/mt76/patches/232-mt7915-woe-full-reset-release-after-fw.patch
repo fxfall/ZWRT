@@ -12,13 +12,12 @@ point, so the rings are still at index 0. The L1 SER is unchanged.
 Found by reading the code. No failure was seen, and no full chip reset of mt7915
 has been run on a device.
 
-
 --- a/mt7915/dma.c
 +++ b/mt7915/dma.c
-@@ -670,7 +670,9 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
- 		mt76_rmw(dev, MT_WFDMA0_EXT0_CFG, MT_WFDMA0_EXT0_RXWB_KEEP,
+@@ -675,7 +675,9 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
  			 MT_WFDMA0_EXT0_RXWB_KEEP);
  
+ 	mt7915_zte_woe_ser_rx_sync(dev);
 -	mt7915_zte_woe_ser_exit(dev);
 +	/* at a full reset, mt7915_mac_restart() does it with the firmware up */
 +	if (!force)
@@ -28,7 +27,7 @@ has been run on a device.
  	return 0;
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -1489,6 +1489,7 @@ mt7915_mac_restart(struct mt7915_dev *dev)
+@@ -1496,6 +1496,7 @@ mt7915_mac_restart(struct mt7915_dev *dev)
  
  	/* load firmware */
  	ret = mt7915_mcu_init_firmware(dev);

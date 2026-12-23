@@ -31,7 +31,6 @@ zte_woe_rx_connac3() (kernel patch 790: the DT selects PPU overlay
 Variant C, the mcode_mtk7992 RX path for the connac3 RXD).
 mt7996e.zte_woe_en=0 turns it off at load time.
 
-
 --- a/Makefile
 +++ b/Makefile
 @@ -1,6 +1,18 @@

@@ -17,7 +17,7 @@ Compile check only (-Werror, no warnings); not run on a device.
 
 --- a/mt7915/zte_woe.c
 +++ b/mt7915/zte_woe.c
-@@ -3506,8 +3506,9 @@ static void mt7915_woe_reo_scan_sta(struct mt7915_zte_woe_ctx *ctx,
+@@ -4151,8 +4151,9 @@ static void mt7915_woe_reo_scan_sta(struct mt7915_zte_woe_ctx *ctx,
  	struct mt7915_dev *dev = ctx->dev;
  	unsigned long now = mt7915_woe_reo_now();
  	unsigned long win = msecs_to_jiffies(zte_woe_desync_ms);
@@ -29,7 +29,7 @@ Compile check only (-Werror, no warnings); not run on a device.
  	u32 air[8] = {};
  	u16 cur[8] = {};
  	u8 tid, t;
-@@ -3517,6 +3518,27 @@ static void mt7915_woe_reo_scan_sta(struct mt7915_zte_woe_ctx *ctx,
+@@ -4162,6 +4163,27 @@ static void mt7915_woe_reo_scan_sta(struct mt7915_zte_woe_ctx *ctx,
  	if (vport < 16)
  		return;
  
@@ -57,7 +57,7 @@ Compile check only (-Werror, no warnings); not run on a device.
  	spin_lock_bh(&reo->lock);
  	for (tid = 0; tid < 8U; tid++) {
  		struct mt7915_woe_reo_tid *st = &reo->tid[wcid->idx * 8U + tid];
-@@ -3535,8 +3557,10 @@ static void mt7915_woe_reo_scan_sta(struct mt7915_zte_woe_ctx *ctx,
+@@ -4180,8 +4202,10 @@ static void mt7915_woe_reo_scan_sta(struct mt7915_zte_woe_ctx *ctx,
  		/* diagnostics-only baseline: no BAID polling, no WTBL reads */
  		if (!READ_ONCE(zte_woe_reorder_heal) && !zte_woe_desync_ms)
  			continue;

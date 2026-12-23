@@ -20,10 +20,9 @@ the 10 s limit.
 
 Not run on a device.
 
-
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -1682,6 +1682,8 @@ void mt7915_mac_reset_work(struct work_struct *work)
+@@ -1689,6 +1689,8 @@ void mt7915_mac_reset_work(struct work_struct *work)
  	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
  		mtk_wed_device_stop(&dev->mt76.mmio.wed);
  
@@ -32,7 +31,7 @@ Not run on a device.
  	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_STOPPED);
  
  	if (mt7915_wait_reset_state(dev, MT_MCU_CMD_RESET_DONE)) {
-@@ -1692,6 +1694,8 @@ void mt7915_mac_reset_work(struct work_struct *work)
+@@ -1699,6 +1701,8 @@ void mt7915_mac_reset_work(struct work_struct *work)
  
  		mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_INIT);
  		mt7915_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
@@ -43,7 +42,7 @@ Not run on a device.
  	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
 --- a/mt7915/zte_woe.c
 +++ b/mt7915/zte_woe.c
-@@ -4386,6 +4386,38 @@ void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
+@@ -5052,6 +5052,38 @@ void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
  		zte_woe_ba_bar_ssn_update(wcid, (u8)vport, tid, ssn);
  }
  
@@ -64,7 +63,7 @@ Not run on a device.
 +			woe_set_ser_mode(i, 1U);
 +	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++)
 +		if (ctx->bands[i].configured)
-+			mt7915_woe_ser_settle(dev, i);
++			mt7915_woe_ser_settle(&ctx->bands[i]);
 +}
 +
 +/*
@@ -84,7 +83,7 @@ Not run on a device.
   * L1 SER; at a full reset it may still run until mt7915_wfsys_reset(). RX slots
 --- a/mt7915/zte_woe.h
 +++ b/mt7915/zte_woe.h
-@@ -68,6 +68,8 @@ void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
+@@ -97,6 +97,8 @@ void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
  			   struct mt7915_sta *msta,
  			   u16 wcid, u8 tid, u16 ssn);
  
@@ -92,8 +91,8 @@ Not run on a device.
 +void mt7915_zte_woe_ser_abort(struct mt7915_dev *dev);
  void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev);
  void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev);
- void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev);
-@@ -329,6 +331,8 @@ static inline void mt7915_zte_woe_rx_set_direct(struct mt76_rx_status *status,
+ void mt7915_zte_woe_ser_rx_sync(struct mt7915_dev *dev);
+@@ -408,6 +410,8 @@ static inline void mt7915_zte_woe_rx_set_direct(struct mt76_rx_status *status,
  	(void)status;
  	(void)direct;
  }
@@ -101,4 +100,4 @@ Not run on a device.
 +static inline void mt7915_zte_woe_ser_abort(struct mt7915_dev *dev) { (void)dev; }
  static inline void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev) { (void)dev; }
  static inline void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev) { (void)dev; }
- static inline void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev) { (void)dev; }
+ static inline void mt7915_zte_woe_ser_rx_sync(struct mt7915_dev *dev) { (void)dev; }

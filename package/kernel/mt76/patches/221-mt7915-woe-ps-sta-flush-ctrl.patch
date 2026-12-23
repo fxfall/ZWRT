@@ -28,7 +28,7 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
 
 --- a/mt7915/mcu.c
 +++ b/mt7915/mcu.c
-@@ -2474,7 +2474,13 @@ int mt7915_mcu_init_firmware(struct mt7915_dev *dev)
+@@ -2521,7 +2521,13 @@ int mt7915_mcu_init_firmware(struct mt7915_dev *dev)
  	if (ret)
  		return ret;
  
@@ -45,15 +45,7 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
  int mt7915_mcu_init(struct mt7915_dev *dev)
 --- a/mt7915/zte_woe.c
 +++ b/mt7915/zte_woe.c
-@@ -33,6 +33,7 @@
- #include "mt7915.h"
- #include "../dma.h"
- #include "mac.h"
-+#include "mcu.h"
- #include "zte_woe.h"
- 
- static bool zte_woe_en = true;
-@@ -56,6 +57,28 @@ MODULE_PARM_DESC(zte_woe_en,
+@@ -62,6 +62,28 @@ MODULE_PARM_DESC(zte_woe_aql_en,
   *  - zte_woe_desync_ms: watchdog for a BAID whose head stops while the
   *    station keeps receiving on that AC.
   */
@@ -82,8 +74,8 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
  static bool zte_woe_hw_reorder = true;
  module_param(zte_woe_hw_reorder, bool, 0444);
  MODULE_PARM_DESC(zte_woe_hw_reorder,
-@@ -463,6 +486,12 @@ struct mt7915_zte_woe_ctx {
- 	unsigned long sta_active_next[MT7916_WTBL_SIZE];
+@@ -569,6 +591,12 @@ struct mt7915_zte_woe_ctx {
+ 	u8 sta_vport[MT7916_WTBL_SIZE];
  	atomic64_t tx_free_nosta;
  	atomic64_t tx_free_stat_err;
 +	/* WA PS-station flush policy, as last sent (dev->mt76.mutex) */
@@ -95,7 +87,7 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
  	struct mt7915_woe_band bands[ZTE_WOE_MAX_PORTS];
  	struct mt7915_woe_reo *reo;
  	struct delayed_work reo_work;
-@@ -2552,6 +2581,77 @@ void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
+@@ -3230,6 +3258,77 @@ void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
  	rcu_read_unlock();
  }
  
@@ -173,7 +165,7 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
  void mt7915_zte_woe_note_tx_drop(struct mt7915_dev *dev, u32 pkts, bool no_sta)
  {
  	struct mt7915_zte_woe_ctx *ctx;
-@@ -3774,6 +3874,83 @@ static int mt7915_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -4502,6 +4601,83 @@ static int mt7915_woe_debugfs_show(struct seq_file *s, void *unused)
  }
  DEFINE_SHOW_ATTRIBUTE(mt7915_woe_debugfs);
  
@@ -256,8 +248,8 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
 +
  void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
  {
- 	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
-@@ -3785,6 +3962,8 @@ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
+ 	struct mt7915_zte_woe_ctx *ctx = READ_ONCE(dev->zwoe_ctx);
+@@ -4513,6 +4689,8 @@ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
  					   &mt7915_woe_reo_debugfs_fops);
  	ctx->woe_dbg = debugfs_create_file("zte_woe", 0400, dir, dev,
  					   &mt7915_woe_debugfs_fops);
@@ -268,7 +260,7 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
  /* mac80211 VIF / STA / BA control-plane hooks */
 --- a/mt7915/zte_woe.h
 +++ b/mt7915/zte_woe.h
-@@ -38,6 +38,7 @@ void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
+@@ -67,6 +67,7 @@ void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
  				struct mt76_wcid *wcid, u32 pkts);
  void mt7915_zte_woe_note_tx_drop(struct mt7915_dev *dev, u32 pkts,
  				 bool no_sta);
@@ -276,7 +268,7 @@ Subject: [PATCH] mt7915: woe: program the WA PS-station flush policy like stock
  void mt7915_zte_woe_refresh_sta_active(struct mt7915_phy *phy,
  				       struct ieee80211_sta *sta,
  				       struct mt76_wcid *wcid);
-@@ -182,6 +183,11 @@ mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
+@@ -252,6 +253,11 @@ mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
  	(void)wcid;
  	(void)pkts;
  }

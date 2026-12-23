@@ -18,7 +18,6 @@ Tested on a G100P together with 234: 16 forced full resets on both bands, 7 of
 them under load. A phone joined 5 GHz again at the first attempt each time and
 passed traffic, and no WOE buffer was lost.
 
-
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
 @@ -2451,8 +2451,15 @@ mt7996_mac_restart(struct mt7996_dev *dev)

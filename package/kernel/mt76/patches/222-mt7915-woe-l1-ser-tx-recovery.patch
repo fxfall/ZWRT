@@ -9,104 +9,215 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
   band at a time so that the npu driver never sees WOE fully off.
 - RX had the same latched position. WOE walked once around the refilled ring
   and trapped about 2000 stale buffers, which then were on the ring and in
-  the slab at the same time (rx_slab dup up to 2048). The slab re-seed added
-  to it. Return the slots WOE has not taken in ser_enter, while the read
-  index is valid, and do not re-seed. Wait up to 5 ms for that index to stand
-  still: without it the slots on the ring are lost until a reboot.
-- "SER idle timeout (tx=0)" was no timeout. On ZX279133 the TX ready getter
-  reads the pointer-clear register. Wait for the ring indexes to stand still.
-- The stall watchdog called mt7915_reset(), whose work returns unless the MCU
-  has raised STOP_DMA, so "triggering L1 SER" did nothing. Ask the MCU for a
-  real L1 SER. First hold WOE and move the WFDMA TX CPU index back to the DMA
-  index: an SER on a stuck ring with WOE running mostly hangs TX and RX.
+  the slab at the same time (rx_slab dup up to 2048). Return the slots WOE has
+  not taken in ser_enter, while the read index is valid, instead of in
+  ser_reset. Wait up to 5 ms for that index to stand still: without it the
+  slots on the ring are lost until a reboot.
+- An L1 SER can leave the WFDMA RX index at a value other than 0. Give it to
+  WOE right after the refill, in mt7915_zte_woe_ser_rx_sync(), before NAPI can
+  move the tail. Only the RX ring is off meanwhile (kernel patch 796).
+- ser_enter stops all bands first and then waits until the ring indexes stand
+  still: on ZX279133 the TX ready getter is no idle test.
+- Before the stall watchdog asks the MCU for an L1 SER it holds WOE and moves
+  the WFDMA TX CPU index back to the DMA index: an SER on a stuck ring with
+  WOE running mostly hangs TX and RX.
 - That hold stops WOE TX of both bands. If the SER does not come within 10 s,
-  the watchdog of either band ends it.
-- No SER loop: if TX did not move after the SER, log it once and stop.
-  Helpful SERs are spaced by 1 min, doubling up to 1 h.
+  the watchdog of either band ends it. No stall is judged meanwhile.
+- The MCU does not answer an SER request, so compare the SER count with its
+  value at the request. If no SER ran, ask once more, then restart the chip.
+- No SER loop: if TX did not move after the SER, or at the 7th automatic SER
+  without an hour of rest in between, the next SER switches the whole device to
+  software mt76. The third SER of any kind within 60 s still does so too. The
+  firmware load attempts of one full reset count as one SER.
 - The watchdog also needed cpu_dmad_rd to stand still. WOE keeps taking CPU
   DMADs while MT7916 is stuck, so with traffic a stall was found late.
-- At unload read the RX index before woe_enable(0), which zeroes it. Each
-  reload lost the slots from the real position to the end of the ring.
+- debugfs zte_woe shows the SER requests and the state of the last one.
 
+The latched ring positions and the hang were seen on a G7615AV5. The limit of
+automatic SERs and the restart after lost requests have not been run on a device.
+
+--- a/mt7915/dma.c
++++ b/mt7915/dma.c
+@@ -674,6 +674,7 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
+ 		mt76_rmw(dev, MT_WFDMA0_EXT0_CFG, MT_WFDMA0_EXT0_RXWB_KEEP,
+ 			 MT_WFDMA0_EXT0_RXWB_KEEP);
+ 
++	mt7915_zte_woe_ser_rx_sync(dev);
+ 	mt7915_zte_woe_ser_exit(dev);
+ 	mt7915_dma_enable(dev, !force);
+ 
 --- a/mt7915/zte_woe.c
 +++ b/mt7915/zte_woe.c
-@@ -108,10 +108,13 @@ MODULE_PARM_DESC(zte_woe_desync_ms,
+@@ -113,11 +113,18 @@ MODULE_PARM_DESC(zte_woe_desync_ms,
  #define MT7915_ZTE_WOE_TRAP63_BURST	512U
  #define MT7915_ZTE_WOE_STALL_INTV_JIFF	(2 * HZ)
  #define MT7915_ZTE_WOE_STALL_LIMIT	3U
--#define MT7915_ZTE_WOE_SER_WIN_JIFF	(60 * HZ)
--#define MT7915_ZTE_WOE_SER_WIN_MAX	2U
-+/* automatic L1 SER: spacing starts at 1 min and doubles up to 1 h */
-+#define MT7915_ZTE_WOE_SER_GAP_MIN	(60 * HZ)
-+#define MT7915_ZTE_WOE_SER_GAP_MAX	(3600 * HZ)
++/* more automatic L1 SERs than this, never an hour apart: software fallback */
++#define MT7915_ZTE_WOE_SER_AUTO_MAX	6U
++#define MT7915_ZTE_WOE_SER_AUTO_REST	(3600 * HZ)
++/* this many requests in a row without an SER: restart the chip */
++#define MT7915_ZTE_WOE_SER_LOST_MAX	2U
++/* more SERs of any kind than this in the window: software fallback */
+ #define MT7915_ZTE_WOE_SER_WIN_JIFF	(60 * HZ)
+ #define MT7915_ZTE_WOE_SER_WIN_MAX	2U
  #define MT7915_ZTE_WOE_LOWMEM_PAGES	(288UL << (20 - PAGE_SHIFT))
+ #define MT7915_ZTE_WOE_SER_SETTLE_MS		50U
 -#define MT7915_ZTE_WOE_SER_READY_LOOPS		500U /* 500 x 100 us = 50 ms */
-+#define MT7915_ZTE_WOE_SER_SETTLE_MS		50U
 +/* longest hold of WOE for an SER that was requested but did not come */
 +#define MT7915_ZTE_WOE_PARK_MAX_JIFF	(10 * HZ)
  #define MT7915_ZTE_WOE_STA_POLL_JIFFIES		(HZ / 4)
  #define MT7915_ZTE_WOE_RX_RATE_JIFFIES		(HZ / 4)
  #define MT7915_ZTE_WOE_BA_TIDS			8U
-@@ -457,6 +460,13 @@ struct mt7915_woe_band {
- 	u8 stall_ticks;
+@@ -550,6 +557,15 @@ struct mt7915_woe_band {
  	bool stall_have_prev;
  	u32 tx_stall_ser_resets;
-+	/* outcome of the last automatic SER, judged by the WFDMA TX DMA index */
+ 	u64 rx_ser_drained_slots;
++	/* last automatic SER, judged by the WFDMA TX DMA index */
 +	enum {
-+		MT7915_WOE_SER_OK,
++		MT7915_WOE_SER_OK,	/* none asked for, or TX runs again */
 +		MT7915_WOE_SER_PENDING,
-+		MT7915_WOE_SER_FAILED,
++		MT7915_WOE_SER_FALLBACK, /* asked for software mt76 with it */
 +	} stall_ser;
 +	u32 stall_ser_didx;
++	u32 stall_ser_seq;		/* ser_total_cnt at the request */
++	u8 stall_ser_lost;		/* requests that no SER followed */
  
  	struct mt7915_zte_woe_ctx *parent;
  };
-@@ -472,8 +482,10 @@ struct mt7915_zte_woe_ctx {
- 	struct mt7915_zte_woe_free_batch __percpu *pcpu_free;
- 	spinlock_t rx_rate_lock;
- 	spinlock_t ser_rl_lock;
--	unsigned long ser_win_start;
--	u8 ser_win_cnt;
-+	unsigned long ser_next;
-+	unsigned long ser_gap;
+@@ -574,6 +590,12 @@ struct mt7915_zte_woe_ctx {
+ 	u32 sw_fallback_trips;
+ 	atomic64_t wa_ba_triggers;
+ 	atomic64_t wa_amsdu_updates;
++	unsigned long ser_auto_last;	/* automatic SERs, see SER_AUTO_MAX */
++	u8 ser_auto_cnt;
++	bool ser_full_counted;		/* this full reset is in ser_win_cnt */
++	const char *fallback_reason;
 +	bool tx_parked;			/* WOE held for a requested SER */
 +	unsigned long tx_park_end;
  	unsigned long sta_poll_next[MT7916_WTBL_SIZE];
  	unsigned long rx_rate_next[MT7916_WTBL_SIZE];
  	struct rate_info rx_rate_cache[MT7916_WTBL_SIZE];
-@@ -1660,6 +1672,151 @@ static const struct mt76_zte_woe_ops mt7915_mt76_woe_ops = {
+@@ -1800,62 +1822,23 @@ static u32 mt7915_woe_return_rx_ring(struct mt7915_woe_band *b, u32 first)
+ }
+ 
+ /*
+- * Drain unconsumed stationary WFDMA RXQ4/5 descriptors [hw_rd .. q->head)
+- * back into the coherent RX slab SPSC pool in 32-PA batches (128 B stack).
+- * Caller MUST ensure WFDMA RX DMA is disabled and WOE RX is SER-quiesced
+- * (FG-FUS-08/14).
++ * The ring is about to be filled again. Its slab slots have gone back in
++ * mt7915_zte_woe_ser_enter(), which knew how far WOE had read.
+  */
+-static void mt7915_zte_woe_drain_wfdma_rxq(struct mt7915_woe_band *b)
++static void mt7915_woe_op_rx_cleanup(struct mt76_dev *mdev,
++				     struct mt76_queue *q)
+ {
+-	struct mt76_queue *q;
+-	u32 batch[32];
+-	u32 hw_rd, ring_size, cnt = 0, drained = 0;
++	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
++	struct mt7915_woe_band *b = mt7915_woe_band_by_rxq(ctx, q);
+ 
+-	if (!b || !b->slab_ready || !b->rx_q || !b->rx_q->ndesc)
++	if (!b)
+ 		return;
+-	q = b->rx_q;
+-	ring_size = (u32)q->ndesc;
++
++	mt7915_woe_band_sg_reset(b);
++	skb_queue_purge(&b->punt_q);
+ 	zte_woe_rx_slab_poll_recycle(b->woe_id);
+-	hw_rd = zte_woe_get_rx_rd_idx(b->woe_id);
+ 
+ 	spin_lock_bh(&q->lock);
+-	if (likely(hw_rd < ring_size)) {
+-		while (q->queued > 0 && q->tail != hw_rd) {
+-			q->desc[q->tail].buf0 = 0;
+-			q->desc[q->tail].ctrl = 0;
+-			q->entry[q->tail].buf = NULL;
+-			q->entry[q->tail].dma_addr[0] = 0;
+-			q->tail = (q->tail + 1U) % ring_size;
+-			q->queued--;
+-		}
+-	}
+-	/*
+-	 * SER-quiesced drain: recycle remaining ring descriptors idempotently
+-	 * via zte_woe_rx_slab_recycle_ser_batch() so frames already returned
+-	 * via FREE_RING / trap62 before RX_DESC_Q_THD writeback do not trip
+-	 * runtime dup_recycle_cnt while runtime paths remain strictly checked.
+-	 */
+-	while (q->queued > 0) {
+-		u32 pa = (u32)q->entry[q->tail].dma_addr[0];
+-
+-		q->desc[q->tail].buf0 = 0;
+-		q->desc[q->tail].ctrl = 0;
+-		q->entry[q->tail].buf = NULL;
+-		q->entry[q->tail].dma_addr[0] = 0;
+-		q->tail = (q->tail + 1U) % ring_size;
+-		q->queued--;
+-		if (pa) {
+-			batch[cnt++] = pa;
+-			drained++;
+-			if (cnt == ARRAY_SIZE(batch)) {
+-				spin_unlock_bh(&q->lock);
+-				zte_woe_rx_slab_recycle_ser_batch(b->woe_id,
+-								  batch, cnt);
+-				cnt = 0;
+-				spin_lock_bh(&q->lock);
+-			}
+-		}
+-	}
+ 	q->head = 0;
+ 	q->tail = 0;
+ 	q->queued = 0;
+@@ -1864,43 +1847,7 @@ static void mt7915_zte_woe_drain_wfdma_rxq(struct mt7915_woe_band *b)
+ 		q->rx_head = NULL;
+ 	}
+ 	spin_unlock_bh(&q->lock);
+-
+-	if (cnt)
+-		zte_woe_rx_slab_recycle_ser_batch(b->woe_id, batch, cnt);
+ 	b->rx_ring_wr = 0;
+-	b->rx_ser_drained_slots += drained;
+-}
+-
+-static void mt7915_woe_op_rx_cleanup(struct mt76_dev *mdev,
+-				     struct mt76_queue *q)
+-{
+-	struct mt7915_zte_woe_ctx *ctx = mdev->woe;
+-	struct mt7915_woe_band *b = mt7915_woe_band_by_rxq(ctx, q);
+-
+-	if (!b)
+-		return;
+-
+-	mt7915_woe_band_sg_reset(b);
+-	skb_queue_purge(&b->punt_q);
+-	zte_woe_rx_slab_poll_recycle(b->woe_id);
+-
+-	/*
+-	 * FG-FUS-14: During mt7915_dma_reset(), mt76_queue_rx_cleanup() runs
+-	 * BEFORE mt7915_dma_disable(). Leave q->head/tail/queued/entry[]
+-	 * intact while ser_in_progress == true so mt7915_zte_woe_ser_reset()
+-	 * drains stationary [hw_rd .. q->head) PAs safely after WFDMA stops.
+-	 */
+-	if (ctx && READ_ONCE(ctx->ser_in_progress)) {
+-		spin_lock_bh(&q->lock);
+-		if (q->rx_head) {
+-			dev_kfree_skb(q->rx_head);
+-			q->rx_head = NULL;
+-		}
+-		spin_unlock_bh(&q->lock);
+-		return;
+-	}
+-
+-	mt7915_zte_woe_drain_wfdma_rxq(b);
+ }
+ 
+ static noinline void
+@@ -2076,6 +2023,138 @@ static const struct mt76_zte_woe_ops mt7915_mt76_woe_ops = {
  	.rx_poll_complete = mt7915_woe_op_rx_poll_complete,
  };
  
-+/*
-+ * Wait until WOE stopped moving after woe_set_ser_mode(1): RX counters
-+ * balanced and TX idle or both TX ring indexes standing still. Only ZX279132
-+ * has a TX idle bit. On ZX279133 woe_get_ser_tx_ready() reads 0x4750, the
-+ * pointer-clear register, so it never becomes true; the stock driver reports
-+ * TX ready unconditionally there.
-+ */
-+static void mt7915_woe_ser_settle(struct mt7915_dev *dev, u32 woe_id)
-+{
-+	struct zte_woe_tx_stall_snap snap;
-+	u32 wr = U32_MAX, rd = U32_MAX, loop;
-+	bool rx = false, tx = false;
-+
-+	for (loop = 0; loop < MT7915_ZTE_WOE_SER_SETTLE_MS; loop++) {
-+		usleep_range(1000, 1200);
-+		rx = woe_get_ser_rx_ready(woe_id);
-+		(void)zte_woe_get_tx_stall_snapshot(woe_id, &snap);
-+		tx = woe_get_ser_tx_ready(woe_id) ||
-+		     (snap.woe_dmad_wr == wr && snap.cpu_dmad_rd == rd);
-+		wr = snap.woe_dmad_wr;
-+		rd = snap.cpu_dmad_rd;
-+		if (rx && tx)
-+			return;
-+	}
-+	dev_warn(dev->mt76.dev,
-+		 "mt7915-woe: WOE%u still busy at SER (tx=%u rx=%u)\n",
-+		 woe_id, !tx, !rx);
-+}
-+
 +/*
 + * Before an automatic SER: hold WOE and move the WFDMA TX CPU index of every
 + * band back to its DMA index. On a G7615AV5 an SER that hit a stuck TX ring
@@ -133,7 +244,7 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
 +
 +		if (!b->configured || !b->tx_q || !b->tx_q->regs)
 +			continue;
-+		mt7915_woe_ser_settle(dev, i);
++		mt7915_woe_ser_settle(b);
 +		didx = readl(&b->tx_q->regs->dma_idx);
 +		if (didx < b->info.tx_ring_depth)
 +			writel(didx, &b->tx_q->regs->cpu_idx);
@@ -157,79 +268,97 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
 + *
 + * The rings are parked first, see mt7915_woe_tx_park().
 + *
-+ * No SER loop: if the TX DMA index has not moved since the last SER, that SER
-+ * failed and no other is asked for until TX moves again. SERs that do help are
-+ * spaced by a gap that doubles each time and never shrinks until a reload.
++ * TX must not stay dead with WOE still on, and SERs must not go on for ever:
++ *  - TX has not moved since the last SER, or it stopped again and again
++ *    (SER_AUTO_MAX): one more SER, at which the whole device goes to software
++ *    mt76 (mt7915_zte_woe_trip_sw_fallback()). The third SER of any kind in
++ *    60 s does the same, see mt7915_zte_woe_ser_enter().
++ *  - No SER followed the request. The MCU sends no response, so its return
++ *    value says nothing. Ask once more, then restart the chip; a fallback that
++ *    is still pending happens there.
 + */
 +static void mt7915_woe_stall_recover(struct mt7915_dev *dev,
 +				     struct mt7915_woe_band *b,
 +				     const struct zte_woe_tx_stall_snap *snap)
 +{
 +	struct mt7915_zte_woe_ctx *ctx = b->parent;
-+	unsigned long now = jiffies, wait = 0;
++	u32 seq = READ_ONCE(ctx->ser_total_cnt);
++	const char *why = NULL;
 +	int ret;
 +
-+	if (b->stall_ser == MT7915_WOE_SER_FAILED)
-+		return;
-+	if (b->stall_ser == MT7915_WOE_SER_PENDING) {
-+		b->stall_ser = MT7915_WOE_SER_FAILED;
-+		mt7915_woe_tx_unpark(ctx);
-+		dev_err(dev->mt76.dev,
-+			"WOE%u TX still stalled after L1 SER (didx=%u wr=%u cpu=%u/%u tok=%u/%u), giving up; trigger an SER by hand, reload mt7915e or reboot\n",
-+			b->woe_id, snap->hw_didx, snap->woe_dmad_wr,
-+			snap->cpu_dmad_rd, snap->cpu_dmad_wr,
-+			snap->in_flight_tokens, snap->token_depth);
-+		return;
-+	}
-+
-+	spin_lock_bh(&ctx->ser_rl_lock);
-+	if (ctx->ser_gap && time_before(now, ctx->ser_next)) {
-+		wait = ctx->ser_next - now;
-+	} else {
-+		ctx->ser_gap = ctx->ser_gap ?
-+			       min_t(unsigned long, ctx->ser_gap * 2,
-+				     MT7915_ZTE_WOE_SER_GAP_MAX) :
-+			       MT7915_ZTE_WOE_SER_GAP_MIN;
-+		ctx->ser_next = now + ctx->ser_gap;
-+	}
-+	spin_unlock_bh(&ctx->ser_rl_lock);
-+
-+	if (wait) {
-+		dev_warn_ratelimited(dev->mt76.dev,
-+				     "WOE%u TX DMA stall (didx=%u wr=%u cpu=%u/%u tok=%u/%u), next L1 SER in %u s\n",
-+				     b->woe_id, snap->hw_didx,
-+				     snap->woe_dmad_wr, snap->cpu_dmad_rd,
-+				     snap->cpu_dmad_wr, snap->in_flight_tokens,
-+				     snap->token_depth,
-+				     jiffies_to_msecs(wait) / 1000U);
-+		return;
-+	}
-+
-+	b->tx_stall_ser_resets++;
-+	b->stall_ser_didx = snap->hw_didx;
-+	b->stall_ser = MT7915_WOE_SER_PENDING;
 +	dev_warn(dev->mt76.dev,
-+		 "WOE%u TX DMA stall (didx=%u wr=%u cpu=%u/%u tok=%u/%u), requesting L1 SER\n",
++		 "WOE%u TX DMA stall (didx=%u wr=%u cpu=%u/%u tok=%u/%u)\n",
 +		 b->woe_id, snap->hw_didx, snap->woe_dmad_wr,
 +		 snap->cpu_dmad_rd, snap->cpu_dmad_wr,
 +		 snap->in_flight_tokens, snap->token_depth);
++
++	if (b->stall_ser != MT7915_WOE_SER_OK && b->stall_ser_seq == seq) {
++		/* the other band may have taken its own request back */
++		if (b->stall_ser == MT7915_WOE_SER_FALLBACK)
++			WRITE_ONCE(ctx->fallback_pending, true);
++		if (++b->stall_ser_lost >= MT7915_ZTE_WOE_SER_LOST_MAX) {
++			b->stall_ser_lost = 0;
++			dev_err(dev->mt76.dev,
++				"WOE%u: the MCU ignores L1 SER requests, restarting the chip\n",
++				b->woe_id);
++			goto restart;
++		}
++		goto request;
++	}
++
++	b->stall_ser_lost = 0;
++	if (b->stall_ser != MT7915_WOE_SER_OK) {
++		why = "tx_stalled_after_ser";
++	} else {
++		spin_lock_bh(&ctx->ser_rl_lock);
++		if (time_after(jiffies, ctx->ser_auto_last +
++					MT7915_ZTE_WOE_SER_AUTO_REST))
++			ctx->ser_auto_cnt = 0;
++		ctx->ser_auto_last = jiffies;
++		if (ctx->ser_auto_cnt < U8_MAX)
++			ctx->ser_auto_cnt++;
++		if (ctx->ser_auto_cnt > MT7915_ZTE_WOE_SER_AUTO_MAX)
++			why = "tx_stalls_recur";
++		spin_unlock_bh(&ctx->ser_rl_lock);
++	}
++
++	b->stall_ser_didx = snap->hw_didx;
++	b->stall_ser_seq = seq;
++	if (why) {
++		b->stall_ser = MT7915_WOE_SER_FALLBACK;
++		ctx->fallback_reason = why;
++		WRITE_ONCE(ctx->fallback_pending, true);
++	} else {
++		b->stall_ser = MT7915_WOE_SER_PENDING;
++	}
++request:
++	dev_warn(dev->mt76.dev, "WOE%u: requesting L1 SER%s\n", b->woe_id,
++		 b->stall_ser == MT7915_WOE_SER_FALLBACK ?
++		 ", then software mt76" : "");
++	b->tx_stall_ser_resets++;
 +	mt7915_woe_tx_park(dev, ctx); /* ser_exit() lets WOE run again */
 +	ret = mt7915_mcu_set_ser(dev, SER_RECOVER, SER_SET_RECOVER_L1,
 +				 b->woe_id);
-+	if (ret) {
-+		mt7915_woe_tx_unpark(ctx);
-+		dev_err(dev->mt76.dev, "WOE%u L1 SER request failed: %d\n",
-+			b->woe_id, ret);
-+	}
++	if (!ret)
++		return;
++	mt7915_woe_tx_unpark(ctx);
++	dev_err(dev->mt76.dev,
++		"WOE%u L1 SER request failed: %d, restarting the chip\n",
++		b->woe_id, ret);
++restart:
++	WRITE_ONCE(dev->recovery.restart, true);
++	mt7915_reset(dev);
 +}
 +
  void mt7915_zte_woe_watchdog(struct mt7915_phy *phy)
  {
  	struct mt7915_dev *dev;
-@@ -1675,12 +1832,22 @@ void mt7915_zte_woe_watchdog(struct mt7915_phy *phy)
+@@ -2091,18 +2170,37 @@ void mt7915_zte_woe_watchdog(struct mt7915_phy *phy)
  	ctx = dev->mt76.woe;
  	if (!ctx || !READ_ONCE(ctx->active) || READ_ONCE(ctx->ser_in_progress))
  		return;
++	if (!dev->recovery.hw_full_reset)
++		WRITE_ONCE(ctx->ser_full_counted, false);
 +	/*
 +	 * The requested SER never came. The band that asked for it may not
 +	 * notice: its DMA index moved once more, or its interface went down.
@@ -250,19 +379,36 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
  		return;
  	if (READ_ONCE(b->cpu_dmad_pending) ||
  	    (READ_ONCE(b->rx_q->queued) < (b->rx_q->ndesc >> 2) &&
-@@ -1713,6 +1880,11 @@ void mt7915_zte_woe_watchdog(struct mt7915_phy *phy)
+ 	     zte_woe_rx_slab_avail(band) > 0))
+ 		napi_schedule(&dev->mt76.napi[b->rx_qid]);
+ 
++	/* WOE is held for the requested SER: nothing can move, judge nothing */
++	if (READ_ONCE(ctx->tx_parked)) {
++		b->stall_ticks = 0;
++		b->stall_have_prev = false;
++		return;
++	}
++
+ 	/*
+ 	 * F-04B: PS-immune WFDMA TX stall detector (2s cadence, 3 ticks = 6s).
+ 	 * Sleeping 802.11 PS STAs leave hw_didx == woe_dmad_wr and hold only a
+@@ -2129,6 +2227,15 @@ void mt7915_zte_woe_watchdog(struct mt7915_phy *phy)
  		return;
  	}
  
 +	/* the TX DMA index moves again: the last SER (or a manual one) helped */
 +	if (b->stall_ser != MT7915_WOE_SER_OK &&
-+	    snap.hw_didx != b->stall_ser_didx)
++	    snap.hw_didx != b->stall_ser_didx) {
++		if (b->stall_ser == MT7915_WOE_SER_FALLBACK)
++			WRITE_ONCE(ctx->fallback_pending, false);
 +		b->stall_ser = MT7915_WOE_SER_OK;
++		b->stall_ser_lost = 0;
++	}
 +
  	{
  		bool stalled_cond =
  			(snap.hw_didx != snap.woe_dmad_wr) ||
-@@ -1720,56 +1892,20 @@ void mt7915_zte_woe_watchdog(struct mt7915_phy *phy)
+@@ -2136,65 +2243,20 @@ void mt7915_zte_woe_watchdog(struct mt7915_phy *phy)
  			(snap.token_depth > 64U &&
  			 snap.in_flight_tokens >= snap.token_depth - 64U);
  
@@ -279,8 +425,9 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
  		    snap.tx_free_batches == b->stall_prev_batches) {
  			if (++b->stall_ticks >= MT7915_ZTE_WOE_STALL_LIMIT) {
 -				unsigned long rl_flags;
--				u8 cnt;
--				bool allow_ser = false;
+-				u8 next_cnt;
+-				bool trip_fallback;
+-				int ser_ret;
 -
  				b->stall_ticks = 0;
  				b->stall_have_prev = false;
@@ -292,16 +439,15 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
 -					ctx->ser_win_start = now;
 -					ctx->ser_win_cnt = 0;
 -				}
--				if (ctx->ser_win_cnt < MT7915_ZTE_WOE_SER_WIN_MAX) {
--					ctx->ser_win_cnt++;
--					allow_ser = true;
--				}
--				cnt = ctx->ser_win_cnt;
+-				next_cnt = ctx->ser_win_cnt + 1U;
+-				trip_fallback = next_cnt > MT7915_ZTE_WOE_SER_WIN_MAX;
+-				if (trip_fallback)
+-					WRITE_ONCE(ctx->fallback_pending, true);
 -				spin_unlock_irqrestore(&ctx->ser_rl_lock,
 -						       rl_flags);
 -
--				if (allow_ser) {
--					b->tx_stall_ser_resets++;
+-				b->tx_stall_ser_resets++;
+-				if (!trip_fallback) {
 -					dev_warn(dev->mt76.dev,
 -						 "WOE%u TX DMA stall (didx=%u wr=%u cpu=%u/%u tok=%u/%u), triggering L1 SER (%u/%u)\n",
 -						 band, snap.hw_didx,
@@ -310,87 +456,57 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
 -						 snap.cpu_dmad_wr,
 -						 snap.in_flight_tokens,
 -						 snap.token_depth,
--						 cnt,
+-						 next_cnt,
 -						 MT7915_ZTE_WOE_SER_WIN_MAX);
--					mt7915_reset(dev);
 -				} else {
--					dev_err_ratelimited(
--						dev->mt76.dev,
--						"WOE%u TX DMA stall persists after %u chip SERs in 60s (didx=%u wr=%u tok=%u/%u); holding SER cooldown\n",
--						band,
--						MT7915_ZTE_WOE_SER_WIN_MAX,
+-					dev_err(dev->mt76.dev,
+-						"WOE%u TX DMA stall #%u in 60s (didx=%u wr=%u tok=%u/%u); tripping atomic full-device software mt76 fallback\n",
+-						band, next_cnt,
 -						snap.hw_didx, snap.woe_dmad_wr,
 -						snap.in_flight_tokens,
 -						snap.token_depth);
+-				}
+-				/*
+-				 * FG-FUS-16: bare mt7915_reset() is a no-op when
+-				 * recovery.state == 0. Request MCU L1 SER first;
+-				 * escalate to full WFSYS restart if MCU fails.
+-				 */
+-				ser_ret = mt7915_mcu_set_ser(dev, SER_RECOVER,
+-							     SER_SET_RECOVER_L1,
+-							     band);
+-				if (ser_ret) {
+-					WRITE_ONCE(dev->recovery.restart, true);
+-					mt7915_reset(dev);
 -				}
 +				mt7915_woe_stall_recover(dev, b, &snap);
  				return;
  			}
  		} else {
-@@ -2072,9 +2208,28 @@ static u32 mt7915_woe_return_rx_ring(struct mt7915_woe_band *b, u32 first)
- 	return 0;
- }
+@@ -2450,6 +2512,7 @@ static void mt7915_zte_woe_trip_sw_fallback(struct mt7915_dev *dev,
+ 	ctx->sw_fallback_trips++;
+ 	WRITE_ONCE(ctx->active, false);
+ 	WRITE_ONCE(ctx->fallback_pending, false);
++	WRITE_ONCE(ctx->tx_parked, false);
+ 	WRITE_ONCE(ctx->state, ZWOE_STATE_FALLBACK_SW);
+ 	/* before mt76 stops asking for the marks, NAPI is off */
+ 	mt7915_woe_reo_all_to_sw(dev);
+@@ -2469,25 +2532,23 @@ static void mt7915_zte_woe_trip_sw_fallback(struct mt7915_dev *dev,
  
-+/*
-+ * WOE RX read index once it stands still, U32_MAX if it does not. Try for a few
-+ * ms: without it the slots on the ring are lost to the slab until a reboot.
-+ */
-+static u32 mt7915_woe_rx_rd_stable(u32 woe_id)
-+{
-+	u32 prev, rd = zte_woe_get_rx_rd_idx(woe_id), loop;
-+
-+	for (loop = 0; loop < 50U; loop++) {
-+		prev = rd;
-+		udelay(100);
-+		rd = zte_woe_get_rx_rd_idx(woe_id);
-+		if (rd == prev)
-+			return rd;
-+	}
-+	return U32_MAX;
-+}
-+
- void mt7915_zte_woe_exit(struct mt7915_dev *dev)
- {
- 	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
-+	u32 rx_first[ZTE_WOE_MAX_PORTS];
- 	u32 i;
- 
- 	if (!ctx)
-@@ -2099,6 +2254,15 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
- 		if (!b->configured)
- 			continue;
- 		WRITE_ONCE(b->enabled, false);
-+		/*
-+		 * Quiesce WOE and take its RX read index before woe_enable(0):
-+		 * turning the ring off resets that index to 0, and the slots
-+		 * from the real position up to the end of the ring would then
-+		 * be taken for consumed ones and lost at every reload.
-+		 */
-+		woe_set_ser_mode(i, 1U);
-+		mt7915_woe_ser_settle(dev, i);
-+		rx_first[i] = mt7915_woe_rx_rd_stable(i);
- 		woe_enable(i, 0U);
- 		zte_woe_unregister_wifi_ops(i);
- 	}
-@@ -2117,35 +2281,14 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
  	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
  		struct mt7915_woe_band *b = &ctx->bands[i];
+-		u32 loop;
++		u32 rx_first = U32_MAX;
  
--		u32 rx_first = U32_MAX;
--
+ 		if (!b->configured && !b->slab_ready && !b->tx_q && !b->rx_q)
+ 			continue;
  		if (b->configured) {
--			u32 loop;
--
- 			/*
--			 * Quiesce & zero WOE TX/RX cursors + token pools via SER
--			 * so in-flight IDM buffers drain cleanly and subsequent
--			 * mt7915e reloads start from 0-aligned hardware ring
--			 * pointers.
-+			 * Zero WOE TX/RX cursors + token pools, still in SER
-+			 * mode, so in-flight IDM buffers drain cleanly and
-+			 * subsequent mt7915e reloads start from 0-aligned
-+			 * hardware ring pointers.
- 			 */
+ 			WRITE_ONCE(b->enabled, false);
++			woe_set_ser_mode(i, 1U);
++			mt7915_woe_ser_settle(b);
++			/* woe_enable(0) resets the index */
++			rx_first = mt7915_woe_rx_rd_stable(i);
+ 			woe_enable(i, 0U);
+ 			zte_woe_unregister_wifi_ops(i);
 -			woe_set_ser_mode(i, 1U);
 -			for (loop = 0; loop < MT7915_ZTE_WOE_SER_READY_LOOPS;
 -			     loop++) {
@@ -399,41 +515,28 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
 -					break;
 -				udelay(100);
 -			}
- 			zte_woe_rx_slab_poll_recycle(i);
--			/*
--			 * WOE RX read index before SER zeroes it. WOE is already
--			 * disabled here; trust the index once it reads the same
--			 * twice, whether or not SER reported ready.
--			 */
--			rx_first = zte_woe_get_rx_rd_idx(i);
--			udelay(100);
--			if (zte_woe_get_rx_rd_idx(i) != rx_first)
--				rx_first = U32_MAX;
+ 		}
+-		mt7915_zte_woe_drain_wfdma_rxq(b);
+ 		zte_woe_rx_slab_poll_recycle(i);
++		/* nothing left to do here after mt7915_zte_woe_ser_enter() */
++		if (b->slab_ready)
++			mt7915_woe_return_rx_ring(b, rx_first);
+ 		if (b->configured) {
  			woe_ser_reset_tx(i);
  			woe_ser_reset_rx(i);
- 			woe_set_ser_mode(i, 0U);
-@@ -2166,7 +2309,7 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
- 		 * probe finds the slab active and keeps its free ring.
- 		 */
- 		if (b->slab_ready) {
--			u32 kept = mt7915_woe_return_rx_ring(b, rx_first);
-+			u32 kept = mt7915_woe_return_rx_ring(b, rx_first[i]);
- 
- 			if (kept)
- 				dev_warn(dev->mt76.dev,
-@@ -3869,6 +4012,11 @@ static int mt7915_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -4596,6 +4657,11 @@ static int mt7915_woe_debugfs_show(struct seq_file *s, void *unused)
  		seq_printf(s, "band%u: woe%u en=%u tokens=%u..%u (%u)\n", i,
  			   b->woe_id, READ_ONCE(b->enabled), b->token_start,
  			   b->token_end, b->token_end - b->token_start + 1U);
 +		seq_printf(s, "  stall: ser_requests=%u last=%s\n",
 +			   b->tx_stall_ser_resets,
-+			   b->stall_ser == MT7915_WOE_SER_FAILED ? "failed" :
++			   b->stall_ser == MT7915_WOE_SER_FALLBACK ? "fallback" :
 +			   b->stall_ser == MT7915_WOE_SER_PENDING ? "pending" :
 +			   "ok");
  	}
  	return 0;
  }
-@@ -4214,7 +4362,11 @@ void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
+@@ -4962,7 +5028,11 @@ void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
  		zte_woe_ba_bar_ssn_update(wcid, (u8)vport, tid, ssn);
  }
  
@@ -446,10 +549,46 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
  void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev)
  {
  	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
-@@ -4223,22 +4375,35 @@ void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev)
- 	if (!ctx || !READ_ONCE(ctx->active))
- 		return;
+@@ -4976,38 +5046,59 @@ void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev)
+ 	 * Track ALL SER entries (watchdog + firmware L1/full SER) against
+ 	 * the 60s window: on the 3rd SER in 60s, arm atomic full-device
+ 	 * transition to software mt76 inside mt7915_zte_woe_ser_reset().
++	 * A full reset comes here once per firmware load attempt (up to 10),
++	 * which is one SER.
+ 	 */
+-	spin_lock_irqsave(&ctx->ser_rl_lock, flags);
+-	if (!ctx->ser_win_start ||
+-	    time_after(now, ctx->ser_win_start + MT7915_ZTE_WOE_SER_WIN_JIFF)) {
+-		ctx->ser_win_start = now;
+-		ctx->ser_win_cnt = 0;
+-	}
+-	if (ctx->ser_win_cnt < U8_MAX)
+-		ctx->ser_win_cnt++;
+-	ctx->ser_total_cnt++;
+-	if (ctx->ser_win_cnt > MT7915_ZTE_WOE_SER_WIN_MAX)
+-		WRITE_ONCE(ctx->fallback_pending, true);
+-	spin_unlock_irqrestore(&ctx->ser_rl_lock, flags);
++	if (!dev->recovery.hw_full_reset || !READ_ONCE(ctx->ser_full_counted)) {
++		WRITE_ONCE(ctx->ser_full_counted, dev->recovery.hw_full_reset);
++		spin_lock_irqsave(&ctx->ser_rl_lock, flags);
++		if (!ctx->ser_win_start ||
++		    time_after(now, ctx->ser_win_start +
++				    MT7915_ZTE_WOE_SER_WIN_JIFF)) {
++			ctx->ser_win_start = now;
++			ctx->ser_win_cnt = 0;
++		}
++		if (ctx->ser_win_cnt < U8_MAX)
++			ctx->ser_win_cnt++;
++		ctx->ser_total_cnt++;
++		if (ctx->ser_win_cnt > MT7915_ZTE_WOE_SER_WIN_MAX) {
++			ctx->fallback_reason = "3rd_ser_in_60s";
++			WRITE_ONCE(ctx->fallback_pending, true);
++		}
++		spin_unlock_irqrestore(&ctx->ser_rl_lock, flags);
++	}
+ 
  	WRITE_ONCE(ctx->ser_in_progress, true);
+ 	WRITE_ONCE(ctx->state, ZWOE_STATE_SER_QUIESCED);
 +	/* stop every band before waiting for any, as ZTE_offload_SER_flow */
  	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
 -		u32 loop;
@@ -471,7 +610,7 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
 +
 +		if (!b->configured)
 +			continue;
-+		mt7915_woe_ser_settle(dev, i);
++		mt7915_woe_ser_settle(b);
 +		if (!b->slab_ready)
 +			continue;
 +		/*
@@ -492,7 +631,45 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
  	}
  }
  
-@@ -4279,10 +4444,17 @@ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
+@@ -5024,9 +5115,25 @@ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
+ 	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++)
+ 		WRITE_ONCE(ctx->bands[i].need_tx_sync, false);
+ 
++	/*
++	 * WFDMA is off now. No old buffer address may stay on the ring, in
++	 * case the slab has not enough slots to fill all of it again.
++	 */
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt76_queue *q = ctx->bands[i].rx_q;
++		int j;
++
++		if (!ctx->bands[i].configured || !q || !q->desc)
++			continue;
++		for (j = 0; j < q->ndesc; j++) {
++			q->desc[j].buf0 = 0;
++			q->desc[j].ctrl = 0;
++		}
++	}
++
+ 	if (READ_ONCE(ctx->fallback_pending)) {
+ 		mt7915_zte_woe_trip_sw_fallback(dev, dev->mt76.phys[MT_BAND1],
+-						"3rd_ser_in_60s");
++						ctx->fallback_reason);
+ 		return;
+ 	}
+ 
+@@ -5053,15 +5160,21 @@ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
+ 		if (!b->configured)
+ 			continue;
+ 		/*
+-		 * FG-FUS-08/14: Drain stationary [hw_rd .. q->head) WFDMA
+-		 * RXQ4/5 descriptors BEFORE woe_ser_reset_rx() zeros hw_rd,
+-		 * and NEVER call zte_woe_rx_slab_reset() while NPU 38-BAID
+-		 * HW Reorder retains active BA slots across L1 SER.
++		 * FG-FUS-08/14: NEVER call zte_woe_rx_slab_reset() while NPU
++		 * 38-BAID HW Reorder retains active BA slots across L1 SER.
+ 		 */
+-		mt7915_zte_woe_drain_wfdma_rxq(b);
  		mt7915_woe_band_sg_reset(b);
  		skb_queue_purge(&b->punt_q);
  		zte_woe_rx_slab_poll_recycle(i);
@@ -507,12 +684,8 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
 +		woe_enable(i, 0U);
  		woe_ser_reset_tx(i);
  		woe_ser_reset_rx(i);
--		if (b->slab_ready)
--			zte_woe_rx_slab_reset(i);
  		b->rx_ring_wr = 0;
- 		{
- 			unsigned long flags;
-@@ -4294,11 +4466,18 @@ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
+@@ -5075,11 +5188,56 @@ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
  			spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
  			b->stall_ticks = 0;
  			b->stall_have_prev = false;
@@ -528,14 +701,87 @@ Subject: [PATCH] mt7915: woe: keep WOE TX alive across an L1 SER, make the stall
 +		 * the whole datapath. SER mode still holds the traffic.
 +		 */
 +		woe_enable(i, 1U);
++	}
++}
++
++/*
++ * MT7916 L1 SER (force=false) preserves non-zero WFDMA DRX_IDX, and
++ * mt76_queue_rx_reset() sets q->tail = DRX_IDX before refilling
++ * [q->tail .. q->head). Align WOE RX_DESC_Q_RD/WR/CUR and software rx_ring_wr
++ * to q->tail while SER mode still holds WOE. Called right after the refill,
++ * before NAPI can move q->tail.
++ */
++void mt7915_zte_woe_ser_rx_sync(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++	u32 i;
++
++	if (!ctx || !READ_ONCE(ctx->active))
++		return;
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++		u32 start_idx;
++
++		if (!b->configured || !b->rx_q || !b->rx_q->ndesc)
++			continue;
++		spin_lock_bh(&b->rx_q->lock);
++		start_idx = (u32)b->rx_q->tail % (u32)b->rx_q->ndesc;
++		b->rx_ring_wr = start_idx;
++		spin_unlock_bh(&b->rx_q->lock);
++		/* mt7915_zte_woe_ser_reset() has left WOE at 0 */
++		if (!start_idx)
++			continue;
++		/*
++		 * It turns the RX ring off meanwhile. Not woe_enable(): that
++		 * would also restart the TX token ring, which is seeded.
++		 */
++		zte_woe_sync_rx_ring_idx(b->woe_id, start_idx);
++		dev_info(dev->mt76.dev,
++			 "mt7915-woe: WOE%u RX ring starts at %u after SER\n",
++			 i, start_idx);
  	}
  }
  
-@@ -4328,6 +4507,7 @@ void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev)
+@@ -5107,23 +5265,9 @@ void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev)
+ 		}
+ 		if (b->tx_q)
  			mt7915_woe_op_tx_sync_idx(mdev, b->tx_q);
+-		/*
+-		 * MT7916 L1 SER (force=false) preserves non-zero WFDMA DRX_IDX,
+-		 * and mt76_queue_rx_reset() sets q->tail = DRX_IDX before
+-		 * refilling [q->tail .. q->head). Align WOE RX_DESC_Q_RD/WR/CUR
+-		 * and software rx_ring_wr to q->tail before opening SER gate.
+-		 */
+-		if (b->rx_q && b->rx_q->ndesc) {
+-			u32 start_idx;
+-
+-			spin_lock_bh(&b->rx_q->lock);
+-			start_idx = (u32)b->rx_q->tail % (u32)b->rx_q->ndesc;
+-			b->rx_ring_wr = start_idx;
+-			spin_unlock_bh(&b->rx_q->lock);
+-			zte_woe_sync_rx_ring_idx(b->woe_id, start_idx);
+-		}
  		woe_set_ser_mode(i, 0U);
  	}
 +	WRITE_ONCE(ctx->tx_parked, false);
  	WRITE_ONCE(ctx->ser_in_progress, false);
  	mt7915_zte_woe_enable(dev);
- 	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
+ }
+--- a/mt7915/zte_woe.h
++++ b/mt7915/zte_woe.h
+@@ -99,6 +99,7 @@ void mt7915_zte_woe_ba_bar(struct mt7915_dev *dev,
+ 
+ void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev);
+ void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev);
++void mt7915_zte_woe_ser_rx_sync(struct mt7915_dev *dev);
+ void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev);
+ u32 mt7915_zte_woe_band1_ext_csr_mask(const struct mt7915_dev *dev);
+ void mt7915_zte_woe_debugfs_init(struct mt7915_dev *dev, struct dentry *dir);
+@@ -409,6 +410,7 @@ static inline void mt7915_zte_woe_rx_set_direct(struct mt76_rx_status *status,
+ }
+ static inline void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev) { (void)dev; }
+ static inline void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev) { (void)dev; }
++static inline void mt7915_zte_woe_ser_rx_sync(struct mt7915_dev *dev) { (void)dev; }
+ static inline void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev) { (void)dev; }
+ static inline u32 mt7915_zte_woe_band1_ext_csr_mask(const struct mt7915_dev *dev)
+ {

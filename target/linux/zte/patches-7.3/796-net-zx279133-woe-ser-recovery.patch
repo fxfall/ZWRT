@@ -1,13 +1,15 @@
 From: ZWRT <dev@openwrt.org>
 Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an SER or a driver reload
 
-- The BP ring and the RX slab stay in place over an SER and a reload of the
-  Wi-Fi driver. Only what was in flight goes back.
+- The BP ring stays in place over an SER and a reload of the Wi-Fi driver, as the
+  RX slab does since 790. Only what was in flight goes back.
 - woe_enable(i, 0) collects TKPLA before the ring goes off, as the stock np.ko
   does, and uses each record once. A reload could put a buffer into the BP ring
   twice.
 - 512 guard slots keep the IDM prefetch FIFO from wrapping into the write
   pointer of the BP ring.
+- zte_woe_sync_rx_ring_idx() turns the RX ring off while it writes the pointers.
+  WOE keeps the position it has latched otherwise. TX and the token ring stay on.
 - zte_woe_rx_slab_mark_lost(): RX slots that the chip had taken and dropped at
   an SER go back to the slab once the NPU cannot hold them any more.
 - zte_woe_tcf_wait_empty() lets the driver wait until the TCF queues are empty.
@@ -19,7 +21,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
 
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -3030,7 +3030,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+@@ -3038,7 +3038,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
  	irq_set_affinity_and_hint(eth->irqs[3],
  				  cpumask_of(cpumask_local_spread(0, dev_to_node(dev))));
  	irq_set_affinity_and_hint(eth->irqs[4],
@@ -30,7 +32,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  	ret = devm_add_action_or_reset(dev, zx279133_rx_affinity_clear, eth);
  	if (ret)
  		return ret;
-@@ -3120,6 +3122,12 @@ static struct platform_driver zx279133_eth_driver = {
+@@ -3131,6 +3133,12 @@ static struct platform_driver zx279133_eth_driver = {
  	.driver = {
  		.name = "zx279133-eth",
  		.of_match_table = zx279133_eth_of_match,
@@ -142,7 +144,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  	eth->wifi_red_relaxed = false;
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -359,6 +359,40 @@ void zx279133_wifi_tcf_set_active(bool active)
+@@ -367,6 +367,40 @@ void zx279133_wifi_tcf_set_active(bool active)
  	rcu_read_unlock();
  }
  
@@ -185,7 +187,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  	struct zx279133_eth *eth;
 --- a/drivers/net/ethernet/zte/zx279133-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -71,6 +71,14 @@
+@@ -74,6 +74,14 @@
  #define ZTE_WOE_RX_SLAB_LUT_MAX			8192U
  #define ZTE_WOE_RX_SLAB_LUT_NONE		0xffU
  #define ZTE_WOE_RX_SLAB_RECYCLE_BATCH_MAX	64U
@@ -200,7 +202,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  
  static_assert(ZTE_WOE_RX_SLAB_SLOT_SIZE == (1U << ZTE_WOE_RX_SLAB_SLOT_SHIFT));
  static_assert(ZTE_WOE_RX_SLAB_CHUNK_SIZE == (1U << ZTE_WOE_RX_SLAB_CHUNK_SHIFT));
-@@ -115,6 +123,7 @@ static_assert(ZTE_WOE_RX_SLAB_MAX_SLOTS < ZTE_WOE_SPSC_RING_SIZE);
+@@ -118,6 +126,7 @@ static_assert(ZTE_WOE_RX_SLAB_MAX_SLOTS < ZTE_WOE_SPSC_RING_SIZE);
  #define ZTE_WOE_7916_CPU_RING_BAND1	2560U
  #define ZTE_WOE_CPU_RING_MAX		ZTE_WOE_7916_CPU_RING_BAND1
  #define ZTE_WOE_TX_BUFRING_MAX		(ZTE_WOE_TX_TOKRING_OFFSET / 4U)
@@ -208,7 +210,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  
  /*
   * DT layout (G100P: stock woe_global_cfg.dat band sizes) on the &woe node:
-@@ -281,6 +290,12 @@ struct zte_woe_rx_slab {
+@@ -299,6 +308,12 @@ struct zte_woe_rx_slab {
  	atomic64_t rls_in_cnt;
  	atomic64_t cpu_in_cnt;
  	atomic_t		need_wakeup;
@@ -221,7 +223,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  };
  
  struct zte_woe_port_ctx {
-@@ -298,6 +313,7 @@ struct zte_woe_port_ctx {
+@@ -316,6 +331,7 @@ struct zte_woe_port_ctx {
  	bool initialized;
  	bool enabled;
  	bool hw_tx_doorbell;
@@ -229,7 +231,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  	u32 chip_id;
  	u32 cpu_ring_depth;
  	u32 bus_type;
-@@ -871,17 +887,25 @@ bool zx279133_woe_tcf_sync_on_reprogram(bool ppu_armed)
+@@ -899,17 +915,25 @@ bool zx279133_woe_tcf_sync_on_reprogram(bool ppu_armed)
  	return active;
  }
  
@@ -257,7 +259,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  }
  
  /* CPU DMAD / CPU TXD ring depth (stock 1280/2560 on ZX279133 + MT7916) */
-@@ -982,6 +1006,14 @@ static u32 zte_woe_133_drain_tkpla(struct zte_woe_dev *w)
+@@ -1010,6 +1034,14 @@ static u32 zte_woe_133_drain_tkpla(struct zte_woe_dev *w)
  		smp_wmb();
  		WRITE_ONCE(p->token_pa_valid[idx], 1U);
  next_entry:
@@ -272,7 +274,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  		drained++;
  		if (++rdp >= ZTE_WOE_TKPLA_DEPTH)
  			rdp = 0;
-@@ -993,6 +1025,33 @@ static u32 zte_woe_133_drain_tkpla(struct zte_woe_dev *w)
+@@ -1021,6 +1053,33 @@ next_entry:
  	return drained;
  }
  
@@ -306,10 +308,11 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  static void zte_woe_133_tkpla_tasklet_fn(struct tasklet_struct *t)
  {
  	struct zte_woe_dev *w = from_tasklet(w, t, tkpla_tasklet);
-@@ -1070,14 +1129,59 @@ static void zte_woe_sync_tok_in_flight_locked(const struct zte_woe_dev *w,
+@@ -1098,14 +1157,62 @@ static void zte_woe_sync_tok_in_flight_locked(const struct zte_woe_dev *w,
  	}
  }
  
+-/* Pre-populate TX_BUF_RING & TX_TOK_RING (132 LE / 133 BE32+BE16) */
 +/*
 + * Publish ZX279133 IDM_WOE_BP_WR_PTR strictly AFTER BP_SER is cleared and
 + * align buf_ring[] to live IDM_WOE_BP_RD_PTR if RPTR_RST left it non-zero.
@@ -355,10 +358,12 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
 +				     readl(idm + ZX133_IDM_WOE_BP_SER));
 +}
 +
- /* Pre-populate TX_BUF_RING & TX_TOK_RING (132 LE / 133 BE32+BE16) */
--static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
-+static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p,
-+					 bool defer_133_bp_wr)
++/*
++ * Pre-populate TX_BUF_RING & TX_TOK_RING (132 LE / 133 BE32+BE16). On 133 the
++ * caller publishes the write pointer of a BP ring that is seeded for the first
++ * time.
++ */
+ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
  {
  	struct zte_woe_dev *w = p->parent;
  	u32 pool_pa = lower_32_bits(p->ddr_phys + ZTE_WOE_TX_BUF_POOL_OFFSET);
@@ -368,7 +373,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  	bitmap_zero(p->token_deferred, ZTE_WOE_MAX_TOKENS_PER_PORT);
  	p->tok_ring_sw_rd = 0U;
  	p->deferred_head = 0;
-@@ -1090,6 +1194,7 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+@@ -1118,6 +1225,7 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
  		__le16 *tok_ring = (__le16 *)((u8 *)p->ddr_virt +
  					      ZTE_WOE_TX_TOKRING_OFFSET);
  
@@ -376,7 +381,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  		for (i = 0; i < p->buf_ring_depth; i++)
  			buf_ring[i] = cpu_to_le32(pool_pa + i * ZTE_WOE_TX_BUF_SIZE);
  		p->buf_ring_wr = p->buf_ring_depth - 1U;
-@@ -1127,15 +1232,80 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+@@ -1155,15 +1263,74 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
  					      p->buf_ring_off);
  		__be16 *tok_ring = (__be16 *)((u8 *)p->ddr_virt +
  					      ZTE_WOE_TX_TOKRING_OFFSET);
@@ -418,12 +423,6 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
 +				       idm + ZX133_IDM_WOE_BP_MAX_LEN(band));
 +				writel(buf_sz,
 +				       idm + ZX133_IDM_WOE_BP_FILL_MAX_LEN);
-+				if (!defer_133_bp_wr) {
-+					zte_woe_133_publish_bp_wr_locked(w, p,
-+									 idm,
-+									 band);
-+					p->bp_133_seeded = true;
-+				}
 +			}
 +		} else if (p->buf_ring_depth) {
 +			bool bp_reclaimed = false;
@@ -465,7 +464,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  
  		for (i = 0; i < p->tok_ring_depth; i++) {
  			u16 tok = (u16)(p->token_start + i);
-@@ -1149,23 +1319,6 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+@@ -1177,23 +1344,6 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
  		p->tok_ring_wr = p->tok_ring_depth - 1U;
  		dma_wmb();
  
@@ -489,10 +488,48 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  		writel(lower_32_bits(p->ddr_phys + ZTE_WOE_TX_TOKRING_OFFSET),
  		       w->base + ZX133_WOE_TX_TOK_RING_BASE(band));
  		writel(p->tok_ring_wr,
-@@ -1183,6 +1336,27 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
+@@ -1211,6 +1361,65 @@ static void zte_woe_seed_tx_rings_locked(struct zte_woe_port_ctx *p)
  	}
  }
  
++/*
++ * Seed the TX rings after TX_PTR_CLR_RDY, under hw_reg_lock. The first time the
++ * BP ring starts from a cleared read pointer. After that it persists over an SER
++ * and a driver reload: BP_SER, BP_RPTR_RST, BP_RD_PTR and the prefetch FIFO of
++ * the IDM stay as they are, only the buffers that were in flight go back.
++ */
++static void zte_woe_133_reset_seed_locked(struct zte_woe_dev *w,
++					  struct zte_woe_port_ctx *p,
++					  void __iomem *idm, u32 band)
++{
++	if (p->bp_133_seeded) {
++		zte_woe_seed_tx_rings_locked(p);
++		return;
++	}
++	if (idm) {
++		writel(readl(idm + ZX133_IDM_WOE_BP_SER) | BIT(band),
++		       idm + ZX133_IDM_WOE_BP_SER);
++		(void)readl(idm + ZX133_IDM_WOE_BP_SER);
++		/* Zero WR_PTR before RPTR_RST so prefetch FSM starts clean */
++		writel(0U, idm + ZX133_IDM_WOE_BP_WR_PTR(band));
++		(void)readl(idm + ZX133_IDM_WOE_BP_WR_PTR(band));
++		writel(1U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++		(void)readl(idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++		udelay(10);
++		writel(0U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++		(void)readl(idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
++	}
++	zte_woe_seed_tx_rings_locked(p);
++	if (idm) {
++		writel(readl(idm + ZX133_IDM_WOE_BP_SER) & ~BIT(band),
++		       idm + ZX133_IDM_WOE_BP_SER);
++		(void)readl(idm + ZX133_IDM_WOE_BP_SER);
++		udelay(2);
++		zte_woe_133_publish_bp_wr_locked(w, p, idm, band);
++		p->bp_133_seeded = true;
++	}
++}
++
 +/*
 + * Take over what WOE has reported so far, for every port: the TKPLA ring is
 + * shared, and TKPLA_WRP and TOK_RD restart at 0 once the TX rings are off.
@@ -517,28 +554,57 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  static void zte_woe_rx_recycle_tasklet_fn(struct tasklet_struct *t)
  {
  	struct zte_woe_port_ctx *p = from_tasklet(p, t, rx_recycle_tasklet);
-@@ -2674,7 +2848,7 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
- 	base_pa = lower_32_bits(p->ddr_phys);
- 	if (zte_woe_is_132(w)) {
- 		zte_woe_132_program_mt7916_fmt(p);
--		zte_woe_seed_tx_rings_locked(p);
-+		zte_woe_seed_tx_rings_locked(p, false);
- 
- 		zte_woe_writel(p, ZX132_WOE_TX_TXD_RING_BASE,
- 			       base_pa + ZTE_WOE_TX_TXDRING_OFFSET);
-@@ -2721,7 +2895,10 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+@@ -2756,20 +2965,7 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
  
  		zte_woe_133_program_mt7916_fmt(w);
  		zte_woe_133_tcf_activate_locked(w);
--		zte_woe_seed_tx_rings_locked(p);
+-		if (p->initialized && w->tkpla_initialized) {
+-			unsigned long tflags;
+-			u32 raw_wrp;
+-
+-			(void)zte_woe_133_drain_tkpla(w);
+-			spin_lock_irqsave(&w->tkpla_lock, tflags);
+-			raw_wrp = readl(w->base + ZX133_WOE_TKPLA_WRP);
+-			if (likely(raw_wrp < ZTE_WOE_TKPLA_DEPTH)) {
+-				w->tkpla_rdp = raw_wrp;
+-				writel(w->tkpla_rdp,
+-				       w->base + ZX133_WOE_TKPLA_RDP);
+-			}
+-			spin_unlock_irqrestore(&w->tkpla_lock, tflags);
+-		}
 +		zte_woe_133_drain_tkpla_all(w);
-+		if (p->bp_133_seeded)
-+			zte_woe_sync_tok_in_flight_locked(w, p);
-+		zte_woe_seed_tx_rings_locked(p, false);
+ 
+ 		spin_lock_irqsave(&w->hw_reg_lock, hflags);
+ 		writel(readl(w->base + ZX133_WOE_PTR_SET_EN) | BIT(6U + ring),
+@@ -2777,17 +2973,7 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+ 		writel(clr_bits, w->base + ZX133_WOE_TX_PTR_CLR_RDY);
+ 		udelay(10);
+ 		writel(0U, w->base + ZX133_WOE_TX_PTR_CLR_RDY);
+-		if (idm) {
+-			writel(readl(idm + ZX133_IDM_WOE_BP_SER) | BIT(band),
+-			       idm + ZX133_IDM_WOE_BP_SER);
+-			writel(1U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
+-			udelay(5);
+-			writel(0U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
+-		}
+-		zte_woe_seed_tx_rings_locked(p);
+-		if (idm)
+-			writel(readl(idm + ZX133_IDM_WOE_BP_SER) & ~BIT(band),
+-			       idm + ZX133_IDM_WOE_BP_SER);
++		zte_woe_133_reset_seed_locked(w, p, idm, band);
  
  		writel(base_pa + zte_woe_tx_txd_off(p),
  		       w->base + ZX133_WOE_TX_TXD_RING_BASE(ring));
-@@ -2858,15 +3035,24 @@ int woe_enable(u32 woe_id, u32 enable)
+@@ -2812,6 +2998,8 @@ void *woe_init_all(u32 woe_id, u32 chip_id, u32 bus_type)
+ 		writel(readl(w->base + ZX133_WOE_PTR_SET_EN) & ~BIT(6U + ring),
+ 		       w->base + ZX133_WOE_PTR_SET_EN);
+ 		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
++		/* TX_PTR_CLR_RDY has restarted the shared TKPLA_WRP */
++		zte_woe_133_resync_tkpla(w);
+ 
+ 		/*
+ 		 * Route CPU DMAD band -> TX DMAD ring & TX ring -> band.
+@@ -2927,15 +3115,24 @@ int woe_enable(u32 woe_id, u32 enable)
  		unsigned long hflags;
  		u32 v;
  		bool any_still_on = false;
@@ -565,7 +631,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  		}
  
  		spin_lock_irqsave(&w->hw_reg_lock, hflags);
-@@ -2922,7 +3108,12 @@ int woe_enable(u32 woe_id, u32 enable)
+@@ -2991,7 +3188,12 @@ int woe_enable(u32 woe_id, u32 enable)
  			val &= ~(ZTE_WOE_CTRL_ENABLE | ZTE_WOE_CTRL_TX_EN |
  				 ZTE_WOE_CTRL_RX_EN);
  		writel(val, w->base + ZX133_WOE_CTRL);
@@ -578,7 +644,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  	}
  	mutex_unlock(&w->lock);
  
-@@ -3094,7 +3285,7 @@ int woe_ser_reset_tx(u32 woe_id)
+@@ -3167,7 +3369,7 @@ int woe_ser_reset_tx(u32 woe_id)
  		bool other_active = false;
  		u32 j;
  
@@ -587,7 +653,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  		for (j = 0; j < ZTE_WOE_MAX_PORTS; j++) {
  			if (j != woe_id && READ_ONCE(w->ports[j].enabled)) {
  				other_active = true;
-@@ -3111,10 +3302,26 @@ int woe_ser_reset_tx(u32 woe_id)
+@@ -3184,10 +3386,26 @@ int woe_ser_reset_tx(u32 woe_id)
  				writel(w->tkpla_rdp, w->base + ZX133_WOE_TKPLA_RDP);
  			}
  			spin_unlock_irqrestore(&w->tkpla_lock, tflags);
@@ -614,16 +680,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  	if (zte_woe_is_132(w)) {
  		zte_woe_writel(p, ZX132_WOE_TX_RESET_PTRS, 0xffU);
  		(void)readl_poll_timeout_atomic(p->regs + ZX132_WOE_TX_RESET_PTRS,
-@@ -3126,7 +3333,7 @@ int woe_ser_reset_tx(u32 woe_id)
- 		zte_woe_writel(p, ZX132_WOE_TX_TXD_RING_RD, 0U);
- 		zte_woe_writel(p, ZX132_WOE_TX_INT_STATUS, 0U);
- 		(void)zte_woe_readl(p, ZX132_WOE_TX_INT_STATUS);
--		zte_woe_seed_tx_rings_locked(p);
-+		zte_woe_seed_tx_rings_locked(p, false);
- 	} else {
- 		u32 band = zte_woe_133_band(woe_id);
- 		u32 ring = zte_woe_133_ring(woe_id);
-@@ -3146,17 +3353,37 @@ int woe_ser_reset_tx(u32 woe_id)
+@@ -3219,17 +3437,7 @@ int woe_ser_reset_tx(u32 woe_id)
  		writel(0U, w->base + ZX133_WOE_TX_CPU_DMAD_WR(band));
  		writel(0U, w->base + ZX133_WOE_TX_CPU_DMAD_RD_UPD(band));
  		writel(0U, w->base + ZX133_WOE_TX_TXD_RING_RD(ring));
@@ -633,46 +690,22 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
 -			writel(1U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
 -			udelay(5);
 -			writel(0U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
-+		if (p->bp_133_seeded) {
-+			/*
-+			 * Persistent IDM_WOE_BP across reload/SER: leave BP_SER,
-+			 * BP_RPTR_RST, BP_RD_PTR and IDM's prefetch FIFO intact;
-+			 * reclaim unfreed token_pa_valid[] PAs and re-seed tokens.
-+			 */
-+			zte_woe_seed_tx_rings_locked(p, false);
-+		} else {
-+			if (idm) {
-+				writel(readl(idm + ZX133_IDM_WOE_BP_SER) | BIT(band),
-+				       idm + ZX133_IDM_WOE_BP_SER);
-+				(void)readl(idm + ZX133_IDM_WOE_BP_SER);
-+				/* Zero WR_PTR before RPTR_RST so prefetch FSM starts clean */
-+				writel(0U, idm + ZX133_IDM_WOE_BP_WR_PTR(band));
-+				(void)readl(idm + ZX133_IDM_WOE_BP_WR_PTR(band));
-+				writel(1U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
-+				(void)readl(idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
-+				udelay(10);
-+				writel(0U, idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
-+				(void)readl(idm + ZX133_IDM_WOE_BP_RPTR_RST(band));
-+			}
-+			zte_woe_seed_tx_rings_locked(p, true);
-+			if (idm) {
-+				writel(readl(idm + ZX133_IDM_WOE_BP_SER) & ~BIT(band),
-+				       idm + ZX133_IDM_WOE_BP_SER);
-+				(void)readl(idm + ZX133_IDM_WOE_BP_SER);
-+				udelay(2);
-+				zte_woe_133_publish_bp_wr_locked(w, p, idm, band);
-+				p->bp_133_seeded = true;
-+			}
- 		}
+-		}
 -		zte_woe_seed_tx_rings_locked(p);
 -		if (idm)
 -			writel(readl(idm + ZX133_IDM_WOE_BP_SER) & ~BIT(band),
 -			       idm + ZX133_IDM_WOE_BP_SER);
++		zte_woe_133_reset_seed_locked(w, p, idm, band);
  		writel(readl(w->base + ZX133_WOE_PTR_SET_EN) & ~BIT(6U + ring),
  		       w->base + ZX133_WOE_PTR_SET_EN);
  		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
-@@ -3175,6 +3402,14 @@ int woe_ser_reset_tx(u32 woe_id)
+@@ -3246,11 +3454,16 @@ int woe_ser_reset_tx(u32 woe_id)
+ 	p->woe_txd_rd = 0;
+ 	p->last_notified_wr = 0;
  	p->last_txd_rd = 0;
+-	p->deferred_head = 0;
+-	p->deferred_tail = 0;
+-	p->deferred_free_cnt = 0;
  	p->consec_empty_tx_irqs = 0;
  	spin_unlock_irqrestore(&p->tx_lock, flags);
 +
@@ -686,7 +719,46 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  	return 0;
  }
  EXPORT_SYMBOL_GPL(woe_ser_reset_tx);
-@@ -3804,7 +4039,8 @@ static void zte_woe_rx_slab_seed_locked(struct zte_woe_rx_slab *slab)
+@@ -3514,16 +3727,29 @@ int zte_woe_sync_rx_ring_idx(u32 woe_id, u32 start_idx)
+ 	if (!p->rx_ring_depth || start_idx >= p->rx_ring_depth)
+ 		start_idx = 0U;
+ 
++	/*
++	 * The RX ring is off while its pointers change, or WOE keeps the
++	 * position it has latched. Leave TX alone: woe_enable() would restart
++	 * the token ring read pointer behind the back of tok_ring_sw_rd.
++	 */
+ 	spin_lock_irqsave(&p->tx_lock, flags);
+ 	if (zte_woe_is_132(w)) {
++		u32 ctrl = zte_woe_readl(p, ZX132_WOE_CTRL);
++
++		zte_woe_writel(p, ZX132_WOE_CTRL, ctrl & ~ZTE_WOE_CTRL_RX_EN);
++		(void)zte_woe_readl(p, ZX132_WOE_CTRL);
+ 		zte_woe_writel(p, ZX132_WOE_RX_DESC_Q_WR, start_idx);
+ 		zte_woe_writel(p, ZX132_WOE_RX_DESC_Q_CPU_RD_PTR, start_idx);
++		zte_woe_writel(p, ZX132_WOE_CTRL, ctrl);
+ 	} else {
+ 		u32 ring = zte_woe_133_ring(woe_id);
+ 		unsigned long hflags;
+-		u32 ptr_en;
++		u32 ptr_en, rx_en;
+ 
+ 		spin_lock_irqsave(&w->hw_reg_lock, hflags);
++		rx_en = readl(w->base + ZX133_WOE_RX_RING_EN);
++		writel(rx_en & ~BIT(ring), w->base + ZX133_WOE_RX_RING_EN);
++		(void)readl(w->base + ZX133_WOE_RX_RING_EN);
+ 		ptr_en = readl(w->base + ZX133_WOE_PTR_SET_EN);
+ 		writel(ptr_en | BIT(ring), w->base + ZX133_WOE_PTR_SET_EN);
+ 		writel(start_idx, w->base + ZX133_WOE_RX_CPU_RD_SOFT(ring));
+@@ -3533,6 +3759,7 @@ int zte_woe_sync_rx_ring_idx(u32 woe_id, u32 start_idx)
+ 		writel(start_idx, w->base + ZX133_WOE_RX_CUR_PTR(ring));
+ 		(void)readl(w->base + ZX133_WOE_RX_CUR_PTR(ring));
+ 		writel(ptr_en & ~BIT(ring), w->base + ZX133_WOE_PTR_SET_EN);
++		writel(rx_en, w->base + ZX133_WOE_RX_RING_EN);
+ 		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
+ 	}
+ 	spin_unlock_irqrestore(&p->tx_lock, flags);
+@@ -3918,7 +4145,8 @@ static void zte_woe_rx_slab_seed_locked(struct zte_woe_rx_slab *slab)
  				 (s << ZTE_WOE_RX_SLAB_SLOT_SHIFT);
  
  			slab->slot_pa[idx] = pa;
@@ -696,7 +768,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  			slab->free_ring.entries[idx] = idx;
  		}
  	}
-@@ -3832,6 +4068,8 @@ static void zte_woe_rx_slab_exit_locked(struct zte_woe_dev *w,
+@@ -4060,6 +4288,8 @@ static void zte_woe_rx_slab_exit_locked(struct zte_woe_dev *w,
  
  	/* Ensure all softirq/NAPI IDM recycle readers observe active == false */
  	synchronize_rcu();
@@ -704,27 +776,18 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
 +	slab->lost_cnt = 0;
  
  	for (c = 0; c < slab->num_chunks; c++) {
- 		if (slab->chunk_va[c]) {
-@@ -3889,11 +4127,13 @@ int zte_woe_rx_slab_init(u32 woe_id, u32 num_slots)
+ 		DECLARE_BITMAP(in_flight_bm, ZTE_WOE_RX_SLAB_SLOTS_PER_CHUNK);
+@@ -4073,7 +4303,8 @@ static void zte_woe_rx_slab_exit_locked(struct zte_woe_dev *w,
+ 				u32 idx = (c << ZTE_WOE_RX_SLAB_SLOTS_PER_CHUNK_SHIFT) + s;
  
- 	if (slab->active) {
- 		if (slab->num_chunks >= want_chunks) {
--			unsigned long flags;
--
--			spin_lock_irqsave(&slab->prod_lock, flags);
--			zte_woe_rx_slab_seed_locked(slab);
--			spin_unlock_irqrestore(&slab->prod_lock, flags);
-+			/*
-+			 * Keep live free_ring & slot_in_pool[] intact across
-+			 * Wi-Fi reload/SER: 1..31 PAs may remain coalesced in
-+			 * IDM FREE_RING2's 32-entry FIFO with slot_in_pool==0;
-+			 * re-seeding would cause dup recycles and live DMA
-+			 * buffer aliasing on the first 32 packets after reload.
-+			 */
- 			mutex_unlock(&w->lock);
- 			zx279133_wifi_sync_rls_irq();
- 			return 0;
-@@ -4009,6 +4249,7 @@ int zte_woe_rx_slab_init(u32 woe_id, u32 num_slots)
+ 				if (idx < slab->num_slots &&
+-				    !READ_ONCE(slab->slot_in_pool[idx])) {
++				    READ_ONCE(slab->slot_in_pool[idx]) !=
++				    ZTE_WOE_RX_SLOT_POOL) {
+ 					__set_bit(s, in_flight_bm);
+ 					in_flight++;
+ 				}
+@@ -4285,6 +4516,7 @@ int zte_woe_rx_slab_init(u32 woe_id, u32 num_slots)
  	atomic64_set(&slab->unknown_pa_cnt, 0);
  	atomic64_set(&slab->empty_cnt, 0);
  	atomic_set(&slab->need_wakeup, 0);
@@ -732,7 +795,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  
  	zte_woe_rx_slab_seed_locked(slab);
  	smp_store_release(&slab->active, true);
-@@ -4092,7 +4333,7 @@ u32 zte_woe_rx_slab_pop_batch(u32 woe_id, u32 *pa_out, u32 max_count)
+@@ -4368,7 +4600,7 @@ u32 zte_woe_rx_slab_pop_batch(u32 woe_id, u32 *pa_out, u32 max_count)
  		u32 slot_idx = r->entries[cons];
  
  		cons = (cons + 1U) & r->mask;
@@ -741,17 +804,17 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  		pa_out[i] = slab->slot_pa[slot_idx];
  	}
  	smp_store_release(&r->cons, cons);
-@@ -4165,7 +4406,8 @@ static u32 zte_woe_rx_slab_recycle_port_batch(struct zte_woe_port_ctx *p,
+@@ -4441,7 +4673,8 @@ static u32 zte_woe_rx_slab_recycle_port_batch(struct zte_woe_port_ctx *p,
  			miss_pas[misses++] = pa;
  			continue;
  		}
 -		if (unlikely(READ_ONCE(slab->slot_in_pool[slot_idx]))) {
 +		if (unlikely(READ_ONCE(slab->slot_in_pool[slot_idx]) ==
 +			     ZTE_WOE_RX_SLOT_POOL)) {
- 			dups++;
+ 			if (!ser_drain)
+ 				dups++;
  			continue;
- 		}
-@@ -4175,7 +4417,7 @@ static u32 zte_woe_rx_slab_recycle_port_batch(struct zte_woe_port_ctx *p,
+@@ -4452,7 +4685,7 @@ static u32 zte_woe_rx_slab_recycle_port_batch(struct zte_woe_port_ctx *p,
  			if (unlikely(next == cons))
  				continue;
  		}
@@ -760,7 +823,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  		r->entries[prod] = slot_idx;
  		prod = next;
  		recycled++;
-@@ -4323,6 +4565,101 @@ void zte_woe_rx_slab_poll_recycle(u32 woe_id)
+@@ -4621,6 +4854,101 @@ void zte_woe_rx_slab_poll_recycle(u32 woe_id)
  }
  EXPORT_SYMBOL_GPL(zte_woe_rx_slab_poll_recycle);
  
@@ -862,7 +925,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  u32 zte_woe_rx_slab_avail(u32 woe_id)
  {
  	struct zte_woe_dev *w = READ_ONCE(g_zte_woe);
-@@ -4479,13 +4816,31 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -4807,13 +5135,31 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
  			   (long long)atomic64_read(&p->irq_storm_heals),
  			   (long long)atomic64_read(&p->tx_dup_free),
  			   (long long)atomic64_read(&p->tx_bad_didx));
@@ -901,7 +964,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  		if (smp_load_acquire(&p->rx_slab.active)) {
  			seq_printf(s,
  				   "  rx_slab: chunks=%u slots=%u avail=%u pa=%#x..%#x pop=%lld rec=%lld dup=%lld unk=%lld empty=%lld\n",
-@@ -4498,9 +4853,11 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
+@@ -4826,9 +5172,11 @@ static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
  				   (long long)atomic64_read(&p->rx_slab.unknown_pa_cnt),
  				   (long long)atomic64_read(&p->rx_slab.empty_cnt));
  			seq_printf(s,
@@ -915,7 +978,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  		}
  		{
  			unsigned long lh = READ_ONCE(p->last_heal_jiffies);
-@@ -4718,6 +5075,8 @@ static int zx279133_woe_probe(struct platform_device *pdev)
+@@ -5052,6 +5400,8 @@ static int zx279133_woe_probe(struct platform_device *pdev)
  		p->woe_id = i;
  		spin_lock_init(&p->tx_lock);
  		spin_lock_init(&p->rx_slab.prod_lock);
@@ -924,7 +987,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  		INIT_DELAYED_WORK(&p->irq_heal_work, zte_woe_irq_heal_work_fn);
  		tasklet_setup(&p->rx_recycle_tasklet,
  			      zte_woe_rx_recycle_tasklet_fn);
-@@ -4875,5 +5234,7 @@ struct platform_driver zx279133_woe_driver = {
+@@ -5210,5 +5560,7 @@ struct platform_driver zx279133_woe_driver = {
  	.driver = {
  		.name = "zx279133-woe",
  		.of_match_table = zx279133_woe_of_match,
@@ -934,7 +997,7 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  };
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1796,7 +1796,8 @@ struct zx279133_eth {
+@@ -1797,7 +1797,8 @@ struct zx279133_eth {
  	bool wifi_woe_hw_active;
  	bool wifi_woe_ppu_armed;
  	bool wifi_red_relaxed;
@@ -961,11 +1024,11 @@ Subject: [PATCH] net: zte: zx279133: WOE: keep buffers and tokens right over an 
  int zte_woe_get_tcf_status(struct zte_woe_tcf_status *st);
  int zte_woe_get_ring_info(u32 woe_id, struct zte_woe_ring_info *info);
  int zte_woe_register_wifi_ops(u32 woe_id, const struct zte_woe_wifi_ops *ops,
-@@ -543,6 +551,7 @@ bool zte_woe_rx_slab_recycle_any(u32 hint_woe_id, u32 pa);
+@@ -558,6 +566,7 @@ bool zte_woe_rx_slab_recycle_any(u32 hint_woe_id, u32 pa);
  void zte_woe_rx_slab_recycle_batch(u32 hint_woe_id, const u32 *pas, u32 count);
  void *zte_woe_rx_slab_pa_to_va(u32 woe_id, u32 pa, u32 *slot_pa_out);
  void zte_woe_rx_slab_poll_recycle(u32 woe_id);
 +void zte_woe_rx_slab_mark_lost(u32 woe_id);
  u32 zte_woe_rx_slab_avail(u32 woe_id);
  bool zte_woe_rx_slab_any_active(void);
- 
+ bool zte_woe_rx_slab_get_stats(u32 woe_id, struct zte_woe_rx_slab_stats *st);

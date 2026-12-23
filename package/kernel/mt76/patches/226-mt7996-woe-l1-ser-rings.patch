@@ -17,8 +17,8 @@ Subject: [PATCH] mt7996: woe: turn the WOE rings off around the SER pointer clea
 - RXDMAD_C entries the RRO had filled and WOE had not taken were dropped with
   their slab slots at every SER; the slab is persistent, so they stayed lost
   until a reboot. Return them, using the WOE read index from ser_enter.
-- The SER wait looked at woe_get_ser_tx_ready(), which on ZX279133 reads the
-  pointer-clear register and is never true (TCF mode skipped it). Wait for the
+- The SER wait looked at woe_get_ser_tx_ready(). ZX279133 has no TX idle bit, so
+  that says ready as soon as SER mode is on (TCF mode skipped it). Wait for the
   TX ring indexes to stand still. The unload path uses the same helper.
 - debugfs zte_woe: DMA_IDX before and after the last SER, RXDMAD_C rd/wr.
 
@@ -121,8 +121,8 @@ a device.
 +/*
 + * Wait until WOE stopped moving after woe_set_ser_mode(1): RX counters
 + * balanced and both TX ring indexes standing still. woe_get_ser_tx_ready() is
-+ * no help on ZX279133: it reads 0x4750, the pointer-clear register, so it never
-+ * becomes true. Stock woe_tx_ring_ser() compares the ring counters too.
++ * no help on ZX279133: there is no TX idle bit, so it says ready as soon as SER
++ * mode is on. Stock woe_tx_ring_ser() compares the ring counters too.
 + */
 +static void mt7996_woe_ser_settle(struct mt7996_dev *dev, u32 woe_id)
 +{

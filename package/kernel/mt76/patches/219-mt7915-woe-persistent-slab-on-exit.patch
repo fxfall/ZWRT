@@ -7,41 +7,106 @@ Subject: [PATCH] mt7915: woe: keep the RX slab across driver unload
   trapped buffers and IDM FREE_RING2 could still hold up to 31 slot PAs.
   Any of that DMA after the free lands in pages the kernel has reused.
 - Keep the slab, as mt7996 does since 217: the next probe finds it active
-  and keeps its free ring (kernel patch 796 no longer re-seeds an active slab).
+  and keeps its free ring (kernel patch 790 does not seed an active slab again).
 - Return the slots still posted on the RX ring to the slab: entries before
   the WOE RX read index went to WOE and come back through the IDM FREE
-  rings, so only [rd..head) is returned. The read index is read before the
-  SER reset and trusted when two reads 100 us apart agree. Otherwise
-  nothing is returned and a warning gives the number of slots kept out.
+  rings, so only [rd..head) is returned. The index was read after
+  woe_enable(0), which zeroes it, so each reload lost the slots from the real
+  position to the end of the ring. Now hold WOE in SER mode, wait until its
+  ring indexes stand still, and read the index then. If it does not settle
+  within 5 ms, nothing is returned and a warning gives the number of slots
+  kept out.
+- woe_get_ser_tx_ready() is no idle test on ZX279133: it says ready as soon
+  as SER mode is on. mt7915_woe_ser_settle() compares the TX ring indexes.
 - The SER reset path (mt7915_zte_woe_ser_reset) is unchanged.
 
 --- a/mt7915/zte_woe.c
 +++ b/mt7915/zte_woe.c
-@@ -1995,6 +1995,54 @@ void mt7915_zte_woe_enable(struct mt7915_dev *dev)
- 	}
+@@ -94,6 +94,7 @@ MODULE_PARM_DESC(zte_woe_desync_ms,
+ #define MT7915_ZTE_WOE_SER_WIN_JIFF	(60 * HZ)
+ #define MT7915_ZTE_WOE_SER_WIN_MAX	2U
+ #define MT7915_ZTE_WOE_LOWMEM_PAGES	(288UL << (20 - PAGE_SHIFT))
++#define MT7915_ZTE_WOE_SER_SETTLE_MS		50U
+ #define MT7915_ZTE_WOE_SER_READY_LOOPS		500U /* 500 x 100 us = 50 ms */
+ #define MT7915_ZTE_WOE_STA_POLL_JIFFIES		(HZ / 4)
+ #define MT7915_ZTE_WOE_RX_RATE_JIFFIES		(HZ / 4)
+@@ -1665,6 +1666,111 @@ static int mt7915_woe_op_rx_process(struct mt76_dev *mdev,
+ 	return done;
  }
  
 +/*
-+ * Driver unload: give the slab slots still posted on the MT7916 RX ring
-+ * back to the persistent WOE rx_slab. [tail..first) were consumed by WOE HW
-+ * and come back through the IDM FREE rings, so they are only dropped from
-+ * the ring; [first..head) were never handed to WOE. With first unknown,
-+ * nothing is returned, so no slot that may still be in flight is handed
-+ * out twice; the caller warns with the count, as those slots stay lost
-+ * until the slab is rebuilt. Returns the number of slots not returned.
++ * Wait until WOE stopped moving after woe_set_ser_mode(1): RX counters
++ * balanced and TX idle. ZX279132 has a TX idle bit. ZX279133 has none, and
++ * woe_get_ser_tx_ready() says ready there as soon as SER mode is on, so wait
++ * until both TX ring indexes stand still.
++ */
++static void mt7915_woe_ser_settle(struct mt7915_woe_band *b)
++{
++	struct zte_woe_tx_stall_snap snap = {};
++	u32 wr = U32_MAX, rd = U32_MAX, loop;
++	bool rx = false, tx = false;
++
++	for (loop = 0; loop < MT7915_ZTE_WOE_SER_SETTLE_MS; loop++) {
++		usleep_range(1000, 1200);
++		rx = woe_get_ser_rx_ready(b->woe_id);
++		(void)zte_woe_get_tx_stall_snapshot(b->woe_id, &snap);
++		if (b->info.is_zx279132)
++			tx = woe_get_ser_tx_ready(b->woe_id);
++		else
++			tx = snap.woe_dmad_wr == wr && snap.cpu_dmad_rd == rd;
++		wr = snap.woe_dmad_wr;
++		rd = snap.cpu_dmad_rd;
++		if (rx && tx)
++			return;
++	}
++	dev_warn(b->parent->dev->mt76.dev,
++		 "mt7915-woe: WOE%u still busy at SER (tx=%u rx=%u)\n",
++		 b->woe_id, !tx, !rx);
++}
++
++/*
++ * WOE RX read index once it stands still, U32_MAX if it does not. Try for a few
++ * ms: without it the slots on the ring are lost to the slab until a reboot.
++ * Call it before woe_enable(0) and woe_ser_reset_rx(), both zero the index.
++ */
++static u32 mt7915_woe_rx_rd_stable(u32 woe_id)
++{
++	u32 prev, rd = zte_woe_get_rx_rd_idx(woe_id), loop;
++
++	for (loop = 0; loop < 50U; loop++) {
++		prev = rd;
++		udelay(100);
++		rd = zte_woe_get_rx_rd_idx(woe_id);
++		if (rd == prev)
++			return rd;
++	}
++	return U32_MAX;
++}
++
++/*
++ * Empty the software side of the MT7916 RX ring and give the slab slots that
++ * are still posted on it back to the persistent WOE rx_slab. [tail..first)
++ * were consumed by WOE HW and come back through the IDM FREE rings, so they
++ * are only dropped from the ring; [first..head) were never handed to WOE.
++ * With first unknown, nothing is returned, so no slot that may still be in
++ * flight is handed out twice; the caller warns with the count, as those slots
++ * stay lost until the slab is rebuilt. Returns the number of slots not
++ * returned.
++ *
++ * The descriptors are left alone: WFDMA may still run.
 + */
 +static u32 mt7915_woe_return_rx_ring(struct mt7915_woe_band *b, u32 first)
 +{
 +	struct mt76_queue *q = b->rx_q;
-+	u32 pas[64], n = 0;
++	u32 pas[64], n = 0, kept = 0;
++	bool known;
 +
 +	if (!q || !q->ndesc || !q->entry)
 +		return 0;
-+	if (first >= (u32)q->ndesc)
-+		return q->queued;
++	known = first < (u32)q->ndesc;
 +
 +	spin_lock_bh(&q->lock);
-+	while (q->queued > 0 && q->tail != first) {
++	while (known && q->queued > 0 && q->tail != first) {
 +		q->entry[q->tail].dma_addr[0] = 0;
 +		q->tail = (q->tail + 1U) % q->ndesc;
 +		q->queued--;
@@ -55,9 +120,14 @@ Subject: [PATCH] mt7915: woe: keep the RX slab across driver unload
 +		q->queued--;
 +		if (!pa)
 +			continue;
++		if (!known) {
++			kept++;
++			continue;
++		}
 +		pas[n++] = pa;
++		b->rx_ser_drained_slots++;
 +		if (n == ARRAY_SIZE(pas)) {
-+			zte_woe_rx_slab_recycle_batch(b->woe_id, pas, n);
++			zte_woe_rx_slab_recycle_ser_batch(b->woe_id, pas, n);
 +			n = 0;
 +		}
 +	}
@@ -65,50 +135,76 @@ Subject: [PATCH] mt7915: woe: keep the RX slab across driver unload
 +	q->tail = 0;
 +	spin_unlock_bh(&q->lock);
 +	if (n)
-+		zte_woe_rx_slab_recycle_batch(b->woe_id, pas, n);
-+	return 0;
++		zte_woe_rx_slab_recycle_ser_batch(b->woe_id, pas, n);
++	return kept;
 +}
 +
+ /*
+  * Drain unconsumed stationary WFDMA RXQ4/5 descriptors [hw_rd .. q->head)
+  * back into the coherent RX slab SPSC pool in 32-PA batches (128 B stack).
+@@ -2545,6 +2651,7 @@ void mt7915_zte_woe_enable(struct mt7915_dev *dev)
  void mt7915_zte_woe_exit(struct mt7915_dev *dev)
  {
- 	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
-@@ -2035,14 +2083,16 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+ 	struct mt7915_zte_woe_ctx *ctx = READ_ONCE(dev->zwoe_ctx);
++	u32 rx_first[ZTE_WOE_MAX_PORTS];
+ 	u32 i;
+ 
+ 	if (!ctx)
+@@ -2577,6 +2684,15 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+ 		if (!b->configured)
+ 			continue;
+ 		WRITE_ONCE(b->enabled, false);
++		/*
++		 * Quiesce WOE and take its RX read index before woe_enable(0):
++		 * turning the ring off resets that index to 0, and the slots
++		 * from the real position up to the end of the ring would then
++		 * be taken for consumed ones and lost at every reload.
++		 */
++		woe_set_ser_mode(i, 1U);
++		mt7915_woe_ser_settle(b);
++		rx_first[i] = mt7915_woe_rx_rd_stable(i);
+ 		woe_enable(i, 0U);
+ 		zte_woe_unregister_wifi_ops(i);
+ 	}
+@@ -2589,27 +2705,17 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+ 	}
+ 
  	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
- 		struct mt7915_woe_band *b = &ctx->bands[i];
+-		struct mt7915_woe_band *b = &ctx->bands[i];
+-
+-		if (b->configured) {
+-			u32 loop;
+-
+-			woe_set_ser_mode(i, 1U);
+-			for (loop = 0; loop < MT7915_ZTE_WOE_SER_READY_LOOPS;
+-			     loop++) {
+-				if (woe_get_ser_tx_ready(i) &&
+-				    woe_get_ser_rx_ready(i))
+-					break;
+-				udelay(100);
+-			}
+-		}
+-		mt7915_zte_woe_drain_wfdma_rxq(b);
++		if (!ctx->bands[i].configured)
++			continue;
++		/*
++		 * Zero WOE TX/RX cursors + token pools, still in SER mode, so
++		 * that the next mt7915e load starts from 0-aligned hardware
++		 * ring pointers.
++		 */
+ 		zte_woe_rx_slab_poll_recycle(i);
+-		if (b->configured) {
+-			woe_ser_reset_tx(i);
+-			woe_ser_reset_rx(i);
+-			woe_set_ser_mode(i, 0U);
+-		}
++		woe_ser_reset_tx(i);
++		woe_ser_reset_rx(i);
++		woe_set_ser_mode(i, 0U);
+ 	}
  
-+		u32 rx_first = U32_MAX;
-+
- 		if (b->configured) {
- 			u32 loop;
- 
- 			/*
- 			 * Quiesce & zero WOE TX/RX cursors + token pools via SER
--			 * BEFORE freeing coherent RX slab memory so in-flight IDM
--			 * buffers drain cleanly and subsequent mt7915e reloads
--			 * start from 0-aligned hardware ring pointers.
-+			 * so in-flight IDM buffers drain cleanly and subsequent
-+			 * mt7915e reloads start from 0-aligned hardware ring
-+			 * pointers.
- 			 */
- 			woe_set_ser_mode(i, 1U);
- 			for (loop = 0; loop < MT7915_ZTE_WOE_SER_READY_LOOPS;
-@@ -2053,6 +2103,15 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
- 				udelay(100);
- 			}
- 			zte_woe_rx_slab_poll_recycle(i);
-+			/*
-+			 * WOE RX read index before SER zeroes it. WOE is already
-+			 * disabled here; trust the index once it reads the same
-+			 * twice, whether or not SER reported ready.
-+			 */
-+			rx_first = zte_woe_get_rx_rd_idx(i);
-+			udelay(100);
-+			if (zte_woe_get_rx_rd_idx(i) != rx_first)
-+				rx_first = U32_MAX;
- 			woe_ser_reset_tx(i);
- 			woe_ser_reset_rx(i);
- 			woe_set_ser_mode(i, 0U);
-@@ -2063,8 +2122,22 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+ 	usleep_range(4000, 6000);
+@@ -2633,9 +2739,25 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
  			b->tx_q->flags &= ~MT_QFLAG_ZTE_WOE_TX;
  		if (b->rx_q)
  			b->rx_q->flags &= ~MT_QFLAG_ZTE_WOE_RX;
@@ -122,9 +218,12 @@ Subject: [PATCH] mt7915: woe: keep the RX slab across driver unload
 +		 * probe finds the slab active and keeps its free ring.
 +		 */
  		if (b->slab_ready) {
--			zte_woe_rx_slab_exit(i);
-+			u32 kept = mt7915_woe_return_rx_ring(b, rx_first);
++			u32 kept;
 +
+ 			zte_woe_rx_slab_poll_recycle(i);
+-			zte_woe_rx_slab_exit(i);
++			kept = mt7915_woe_return_rx_ring(b, b->configured ?
++							 rx_first[i] : U32_MAX);
 +			if (kept)
 +				dev_warn(dev->mt76.dev,
 +					 "ZTE WOE%u: RX read index unknown at unload, %u slab slots not returned\n",

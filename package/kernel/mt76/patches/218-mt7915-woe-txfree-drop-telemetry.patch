@@ -10,7 +10,7 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
 
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -967,6 +967,9 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
+@@ -972,6 +972,9 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
  				if (sta && wcid)
  					mt7915_zte_woe_tx_free_sta(dev, sta, wcid,
  								   woe_pkts);
@@ -20,7 +20,7 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
  				woe_pkts = 0;
  			}
  
-@@ -982,8 +985,7 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
+@@ -987,8 +990,7 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
  			continue;
  		}
  
@@ -30,7 +30,7 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
  			u32 tx_retries = 0, tx_failed = 0, count;
  
  			if (v3 && (info & MT_TX_FREE_MPDU_HEADER_V3)) {
-@@ -999,6 +1001,11 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
+@@ -1004,6 +1006,11 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
  			}
  			wcid->stats.tx_retries += tx_retries;
  			wcid->stats.tx_failed += tx_failed;
@@ -42,10 +42,10 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
  		}
  
  		if (v3 && (info & MT_TX_FREE_MPDU_HEADER_V3))
-@@ -1033,8 +1040,12 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
- 		}
+@@ -1040,8 +1047,12 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
  	}
  
+ 	mt7915_zte_woe_tx_free_flush(dev, &woe_free);
 -	if (woe_pkts && sta && wcid)
 -		mt7915_zte_woe_tx_free_sta(dev, sta, wcid, woe_pkts);
 +	if (woe_pkts) {
@@ -59,10 +59,10 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
  }
 --- a/mt7915/zte_woe.c
 +++ b/mt7915/zte_woe.c
-@@ -461,10 +461,13 @@ struct mt7915_zte_woe_ctx {
- 		       MT7916_WTBL_SIZE * MT7915_ZTE_WOE_BA_TIDS);
- 	DECLARE_BITMAP(sta_valid, MT7916_WTBL_SIZE);
- 	unsigned long sta_active_next[MT7916_WTBL_SIZE];
+@@ -566,10 +566,13 @@ struct mt7915_zte_woe_ctx {
+ 	u32 sta_aql_ewma_kbps[MT7916_WTBL_SIZE];
+ 	u32 sta_aql_hw_kbps[MT7916_WTBL_SIZE];
+ 	u8 sta_vport[MT7916_WTBL_SIZE];
 +	atomic64_t tx_free_nosta;
 +	atomic64_t tx_free_stat_err;
  	struct mt7915_woe_band bands[ZTE_WOE_MAX_PORTS];
@@ -73,16 +73,18 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
  };
  
  static struct mt7915_woe_band *
-@@ -2003,6 +2006,8 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
- 	WRITE_ONCE(ctx->active, false);
- 	WRITE_ONCE(dev->mt76.woe, NULL);
- 	/* waits for readers that still hold ctx (mt76 debugfs goes later) */
-+	debugfs_remove(ctx->woe_dbg);
+@@ -2562,8 +2565,9 @@ void mt7915_zte_woe_exit(struct mt7915_dev *dev)
+ 	synchronize_net();
+ 	/*
+ 	 * The debugfs files went away with the wiphy: every caller runs this
+-	 * after mt76_unregister_device(). Only forget the pointer.
++	 * after mt76_unregister_device(). Only forget the pointers.
+ 	 */
 +	ctx->woe_dbg = NULL;
- 	debugfs_remove(ctx->reo_dbg);
  	ctx->reo_dbg = NULL;
  	cancel_delayed_work_sync(&ctx->reo_work);
-@@ -2469,6 +2474,21 @@ void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
+ 
+@@ -3104,6 +3108,21 @@ void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
  	rcu_read_unlock();
  }
  
@@ -104,14 +106,14 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
  void mt7915_zte_woe_refresh_sta_active(struct mt7915_phy *phy,
  				       struct ieee80211_sta *sta,
  				       struct mt76_wcid *wcid)
-@@ -3647,6 +3667,35 @@ out:
+@@ -4332,6 +4351,35 @@ out:
  }
  DEFINE_SHOW_STORE_ATTRIBUTE(mt7915_woe_reo_debugfs);
  
 +static int mt7915_woe_debugfs_show(struct seq_file *s, void *unused)
 +{
 +	struct mt7915_dev *dev = s->private;
-+	struct mt7915_zte_woe_ctx *ctx = READ_ONCE(dev->mt76.woe);
++	struct mt7915_zte_woe_ctx *ctx = READ_ONCE(dev->zwoe_ctx);
 +	u32 i;
 +
 +	if (!ctx) {
@@ -139,9 +141,9 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
 +
  void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
  {
- 	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
-@@ -3656,6 +3705,8 @@ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
- 	/* removed in mt7915_zte_woe_exit() before ctx is freed */
+ 	struct mt7915_zte_woe_ctx *ctx = READ_ONCE(dev->zwoe_ctx);
+@@ -4341,6 +4389,8 @@ void mt7915_zte_woe_debugfs(struct mt7915_dev *dev, struct dentry *dir)
+ 	/* removed with the wiphy debugfs dir, before mt7915_zte_woe_exit() */
  	ctx->reo_dbg = debugfs_create_file("zte_woe_reorder", 0600, dir, dev,
  					   &mt7915_woe_reo_debugfs_fops);
 +	ctx->woe_dbg = debugfs_create_file("zte_woe", 0400, dir, dev,
@@ -151,7 +153,7 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
  /* mac80211 VIF / STA / BA control-plane hooks */
 --- a/mt7915/zte_woe.h
 +++ b/mt7915/zte_woe.h
-@@ -36,6 +36,8 @@ void mt7915_zte_woe_check_tx_ba(struct mt7915_dev *dev,
+@@ -65,6 +65,8 @@ void mt7915_zte_woe_on_wa_amsdu_len(struct mt7915_dev *dev,
  void mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
  				struct ieee80211_sta *sta,
  				struct mt76_wcid *wcid, u32 pkts);
@@ -160,7 +162,7 @@ Subject: [PATCH] mt7915: woe: restore MPDU tx_retries/tx_failed and expose TX_FR
  void mt7915_zte_woe_refresh_sta_active(struct mt7915_phy *phy,
  				       struct ieee80211_sta *sta,
  				       struct mt76_wcid *wcid);
-@@ -181,6 +183,13 @@ mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
+@@ -251,6 +253,13 @@ mt7915_zte_woe_tx_free_sta(struct mt7915_dev *dev,
  	(void)pkts;
  }
  static inline void

@@ -13,7 +13,6 @@ one ring WOE reads, and 222 gives every entry WOE has not taken back.
 
 Not run on a device.
 
-
 --- a/mt7996/zte_woe.c
 +++ b/mt7996/zte_woe.c
 @@ -1820,6 +1820,12 @@ void mt7996_zte_woe_ser_reset(struct mt7996_dev *dev)
