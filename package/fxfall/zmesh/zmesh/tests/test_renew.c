@@ -486,6 +486,22 @@ static void test_profile_unset(void)
 	printf("[PASS] Untouched profile: no M2, no intent; asked again once it is set\n");
 }
 
+/* role=auto answers no M1, so it must not ask for one */
+static void test_role_auto(void)
+{
+	struct zmeshd_state *st = new_state();
+	uint16_t mid = st->mid_seq;
+
+	st->role = ZMESH_ROLE_AUTO;
+	assert(!broadcast_autocfg_renew(st));
+	assert(st->mid_seq == mid);
+	st->role = ZMESH_ROLE_CONTROLLER;
+	(void)broadcast_autocfg_renew(st);
+	assert(st->mid_seq == (uint16_t)(mid + 2U));
+	state_done(st);
+	printf("[PASS] role=auto: no Renew\n");
+}
+
 int main(void)
 {
 	(void)snprintf(g_dir, sizeof(g_dir), "/tmp/zmesh-renew.%d", (int)getpid());
@@ -498,6 +514,7 @@ int main(void)
 	test_other_agents();
 	test_not_asked();
 	test_profile_unset();
+	test_role_auto();
 	(void)unlink(g_conf);
 	(void)rmdir(g_dir);
 	printf("test_renew: all passed\n");

@@ -4570,6 +4570,12 @@ static const char *err_to_str(zmesh_err_t rc)
 	}
 }
 
+/*
+ * role=auto: nothing resolves it to controller or agent. The 1905 registrar
+ * parts (Search and WSC M1 answers, topology and telemetry polling) only run
+ * on role=controller, so such a unit sends no Renew either: agents would pin
+ * it as their controller and send M1s nobody answers.
+ */
 static bool send_autocfg_renew(struct zmeshd_state *st, const uint8_t dst_mac[6], uint8_t rf)
 {
 	static const uint8_t bands[2] = { ZMESH_1905_BAND_24G, ZMESH_1905_BAND_5G };
@@ -4579,7 +4585,7 @@ static bool send_autocfg_renew(struct zmeshd_state *st, const uint8_t dst_mac[6]
 	size_t i;
 	bool ok = false;
 
-	if (!st || st->role == ZMESH_ROLE_AGENT || st->net.l2_fd < 0)
+	if (!st || st->role != ZMESH_ROLE_CONTROLLER || st->net.l2_fd < 0)
 		return false;
 	for (i = 0U; i < 2U; ++i) {
 		if ((rf & rf_bit[i]) == 0U)
@@ -5971,7 +5977,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	if (st->role != ZMESH_ROLE_AGENT &&
+	if (st->role == ZMESH_ROLE_CONTROLLER &&
 	    (st->intent.passphrase[0] != '\0' || strcmp(st->intent.ssid, "ZMesh") != 0))
 		(void)broadcast_autocfg_renew(st);
 #ifndef ZMESH_NO_WSC
