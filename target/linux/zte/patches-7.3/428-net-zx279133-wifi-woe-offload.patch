@@ -665,7 +665,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#endif /* _LINUX_ZTE_WOE_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,267 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _ZX279133_WIFI_H
 +#define _ZX279133_WIFI_H
@@ -914,6 +914,9 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +};
 +
 +bool zx279133_wifi_wmm_qos_enabled(void);
++bool zx279133_wifi_hairpin_cpu_enabled(void);
++bool zx279133_wifi_hairpin_punt(bool hairpin_mode, bool mc2uc, bool isolated);
++bool zx279133_wifi_d21_tagged_enabled(void);
 +bool zx279133_wifi_compute_is_wan(struct net_device *dev);
 +void zx279133_wifi_hw_quiesce_locked(struct zx279133_eth *eth);
 +bool zx279133_wifi_sta_present(const struct zx279133_eth *eth,

@@ -295,7 +295,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	bool ppu_usb_d22_loaded;
  	u32 ppu_firmware_crc32;
  	bool vid_key_active;
-@@ -1630,8 +1734,22 @@
+@@ -1631,8 +1735,22 @@
  static inline u32 zx279133_eram_post_qmg_block(const struct zx279133_eth *eth,
  					       u32 blk133)
  {
@@ -320,7 +320,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  static inline u8 zx279133_pon_hw_port(const struct zx279133_eth *eth)
-@@ -1823,16 +1941,47 @@
+@@ -1824,16 +1942,47 @@
  				    const struct sk_buff *skb);
  int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth);
  bool zx279133_np_tun_classify_enabled(const struct zx279133_eth *eth);
@@ -368,7 +368,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  void zx279133_flow_offload_resync(struct zx279133_eth *eth);
  void zx279133_route_set(struct zx279133_eth *eth, bool enabled);
  int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
-@@ -1883,6 +2032,8 @@
+@@ -1884,6 +2033,8 @@
  			     u64 *packets, u64 *bytes);
  int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
  				 bool *used);
@@ -2621,7 +2621,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					      &zx279133_sqm_ext_prog[i]);
  		if (ret)
  			return ret;
-@@ -7268,14 +7766,69 @@
+@@ -7280,14 +7778,69 @@
  	return verify[slot] == expected ? 0 : -EIO;
  }
  
@@ -2696,7 +2696,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	unsigned int i;
  	u32 gate;
  	int ret = 0;
-@@ -7293,120 +7846,146 @@
+@@ -7305,120 +7858,146 @@
  	mutex_lock(&eth->np_ind_lock);
  	gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
  
@@ -2934,7 +2934,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  
  out_gate:
-@@ -7419,19 +7998,16 @@
+@@ -7431,19 +8010,16 @@
  	} else if (arm && ret) {
  		WRITE_ONCE(eth->ppu_sqm_ext_active, false);
  	} else if (!arm) {
@@ -2957,7 +2957,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					 ret);
  		}
  	}
-@@ -8499,18 +9075,144 @@
+@@ -8583,18 +9159,144 @@
  	0x0000000000000000ULL, /* 11879: pad */
  };
  
@@ -3107,7 +3107,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	memset(prog, 0, sizeof(u64) * ZX279133_PPU_TUN_D04_WORDS);
  	prog[0] = tmpl[0];
  	prog[1] = tmpl[1];
-@@ -8548,7 +9250,10 @@
+@@ -8632,7 +9334,10 @@
  	prog[48] = tmpl[9];
  	prog[49] = tmpl[4];
  	prog[51] = tmpl[10];
@@ -3119,7 +3119,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		prog[52] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_TUN_CLASS_PC,
  						 ZFP_TUN_PC + 52U);
  	} else {
-@@ -8556,7 +9261,6 @@
+@@ -8640,7 +9345,6 @@
  		prog[53] = tmpl[12];
  		prog[55] = tmpl[13];
  	}
@@ -3127,7 +3127,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  static int zx279133_np_tun_sync_rss_locked(struct zx279133_eth *eth,
-@@ -8636,10 +9340,11 @@
+@@ -8720,10 +9424,11 @@
  
  int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth)
  {
@@ -3141,7 +3141,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	unsigned int i;
  	int ret = 0;
  
-@@ -8647,6 +9352,8 @@
+@@ -8731,6 +9436,8 @@
  	if (!eth->ppu_mcode_prepared ||
  	    !READ_ONCE(eth->rx_hash_ipv6_active)) {
  		WRITE_ONCE(eth->ppu_tun_ext_active, false);
@@ -3150,7 +3150,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
  		if (eth->tun_rss_isolated) {
  			eth->rx_rss_map[0] = eth->saved_rx_rss_map[0];
-@@ -8656,30 +9363,50 @@
+@@ -8740,30 +9447,50 @@
  		return 0;
  	}
  
@@ -3206,7 +3206,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		ret = zx279133_np_tun_sync_rss_locked(eth, true);
  		goto out_gate;
  	}
-@@ -8695,7 +9422,7 @@
+@@ -8779,7 +9506,7 @@
  	}
  
  	/* Disarm PC 8779 and drain in-flight PPU microthreads before rewriting
@@ -3215,7 +3215,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	 */
  	if (blk[3] != ZX279133_PPU_PC8779_ORIG) {
  		blk[3] = ZX279133_PPU_PC8779_ORIG;
-@@ -8721,15 +9448,42 @@
+@@ -8805,15 +9532,42 @@
  				goto out_gate;
  		}
  	}
@@ -3261,7 +3261,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			class_written = true;
  			for (i = 0; i < ARRAY_SIZE(zx279133_tun_class_prog); i += 4) {
  				ret = zx279133_ppu_hash_write(
-@@ -8740,7 +9494,7 @@
+@@ -8824,7 +9578,7 @@
  			}
  		}
  		d04_written = true;
@@ -3270,7 +3270,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			ret = zx279133_ppu_hash_write(
  				eth, ZX279133_PPU_TUN_D04_PC + i, &prog[i]);
  			if (ret)
-@@ -8764,8 +9518,11 @@
+@@ -8848,8 +9602,11 @@
  			if (ret)
  				goto err_arm_rollback;
  		}
@@ -3283,7 +3283,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		ret = zx279133_np_tun_sync_rss_locked(eth, true);
  		if (ret)
  			goto out_gate;
-@@ -8782,31 +9539,34 @@
+@@ -8866,31 +9623,34 @@
  			(void)zx279133_ppu_scrub_idle_range(
  				eth, ZX279133_PPU_TUN_D04_PC,
  				ZX279133_PPU_TUN_D04_WORDS);
@@ -3333,7 +3333,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		ret = zx279133_np_tun_sync_rss_locked(eth, false);
  		if (ret)
  			goto out_gate;
-@@ -8815,14 +9575,52 @@
+@@ -8899,14 +9659,52 @@
  out_gate:
  	zx279133_pps_agclk_put(eth, gate);
  	mutex_unlock(&eth->np_ind_lock);
@@ -3388,7 +3388,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  	for (pc = 0; pc < first; pc++) {
  		u64 w = img[pc];
-@@ -8832,38 +9630,125 @@
+@@ -8916,38 +9714,125 @@
  			u64 mid = (w >> 16) & 0xffffULL;
  			u64 sdt = (mid >> 5) & 0x7fULL;
  			u64 b29 = (mid >> 4) & 1ULL;
@@ -3541,7 +3541,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		} else if ((w >> 48) == 0x0018 && (w & 0xfffULL) == 0x002ULL &&
  			   (w & BIT_ULL(25))) {
  			img[pc] = w & ~BIT_ULL(25);
-@@ -8892,87 +9777,231 @@
+@@ -8976,87 +9861,231 @@
  	}
  
  	dev_info(eth->dev,
@@ -3832,7 +3832,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
-@@ -9045,10 +10074,12 @@
+@@ -9129,10 +10158,12 @@
  	bool version_valid = false;
  	bool esp_hash = false;
  	bool tun_classify_ok = false;
@@ -3845,7 +3845,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	eth->ppu_prolog_active = false;
  	eth->ppu_usb_d22_loaded = false;
  	WRITE_ONCE(eth->vid_key_active, false);
-@@ -9064,6 +10095,9 @@
+@@ -9148,6 +10179,9 @@
  	WRITE_ONCE(eth->ppu_tun_ext_active, false);
  	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
  	WRITE_ONCE(eth->ppu_tun_classify_active, false);
@@ -3855,7 +3855,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
  	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
  	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
-@@ -9117,6 +10151,19 @@
+@@ -9201,6 +10235,19 @@
  				 ZX279133_PPU_TUN_CLASS_WORDS - 1U);
  		} else {
  			tun_classify_ok = true;
@@ -3875,7 +3875,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  	}
  	agclk = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
-@@ -9243,6 +10290,9 @@
+@@ -9327,6 +10374,9 @@
  			if (ret)
  				goto out_gate;
  		}
@@ -3885,7 +3885,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  	p = fw->data + 8 * inst_num + 16;
  	end = fw->data + fw->size;
-@@ -9336,6 +10386,7 @@
+@@ -9420,6 +10470,7 @@
  	WRITE_ONCE(eth->rx_hash_ipv6_active, hash && rx_hash_ipv6);
  	WRITE_ONCE(eth->rx_hash_esp_active, hash && esp_hash);
  	WRITE_ONCE(eth->ppu_tun_classify_active, tun_classify_ok);
@@ -3893,7 +3893,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	if (hash) {
  		eth->rx_hash_loads++;
  		dev_info(eth->dev, "guarded %s%s RX hash installed, generation=%u\n",
-@@ -9344,8 +10395,10 @@
+@@ -9428,8 +10479,10 @@
  	}
  
  out_gate:
@@ -3905,7 +3905,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	zx279133_pps_agclk_put(eth, agclk);
  	release_firmware(fw);
  	return ret;
-@@ -9390,6 +10443,7 @@
+@@ -9474,6 +10527,7 @@
  			(void)zx279133_ppu_scrub_idle_range(
  				eth, ZFP_FTTR_TX_PC, ZFP_FTTR_TX_WORDS);
  	}
@@ -3913,7 +3913,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	eth->ppu_prolog_active = false;
  	eth->ppu_usb_d22_loaded = false;
  	eth->ppu_mcode_prepared = false;
-@@ -9401,7 +10455,8 @@
+@@ -9485,7 +10539,8 @@
  	WRITE_ONCE(eth->wifi_woe_ppu_armed, false);
  	WRITE_ONCE(eth->ppu_sqm_ext_active, false);
  	if (READ_ONCE(eth->ppu_tun_ext_active) ||
@@ -3923,7 +3923,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		u32 gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
  		u64 blk[4];
  
-@@ -9424,14 +10479,23 @@
+@@ -9508,14 +10563,23 @@
  			(void)zx279133_ppu_scrub_idle_range(
  				eth, ZX279133_PPU_TUN_D04_PC,
  				ZX279133_PPU_TUN_D04_WORDS);
@@ -4555,7 +4555,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  int zte_nppt_wanid_get(struct zte_nppt *np, bool downstream,
  		       const struct zx279133_wanid_profile *profile, u8 *id)
-@@ -4269,7 +4354,7 @@
+@@ -4297,7 +4382,7 @@
  			mutex_unlock(&np->access);
  			if (sync_old) {
  				synchronize_rcu();
@@ -4564,7 +4564,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			}
  			return ret;
  		}
-@@ -4332,11 +4417,108 @@
+@@ -4360,11 +4445,108 @@
  	mutex_unlock(&np->access);
  	if (sync_old) {
  		synchronize_rcu();
@@ -4674,7 +4674,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  int zte_nppt_qos_status(struct zte_nppt *np, struct zte_npu_qos_status *st)
  {
-@@ -4378,6 +4560,40 @@
+@@ -4406,6 +4588,40 @@
  }
  EXPORT_SYMBOL_GPL(zte_nppt_qos_telemetry);
  
@@ -4715,7 +4715,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  int zte_nppt_qos_op(struct zte_nppt *np, const struct zte_npu_qos_op_req *req)
  {
  	struct zx279133_eth *eth;
-@@ -4394,8 +4610,20 @@
+@@ -4422,8 +4638,20 @@
  		}
  		mutex_unlock(&np->access);
  		if (req->flags_mask & ZTE_NPU_QOS_F_SQM_ENABLED) {
@@ -4738,7 +4738,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			if (ret)
  				return ret;
  		}
-@@ -4410,6 +4638,62 @@
+@@ -4438,6 +4666,62 @@
  				eth, !!(req->flags_val & ZTE_NPU_QOS_F_QUEUE_SPLIT));
  			mutex_unlock(&np->access);
  		}
@@ -4801,7 +4801,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		return ret;
  	}
  	mutex_lock(&np->access);
-@@ -4928,6 +5212,29 @@
+@@ -4956,6 +5240,29 @@
  }
  EXPORT_SYMBOL_GPL(zte_nppt_sqm_enabled);
  
