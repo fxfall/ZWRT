@@ -243,6 +243,7 @@ static void zx279133_pon_gpon_set_sn_alloc_en(struct zx279133_pon *p, bool e) { 
 #define zx279133_pon_bump_state_seq NOP
 #define zx279133_pon_update_reg_mic NOP
 #define zx279133_pon_update_ack_mic NOP
+#define zx279133_pon_clear_tconts NOP
 """
 POST = r"""
 static struct zx279133_eth e;
