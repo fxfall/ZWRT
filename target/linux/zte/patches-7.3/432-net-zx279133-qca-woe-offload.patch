@@ -3298,7 +3298,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -264,4 +264,40 @@
+@@ -275,4 +275,40 @@
  extern const struct zte_woe_ops zx279133_mtk_woe_ops;
  extern struct platform_driver zx279133_woe_driver;
  
@@ -3351,7 +3351,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	bool wifi_woe_hw_active;
  	bool wifi_woe_ppu_armed;
  	bool wifi_red_relaxed;
-@@ -1277,6 +1280,7 @@
+@@ -1280,6 +1283,7 @@
  	atomic64_t wifi_trap63_rx_packets;
  	atomic64_t wifi_trap64_tx_packets;
  	const struct zte_woe_ops *woe_ops;
@@ -4113,7 +4113,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  }
  
  int zx279133_np_wltbl_init_locked(struct zx279133_eth *eth, bool woe_hw_active,
-@@ -7673,6 +8135,10 @@
+@@ -7720,6 +8182,10 @@
  	eth->ppu_mcode_prepared = false;
  	eth->ppu_sqm_ext_loaded = false;
  	eth->ppu_wifi_d15_loaded = false;
