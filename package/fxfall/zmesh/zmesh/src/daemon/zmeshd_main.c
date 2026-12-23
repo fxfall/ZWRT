@@ -4740,7 +4740,7 @@ static void rpc_handle_status(struct zmeshd_state *st, char *resp, size_t resp_s
 		       "\"modules_loaded\":%zu,\"profiles_loaded\":%zu,"
 		       "\"zmesh_ext_loaded\":%s,\"zmesh_agent_status\":\"wip\","
 		       "\"pair_mode\":\"%s\",\"pair_remaining\":%u,"
-		       "\"ssid\":\"%.32s\",\"roam_events\":%llu,"
+		       "\"ssid\":\"%s\",\"roam_events\":%llu,"
 		       "\"roam_stats\":{\"total\":%llu,\"hooks_executed\":%llu,"
 		       "\"reactive_migrations\":%llu,\"npu_roam_flushes\":%llu,"
 		       "\"fdb_flushes\":%llu,\"rarp_sent\":%llu,"
