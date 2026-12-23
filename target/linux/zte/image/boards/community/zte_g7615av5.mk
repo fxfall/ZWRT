@@ -15,10 +15,14 @@
 
 define Device/zte_g7615av5
   $(Device/zte-xgpon-onu-nand-ubi)
+  # Filter the inherited common package list explicitly.  Referencing
+  # $(DEVICE_PACKAGES) here would be expanded before the subdevice macro's
+  # assignment runs (inside one eval), silently wiping out all common
+  # packages (including kmod-zte-direct-ge, dnsmasq-full and firewall4).
   DEVICE_PACKAGES := $(filter-out \
 	luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
 	luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
-	luci-theme-design,$(DEVICE_PACKAGES))
+	luci-theme-design,$(ZTE_ONU_COMMON_PACKAGES))
   DEVICE_VENDOR := ZTE
   DEVICE_MODEL := ZXHN G7615AV5
   DEVICE_DTS := zx279133-zte-g7615av5

@@ -168,6 +168,24 @@ jobs:
           MANIFEST=$(ls "$BIN_DIR"/*g7615av5*.manifest | head -n1)
           cp -v "$SYSUPG" release_assets/zwrt-zte-zx279133-zte_g7615av5-lite-squashfs-sysupgrade.bin
           cp -v "$MANIFEST" release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest
+          # Guard against incomplete images: the inherited ONU common package
+          # set must be present, and the dropped ZTE UI packages must be absent.
+          for pkg in kmod-zte-direct-ge kmod-zte-npu-pon kmod-zte-zx279201 \
+                     kmod-zte-npu dnsmasq-full firewall4 wpad-openssl \
+                     kmod-mt7915e luci-base dropbear uhttpd; do
+            grep -q "^${pkg} " release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest || {
+              echo "ERROR: required package '${pkg}' missing from manifest" >&2
+              exit 1
+            }
+          done
+          for pkg in luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
+                     luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
+                     luci-app-zte-fttr luci-app-zte-mesh luci-theme-design; do
+            if grep -q "^${pkg} " release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest; then
+              echo "ERROR: excluded package '${pkg}' present in manifest" >&2
+              exit 1
+            fi
+          done
           (cd release_assets && sha256sum zwrt-zte-zx279133-zte_g7615av5-lite-squashfs-sysupgrade.bin > sha256sums)
           ls -lh release_assets/
           cat release_assets/sha256sums
