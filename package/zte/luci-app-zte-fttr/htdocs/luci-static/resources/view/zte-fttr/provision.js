@@ -374,7 +374,7 @@ return view.extend({
 				E('div', { 'class': 'zfttr-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zfttr-title' }, '管理 VLAN'),
-						E('div', { 'class': 'zfttr-sub' }, '主光猫通过 OMCI 向从光猫下发一个管理 VLAN，并在该 VLAN 上提供独立的小子网和 DHCP。ZWRT 从光猫需在本机设置 pon.main.fttr_slave=1，之后在这个 VLAN 上获取管理地址，可直接 ssh 或打开网页管理，与用户局域网隔离。')
+						E('div', { 'class': 'zfttr-sub' }, '主光猫通过 OMCI 向从光猫下发一个管理 VLAN，并在该 VLAN 上提供独立的小子网和 DHCP。ZWRT 从光猫需在本机设置 pon.main.fttr_slave=1 并重新注册（重启即可），之后在这个 VLAN 上获取管理地址，可直接 ssh 或打开网页管理，与用户局域网隔离。')
 					])
 				]),
 				mgPresent ? '' : E('div', { 'class': 'zfttr-sub', 'style': 'margin:0 0 10px;' }, '当前配置中还没有管理 VLAN 设置，下面显示的是默认值，保存后创建。'),
@@ -384,7 +384,7 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '主光猫管理地址'), mgIp ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '子网掩码'), mgMask ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '允许局域网访问'), mkCheck(mgLan, '局域网电脑可打开从光猫的管理网页（经主光猫转发并做地址转换）') ]),
-					E('div', { 'class': 'zfttr-sub', 'style': 'margin:6px 0 10px;' }, '管理 VLAN ID 不能是局域网已在使用的 VLAN，也不能是系统保留的 59..62。DHCP 地址池为子网内的 .100 到 .199，所以掩码最长 /24。修改 VLAN ID 或开关后，在线的从光猫会重新下发配置。'),
+					E('div', { 'class': 'zfttr-sub', 'style': 'margin:6px 0 10px;' }, '管理 VLAN ID 不能是局域网已在使用的 VLAN，也不能是系统保留的 59..62。DHCP 地址池为子网内的 .100 到 .199，所以掩码最长 /24。修改 VLAN ID 或开关后，在线的从光猫会重新下发配置，业务中断几秒。'),
 					E('div', { 'class': 'zfttr-actions' }, [
 						E('button', {
 							'type': 'button',
@@ -423,7 +423,7 @@ return view.extend({
 						}, '保存管理 VLAN 设置')
 					])
 				]),
-				E('div', { 'class': 'zfttr-sub', 'style': 'margin:14px 0 8px;' }, mgIfText),
+				E('div', { 'class': 'zfttr-sub', 'style': 'margin:14px 0 8px;' }, [ mgIfText ]),
 				E('div', { 'class': 'zfttr-table-wrap' }, [
 					E('table', { 'class': 'zfttr-table' }, [
 						E('thead', {}, E('tr', {}, [ E('th', {}, '主机名'), E('th', {}, 'IP 地址'), E('th', {}, 'MAC 地址'), E('th', {}, '管理网页') ])),
