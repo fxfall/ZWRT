@@ -5838,7 +5838,9 @@ static void zmeshd_state_free(struct zmeshd_state *st)
 	zmeshd_local_hapd_close(&st->local_hapd);
 	zmeshd_datapath_close(&st->dp);
 	zmeshd_net_close(&st->net);
+#ifndef ZMESH_NO_WSC
 	zmesh_wsc_session_clear(&st->wsc_sess);
+#endif
 	zmesh_wipe_secret(st->default_pass, sizeof(st->default_pass));
 	zmesh_wipe_secret(st->creds, sizeof(st->creds));
 	zmeshd_ir_destroy(&st->ir);
