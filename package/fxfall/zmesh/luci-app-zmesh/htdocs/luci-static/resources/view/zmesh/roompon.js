@@ -128,7 +128,8 @@ var callUpgrade = slaveCall('upgrade', [ 'mac', 'path', 'autoreboot', 'confirm' 
 var callWanled = slaveCall('wanled', [ 'mac', 'state' ]);
 
 /* SET_FU_RADIO_INFO FrequencyWidth values (G1615 mf_mqtt handler 0x24120) */
-var WIDTHS = [ '20M', '40M', 'Auto20M40M', '80M', 'Auto20M40M80M', '160M', 'Auto20M40M80M160M' ];
+var WIDTHS_24 = [ '20M', '40M', 'Auto20M40M' ];
+var WIDTHS_5 = WIDTHS_24.concat([ '80M', 'Auto20M40M80M', '160M', 'Auto20M40M80M160M' ]);
 
 /* Find the first value under one of keys, depth first. */
 function findKey(o, keys, depth) {
@@ -490,8 +491,9 @@ return view.extend({
 					E('option', { 'value': '0', 'selected': cur.Enable === '0' ? '' : null }, '关')
 				]);
 				var ch = E('input', { 'class': 'cbi-input-text', 'type': 'text', 'size': 5, 'value': cur.Channel });
-				var bw = E('select', { 'class': 'cbi-input-select' }, WIDTHS.concat(
-					WIDTHS.indexOf(cur.FrequencyWidth) < 0 && cur.FrequencyWidth ? [ cur.FrequencyWidth ] : []
+				var widths = String(r.RadioType || '').charAt(0) === '2' ? WIDTHS_24 : WIDTHS_5;
+				var bw = E('select', { 'class': 'cbi-input-select' }, widths.concat(
+					widths.indexOf(cur.FrequencyWidth) < 0 && cur.FrequencyWidth ? [ cur.FrequencyWidth ] : []
 				).map(function(w) {
 					return E('option', { 'value': w, 'selected': w === cur.FrequencyWidth ? '' : null }, txt(w));
 				}));

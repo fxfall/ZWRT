@@ -2534,6 +2534,80 @@ static void zscp_perf(struct rp_slave *s, const uint8_t *b, size_t len)
 		json_object_put(e);
 }
 
+/*
+ * Event 15: what a stock slave sends in place of the JSON STA_INFO once it
+ * got our link info "1;" (event 14, G1615 cspd 0xe5cac, G2715V6 0xee8b4):
+ * {"StaList":[{"Mac","IF","Active":"1"|"0","DT",["UpNegRate","DownNegRate"]}],
+ *  "PMac","Ver":"1"}, DT = seconds since the station came. One entry per join
+ * or leave, and the whole list once after event 14. An entry with a high DT is
+ * from that list: such a Wi-Fi station is counted but not reported to the
+ * node, as in sta_list_store. The stock master compares DT for the same reason
+ * (AV5 fttr 0x14b4c).
+ */
+#define RP_STA_FRESH	30
+
+static void sta_event(struct rp_slave *s, json_object *root)
+{
+	static const char *const keys[][2] = {
+		{ "IF", "Interface" },
+		{ "UpNegRate", "upLinkNegotiationRate" },
+		{ "DownNegRate", "downLinkNegotiationRate" },
+	};
+	json_object *l;
+	size_t i, k;
+
+	if (!json_object_object_get_ex(root, "StaList", &l) ||
+	    !json_object_is_type(l, json_type_array)) {
+		stat_frames_bad++;
+		return;
+	}
+	for (i = 0; i < json_object_array_length(l); i++) {
+		json_object *in = json_object_array_get_idx(l, i), *e, *old = NULL;
+		const char *mac, *act, *dt, *v;
+		uint8_t sm[6];
+		char key[18];
+		bool fresh;
+
+		if (!json_object_is_type(in, json_type_object) || !json_fits(in, RP_KEEP_STA))
+			continue;
+		mac = jstr(in, "Mac");
+		act = jstr(in, "Active");
+		if (!mac || !act || rp_mac_parse(mac, sm))
+			continue;
+		rp_mac_fmt17(sm, key);
+		json_object_object_get_ex(s->sta, key, &old);
+		if (!strcmp(act, "0")) {
+			if (old) {
+				sta_note(s, key, false);
+				json_object_object_del(s->sta, key);
+			}
+			continue;
+		}
+		if (strcmp(act, "1"))
+			continue;
+		if (!old && json_object_object_length(s->sta) >= RP_MAX_STA) {
+			rp_log(LOG_INFO, "station table of %s full, ignoring %s", s->mac_str, key);
+			continue;
+		}
+		dt = jstr(in, "DT");
+		fresh = dt && strtol(dt, NULL, 10) <= RP_STA_FRESH;
+		e = json_object_new_object();
+		json_object_object_add(e, "MAC", json_object_new_string(mac));
+		/* no signal level in this report: keep the one of the last list */
+		if (old && !fresh) {
+			json_object_object_foreach(old, ok, ov)
+				json_object_object_add(e, ok, json_object_get(ov));
+		}
+		for (k = 0; k < ARRAY_SIZE(keys); k++)
+			if ((v = jstr(in, keys[k][0])))
+				json_object_object_add(e, keys[k][1], json_object_new_string(v));
+		json_object_object_add(e, "time", json_object_new_int64((int64_t)time(NULL)));
+		json_object_object_add(s->sta, key, e);
+		if (fresh || (!old && sta_wired(e)))
+			sta_note(s, key, true);
+	}
+}
+
 static void handle_binary(const uint8_t *p, size_t len, struct in_addr peer,
 			  struct in_addr local)
 {
@@ -2564,6 +2638,13 @@ static void handle_binary(const uint8_t *p, size_t len, struct in_addr peer,
 	store_raw_event(s, ev.event, ev.body, ev.len);
 
 	switch (ev.event) {
+	case RP_EV_REPORT_STA_INFO_S_TO_M:
+		o = parse_body_json(ev.body, ev.len);
+		if (o) {
+			sta_event(s, o);
+			json_object_put(o);
+		}
+		break;
 	case RP_EV_ZSCP_OPERESP:
 		txt = rp_zscp_body_text(ev.body, ev.len, RP_MAX_INFLATE, &tlen);
 		o = txt ? json_tokener_parse(txt) : NULL;
@@ -3096,9 +3177,10 @@ static void upg_accept_cb(struct rp_fd *u, unsigned int events)
 
 /*
  * Model token the image must name: the slave's own DeviceType (IGD
- * ModelName, G1615 fttr sub_1BAD8), e.g. "G1615" out of "ZXHN G1615",
- * else the configured upgrade_model. The header cannot tell a CMCC image
- * from a UNI one; matching the variant is left to the user.
+ * ModelName, G1615 fttr sub_1BAD8), e.g. "G1615" out of "ZXHN G1615" or
+ * "G2715V6" out of "CMCC_G2715V6", else the configured upgrade_model, else
+ * empty: the caller refuses then. The header cannot tell a CMCC image from a
+ * UNI one; matching the variant is left to the user.
  */
 static void slave_model(const struct rp_slave *s, char *out, size_t cap)
 {
@@ -3112,7 +3194,7 @@ static void slave_model(const struct rp_slave *s, char *out, size_t cap)
 		const char *e = p;
 		bool digit = false;
 
-		while (*e && *e != ' ') {
+		while (*e && *e != ' ' && *e != '_') {
 			if (*e >= '0' && *e <= '9')
 				digit = true;
 			e++;
@@ -3122,7 +3204,7 @@ static void slave_model(const struct rp_slave *s, char *out, size_t cap)
 		p = *e ? e + 1 : e;
 	}
 	if (tok) {
-		size_t n = strcspn(tok, " ");
+		size_t n = strcspn(tok, " _");
 
 		if (n >= cap)
 			n = cap - 1;
@@ -4196,6 +4278,10 @@ static int u_upgrade(struct rp_call *ctx, const char *method, json_object *msg)
 	if (!local.s_addr && local_ipv4(cfg.listen_device, &local))
 		return RP_ST_UNKNOWN_ERROR;
 	slave_model(s, model, sizeof(model));
+	if (!model[0])
+		return mgmt_refuse(ctx, s, method,
+				   "the slave did not tell its model (set upgrade_model)",
+				   RP_ST_INVALID_ARGUMENT);
 	serving = upg.lfd.fd >= 0;
 	ret = upg_start(rp_arg_string(tb[A_PATH]), s->ip, model);
 	/*
@@ -4538,7 +4624,7 @@ static void load_config(json_object *sec)
 	cfg.allow_reset = uint_opt(sec, "allow_reset", 0);
 	cfg.upgrade_port = uint_opt(sec, "upgrade_port", 23080);
 	snprintf(cfg.upgrade_model, sizeof(cfg.upgrade_model), "%s",
-		 copt(sec, "upgrade_model", "G1615"));
+		 copt(sec, "upgrade_model", ""));
 	id_list(sec, "master_cap", cfg.master_cap, &cfg.n_master_cap, def_cap, sizeof(def_cap));
 	id_list(sec, "binary_cmpt", cfg.binary_cmpt, &cfg.n_binary_cmpt,
 		rp_binary_cmpt_default, rp_binary_cmpt_default_len);
