@@ -18,6 +18,7 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -231,6 +232,34 @@ static bool pon_driver_is_active(bool have_drv,
 {
 	return have_drv && info && info->initialized &&
 	       (!init_stage || strcmp(init_stage, "disabled") != 0);
+}
+
+static void append_diag_json(struct zte_strbuf *sb,
+			     const struct zte_uci_cfg *ucfg,
+			     const struct zte_pon_info *info, bool have_drv)
+{
+	/* PON optical master switch, same rule as zte-pond.init */
+	sb_appendf(sb, ",\"master_switch\":{\"enabled\":%s,\"set\":%s,\"raw\":",
+		   ucfg->enabled ? "true" : "false",
+		   ucfg->enabled_set ? "true" : "false");
+	sb_put_json_str(sb, ucfg->enabled_raw);
+	sb_puts(sb, "}");
+
+	/* Which SN goes where; raw values on purpose (no masking) */
+	sb_puts(sb, ",\"sn_info\":{\"source\":");
+	sb_put_json_str(sb, ucfg->sn_source);
+	sb_puts(sb, ",\"configured\":");
+	sb_put_json_str(sb, ucfg->sn);
+	sb_appendf(sb, ",\"invalid\":%s,\"rejected\":",
+		   ucfg->sn_rejected[0] ? "true" : "false");
+	sb_put_json_str(sb, ucfg->sn_rejected);
+	sb_puts(sb, ",\"rejected_from\":");
+	sb_put_json_str(sb, ucfg->sn_rejected_from);
+	sb_puts(sb, ",\"omci\":");
+	sb_put_json_str(sb, ucfg->sn_omci);
+	sb_puts(sb, ",\"driver\":");
+	sb_put_json_str(sb, have_drv ? info->sn : "");
+	sb_puts(sb, "}");
 }
 
 #ifdef __linux__
@@ -1202,6 +1231,8 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 		   (unsigned int)info.omci_tx_mode,
 		   (unsigned int)info.omci_ik_mode);
 
+	append_diag_json(&sb, &ucfg, &info, have_drv);
+
 	sb_puts(&sb, ",\"pond\":");
 	sb_puts(&sb, have_pond ? pond_sb.buf : "null");
 	sb_puts(&sb, ",\"datapath\":");
@@ -1354,6 +1385,19 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 		       info.loid_auth_status == 0xffU ? "unreported" :
 		       zte_auth_meaning_str((int)info.loid_auth_status));
 	}
+	printf("Master Switch      : %s (pon.main.enabled=%s)\n",
+	       ucfg.enabled ? "on" : "OFF",
+	       ucfg.enabled_set ? ucfg.enabled_raw : "<unset>");
+	printf("SN Source          : %s (configured=%s, omci=%s, driver=%s)\n",
+	       ucfg.sn_source[0] ? ucfg.sn_source : "-",
+	       ucfg.sn[0] ? ucfg.sn : "-",
+	       ucfg.sn_omci[0] ? ucfg.sn_omci : "-",
+	       info.sn[0] ? info.sn : "-");
+	if (ucfg.sn_rejected[0])
+		printf("SN WARNING         : %s SN '%s' does not parse; OMCI uses %s SN %s, driver keeps '%s'\n",
+		       ucfg.sn_rejected_from, ucfg.sn_rejected,
+		       ucfg.sn_source, ucfg.sn_omci,
+		       info.sn[0] ? info.sn : "");
 	printf("IRQ / Recoveries   : irq=%llu fifo_recov=%u o5_recov=%u deact=%u dis_sn=%u\n",
 	       (unsigned long long)ex.irq_cnt,
 	       (unsigned int)info.omci_fifo_recoveries,
@@ -1424,13 +1468,22 @@ static int send_kernel_cfg(const char *dev_path, const struct zte_pon_config *kc
 	int ret = 0;
 
 	if (fd < 0) {
+		int err = errno;
+
 		fprintf(stderr, "zte-ponctl: open %s failed: %s\n",
-			dev_path, strerror(errno));
+			dev_path, strerror(err));
+		syslog(LOG_ERR, "PON config (mode=%s sn='%.19s') not applied: open %s failed: %s",
+		       zte_mode_to_str(kcfg->pon_mode), kcfg->sn, dev_path, strerror(err));
 		return 1;
 	}
 	if (ioctl(fd, ZTE_PON_IOC_SET_CONFIG, kcfg) < 0) {
+		int err = errno;
+
 		fprintf(stderr, "zte-ponctl: ZTE_PON_IOC_SET_CONFIG failed: %s\n",
-			strerror(errno));
+			strerror(err));
+		syslog(LOG_ERR,
+		       "PON config (mode=%s sn='%.19s') rejected by the driver (%s); the driver keeps its previous settings",
+		       zte_mode_to_str(kcfg->pon_mode), kcfg->sn, strerror(err));
 		ret = 1;
 	}
 	close(fd);
@@ -1471,6 +1524,16 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 		zte_secure_zero(&fac, sizeof(fac));
 		zte_secure_zero(&ucfg, sizeof(ucfg));
 		return rc;
+	}
+
+	if (ucfg.sn_rejected[0]) {
+		fprintf(stderr,
+			"zte-ponctl: WARNING: %s SN '%s' is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex)\n",
+			ucfg.sn_rejected_from, ucfg.sn_rejected);
+		syslog(LOG_WARNING,
+		       "%s SN '%s' is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex); OMCI serial falls back to %s SN %s",
+		       ucfg.sn_rejected_from, ucfg.sn_rejected,
+		       ucfg.sn_source, ucfg.sn_omci);
 	}
 
 	if (require_sn && !zte_parse_sn_8b(ucfg.sn, ucfg.sn_bytes)) {
@@ -3226,6 +3289,9 @@ int main(int argc, char **argv)
 	bool raw_flag = false;
 	bool redact_flag = false;
 	int i, pos = 0;
+
+	/* Tag for the syslog lines of any command (send_kernel_cfg, apply) */
+	openlog("zte-ponctl", LOG_PID, LOG_DAEMON);
 
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-j") || !strcmp(argv[i], "--json")) {
