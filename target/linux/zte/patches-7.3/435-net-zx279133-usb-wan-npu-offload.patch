@@ -993,7 +993,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  #define ZX279133_WIFI_VPORT_COUNT	32U
  #define ZX279133_WIFI_MAX_WCIDS		1024U
  #define ZX279133_WIFI_MAX_STA_SLOTS	148U /* SDT 0x67: 1200/8 = 150 (148..149 MC/BC) */
-@@ -125,6 +128,7 @@
+@@ -134,6 +137,7 @@
  	bool explicit_reg;
  	bool up;
  	bool is_wan;
@@ -1001,7 +1001,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	bool hw_programmed;
  	bool isolate;
  	bool hairpin_cpu;
-@@ -145,6 +149,13 @@
+@@ -154,6 +158,13 @@
  };
  
  int zx279133_wifi_init(struct zx279133_eth *eth);
@@ -1041,7 +1041,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	u32 ppu_firmware_crc32;
  	bool vid_key_active;
  	bool ppu_version_valid;
-@@ -1573,6 +1576,7 @@
+@@ -1576,6 +1579,7 @@
  void zx279133_flow_offload_flush(struct zx279133_eth *eth);
  int zx279133_flow_offload_reset(struct zx279133_eth *eth);
  bool zx279133_flow_offload_active(struct zx279133_eth *eth);
@@ -1321,7 +1321,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  }
  
  int zx279133_np_qca_woe_mode_sync_locked(struct zx279133_eth *eth, bool active)
-@@ -7869,6 +8008,67 @@
+@@ -7916,6 +8055,67 @@
  	return 0;
  }
  
@@ -1389,7 +1389,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  {
  	const struct firmware *fw;
-@@ -7883,6 +8083,7 @@
+@@ -7930,6 +8130,7 @@
  	int ret;
  
  	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
@@ -1397,7 +1397,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	WRITE_ONCE(eth->vid_key_active, false);
  	WRITE_ONCE(eth->ipv6_vid_key_active, false);
  	eth->ppu_version_valid = false;
-@@ -8031,6 +8232,9 @@
+@@ -8078,6 +8279,9 @@
  		if (ret)
  			goto out_gate;
  		ret = zx279133_ppu_wifi_d15_prepare(eth, fw);
@@ -1407,7 +1407,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  		if (ret)
  			goto out_gate;
  		if (eth->zx201_tagging) {
-@@ -8156,6 +8360,7 @@
+@@ -8203,6 +8407,7 @@
  {
  	if (READ_ONCE(eth->ppu_sqm_ext_active))
  		(void)zx279133_ppu_sqm_hooks_set(eth, false);
@@ -1963,7 +1963,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  					READ_ONCE(eth->wifi_slots[snap.vport -
  						ZX279133_WIFI_VPORT_BASE].mc2uc);
  
-@@ -2845,6 +2974,9 @@
+@@ -2920,6 +3049,9 @@
  
  	if (!dev || !net_eq(dev_net(dev), &init_net))
  		return NOTIFY_DONE;
@@ -1973,7 +1973,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	if (ops && ops->netdev_event)
  		ops->netdev_event(eth, event, dev);
  	return NOTIFY_DONE;
-@@ -3011,10 +3143,10 @@
+@@ -3086,10 +3218,10 @@
  	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
  
  	mutex_lock(&zx279133_wifi_reg_lock);
