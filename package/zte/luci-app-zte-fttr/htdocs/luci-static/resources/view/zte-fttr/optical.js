@@ -25,7 +25,7 @@ return view.extend({
 				E('td', {}, o.alias || o.sn),
 				E('td', {}, o.online ? (o.distance_m.toFixed(1) + ' m') : '-'),
 				E('td', {}, api.fmtDbm(olt.tx_dbm)),
-				E('td', {}, api.fmtDbm(o.onu_rx_dbm)),
+				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_rx_dbm)), api.opticalFixMark(o) ]),
 				E('td', {}, loss),
 				E('td', {}, api.fmtDbm(o.olt_rx_dbm)),
 				E('td', {}, o.onu_id >= 0 ? E('button', {
@@ -66,7 +66,7 @@ return view.extend({
 			E('div', { 'class': 'zfttr-card' }, [
 				E('div', { 'class': 'zfttr-head' }, [
 					E('h3', { 'class': 'zfttr-title' }, '主网关 UX3326 OLT 光模块 DDM 实时遥测'),
-					olt.calibrated ? api.pill('ok', 'bob_ux3326.bin 校准已加载 (' + olt.cal_crc32 + ')') : api.pill('warn', '未加载 UX3326 校准表')
+					olt.calibrated ? api.pill('ok', 'UX3326 校准已加载 (' + olt.cal_crc32 + ')') : api.pill('warn', '未加载 UX3326 校准表')
 				]),
 				E('div', { 'class': 'zfttr-stats' }, [
 					E('div', { 'class': 'zfttr-stat' }, [ E('div', { 'class': 'zfttr-stat-k' }, '1490nm 连续发光功率'), E('div', { 'class': 'zfttr-stat-v' }, api.fmtDbm(olt.tx_dbm)) ]),

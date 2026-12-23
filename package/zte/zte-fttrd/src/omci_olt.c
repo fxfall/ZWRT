@@ -400,15 +400,28 @@ int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	onu->omci_us_queue = 0U;
 	onu->omci_ds_queue = 0U;
 
-	onu->uni_count = FTTR_MAX_UNIS;
-	for (int p = 0; p < FTTR_MAX_UNIS; p++) {
-		onu->unis[p].link_up = (p == 0);
-		onu->unis[p].speed_mbps = (p == 0) ? 2500U : 1000U;
-		onu->unis[p].vlan_id = (p == 3 && ctx->cfg.iptv_vlan > 0) ?
-				       ctx->cfg.iptv_vlan : 0U;
-	}
+	onu->uni_count = 0U;
+	memset(onu->unis, 0, sizeof(onu->unis));
 	omci_prov_enter(ctx, onu, OMCI_PROV_RESET);
 	return 0;
+}
+
+static void omci_init_unis_from_mib(struct fttr_ctx *ctx, struct fttr_onu *onu)
+{
+	uint8_t cnt = onu->omci_uni_cnt;
+
+	if (cnt > FTTR_MAX_UNIS)
+		cnt = FTTR_MAX_UNIS;
+	if (cnt == 0U)
+		cnt = 2U; /* conservative 2x1G fallback when MIB upload yielded no ME 11 */
+	onu->uni_count = cnt;
+	for (uint8_t p = 0U; p < cnt; p++) {
+		onu->unis[p].link_up = false;
+		onu->unis[p].speed_mbps = 0U;
+		onu->unis[p].max_speed_mbps = 1000U;
+		onu->unis[p].vlan_id = (p == 3U && ctx->cfg.iptv_vlan > 0) ?
+				       ctx->cfg.iptv_vlan : 0U;
+	}
 }
 
 /* Note what the slave consists of. Instances come from its own MIB because
@@ -485,12 +498,15 @@ static void omci_prov_reply(struct fttr_ctx *ctx, struct fttr_onu *onu,
 		onu->prov_total = get16(&f->content[0]);
 		if (onu->prov_total > OMCI_MAX_UPLOAD)
 			onu->prov_total = OMCI_MAX_UPLOAD;
+		if (!onu->prov_total)
+			omci_init_unis_from_mib(ctx, onu);
 		omci_prov_enter(ctx, onu, onu->prov_total ? OMCI_PROV_UPLOAD_NEXT :
 							    OMCI_PROV_CONFIG);
 		return;
 	case OMCI_PROV_UPLOAD_NEXT:
 		omci_prov_learn(onu, f->content);
 		if (onu->prov_step + 1U >= onu->prov_total) {
+			omci_init_unis_from_mib(ctx, onu);
 			omci_prov_enter(ctx, onu, OMCI_PROV_CONFIG);
 			return;
 		}
@@ -542,6 +558,7 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 		if (o->prov_phase == OMCI_PROV_UPLOAD || o->prov_phase == OMCI_PROV_UPLOAD_NEXT) {
 			fprintf(stderr, "zte-fttrd: onu=%u MIB upload stopped at %u/%u\n",
 				o->onu_id, o->prov_step, o->prov_total);
+			omci_init_unis_from_mib(ctx, o);
 			omci_prov_enter(ctx, o, OMCI_PROV_CONFIG);
 			pending = true;
 			continue;
@@ -567,10 +584,20 @@ int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu)
 		c[0] = 0x80U;
 		return omci_send_pdu(ctx, onu->omci_gem, 0x49U, 2U, 0U, c);
 	}
-	if (turn % 32U == 0U) {
-		/* ONT2-G equipment ID (ME 257, mask 0x4000) */
-		c[0] = 0x40U;
+	uint8_t even_idx = (uint8_t)(turn >> 1);
+	bool need_model = (!onu->model[0] || strcmp(onu->model, "ZTE-FTTR-ONU") == 0);
+	if ((even_idx % 16U) == 0U || (need_model && (even_idx % 4U) == 0U)) {
+		/* ONT2-G Equipment ID (ME 257, Attr 1 = mask 0x8000, 20 bytes ASCII) */
+		c[0] = 0x80U;
 		return omci_send_pdu(ctx, onu->omci_gem, 0x49U, 257U, 0U, c);
+	}
+	if (onu->omci_uni_cnt > 0U && (even_idx & 1U)) {
+		/* PPTP Ethernet UNI (ME 11): Sensed Type (0x4000) | Oper State (0x0400) | Config Ind (0x0200) */
+		uint8_t ucnt = (onu->omci_uni_cnt > FTTR_MAX_UNIS) ? FTTR_MAX_UNIS : onu->omci_uni_cnt;
+		uint8_t uidx = (uint8_t)((even_idx >> 1) % ucnt);
+		c[0] = 0x46U;
+		c[1] = 0x00U;
+		return omci_send_pdu(ctx, onu->omci_gem, 0x49U, 11U, onu->omci_uni[uidx], c);
 	}
 	/* ANI-G optical signal level and transmit optical level: attributes 10
 	 * and 14 of ME 263, mask 0x0044
@@ -637,28 +664,122 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 		uint16_t me_class = ntohs(f.me_class_be);
 		uint8_t action = f.msg_type & 0x1fU;
 
-		if (action == 9U && me_class == 257U && f.content[0] == 0) {
-			/* Parse clean ASCII EquipmentID (zero XSS / control chars) */
+		if (action == 9U && me_class == 257U && f.content[0] == 0 &&
+		    f.content[1] == 0x80U && f.content[2] == 0x00U) {
+			/* Parse clean ASCII EquipmentID (Attr 1, 20 bytes, trim spaces) */
 			char eq[21] = {0};
+			int len = 0;
 			for (int i = 0; i < 20; i++) {
 				uint8_t ch = f.content[3 + i];
-				eq[i] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '\0';
+				if (ch == '\0')
+					break;
+				if (ch >= 0x20 && ch <= 0x7e)
+					eq[len++] = (char)ch;
 			}
-			if (eq[0])
-				snprintf(o->model, sizeof(o->model), "%s", eq);
+			while (len > 0 && eq[len - 1] == ' ')
+				eq[--len] = '\0';
+			const char *p = eq;
+			while (*p == ' ')
+				p++;
+			if (*p)
+				snprintf(o->model, sizeof(o->model), "%s", p);
+		} else if (action == 9U && me_class == 11U && f.content[0] == 0 &&
+			   f.content[1] == 0x46U && f.content[2] == 0x00U) {
+			/* PPTP Ethernet UNI (G.988 9.5.1): Sensed Type, Oper State, Config Ind */
+			uint16_t inst = ntohs(f.me_inst_be);
+			uint8_t ucnt = (o->omci_uni_cnt > FTTR_MAX_UNIS) ? FTTR_MAX_UNIS : o->omci_uni_cnt;
+			for (uint8_t p = 0U; p < ucnt; p++) {
+				if (o->omci_uni[p] != inst)
+					continue;
+				uint8_t sensed = f.content[3];
+				uint8_t oper = f.content[4];
+				uint8_t cfg = f.content[5];
+				uint32_t link_spd = 0U;
+				uint32_t max_spd = 1000U;
+				switch (cfg) {
+				case 0x01U: case 0x11U: link_spd = 10U; break;
+				case 0x02U: case 0x12U: link_spd = 100U; break;
+				case 0x03U: case 0x13U: link_spd = 1000U; break;
+				case 0x04U: link_spd = 10000U; break;
+				case 0x05U: link_spd = 2500U; break;
+				case 0x06U: link_spd = 5000U; break;
+				default: link_spd = 0U; break;
+				}
+				switch (sensed) {
+				case 0x18U: max_spd = 100U; break;
+				case 0x2fU: max_spd = 1000U; break;
+				case 0x31U: max_spd = 10000U; break;
+				case 0x32U: max_spd = 2500U; break;
+				case 0x33U: max_spd = 5000U; break;
+				case 0x35U: max_spd = (link_spd > 2500U) ? link_spd : 2500U; break;
+				default: max_spd = 1000U; break;
+				}
+				if (link_spd > max_spd)
+					max_spd = link_spd;
+				o->unis[p].link_up = (oper == 0U);
+				o->unis[p].speed_mbps = (oper == 0U) ? link_spd : 0U;
+				o->unis[p].max_speed_mbps = max_spd;
+				if ((uint8_t)(p + 1U) > o->uni_count)
+					o->uni_count = (uint8_t)(p + 1U);
+				break;
+			}
 		} else if (action == 9U && me_class == 263U && f.content[0] == 0 &&
 			   f.content[1] == 0x00U && f.content[2] == 0x44U) {
-			/* ITU-T G.988 9.2.1 ANI-G: 2s complement in 0.002 dBm units */
+			/* ITU-T G.988 9.2.1 ANI-G: 2s complement in 0.002 dB units,
+			 * referenced to 1 mW. Kept as sent; omci_olt_optical_apply()
+			 * corrects the vendors that reference 1 uW.
+			 */
 			int16_t rx_raw = (int16_t)(((uint16_t)f.content[3] << 8) | f.content[4]);
 			int16_t tx_raw = (int16_t)(((uint16_t)f.content[5] << 8) | f.content[6]);
-			o->onu_rx_dbm = (double)rx_raw * 0.002;
-			o->onu_tx_dbm = (double)tx_raw * 0.002;
+
+			o->onu_rx_raw_dbm = (double)rx_raw * 0.002;
+			o->onu_tx_raw_dbm = (double)tx_raw * 0.002;
+			omci_olt_optical_apply(ctx, o);
 		}
 
 		omci_prov_reply(ctx, o, &f);
 		if (action == 9U && me_class == 2U && f.content[0] == 0)
 			omci_audit(ctx, o, f.content[3]);
 	}
+}
+
+/* GPON SN vendor IDs whose ANI-G optical signal level and transmit optical
+ * level are referenced to 1 uW instead of 1 mW, so both read 30 dB high (a
+ * YHTC ONU sent rx 13.616 / tx 32.718 while its own page showed -16.38 dBm).
+ */
+static const char omci_olt_dbuw_vendors[][4] = {
+	{ 'Y', 'H', 'T', 'C' },
+};
+
+static bool omci_olt_dbuw_vendor(const struct fttr_onu *onu)
+{
+	for (size_t i = 0; i < sizeof(omci_olt_dbuw_vendors) / sizeof(omci_olt_dbuw_vendors[0]); i++) {
+		if (!memcmp(onu->raw_sn, omci_olt_dbuw_vendors[i], 4))
+			return true;
+	}
+	return false;
+}
+
+/* onu_rx/tx_dbm from the levels last received, under the current
+ * onu_optical_fix: called on every ANI-G reply and on reload, so switching
+ * it shows at once. Only listed vendors, and only with a level no GPON ONU
+ * can have in dBm: none transmits above +7 dBm, and receivers overload
+ * above -8 dBm, so tx past +15 or rx past +10 can only be dBuW. Other
+ * ONUs are shown as they report, however odd.
+ */
+void omci_olt_optical_apply(const struct fttr_ctx *ctx, struct fttr_onu *onu)
+{
+	double rx = onu->onu_rx_raw_dbm;
+	double tx = onu->onu_tx_raw_dbm;
+
+	onu->onu_optical_fixed = ctx->cfg.onu_optical_fix && omci_olt_dbuw_vendor(onu) &&
+				 (tx > 15.0 || rx > 10.0);
+	if (onu->onu_optical_fixed) {
+		rx -= 30.0;
+		tx -= 30.0;
+	}
+	onu->onu_rx_dbm = rx;
+	onu->onu_tx_dbm = tx;
 }
 
 void omci_olt_close(struct fttr_ctx *ctx)
