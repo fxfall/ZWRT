@@ -3,7 +3,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/mfd/zte,zx279201.yaml
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,67 @@
 +# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 +%YAML 1.2
 +---
@@ -48,8 +48,9 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +    type: boolean
 +    description: |
 +      Set up the mini-OLT GPON SerDes the way the stock G7615V2 (G100L)
-+      driver does, with a 1.244G upstream receiver. Without it the SerDes
-+      gets the chip 0x201d profile, which samples the upstream at 2.488G.
++      driver does, with a 1.244G upstream receiver. Without it the chip ID
++      decides: 0xffff gets that setup as well, any other chip the 0x201d
++      profile, which samples the upstream at 2.488G.
 +  zte,split-write:
 +    type: boolean
 +    description: |
@@ -95,7 +96,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +obj-$(CONFIG_MFD_ZX279201)		+= zx279201.o
 --- /dev/null
 +++ b/drivers/mfd/zx279201.c
-@@ -0,0 +1,1458 @@
+@@ -0,0 +1,1467 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Copyright (C) 2026 Enceka <enceka@yeah.net> */
 +#include <linux/bitfield.h>
@@ -603,7 +604,8 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +/*
 + * Factory mode_gpon_cfg_201() of the G7615V2 (G100L) plat_132.ko, in write
 + * order. That driver has no mode_gpon_syn_cfg_201(): the upstream is received
-+ * at 1.244G (0x06004c BIT25) and 0x060114..0x060130 are not written.
++ * at 1.244G (0x06004c BIT25) and 0x060114..0x060130 are not written. The
++ * G7615AV5 driver writes the same values when the chip type reads 0xffff.
 + */
 +static const struct reg_sequence zx201_pon_gpon_profile_v2[] = {
 +	{ 0x060000, 0xe0000004 }, { 0x060004, 0x50a840a1 },
@@ -890,7 +892,15 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +
 +	if (zx201_pon_serdes_enabled)
 +		return 0;
-+	if (of_property_read_bool(dev->of_node, "zte,pon-serdes-profile-v2"))
++	/* Like the stock zx_pon_clk_init_201(): the chip type decides, 0x201d
++	 * samples a 1.244G upstream at 2.488G, a chip that reads 0xffff does not.
++	 * The probe has verified the read path for such an ID.
++	 */
++	ret = regmap_read(map, ZX201_ID_REG, &status);
++	if (ret)
++		return ret;
++	if (status >> 16 == 0xffff ||
++	    of_property_read_bool(dev->of_node, "zte,pon-serdes-profile-v2"))
 +		ret = regmap_multi_reg_write(map, zx201_pon_gpon_profile_v2,
 +					     ARRAY_SIZE(zx201_pon_gpon_profile_v2));
 +	else
