@@ -643,6 +643,152 @@ static void test_t5_fttr_hardening_and_slave_yield_fix(const char *root)
 	printf("[PASS] T5: FTTR hardening (#387) & #398 slave-yield regression fix verified\n");
 }
 
+/*
+ * ISP-WAN guard: only a routed WAN on pon.<vid> blocks. The FTTR
+ * management VLAN of a ZWRT master (zte-pon-mgmt pon_mgmt on pon.<vid>,
+ * defaultroute 0, tagged zte_pon_mgmt) and bridged VLANs never do.
+ */
+static void test_t6_isp_wan_guard_mgmt_vlan(const char *root)
+{
+	static struct zmesh_fttr_adopt_ctx fc;
+	char p[256], net[256], zm[256], zt[256], reason[96];
+	static const char mgmt[] =
+		"config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'dhcp'\n\n"
+		"config device 'pon_mgmt_dev'\n\toption zte_pon_mgmt '1'\n\toption type '8021q'\n"
+		"\toption ifname 'pon'\n\toption vid '4000'\n\toption name 'pon.4000'\n\n"
+		"config interface 'pon_mgmt'\n\toption zte_pon_mgmt '1'\n\toption device 'pon.4000'\n"
+		"\toption proto 'dhcp'\n\toption defaultroute '0'\n\toption peerdns '0'\n";
+
+	(void)snprintf(net, sizeof(net), "%s/etc/config/network", root);
+	(void)snprintf(zm, sizeof(zm), "%s/etc/config/zmesh", root);
+	(void)snprintf(zt, sizeof(zt), "%s/etc/config/zte_mesh", root);
+	write_text(zm, "config zmesh 'global'\n\toption enabled '0'\n\toption role 'agent'\n");
+	write_text(zt, "config mesh 'global'\n\toption enabled '0'\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pppoe-wan/carrier", root);
+	write_text(p, "0\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.4000", root); mkdir_p(p);
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.4000/carrier", root);
+	write_text(p, "1\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.46", root); mkdir_p(p);
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.46/carrier", root);
+	write_text(p, "1\n");
+
+	zmesh_fttr_adopt_init(&fc, "br-lan", true, false, false);
+	zmesh_fttr_adopt_set_paths(&fc, root, NULL);
+
+	/* No network config: a pon.<vid> carrier alone is no ISP WAN */
+	(void)unlink(net);
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* Management VLAN up (the bench slave after an unbind) */
+	write_text(net, mgmt);
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* Untagged copy with defaultroute 0 is skipped by the zte-core rule */
+	write_text(net, "config interface 'hostvlan'\n\toption device 'pon.4000'\n"
+		   "\toption proto 'dhcp'\n\toption defaultroute '0'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* An interface on the device a tagged device section names is skipped */
+	write_text(net, "config device\n\toption zte_pon_mgmt '1'\n\toption name 'pon.4000'\n\n"
+		   "config interface 'other'\n\toption device 'pon.4000'\n\toption proto 'dhcp'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* Routed ISP WAN on pon.46 next to the management VLAN blocks */
+	{
+		static char buf[1024];
+
+		(void)snprintf(buf, sizeof(buf), "%s\nconfig interface 'wan'\n"
+			       "\toption device 'pon.46'\n\toption proto 'dhcp'\n", mgmt);
+		write_text(net, buf);
+		assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+		assert(strcmp(reason, "active ISP pppoe/pon.vlan WAN") == 0);
+
+		/* ... but not while its carrier is down, nor when switched off */
+		(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.46/carrier", root);
+		write_text(p, "0\n");
+		assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+		write_text(p, "1\n");
+		(void)snprintf(buf, sizeof(buf), "%s\nconfig interface 'wan'\n"
+			       "\toption device 'pon.46'\n\toption proto 'dhcp'\n"
+			       "\toption auto '0'\n", mgmt);
+		write_text(net, buf);
+		assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	}
+
+	/* IPTV-style bridge port, and a reserved name, are no WAN */
+	write_text(net, "config interface 'wan'\n\toption device 'pon.46'\n\toption proto 'static'\n");
+	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon.46/brport", root); mkdir_p(p);
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	(void)rmdir(p);
+	write_text(net, "config interface 'iptv'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* A wan on bare pon (what an adoption bridges) does not block */
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pon/carrier", root);
+	write_text(p, "1\n");
+	write_text(net, "config interface 'wan'\n\toption device 'pon'\n\toption proto 'dhcp'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* PPPoE WAN on a PON VLAN: the pppoe-<iface> netdev carries the state */
+	write_text(net, "config interface 'wan'\n\toption device 'pon.35'\n\toption proto 'pppoe'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/pppoe-wan/carrier", root);
+	write_text(p, "1\n");
+	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	write_text(p, "0\n");
+
+	/* Names and uci booleans as zte-core reads them: any case */
+	write_text(net, "config interface 'IPTV_46'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	write_text(net, "config interface 'LAN2'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	write_text(net, "config interface 'pon_MGMT'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	write_text(net, "config interface 'wan'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n"
+		   "\toption auto 'False'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	write_text(net, "config interface 'wan'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n"
+		   "\toption disabled 'YES'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	write_text(net, "config device\n\toption zte_pon_mgmt 'On'\n\toption name 'pon.46'\n\n"
+		   "config interface 'other'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n");
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	/* zte-core matches the reserved names as prefixes only */
+	write_text(net, "config interface 'wan_iptv'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n");
+	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+
+	/* A routed WAN after more than 16 interface sections still blocks */
+	{
+		static char buf[4096];
+		size_t off = 0U;
+		int k;
+
+		for (k = 0; k < 24; ++k)
+			off += (size_t)snprintf(buf + off, sizeof(buf) - off,
+						"config interface 'lan%d'\n\toption device 'br-lan%d'\n"
+						"\toption proto 'static'\n\n", k, k);
+		(void)snprintf(buf + off, sizeof(buf) - off,
+			       "config interface 'wan'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n");
+		write_text(net, buf);
+		assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+		assert(strcmp(reason, "active ISP pppoe/pon.vlan WAN") == 0);
+
+		/* A management device declared after the interface on it */
+		(void)snprintf(buf, sizeof(buf),
+			       "config interface 'other'\n\toption device 'pon.46'\n\toption proto 'dhcp'\n\n"
+			       "config device\n\toption zte_fttr_mgmt '1'\n\toption name 'pon.46'\n");
+		write_text(net, buf);
+		assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	}
+
+	(void)unlink(net);
+	(void)unlink(zm);
+	write_text(zt, "config mesh 'global'\n\toption enabled '0'\n\toption role 'auto'\n");
+	printf("[PASS] T6: ISP-WAN guard ignores the FTTR management VLAN, blocks a routed PON WAN\n");
+}
+
 int main(void)
 {
 	char root[96];
@@ -655,6 +801,7 @@ int main(void)
 	test_t3_l1_isp_pon_rejection_and_l2_guards(root);
 	test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(root);
 	test_t5_fttr_hardening_and_slave_yield_fix(root);
+	test_t6_isp_wan_guard_mgmt_vlan(root);
 
 	printf("[PASS] All ZWRT + FTTR Scheme A counter-proof tests passed!\n");
 	return 0;

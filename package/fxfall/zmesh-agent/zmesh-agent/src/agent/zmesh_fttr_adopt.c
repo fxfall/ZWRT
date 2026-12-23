@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -548,6 +549,220 @@ bool zmesh_fttr_check_l1(const struct zmesh_fttr_adopt_ctx *fc,
 	return info.pond_reachable && info.is_zwrt_fttr && info.service_ready && info.auth_ok;
 }
 
+/*
+ * L3 PON WAN interfaces in /etc/config/network, by the rule zte-core
+ * (wan_ports.c has_active_l3_pon_wan) uses: proto pppoe/dhcp/static on
+ * pon.<vid>, auto / defaultroute not false and disabled not true (uci
+ * booleans, any case), not a bridge port, name not starting with loopback,
+ * lan, zte_iptv, iptv, tr069 or voip (any case). On top of zte-core: a name
+ * containing mgmt (any case), the FTTR management VLAN a ZWRT master
+ * provisions (zte-pon-mgmt: pon_mgmt on pon.<vid>, option zte_pon_mgmt '1',
+ * defaultroute 0), any device a section tagged zte_pon_mgmt / zte_fttr_mgmt
+ * names, and an interface whose carrier is down are no WAN here.
+ *
+ * Read in two streaming passes (management devices, then interfaces) with
+ * no limit on the interface count. Past FTTR_NET_MAX_MGMT tagged devices
+ * the rest are not known, so an interface on them counts as a WAN: the
+ * guard then errs towards not adopting.
+ */
+#define FTTR_NET_MAX_MGMT 4U
+
+struct fttr_net_if {
+	char name[32];
+	char dev[32];
+	char proto[12];
+	bool off;
+	bool mgmt;
+};
+
+static struct fttr_net_if g_net_cur;
+static char g_net_mgmt_dev[FTTR_NET_MAX_MGMT][32];
+static char g_net_line[256];
+
+static bool uci_false(const char *v)
+{
+	return strcmp(v, "0") == 0 || strcasecmp(v, "no") == 0 || strcasecmp(v, "off") == 0 ||
+	       strcasecmp(v, "false") == 0 || strcasecmp(v, "disabled") == 0;
+}
+
+static bool uci_true(const char *v)
+{
+	return strcmp(v, "1") == 0 || strcasecmp(v, "yes") == 0 || strcasecmp(v, "on") == 0 ||
+	       strcasecmp(v, "true") == 0 || strcasecmp(v, "enabled") == 0;
+}
+
+static void uci_unquote(char *s)
+{
+	size_t len = strlen(s);
+
+	while (len > 0U && (s[len - 1U] == '\r' || s[len - 1U] == '\n' ||
+			    s[len - 1U] == ' ' || s[len - 1U] == '\t'))
+		s[--len] = '\0';
+	if (len >= 2U && ((s[0] == '\'' && s[len - 1U] == '\'') ||
+			  (s[0] == '"' && s[len - 1U] == '"'))) {
+		s[len - 1U] = '\0';
+		memmove(s, s + 1, len - 1U);
+	}
+}
+
+/*
+ * pon.<digits>[.<digits>] as in zte-core is_pon_l3_dev_name(). Bare pon is
+ * left out as before: it is what an adoption bridges, and a wan on it comes
+ * back up (auto restored) after an unbind.
+ */
+static bool is_pon_l3_dev(const char *dev)
+{
+	const char *p;
+
+	if (strncmp(dev, "pon.", 4U) != 0 || !isdigit((unsigned char)dev[4]))
+		return false;
+	for (p = dev + 4; *p; p++) {
+		if (!isdigit((unsigned char)*p) && *p != '.')
+			return false;
+		if (*p == '.' && (p[1] == '.' || p[1] == '\0'))
+			return false;
+	}
+	return true;
+}
+
+static bool name_has_mgmt(const char *name)
+{
+	for (; *name; name++) {
+		if (strncasecmp(name, "mgmt", 4U) == 0)
+			return true;
+	}
+	return false;
+}
+
+static bool net_if_reserved(const char *name)
+{
+	return strcasecmp(name, "loopback") == 0 || strncasecmp(name, "lan", 3U) == 0 ||
+	       strncasecmp(name, "zte_iptv", 8U) == 0 || strncasecmp(name, "iptv", 4U) == 0 ||
+	       strncasecmp(name, "tr069", 5U) == 0 || strncasecmp(name, "voip", 4U) == 0 ||
+	       name_has_mgmt(name);
+}
+
+/* One finished interface section: a routed ISP WAN that is up? */
+static bool net_if_active_wan(const struct fttr_net_if *it, const char *dir_path)
+{
+	char cpath[280], cbuf[16];
+	size_t j;
+
+	if (it->off || it->mgmt || net_if_reserved(it->name) ||
+	    !is_pon_l3_dev(it->dev))
+		return false;
+	if (strcmp(it->proto, "dhcp") != 0 && strcmp(it->proto, "static") != 0 &&
+	    strcmp(it->proto, "pppoe") != 0)
+		return false;
+	for (j = 0U; j < FTTR_NET_MAX_MGMT; ++j) {
+		if (strcmp(g_net_mgmt_dev[j], it->dev) == 0)
+			return false;
+	}
+	/* A bridge port (L2 / IPTV bridge) is no routed WAN */
+	(void)snprintf(cpath, sizeof(cpath), "%.220s/%.31s/brport", dir_path, it->dev);
+	if (access(cpath, F_OK) == 0)
+		return false;
+	if (strcmp(it->proto, "pppoe") == 0)
+		(void)snprintf(cpath, sizeof(cpath), "%.220s/pppoe-%.25s/carrier",
+			       dir_path, it->name);
+	else
+		(void)snprintf(cpath, sizeof(cpath), "%.220s/%.31s/carrier",
+			       dir_path, it->dev);
+	return read_line_file(cpath, cbuf, sizeof(cbuf)) && cbuf[0] == '1';
+}
+
+/*
+ * One pass over /etc/config/network. find_wan false: fill g_net_mgmt_dev
+ * and return false. find_wan true: return true at the first active ISP WAN.
+ */
+static bool scan_net_config(const struct zmesh_fttr_adopt_ctx *fc, const char *dir_path,
+			    bool find_wan)
+{
+	char path[256], dname[32];
+	FILE *fp;
+	size_t n_mg = 0U;
+	struct fttr_net_if *cur = NULL;
+	bool in_dev = false, dev_mgmt = false, found = false;
+
+	if (!find_wan)
+		memset(g_net_mgmt_dev, 0, sizeof(g_net_mgmt_dev));
+	dname[0] = '\0';
+	mk_path(fc, path, sizeof(path), "/etc/config/network");
+	fp = fopen(path, "r");
+	if (!fp)
+		return false;
+	for (;;) {
+		bool eof = (fgets(g_net_line, sizeof(g_net_line), fp) == NULL);
+		char t1[16], t2[32], rest[128], *p = g_net_line;
+
+		t1[0] = t2[0] = rest[0] = '\0';
+		if (!eof) {
+			while (*p == ' ' || *p == '\t')
+				p++;
+			if (*p == '#' || sscanf(p, "%15s %31s %127[^\n]", t1, t2, rest) < 2)
+				continue;
+			uci_unquote(t2);
+			uci_unquote(rest);
+		}
+		if (eof || strcmp(t1, "config") == 0) {
+			if (find_wan) {
+				if (cur && net_if_active_wan(cur, dir_path)) {
+					found = true;
+					break;
+				}
+			} else {
+				/* End of a section: remember a management device */
+				if (in_dev && dev_mgmt && dname[0] && n_mg < FTTR_NET_MAX_MGMT)
+					(void)snprintf(g_net_mgmt_dev[n_mg++], sizeof(g_net_mgmt_dev[0]),
+						       "%.31s", dname);
+				if (cur && cur->mgmt && cur->dev[0] && n_mg < FTTR_NET_MAX_MGMT)
+					(void)snprintf(g_net_mgmt_dev[n_mg++], sizeof(g_net_mgmt_dev[0]),
+						       "%.31s", cur->dev);
+			}
+			cur = NULL;
+			in_dev = dev_mgmt = false;
+			dname[0] = '\0';
+			if (eof)
+				break;
+			if (strcmp(t2, "interface") == 0) {
+				cur = &g_net_cur;
+				memset(cur, 0, sizeof(*cur));
+				(void)snprintf(cur->name, sizeof(cur->name), "%.31s", rest);
+			} else if (strcmp(t2, "device") == 0) {
+				in_dev = true;
+			}
+			continue;
+		}
+		if (strcmp(t1, "option") != 0)
+			continue;
+		if (in_dev) {
+			if (strcmp(t2, "name") == 0)
+				(void)snprintf(dname, sizeof(dname), "%.31s", rest);
+			else if ((strcmp(t2, "zte_pon_mgmt") == 0 ||
+				  strcmp(t2, "zte_fttr_mgmt") == 0) && uci_true(rest))
+				dev_mgmt = true;
+			continue;
+		}
+		if (!cur)
+			continue;
+		if (strcmp(t2, "device") == 0 ||
+		    (strcmp(t2, "ifname") == 0 && !cur->dev[0]))
+			(void)snprintf(cur->dev, sizeof(cur->dev), "%.31s", rest);
+		else if (strcmp(t2, "proto") == 0)
+			(void)snprintf(cur->proto, sizeof(cur->proto), "%.11s", rest);
+		else if ((strcmp(t2, "auto") == 0 || strcmp(t2, "defaultroute") == 0) &&
+			 uci_false(rest))
+			cur->off = true;
+		else if (strcmp(t2, "disabled") == 0 && uci_true(rest))
+			cur->off = true;
+		else if ((strcmp(t2, "zte_pon_mgmt") == 0 ||
+			  strcmp(t2, "zte_fttr_mgmt") == 0) && uci_true(rest))
+			cur->mgmt = true;
+	}
+	fclose(fp);
+	return found;
+}
+
 static bool has_active_isp_pon_wan(const struct zmesh_fttr_adopt_ctx *fc)
 {
 	char dir_path[256], cpath[280], cbuf[16];
@@ -556,11 +771,10 @@ static bool has_active_isp_pon_wan(const struct zmesh_fttr_adopt_ctx *fc)
 
 	mk_path(fc, dir_path, sizeof(dir_path), "/sys/class/net");
 	dir = opendir(dir_path);
-	if (!dir)
-		return false;
-	while ((de = readdir(dir)) != NULL) {
-		if (strncmp(de->d_name, "pppoe-", 6U) == 0 ||
-		    strncmp(de->d_name, "pon.", 4U) == 0) {
+	if (dir) {
+		while ((de = readdir(dir)) != NULL) {
+			if (strncmp(de->d_name, "pppoe-", 6U) != 0)
+				continue;
 			(void)snprintf(cpath, sizeof(cpath), "%.220s/%.32s/carrier",
 				       dir_path, de->d_name);
 			if (read_line_file(cpath, cbuf, sizeof(cbuf)) && cbuf[0] == '1') {
@@ -568,9 +782,11 @@ static bool has_active_isp_pon_wan(const struct zmesh_fttr_adopt_ctx *fc)
 				return true;
 			}
 		}
+		closedir(dir);
 	}
-	closedir(dir);
-	return false;
+
+	(void)scan_net_config(fc, dir_path, false);
+	return scan_net_config(fc, dir_path, true);
 }
 
 bool zmesh_fttr_check_l2(const struct zmesh_fttr_adopt_ctx *fc,
