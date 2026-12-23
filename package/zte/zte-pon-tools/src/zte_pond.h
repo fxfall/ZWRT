@@ -337,6 +337,13 @@ struct zte_uci_cfg {
 	uint8_t mcast_gem; /* enum zte_mcast_gem */
 	bool olt_time; /* set the clock from the OLT */
 	bool olt_time_utc; /* interpret OLT Synchronize Time as UTC */
+	/* The LOID reported to a ZWRT FTTR master instead of the carrier one
+	 * (pon.main.fttr_loid / fttr_loid_password). Only with fttr_slave on:
+	 * the OLT-G equipment ID alone is set by whoever runs the OLT.
+	 */
+	bool fttr_slave;
+	char fttr_loid[28];
+	char fttr_loid_passwd[16];
 };
 
 const char *zte_get_net_cfg_path(void);
@@ -453,7 +460,7 @@ struct zte_oam_ctc_port {
 
 /* Time for the Reboot response to leave before the link goes down */
 #define ZTE_OLT_REBOOT_DELAY_MS		500ULL
-/* An OLT which keeps asking must not keep the line down */
+/* An OLT which keeps asking must not keep the line down (OMCI + OAM) */
 #define ZTE_OLT_REBOOT_MAX		3U
 #define ZTE_OLT_REBOOT_WINDOW_MS	(10ULL * 60ULL * 1000ULL)
 
@@ -524,6 +531,10 @@ struct zte_pond_ctx {
 	char olt_vendor_id[8];
 	char olt_equipment_id[24];
 	char olt_version[18];
+	/* The OLT set OLT-G equipment ID "ZWRT-FTTR" since the ONU entered O5.
+	 * Unlike olt_equipment_id it survives the OLT's own MIB reset.
+	 */
+	bool olt_is_zwrt_fttr;
 	int auth_status; /* -1=unreported, 0=init, 1=ok, 2=loid_err, 3=pwd_err, 4=conflict */
 	bool auth_status_dirty;
 	/* Last FTTR link event reported (fttr_event.c) */
@@ -611,7 +622,7 @@ struct zte_pond_ctx {
 	uint64_t next_led_poll_ms;
 	uint64_t next_led_own_check_ms;
 	uint64_t next_peers_sync_ms;
-	/* OMCI Reboot of the ONU-G, answered but not carried out yet */
+	/* OMCI Reboot or CTC ResetONU, answered but not carried out yet */
 	uint64_t olt_reboot_due_ms;	/* 0 = none */
 	struct zte_olt_reboot_guard olt_reboot_guard;
 	bool pon_ever_up;
@@ -660,6 +671,7 @@ const struct zte_omci_table *zte_omci_get_table(const struct zte_pond_ctx *ctx,
 int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			size_t rx_len, uint8_t *tx, size_t tx_cap,
 			size_t *tx_len_out);
+void zte_olt_reboot_request(struct zte_pond_ctx *ctx);
 bool zte_olt_reboot_allowed(struct zte_olt_reboot_guard *g, uint64_t now_ms);
 size_t zte_omci_pop_avc_pdu(struct zte_pond_ctx *ctx, uint8_t dev_id,
 			    uint8_t *tx, size_t tx_cap);

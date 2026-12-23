@@ -517,7 +517,7 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 			broadcast_onboarding_burst(ag, net, false);
 			last_disc_ms = now_ms;
 		}
-		if (zmesh_agent_needs_search(ag) && now_ms >= last_search_ms + 8000ULL) {
+		if (zmesh_agent_search_due(ag, now_ms) && now_ms >= last_search_ms + 8000ULL) {
 			broadcast_onboarding_burst(ag, net, true);
 			last_search_ms = now_ms;
 		}
