@@ -1248,7 +1248,7 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 	const uint8_t *psks[2];
 	enum zte_enh_row_mode matched_mode = ctx->esc_active_mode;
 	enum zte_esc_crypto matched_crypto = ctx->esc_active_crypto;
-	size_t ncand = 0, rx_len, r, ci, pi;
+	size_t ncand = 0, rx_len, r, ci, pi, npsk;
 	bool matched = false, ok;
 	uint8_t st;
 
@@ -1316,8 +1316,16 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 	derive_active_psk(&ctx->cfg, psk_cfg);
 	psks[0] = psk_cfg;
 	psks[1] = psk_zero;
+	/*
+	 * The stock ONU checks the OLT result against its one configured PSK
+	 * and goes to state 4 on a mismatch. The all-zero retry is kept only
+	 * for the SN-derived default, which is no secret anyway: with a custom
+	 * PSK it would let an OLT that does not know the PSK pass. "zero"
+	 * already is psks[0].
+	 */
+	npsk = ctx->cfg.enh_psk_src == ZTE_PSK_SN_SN ? 2U : 1U;
 
-	for (pi = 0; pi < 2U && !matched; pi++) {
+	for (pi = 0; pi < npsk && !matched; pi++) {
 		for (ci = 0; ci < ncand && !matched; ci++) {
 			if (me332_compute_auth_result(psks[pi], olt_tbl, onu_tbl,
 						      cands[ci].mode, cands[ci].crypto,
