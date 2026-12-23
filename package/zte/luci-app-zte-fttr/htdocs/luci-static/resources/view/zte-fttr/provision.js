@@ -38,6 +38,8 @@ return view.extend({
 		var upPath = api.upstreamPath(data);
 		var rgInput = E('input', { 'type': 'checkbox', 'checked': cfg.rogue_detect !== false ? 'checked' : null });
 		var ofInput = E('input', { 'type': 'checkbox', 'checked': cfg.onu_optical_fix !== false ? 'checked' : null });
+		var symInput = E('input', { 'type': 'checkbox', 'checked': cfg.gpon_sym === true ? 'checked' : null });
+		var symState = { 'on': '已启用', 'off': '未启用', 'unsupported': '本机上行按 1.244G 接收，不支持' }[olt.gpon_sym] || '未知（FTTR 服务未运行）';
 		var authSel = E('select', { 'class': 'zfttr-select' }, [
 			E('option', { 'value': 'auto', 'selected': cfg.auth_mode !== 'whitelist' ? 'selected' : null }, '自动准入（即插即用自动测距上线）'),
 			E('option', { 'value': 'whitelist', 'selected': cfg.auth_mode === 'whitelist' ? 'selected' : null }, '严格 SN 白名单准入')
@@ -301,6 +303,13 @@ return view.extend({
 							' 部分第三方光猫（YHTC）上报的收发光功率偏高 30 dB，检测到读数异常时自动纠正，并在光功率旁标注“已纠偏”'
 						])
 					]),
+					E('div', { 'class': 'zfttr-row' }, [
+						E('label', {}, '对称 GPON（实验性，默认关闭）'),
+						E('label', { 'style': 'display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--zfttr-muted);' }, [
+							symInput,
+							' 接入上行 2.488G 的对称从光猫（如 G2715V6），尚未用真实的对称从光猫测试过。更改后保存会重启 FTTR，所有从光猫重新注册。当前：' + symState
+						])
+					]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '从光猫准入认证模式'), authSel ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '透传 IPTV 组播 VLAN (0=关闭)'), iptvVid ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '上行带宽分配（DBA，修改后重启 FTTR 服务）'), E('div', {}, [ dbaSel, E('br'), dbaStatus ]) ]),
@@ -319,6 +328,7 @@ return view.extend({
 									hairpin: hpInput.checked,
 									hw_upstream: upInput.checked,
 									rogue_detect: rgInput.checked,
+									gpon_sym: symInput.checked,
 									onu_optical_fix: ofInput.checked,
 									auth_mode: authSel.value,
 									dba_mode: dbaSel.value,

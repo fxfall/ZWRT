@@ -134,10 +134,23 @@
  * bursts that would sit on the edge between two samples.
  */
 #define FTTR_EQD_ADJ_2X		1U
-/* Upstream rate of a slave. Only 1.244G slaves are registered so far. */
+/*
+ * Upstream rate of a slave. FTTR_RATE_SYM only with zte_fttr gpon_sym (off by
+ * default, experimental): ZTE private symmetric GPON. The stock mini-OLT
+ * alternates two kinds of discovery: G.984 slaves (overhead to ONU-ID 0xff, SN
+ * grant on Alloc-ID 0xfe, 14201..14213) and symmetric ones (overhead to ONU-ID
+ * 0xfe, SN grant on Alloc-ID 0xff, 14201..14207, ratemode set in every BWmap
+ * entry). Grants stay in 1/19440 of a frame: one unit is a byte at 1.244G and
+ * two at 2.488G.
+ */
 #define FTTR_RATE_GPON		0U	/* 1.244G upstream, G.984 */
 #define FTTR_RATE_SYM		1U	/* 2.488G upstream */
 #define FTTR_FRAME_BYTES	19440U
+#define FTTR_SYM_DISC_ID	0xfeU
+#define FTTR_SYM_SN_ALLOC	0x00ffU
+#define FTTR_SYM_GRANT_STOP	14207U	/* 13-byte PLOAMu = 6.5 units at 2.488G */
+#define FTTR_SYM_T3_PRERANGED	0x77U
+#define FTTR_SYM_T3_RANGED	0x4eU	/* 39 units, fits both burst gaps */
 /* Receiver tuning: samples in ms, errors tolerated in a sample, pause between runs */
 #define FTTR_TUNE_SAMPLE_MS	120U
 #define FTTR_TUNE_VERIFY_MS	450U
@@ -511,6 +524,7 @@ struct fttr_onu {
 	double onu_rx_raw_dbm;	/* ME 263 levels as the ONU sent them */
 	double onu_tx_raw_dbm;
 	bool onu_optical_fixed;	/* onu_rx/tx_dbm corrected from dBuW (onu_optical_fix) */
+	uint8_t rate;		/* FTTR_RATE_*, from the window its SN came in */
 	uint16_t omci_gem;
 	uint16_t data_gem;
 	uint16_t alloc_id;
@@ -631,6 +645,7 @@ static inline void fttr_omci_answered(struct fttr_onu *o, unsigned int lost)
 static inline bool fttr_rereg_due(const struct fttr_onu *o, int64_t mono_now)
 {
 	return o->state == ONU_STATE_O5_OPERATION && !o->prov_phase &&
+	       o->rate == FTTR_RATE_GPON &&
 	       o->omci_timeouts >= FTTR_REREG_TIMEOUTS &&
 	       o->omci_loss >= FTTR_REREG_LOSS &&
 	       o->reregs < FTTR_REREG_MAX &&
@@ -690,6 +705,7 @@ struct fttr_cfg {
 	uint8_t drift_limit;	/* stock drift_control_limit */
 	uint16_t drift_interval_ms;	/* stock drift_control_interval */
 	uint8_t urx_profile;	/* enum fttr_urx_profile */
+	bool gpon_sym;		/* accept 2.488G slaves, read at start only */
 	uint8_t dba_mode;	/* enum fttr_dba_mode, read at start only */
 	/* hw DBA only. 0 = stock: assured 200000 B/s, max 1230 Mb/s */
 	uint32_t guaranteed_mbps;
@@ -806,6 +822,11 @@ struct fttr_ctx {
 	int64_t dba_recover_mono;	/* static DBA: last DBA-only recovery attempt */
 	bool urx_2x;		/* 1.244G upstream received with 2x oversampling */
 	bool native_stock;	/* board whose native receiver was tested with the stock setup */
+	bool sym;		/* 2.488G slaves accepted: gpon_sym on a urx_2x board */
+	uint8_t qwin_rate;	/* rate of the quiet window played last */
+	uint32_t sym_windows;	/* 2.488G discovery windows played */
+	uint32_t sym_sn;	/* serial numbers answered in them */
+	uint32_t sym_garbled;	/* PLOAMu with a CRC error in them */
 	bool bip_watch_valid;
 	uint32_t bip_watch_prev;
 	uint32_t bip_watch_prev_sop;
