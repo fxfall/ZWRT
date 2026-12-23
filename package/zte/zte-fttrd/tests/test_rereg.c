@@ -4,8 +4,8 @@
  * in service. Runs zx201_olt.c and omci_olt.c against a small model of the
  * mini-OLT and two slaves, with its own clock. Also slaves that lose their
  * light or hang, after a start of the daemon (zx201_olt_hw_init) with either
- * receiver, with the static map and with the hardware DBA. And the register
- * set each board and mini-OLT gets:
+ * receiver, and slaves with 1.244G and 2.488G upstream (gpon_sym), with the
+ * static map and with the hardware DBA. Also the register set each board and mini-OLT gets:
  *   cc -std=gnu11 -Wall -Wextra -I../src test_rereg.c ../src/loid_auth.c ../src/zx201_dba.c
  */
 #include <arpa/inet.h>
@@ -57,6 +57,7 @@ static struct slave {
 	bool hung;		/* sends bursts, but answers no OMCI */
 	bool uncounted;		/* its bursts are not counted */
 	uint32_t alm;		/* its alarm word while it is lit */
+	bool sym;		/* 2.488G upstream: answers symmetric windows only */
 	uint16_t mute_me;	/* never answers requests for this ME */
 	uint8_t sync;		/* MIB data sync it reports */
 	uint8_t gem_res;	/* result of a Get on its GEM port */
@@ -77,7 +78,15 @@ static uint8_t sent_t3[2], sent_flags;
 static struct fttr_ctx ctx;
 static int64_t now_us;
 static uint32_t regs[0xc0000];
+static struct zx201_bwm_entry bwm[4][64];	/* map banks 0 and 1, SN memory 3 */
+static struct zx201_bwm_entry win;		/* grant of the last window */
+static unsigned int windows[2];			/* discovery windows, by rate */
+static uint32_t tcont[0x120][FTTR_DBA_WORDS];	/* tcont_cfg_ram */
 static uint32_t urx_tcont[0x1000];
+static uint32_t drift;				/* what the drift_pos words read */
+static bool stalled;				/* the map switch never completes until the engine is off */
+static bool want_sym;				/* gpon_sym of the next hw_start() */
+static uint16_t ebl[256];			/* Extended_Burst_Length by ONU-ID */
 /* Counter tables: 24 words per slave upstream, 2 downstream; clear on read */
 static bool counters;
 static unsigned int cnt_reads, cnt_stuck;
@@ -137,6 +146,8 @@ static void ploamd(void)
 		sent_t3[0] = (uint8_t)(d0 >> 8);
 		sent_t3[1] = (uint8_t)d0;
 	}
+	if ((d0 >> 16 & 0xffU) == 0x14U)
+		ebl[d0 >> 24] = (uint16_t)d0;
 	for (int i = 0; i < 2; i++) {
 		struct slave *s = &sl[i];
 
@@ -147,6 +158,40 @@ static void ploamd(void)
 			s->st = 3;
 			s->said_us = now_us + 3000000;
 		}
+	}
+}
+
+/* The last write of an entry of the DBA memories */
+static void dba_mem(uint32_t dat0)
+{
+	const uint32_t mem = regs[ZX201_REG_DBA_BWMCMD] >> 20 & 0xfU;
+	const uint32_t a = regs[ZX201_REG_DBA_BWMCMD] & 0xfffffU;
+	struct zx201_bwm_entry *e;
+
+	if (mem == ZX201_DBA_MEM_TCONT_CFG) {
+		assert(a < 0x120U);
+		for (unsigned int i = 0; i < FTTR_DBA_WORDS; i++)
+			tcont[a][i] = i ? regs[ZX201_REG_DBA_BWMDAT(i)] : dat0;
+		return;
+	}
+	if (mem == ZX201_DBA_MEM_TCONT_DYN)
+		return;
+	assert(a < 64U);
+	e = bwm[mem];
+	e[a].hi = regs[ZX201_REG_DBA_BWMDAT1];
+	e[a].lo = dat0;
+	if (!(e[a].hi & ZX201_BWM_RANG_WIN) || !(e[a].hi & ZX201_BWM_END_OF_MAP))
+		return;
+	/* The end of a discovery or ranging window: one rate in all of it */
+	assert(a == 3U);
+	win = e[2];
+	for (int i = 0; i < 4; i++)
+		assert((e[i].hi & ZX201_BWM_RATEMODE) == (win.hi & ZX201_BWM_RATEMODE));
+	assert(win.lo == (win.hi & ZX201_BWM_RATEMODE ? 0x3779377fU : 0x37793785U));
+	assert(e[3].lo == (win.hi & ZX201_BWM_RATEMODE ? 0x37804bc8U : 0x37864bc8U));
+	if (win.hi & ZX201_BWM_SN_ACCESS) {
+		assert((win.hi >> 12 & 0xfffU) == (win.hi & ZX201_BWM_RATEMODE ? 0xffU : 0xfeU));
+		windows[!!(win.hi & ZX201_BWM_RATEMODE)]++;
 	}
 }
 
@@ -168,6 +213,11 @@ static uint32_t ploamu(void)
 		if (!s->here || !ctx.laser_on || (s->st != 3U && s->st != 4U) ||
 		    now_us < s->said_us + 100000)
 			continue;
+		if (s->sym != !!(win.hi & ZX201_BWM_RATEMODE))
+			continue;
+		if (s->sym && (s->st == 4U ? (win.hi >> 12 & 0xfffU) != s->id :
+					    !(win.hi & ZX201_BWM_SN_ACCESS)))
+			continue;
 		s->said_us = now_us;
 		regs[ZX201_REG_UPPPFDT0] = (s->st == 4U ? (uint32_t)s->id << 24 : 0xff000000U) |
 					   0x010000U | (uint32_t)n[0] << 8 | n[1];
@@ -175,7 +225,8 @@ static uint32_t ploamu(void)
 					   (uint32_t)n[4] << 8 | n[5];
 		regs[ZX201_REG_UPPPFDT2] = (uint32_t)n[6] << 24 | (uint32_t)n[7] << 16;
 		regs[ZX201_REG_UPPPFDT3] = s->st == 4U ? 0x4110U : 0x4410U;
-		regs[ZX201_REG_UPPPFDT4] = 0x377905c3U;
+		/* 14201 and 1475 bytes; at 2.488G in half bytes */
+		regs[ZX201_REG_UPPPFDT4] = s->sym ? 0x6ef20b86U : 0x377905c3U;
 		if (s->st == 4U) {
 			s->st = 5;
 			s->regs++;
@@ -192,7 +243,7 @@ static int sim_open(const char *path, int flags, ...)
 	return 77;	/* only handed to sim_ioctl(); closing it fails */
 }
 
-/* URX tables: T-CONT entries as written, alarm words, burst counts */
+/* URX tables: T-CONT entries as written, alarm words, burst and drift counts */
 static uint32_t urx_read(void)
 {
 	const uint32_t mem = regs[ZX201_REG_URX_IND_CMD] >> 20 & 0xffU;
@@ -211,6 +262,8 @@ static uint32_t urx_read(void)
 	}
 	if (mem != ZX201_URX_MEM_ONU_INFO)
 		return 0;
+	if (a % ZX201_URX_ONU_INFO_WORDS == ZX201_URX_INFO_DRIFT_POS)
+		return drift;
 	for (int i = 0; i < 2; i++) {
 		if (sl[i].st == 5U && a == sl[i].id * ZX201_URX_ONU_INFO_WORDS + ZX201_URX_INFO_BURST) {
 			v = sl[i].det & 0xffffU;
@@ -259,6 +312,10 @@ static int sim_ioctl(int fd, unsigned long cmd, ...)
 			regs[reg] &= ~val;
 		else
 			regs[reg] = val;
+		if (reg == ZX201_REG_DBA_BWMDAT0)
+			dba_mem(val);
+		if (reg == ZX201_REG_DBA_CBAC && !val)
+			stalled = false;
 		if (reg == ZX201_REG_URX_IND_DATA0 &&
 		    regs[ZX201_REG_URX_IND_CMD] >> 20 == ZX201_URX_MEM_TCONT)
 			urx_tcont[regs[ZX201_REG_URX_IND_CMD] & 0xfffU] = val;
@@ -294,7 +351,7 @@ static int sim_ioctl(int fd, unsigned long cmd, ...)
 		val = (uint32_t)(now_us / 500) << 16;
 		break;
 	case ZX201_REG_DBA_CBAC:	/* ready, and the commit is done at once */
-		val = (regs[reg] & ~(1U << 8)) | 1U << 16;
+		val = (regs[reg] & ~(1U << 8)) | 1U << 16 | (stalled ? 1U << 8 : 0U);
 		break;
 	case ZX201_REG_URX_IND_DATA0:
 		val = !counters && regs[ZX201_REG_URX_IND_CMD] & ZX201_URX_IND_RD ? urx_read() : regs[reg];
@@ -431,6 +488,7 @@ static void start(uint8_t loid_mode, unsigned int bad)
 	memset(&ctx, 0, sizeof(ctx));
 	memset(sl, 0, sizeof(sl));
 	memset(regs, 0, sizeof(regs));
+	memset(&win, 0, sizeof(win));
 	rxn = 0;
 	laser_restarts = 0;
 	now_us = 1000000000;
@@ -659,6 +717,9 @@ static void test_due(void)
 	o = due;
 	o.omci_timeouts--;
 	assert(!fttr_rereg_due(&o, 1000));
+	o = due;
+	o.rate = FTTR_RATE_SYM;
+	assert(!fttr_rereg_due(&o, 1000));
 	/* 60, 120, 240, 480 s apart, then no more */
 	o = due;
 	o.rereg_mono = 1000;
@@ -723,11 +784,16 @@ static void hw_start(bool native, uint8_t dba_mode)
 	memset(&ctx, 0, sizeof(ctx));
 	memset(sl, 0, sizeof(sl));
 	memset(regs, 0, sizeof(regs));
+	memset(bwm, 0, sizeof(bwm));
+	memset(&win, 0, sizeof(win));
+	memset(windows, 0, sizeof(windows));
+	memset(tcont, 0, sizeof(tcont));
+	memset(ebl, 0, sizeof(ebl));
 	unlink(ZX201_DBA_SAVE);
 	unlink(ZX201_DBA_GUARD);
 	rxn = 0;
 	laser_restarts = 0;
-	frames_us = sop = bip = 0;
+	frames_us = sop = bip = drift = 0;
 	now_us = 1000000000;
 	rnd = 1;
 	for (int i = 0; i < 2; i++) {
@@ -742,6 +808,7 @@ static void hw_start(bool native, uint8_t dba_mode)
 	regs[0x38] = 0x12345678U;	/* read path probe, for chip ID 0xffffffff */
 	wlog_n = 0;
 	sent_t3[0] = sent_t3[1] = sent_flags = 0;
+	regs[ZX201_REG_DBA_SYM_GPON_CFG] = 3U;
 	ctx.periph_fd = -1;
 	ctx.omci_sock = 5;
 	assert(!fttr_loid_parse_cfg(&ctx.cfg, &lo));
@@ -754,6 +821,7 @@ static void hw_start(bool native, uint8_t dba_mode)
 	ctx.cfg.drift_limit = FTTR_DRIFT_LIMIT;
 	ctx.cfg.drift_interval_ms = FTTR_DRIFT_INTERVAL_MS;
 	ctx.bosa.calibrated = true;
+	ctx.cfg.gpon_sym = want_sym;
 	assert(zx201_olt_hw_init(&ctx) == 0);
 	assert(ctx.urx_2x == !native && ctx.urx_ind_ok);
 	assert(ctx.dba_hw == (dba_mode == FTTR_DBA_HW));
@@ -1124,8 +1192,224 @@ static void test_native_recovery(uint8_t set, uint8_t dba_mode, bool idle)
 	       v2 ? "passed" : "off");
 }
 
+/* The receiver setup that goes with gpon_sym */
+static void test_sym_setup(void)
+{
+	want_sym = true;
+	board(0x201d0000U, FTTR_NATIVE_LEGACY, FTTR_URX_LEGACY);
+	hw_start(false, FTTR_DBA_STATIC);
+	assert(ctx.sym && ctx.urx_prof == FTTR_URX_STOCK);
+	assert(regs[ZX201_REG_OPT_CTRL_CFG] == 0x08U);
+	assert(regs[ZX201_REG_GREG_XGPON_SEL] == 0x00000f54U);
+	assert(regs[ZX201_REG_URX_RXCFG] == 0x0000010cU);
+	assert(regs[ZX201_REG_DBA_PLO_BYTE_G] == 0x31013100U);
+	assert(regs[ZX201_REG_DBA_PLO_BYTE_G2] == 0x51014200U);
+	run(20, false);
+	assert(windows[0] && windows[1]);
+	/* A native receiver ignores the switch and keeps its board setup. */
+	board(0xffffffffU, FTTR_NATIVE_G7615V2, FTTR_URX_AUTO);
+	hw_start(true, FTTR_DBA_STATIC);
+	assert(!ctx.sym && ctx.native_set == FTTR_NATIVE_G7615V2);
+	run(20, false);
+	assert(windows[0] && !windows[1]);
+	board(0x201d0000U, FTTR_NATIVE_LEGACY, FTTR_URX_AUTO);
+	hw_start(true, FTTR_DBA_STATIC);
+	assert(!ctx.sym && ctx.native_set == FTTR_NATIVE_LEGACY);
+	run(20, false);
+	assert(windows[0] && !windows[1]);
+	want_sym = false;
+	hw_start(false, FTTR_DBA_STATIC);
+	assert(!ctx.sym && ctx.urx_prof == FTTR_URX_STOCK);
+	run(20, false);
+	assert(windows[0] && !windows[1]);
+}
+
+/* The entries of the T-CONT table by rate, without the mini-OLT */
+static uint32_t field(const uint32_t *w, unsigned int hi, unsigned int lo)
+{
+	uint32_t v = 0;
+
+	for (unsigned int b = hi + 1U; b-- > lo;)
+		v = v << 1 | (w[b / 32U] >> b % 32U & 1U);
+	return v;
+}
+
+static void check_tcont(const uint32_t *w, bool data, bool sym, uint32_t ass, uint32_t bmax)
+{
+	assert(field(w, 68, 68) == sym);			/* rate_mode */
+	/* OMCC: 44 units at both rates; 100000 B/s is 50 or 25 units, at least 44 */
+	assert(field(w, 19, 0) == (data && !sym ? 50U : 44U));	/* fix */
+	assert(field(w, 39, 20) == (data ? ass : 0U));
+	assert(field(w, 59, 40) == (data ? bmax : 44U));
+}
+
+static void test_dba_rates(void)
+{
+	/* gpon only, sym only, mixed both ways */
+	static const uint8_t rate[4][2] = { { 0, 0 }, { 1, 1 }, { 0, 1 }, { 1, 0 } };
+
+	for (int c = 0; c < 4; c++) {
+		const struct fttr_dba_in in[2] = {
+			{ .onu_id = 0, .rate = rate[c][0], .data = true },
+			{ .onu_id = 1, .rate = rate[c][1], .data = true },
+		};
+		struct fttr_dba_table t;
+
+		fttr_dba_build(in, 2, 0, 0, &t);
+		assert(t.n == 4U && t.gap_head == 0U && t.new_head == 0x100U && !t.ass_scaled);
+		for (int i = 0; i < 2; i++) {
+			const bool sym = rate[c][i];
+
+			assert(t.e[2 * i].alloc == i && t.e[2 * i + 1].alloc == 0x100 + i);
+			check_tcont(t.e[2 * i].w, false, sym, 0, 0);
+			/* 200000 B/s and 1230 Mb/s in 2000 B/s, or 2460 Mb/s in 4000 B/s */
+			check_tcont(t.e[2 * i + 1].w, true, sym, sym ? 50U : 100U, 76875U);
+			/* The same share of the time */
+			assert(t.e[2 * i + 1].weight >= 1022U);
+		}
+		/* 100 Mb/s assured, 1000 Mb/s at most for each: half the units at 2.488G */
+		fttr_dba_build(in, 2, 100, 1000, &t);
+		for (int i = 0; i < 2; i++)
+			check_tcont(t.e[2 * i + 1].w, true, rate[c][i], rate[c][i] ? 3125U : 6250U,
+				    rate[c][i] ? 31250U : 62500U);
+		/* 2 x 700 Mb/s assured: too much for two at 1.244G only */
+		fttr_dba_build(in, 2, 700, 0, &t);
+		assert(t.ass_scaled == (c == 0));
+		assert(t.e[0].fix + t.e[1].fix + t.e[2].fix + t.e[3].fix +
+		       t.e[1].ass + t.e[3].ass <= FTTR_DBA_ASS_BUDGET);
+	}
+}
+
+/* Two slaves up to service, each at its own rate */
+static void test_rates(uint8_t dba_mode, bool sym0, bool sym1)
+{
+	const bool sym[2] = { sym0, sym1 };
+	const uint32_t eqd = (19440U + 14201U - 1475U) * 8U - 2U;
+	uint32_t eqd0[2];
+
+	want_sym = true;
+	hw_start(false, dba_mode);
+	for (int i = 0; i < 2; i++) {
+		sl[i].sym = sym[i];
+		sl[i].here = true;
+		run(60, false);
+	}
+	assert(regs[ZX201_REG_DBA_SYM_GPON_CFG] == (dba_mode == FTTR_DBA_HW ? 0U : 3U));
+	for (int i = 0; i < 2; i++) {
+		const struct fttr_onu *o = &ctx.onus[i];
+		const uint8_t id = o->onu_id;
+
+		assert(o->state == ONU_STATE_OMCI_SYNCED && sl[i].regs == 1U);
+		assert(o->rate == (sym[i] ? FTTR_RATE_SYM : FTTR_RATE_GPON));
+		/* The same fibre: the same EqD, without the 2x step at 2.488G */
+		assert(o->eqd_bits == eqd && o->eqd_adj == (sym[i] ? 0U : FTTR_EQD_ADJ_2X));
+		assert(ebl[id] == (sym[i] ? 0x774eU : 0x7711U));
+		eqd0[i] = o->eqd_bits;
+		if (dba_mode == FTTR_DBA_HW) {
+			check_tcont(tcont[id], false, sym[i], 0, 0);
+			check_tcont(tcont[0x100 + id], true, sym[i], sym[i] ? 50U : 100U, 76875U);
+		}
+	}
+	assert(ebl[0xff] == 0x7711U && ebl[0xfe] == 0x774eU);
+	assert(ctx.sym_sn == (unsigned int)sym0 + sym1 && !laser_restarts && !ctx.sym_garbled);
+	if (dba_mode == FTTR_DBA_STATIC) {
+		for (int k = 0; k < 4; k++) {	/* OMCC, data, OMCC, data */
+			const struct zx201_bwm_entry *e = &bwm[1][k];
+
+			assert((e->hi >> 12 & 0xfffU) == (uint32_t)(k / 2 + k % 2 * 0x100));
+			assert(!!(e->hi & ZX201_BWM_RATEMODE) == sym[k / 2]);
+			assert(!!(e->hi & ZX201_BWM_END_OF_MAP) == (k == 3));
+		}
+		/* Even in time, whatever the rates */
+		assert((bwm[1][1].lo & 0xffffU) - (bwm[1][0].lo >> 16) ==
+		       (bwm[1][3].lo & 0xffffU) - (bwm[1][2].lo >> 16));
+	}
+	/* 10 bits early on average: followed at 1.244G, only measured at 2.488G */
+	drift = 1000U << 16 | 10000U;
+	for (int n = 0; n < 3; n++) {
+		sim_usleep(100000);
+		zx201_olt_drift_tick(&ctx);
+	}
+	drift = 0;
+	for (int i = 0; i < 2; i++) {
+		assert(ctx.onus[i].drift_avg_pos == 10U);
+		assert(sym[i] ? ctx.onus[i].eqd_bits == eqd0[i] : ctx.onus[i].eqd_bits < eqd0[i]);
+	}
+	/* Errors with a 2.488G slave online: no sweep, no laser restart */
+	if (sym0 || sym1) {
+		sl[1].noisy = true;
+		run(600, false);
+		assert(!laser_restarts && sl[0].regs == 1U && sl[1].regs == 1U);
+		assert(ctx.onus[0].t3_ranged == (sym0 ? 0x4eU : 0x11U));
+		assert(ctx.onus[1].t3_ranged == (sym1 ? 0x4eU : 0x11U));
+		sl[1].noisy = false;
+	}
+	/* The same slave back at the other rate */
+	sl[1].st = 3;
+	sl[1].sym = !sym1;
+	run(100, false);
+	assert(ctx.onus[1].state == ONU_STATE_OMCI_SYNCED && sl[1].regs == 2U);
+	assert(ctx.onus[1].rate == (sym1 ? FTTR_RATE_GPON : FTTR_RATE_SYM));
+	if (dba_mode == FTTR_DBA_HW)
+		check_tcont(tcont[0x101], true, !sym1, !sym1 ? 50U : 100U, 76875U);
+	else
+		assert(!!(bwm[1][3].hi & ZX201_BWM_RATEMODE) == !sym1);
+	assert(ctx.dba_hw == (dba_mode == FTTR_DBA_HW) && !ctx.dba_fallbacks);
+	want_sym = false;
+	printf("%s DBA, slaves at %s and %s: passed\n", dba_mode == FTTR_DBA_HW ? "hardware" : "static",
+	       sym0 ? "2.488G" : "1.244G", sym1 ? "2.488G" : "1.244G");
+}
+
+/* The static map stalls with a slave of each rate in service: the maps are
+ * set up again, the grants come back with their rates and both stay online
+ */
+static void test_dba_stall(void)
+{
+	int64_t t0;
+
+	want_sym = true;
+	hw_start(false, FTTR_DBA_STATIC);
+	for (int i = 0; i < 2; i++) {
+		sl[i].sym = i;
+		sl[i].here = true;
+		run(60, false);
+	}
+	assert(ctx.dba_active && !ctx.dba_fail_streak && !ctx.dba_recover_mono);
+	stalled = true;
+	t0 = now_us;
+	while (!ctx.dba_recover_mono && now_us < t0 + 60000000)
+		run(1, false);
+	assert(ctx.dba_recover_mono && !stalled);
+	while (!ctx.dba_active && now_us < t0 + 60000000)
+		run(1, false);
+	printf("static map stalled: granted again %lld s later\n", (long long)(now_us - t0) / 1000000);
+	assert(ctx.dba_active && !ctx.dba_fail_streak);
+	run(60, false);
+	assert(regs[ZX201_REG_DBA_SYM_GPON_CFG] == 3U && !ctx.dba_hw);
+	for (int k = 0; k < 4; k++) {
+		assert((bwm[1][k].hi >> 12 & 0xfffU) == (uint32_t)(k / 2 + k % 2 * 0x100));
+		assert(!!(bwm[1][k].hi & ZX201_BWM_RATEMODE) == (k > 1));
+	}
+	assert(sl[0].regs == 1U && sl[1].regs == 1U && !laser_restarts);
+	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED && ctx.onus[1].state == ONU_STATE_OMCI_SYNCED);
+	/* hw DBA writes no map: a commit that is refused is not a stall */
+	hw_start(false, FTTR_DBA_HW);
+	assert(zx201_dba_commit_bwmap(&ctx, &bwm[1][0], 1, 0) == -EBUSY);
+	assert(ctx.dba_active && !ctx.dba_fail_streak);
+	want_sym = false;
+}
+
 int main(void)
 {
+	test_dba_rates();
+	test_sym_setup();
+	for (int i = 0; i < 4; i++) {
+		test_rates(FTTR_DBA_STATIC, i & 1, i & 2);
+		test_rates(FTTR_DBA_HW, i & 1, i & 2);
+	}
+	test_dba_stall();
+	unlink(ZX201_DBA_SAVE);
+	unlink(ZX201_DBA_GUARD);
 	test_due();
 	test_onu_stats();
 	test_cured(FTTR_LOID_LEGACY, false, 120);
