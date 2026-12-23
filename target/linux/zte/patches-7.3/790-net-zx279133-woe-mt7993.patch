@@ -40,7 +40,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  
  /* Cold-load only: key layout and SE mask must never change under live flows. */
  static bool vlan_offload = true;
-@@ -6155,6 +6156,9 @@ static const u64 zx279133_wifi_d15_ext_prog[ZX279133_PPU_WIFI_D15A_WORDS +
+@@ -6452,6 +6453,9 @@ static const u64 zx279133_wifi_d15_ext_prog[ZX279133_PPU_WIFI_D15A_WORDS +
   *  - Mutually-exclusive dual overlay across Zone G (5640..5715) & Zone E2 (10896..11099):
   *      * Variant A (!woe_ext_desc_32b, mt76 MT7916): Zone G 5640..5715 (76/72) + Zone E2 10896..11099 (204/192)
   *      * Variant B (woe_ext_desc_32b, ath12k QCN9224): Zone G 5640..5647 (8) + Zone E2 10896..11027 (132)
@@ -50,7 +50,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
   */
  #define ZX279133_PPU_WOE_RX_ORIG_PC		5174U
  #define ZX279133_PPU_PC4757_ORIG		0x0108094b00053620ULL
-@@ -6545,7 +6549,12 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
+@@ -6842,7 +6846,12 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
  		}
  		eth->ppu_wifi_d18_loaded = true;
  	} else {
@@ -64,7 +64,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  		const u64 *d16a_low = eth->is_zx279132 ?
  				      zx279133_ppu_d16a_low_132 :
  				      zx279133_ppu_d16a_low_133;
-@@ -6560,9 +6569,11 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
+@@ -6857,9 +6866,11 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
  				      ARRAY_SIZE(zx279133_ppu_d16a_ext_133);
  		const u64 *d16b_low = eth->is_zx279132 ?
  				      zx279133_ppu_d16b_low_132 :
@@ -76,7 +76,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  				      zx279133_ppu_d16b_ext_133;
  		u32 d16b_ext_pc = eth->is_zx279132 ?
  				  ZX279132_PPU_WIFI_D16B_EXT_PC :
-@@ -6573,6 +6584,21 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
+@@ -6870,6 +6881,21 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
  		    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_WOE_HIGH_OVERLAY_PC,
  						  ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS))
  			return 0;
@@ -98,7 +98,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  		for (i = 0; i < d16a_low_len; i += 4) {
  			ret = zx279133_ppu_hash_write(
  				eth, ZX279133_PPU_WIFI_D16A_LOW_PC + i,
-@@ -6601,6 +6627,9 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
+@@ -6898,6 +6924,9 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
  				return ret;
  		}
  		eth->ppu_wifi_d16_loaded = true;
@@ -108,7 +108,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	}
  	return 0;
  }
-@@ -7195,7 +7224,7 @@ int zx279133_np_wltbl_init_locked(struct zx279133_eth *eth, bool woe_hw_active,
+@@ -7492,7 +7521,7 @@ int zx279133_np_wltbl_init_locked(struct zx279133_eth *eth, bool woe_hw_active,
  			r32 |= BIT(30);
  		if (wmm_qos_en && eth->ppu_wifi_d17_loaded)
  			r32 |= ZX279133_WIFI_GLOBAL_F_WMM_QOS;
@@ -117,7 +117,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  		gnode[1] = r32;
  	}
  
-@@ -7232,7 +7261,8 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
+@@ -7529,7 +7558,8 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
  		u32 woe_port = (band_idx & 1U) ? 0x32U : 0x31U;
  		u16 mc_tid_addr = ZX279133_WIFI_MC_TID_SLOT(band_idx) * 8U;
  		u32 policy_flags = extra_flags &
@@ -127,7 +127,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  				    ZX279133_WIFI_VPORT_F_HAIRPIN_CPU |
  				    ZX279133_WIFI_VPORT_F_MC2UC);
  
-@@ -7269,11 +7299,12 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
+@@ -7578,11 +7608,12 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
   * Even idx -> node[1]=r40, node[0]=r41; odd idx -> node[3]=r40, node[2]=r41.
   */
  int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
@@ -142,7 +142,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	int ret;
  
  	if (tid_idx >= 1200U)
-@@ -7292,10 +7323,21 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
+@@ -7601,10 +7632,21 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
  		if (baid_valid)
  			r40 |= BIT(18) | (((u32)(baid & 0x3fU)) << 24);
  		if (!eth->is_zx279132) {
@@ -165,7 +165,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	}
  
  	if (tid_idx & 1U) {
-@@ -7306,8 +7348,26 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
+@@ -7615,8 +7657,26 @@ int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
  		node[0] = r41;
  	}
  
@@ -194,18 +194,22 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  }
  
  /*
-@@ -10433,6 +10493,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -12151,8 +12211,10 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 	if (READ_ONCE(eth->zfp_mesh_loaded) ||
  	    READ_ONCE(eth->zfp_fttr_active)) {
  		bool had_fttr = READ_ONCE(eth->zfp_fttr_active);
+-		u32 gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
++		u32 gate;
  
 +		mutex_lock(&eth->np_ind_lock);
++		gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
  		if (eth->zfp_x2g5_orig_588[2] == ZX279133_PPU_PC590_ORIG)
  			(void)zx279133_ppu_hash_write(eth, 588,
  						      eth->zfp_x2g5_orig_588);
-@@ -10454,7 +10515,15 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
- 		if (had_fttr)
- 			(void)zx279133_ppu_scrub_idle_range(
- 				eth, ZFP_FTTR_TX_PC, ZFP_FTTR_TX_WORDS);
+@@ -12180,7 +12242,15 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+ 		eth->fttr_mcgem_loaded = false;
+ 		eth->fttr_mcgem_active = 0;
+ 		zx279133_pps_agclk_put(eth, gate);
 +		mutex_unlock(&eth->np_ind_lock);
  	}
 +	/*
@@ -218,7 +222,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	zx279133_ppu_ddr4_chain_restore(eth);
  	eth->ppu_prolog_active = false;
  	eth->ppu_usb_d22_loaded = false;
-@@ -10501,6 +10570,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
+@@ -12227,6 +12297,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  				ZX279133_PPU_TUN_DPORT_WORDS);
  		zx279133_pps_agclk_put(eth, gate);
  	}
@@ -944,12 +948,12 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  #include "zx279133-host.h"
  #include "zx279133-wifi.h"
 +#include "zx279133-tcf.h"
+ #include "zx279133-mcast.h"
  
  static struct zx279133_eth __rcu *zx279133_wifi_primary_eth __read_mostly;
- static DEFINE_MUTEX(zx279133_wifi_reg_lock);
-@@ -113,11 +115,60 @@ module_param_cb(wifi_wmm_qos, &zx279133_wifi_wmm_qos_ops, &wifi_wmm_qos, 0644);
- MODULE_PARM_DESC(wifi_wmm_qos,
- 		 "Map NPU-SQM v5 / OAF 3.0 queues to MT7916 WMM AC via PPU zfp-wmm (default: Y)");
+@@ -208,11 +210,60 @@ zx279133_wifi_slot_hairpin_punt(const struct zx279133_wifi_slot *s)
+ 					  READ_ONCE(s->isolate));
+ }
  
 +/*
 + * Experimental; stock G100P np.ko / mt_wifi.ko has no PS->IDM Q11 switch.
@@ -1007,8 +1011,8 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
 +		flags |= ZX279133_WIFI_VPORT_F_IDM;
  	if (READ_ONCE(s->isolate) && !READ_ONCE(s->is_mesh_backhaul))
  		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
- 	if (READ_ONCE(s->hairpin_cpu))
-@@ -127,6 +178,226 @@ zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
+ 	if (zx279133_wifi_slot_hairpin_punt(s))
+@@ -222,6 +273,226 @@ zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
  	return flags;
  }
  
@@ -1235,7 +1239,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  static bool zx279133_wifi_any_mc2uc(const struct zx279133_eth *eth)
  {
  	unsigned int i;
-@@ -242,9 +513,13 @@ static bool zx279133_wifi_classify_netdev(const struct net_device *dev,
+@@ -337,9 +608,13 @@ static bool zx279133_wifi_classify_netdev(const struct net_device *dev,
  		/*
  		 * Distinguish 5GHz/6GHz secondary band on mac80211/mt76 across
  		 * multi-phy (phy1-ap*, wlan1*), single-wiphy multi-radio
@@ -1251,7 +1255,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  		    strstr(n, ".1-") || strstr(n, ".2-") ||
  		    !strncmp(n, "wlan1", 5) || !strncmp(n, "wlan2", 5) ||
  		    (dev->dev_port & 1U))
-@@ -846,6 +1121,10 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
+@@ -986,6 +1261,10 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
  		return;
  
  	lockdep_assert_held(&eth->datapath_lock);
@@ -1262,7 +1266,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	WRITE_ONCE(eth->wifi_woe_hw_active, woe_hw);
  	/*
  	 * Zero-touch fast exit on non-Wi-Fi boards (SR1010 / SG350H / F7005MV3
-@@ -881,10 +1160,13 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
+@@ -1021,10 +1300,13 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
  	/* Program MC/BC reserved SDT 0x67 TID slots (148..149 -> 1184..1199) */
  	for (b = 0; b < 2U; b++) {
  		u16 base = ZX279133_WIFI_MC_TID_SLOT(b) * 8U;
@@ -1277,7 +1281,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	}
  
  	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
-@@ -1908,6 +2190,61 @@ int zte_wltbl_bssid_update(u8 vport, const u8 *bssid, u8 band_idx, bool valid)
+@@ -2073,6 +2355,61 @@ int zte_wltbl_bssid_update(u8 vport, const u8 *bssid, u8 band_idx, bool valid)
  }
  EXPORT_SYMBOL_GPL(zte_wltbl_bssid_update);
  
@@ -1339,7 +1343,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  /*
   * Build 256-bit (8-word) SE Hash SDT 0x6e (staid) ZCAM entry:
   *   bytes[31]     = 0xc0 (width=2, age=0, hash_id=0)
-@@ -2015,6 +2352,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2180,6 +2517,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  		struct zx279133_wifi_ba_entry bsnap;
  		unsigned long flags;
  		u16 sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
@@ -1347,7 +1351,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  		u8 band_idx = 0;
  		bool sta_has_slot = false, sta_alive = false, tid_reused = false;
  		int del_ret = 0;
-@@ -2036,6 +2374,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2201,6 +2539,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  		    ZX279133_WIFI_MAX_STA_SLOTS) {
  			sta_slot = eth->wifi_stas[bsnap.wcid].sta_slot;
  			band_idx = eth->wifi_stas[bsnap.wcid].band_idx;
@@ -1355,7 +1359,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  			sta_alive = eth->wifi_stas[bsnap.wcid].valid;
  			sta_has_slot = true;
  		}
-@@ -2061,7 +2400,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2226,7 +2565,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  			if (sta_has_slot && !tid_reused)
  				(void)zx279133_np_wltbl_tid_write_locked(
  					eth, sta_slot * 8U + (bsnap.tid & 7U),
@@ -1365,7 +1369,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  			(void)zx279133_np_wltbl_baid_update_locked(
  				eth, (u8)b, bsnap.wcid,
  				bsnap.vport, bsnap.tid, false);
-@@ -2173,6 +2513,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2338,6 +2678,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  			spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  
  			if (!snap.valid) {
@@ -1374,7 +1378,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  				/* OEM STA DOWN order: invalidate TIDs first, delete ZCAM last */
  				if (snap.hw_programmed &&
  				    snap.sta_slot < ZX279133_WIFI_MAX_STA_SLOTS) {
-@@ -2181,7 +2523,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2346,7 +2688,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  					for (t = 0; t < 8U; t++)
  						(void)zx279133_np_wltbl_tid_write_locked(
  							eth, base + t, snap.band_idx,
@@ -1383,7 +1387,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  				}
  				if (snap.zcam_valid) {
  					(void)zte_nppt_zcam_write(np, snap.zblock, snap.zcell,
-@@ -2200,6 +2542,24 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2365,6 +2707,24 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  					snap.mul_zcam_valid = false;
  				}
  				topology_changed = true;
@@ -1408,7 +1412,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
  				eth->wifi_stas[i].zcam_valid = false;
  				eth->wifi_stas[i].mul_zcam_valid = false;
-@@ -2209,14 +2569,27 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2374,14 +2734,27 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  				eth_zero_addr(eth->wifi_stas[i].zcam_mac);
  				eth->wifi_stas[i].mul_zcam_mp = 0;
  				if (!eth->wifi_stas[i].valid && !eth->wifi_stas[i].dirty) {
@@ -1444,7 +1448,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  				} else if (eth->wifi_stas[i].valid ||
  					   eth->wifi_stas[i].dirty) {
  					eth->wifi_stas[i].dirty = true;
-@@ -2255,7 +2628,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2420,7 +2793,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  							(void)zx279133_np_wltbl_tid_write_locked(
  								eth, base + t,
  								snap.band_idx,
@@ -1453,7 +1457,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  					}
  					if (snap.zcam_valid) {
  						(void)zte_nppt_zcam_write(
-@@ -2286,6 +2659,12 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2451,6 +2824,12 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  					eth->wifi_stas[i].mul_zcam_mp = 0;
  					if (!eth->wifi_stas[i].valid &&
  					    !eth->wifi_stas[i].dirty) {
@@ -1466,7 +1470,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  						if (eth->wifi_stas[i].sta_slot <
  						    ZX279133_WIFI_MAX_STA_SLOTS)
  							clear_bit(eth->wifi_stas[i].sta_slot,
-@@ -2304,15 +2683,22 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2469,15 +2848,22 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  				}
  
  				if (same_zcam_key) {
@@ -1490,7 +1494,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  								tid_baid[t],
  								tid_ba_valid[t],
  								true);
-@@ -2398,12 +2784,16 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2563,12 +2949,16 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  						continue;
  					}
  
@@ -1507,7 +1511,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  							tid_baid[t],
  							tid_ba_valid[t], true);
  
-@@ -2571,6 +2961,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2736,6 +3126,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  		struct zx279133_wifi_ba_entry bsnap;
  		unsigned long flags;
  		u16 sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
@@ -1515,7 +1519,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  		u8 band_idx = 0;
  		bool sta_owned = false;
  
-@@ -2595,6 +2986,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2760,6 +3151,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  		    ZX279133_WIFI_MAX_STA_SLOTS) {
  			sta_slot = eth->wifi_stas[bsnap.wcid].sta_slot;
  			band_idx = eth->wifi_stas[bsnap.wcid].band_idx;
@@ -1523,7 +1527,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  			sta_owned = true;
  		}
  		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
-@@ -2614,7 +3006,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2779,7 +3171,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  
  				(void)zx279133_np_wltbl_tid_write_locked(
  					eth, sta_slot * 8U + (bsnap.tid & 7U),
@@ -1532,7 +1536,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  				(void)zx279133_np_wltbl_baid_update_locked(
  					eth, (u8)b, bsnap.wcid,
  					bsnap.vport, bsnap.tid, false);
-@@ -2665,7 +3057,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
+@@ -2830,7 +3222,8 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
  					bsnap.vport, bsnap.tid, true);
  				(void)zx279133_np_wltbl_tid_write_locked(
  					eth, sta_slot * 8U + (bsnap.tid & 7U),
@@ -1542,7 +1546,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  				if (bsnap.bar_dirty)
  					(void)zx279133_np_reorder_ba_cmd_locked(
  						eth, (u8)b,
-@@ -2902,6 +3295,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
+@@ -3072,6 +3465,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
  	struct zx279133_eth *eth;
  	unsigned long flags;
  	u16 sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
@@ -1550,7 +1554,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	u8 band_idx = 0;
  	bool sta_owned = false;
  	int ret = -ENODEV;
-@@ -2924,6 +3318,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
+@@ -3094,6 +3488,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
  		    eth->wifi_stas[wcid].sta_slot < ZX279133_WIFI_MAX_STA_SLOTS) {
  			sta_slot = eth->wifi_stas[wcid].sta_slot;
  			band_idx = eth->wifi_stas[wcid].band_idx;
@@ -1558,7 +1562,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  			sta_owned = true;
  		}
  		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
-@@ -2936,7 +3331,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
+@@ -3106,7 +3501,7 @@ int zte_wltbl_baid_update(u8 baid, u16 wcid, u8 vport, u8 tid, bool valid)
  		if (!ret && sta_owned)
  			(void)zx279133_np_wltbl_tid_write_locked(
  				eth, sta_slot * 8U + (tid & 7U), band_idx,
@@ -1567,12 +1571,16 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	}
  	mutex_unlock(&eth->datapath_lock);
  	return ret;
-@@ -3669,6 +4064,27 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
+@@ -3855,9 +4250,29 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
  			   eth->is_zx279132 ? "q378" : "q393",
  			   enq1, prob1, pass1, tail1);
  	}
-+	seq_printf(s, "policy: qmode=%s ps_q11_punt=%u(sw=%lld)\n",
+-	seq_printf(s, "policy: hairpin_cpu=%u d21_tagged=%u wmm_tid=dscp-prec\n",
++	seq_printf(s, "policy: qmode=%s hairpin_cpu=%u d21_tagged=%u ps_q11_punt=%u(sw=%lld) wmm_tid=dscp-prec\n",
 +		   READ_ONCE(eth->wifi_tcf_active) ? "tcf" : "ext",
+ 		   READ_ONCE(wifi_hairpin_cpu) ? 1U : 0U,
+-		   READ_ONCE(wifi_d21_tagged) ? 1U : 0U);
++		   READ_ONCE(wifi_d21_tagged) ? 1U : 0U,
 +		   READ_ONCE(woe_ps_q11_punt) ? 1U : 0U,
 +		   (long long)atomic64_read(&eth->wifi_ps_q11_switches));
 +	if (READ_ONCE(eth->wifi_tcf_active)) {
@@ -1595,7 +1603,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
  
  	mutex_lock(&zx279133_wifi_reg_lock);
-@@ -3992,6 +4408,7 @@ static void zx279133_wifi_cleanup_action(void *data)
+@@ -4182,6 +4597,7 @@ static void zx279133_wifi_cleanup_action(void *data)
  			eth->wifi_stas[i].tid_programmed = false;
  		}
  		bitmap_zero(eth->wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);
@@ -1603,7 +1611,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  		hash_init(eth->wifi_sta_by_mac);
  		spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
  	}
-@@ -4087,6 +4504,7 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
+@@ -4277,6 +4693,7 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
  	atomic_set(&eth->wifi_rx_rls_active, 0);
  	bitmap_zero(eth->wifi_sta_slot_used, ZX279133_WIFI_MAX_STA_SLOTS);
  	bitmap_zero(eth->wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);
@@ -1647,7 +1655,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	bool is_mesh_backhaul;
  	bool gro_disabled;
  	netdev_features_t gro_lro_saved;
-@@ -179,6 +185,15 @@ u32 zx279133_wifi_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+@@ -182,6 +188,15 @@ u32 zx279133_wifi_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
  void zx279133_wifi_sync_rls_irq(void);
  void __iomem *zx279133_wifi_get_nppt_base(void);
  bool zte_woe_get_reorder_ddr(phys_addr_t *pa, size_t *sz);
@@ -1663,7 +1671,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  
  /* NP & IDM helpers in zx279133-np.c / zx279133-idm.c */
  int zx279133_np_wifi_port_setup(struct zx279133_eth *eth, u8 vport, bool wan);
-@@ -190,8 +205,8 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
+@@ -193,8 +208,8 @@ int zx279133_np_wltbl_bssid_write_locked(struct zx279133_eth *eth, u8 vport,
  					 bool valid);
  void zx279133_wifi_sync_global_locked(struct zx279133_eth *eth);
  int zx279133_np_wltbl_tid_write_locked(struct zx279133_eth *eth, u16 tid_idx,
@@ -2421,7 +2429,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	}
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1330,6 +1330,7 @@ struct zx279133_eth {
+@@ -1427,6 +1427,7 @@ struct zx279133_eth {
  	bool multi_port_mode;
  	bool has_hw_woe;
  	bool woe_ext_desc_32b;
@@ -2429,7 +2437,7 @@ What the NPU side needs for the MT7993 ("MT7990") of the G100P/G100S:
  	bool zx201_tagging;
  	bool companion_miniolt;
  	bool companion_fttr;
-@@ -1649,15 +1650,24 @@ struct zx279133_eth {
+@@ -1798,15 +1799,24 @@ struct zx279133_eth {
  	u32 wifi_red_saved[3];
  	bool wifi_reorder_enabled;
  	u32 wifi_reorder_max_baids;
