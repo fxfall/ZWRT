@@ -483,15 +483,15 @@ index aabd373..8ebad1e 100644
  
  	return 0;
  }
-@@ -592,6 +621,8 @@
- 	struct mt76_phy *mphy_ext = dev->mt76.phys[MT_BAND1];
+@@ -593,6 +622,8 @@
  	struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
  	int i;
-+
-+	mt7915_zte_woe_ser_enter(dev);
  
++	mt7915_zte_woe_ser_enter(dev);
++
  	/* clean up hw queues */
  	for (i = 0; i < ARRAY_SIZE(dev->mt76.phy.q_tx); i++) {
+ 		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[i], true);
 @@ -615,6 +646,7 @@
  
  	mt7915_dma_disable(dev, force);
@@ -500,15 +500,17 @@ index aabd373..8ebad1e 100644
  
  	/* reset hw queues */
  	for (i = 0; i < __MT_TXQ_MAX; i++) {
-@@ -642,6 +674,7 @@
+@@ -642,6 +674,9 @@
  		mt76_rmw(dev, MT_WFDMA0_EXT0_CFG, MT_WFDMA0_EXT0_RXWB_KEEP,
  			 MT_WFDMA0_EXT0_RXWB_KEEP);
  
-+	mt7915_zte_woe_ser_exit(dev);
++	/* On full chip reset, mt7915_mac_restart() releases WOE once FW is up. */
++	if (!force)
++		mt7915_zte_woe_ser_exit(dev);
  	mt7915_dma_enable(dev, !force);
  
  	return 0;
-@@ -650,6 +683,7 @@
+@@ -650,6 +685,7 @@
  void mt7915_dma_cleanup(struct mt7915_dev *dev)
  {
  	mt7915_dma_disable(dev, true);
@@ -516,8 +518,6 @@ index aabd373..8ebad1e 100644
  
  	mt76_dma_cleanup(&dev->mt76);
  }
-diff --git a/mt7915/init.c b/mt7915/init.c
-index 4eb1eb4..07a2e8a 100644
 --- a/mt7915/init.c
 +++ b/mt7915/init.c
 @@ -580,7 +580,8 @@
@@ -633,7 +633,7 @@ diff --git a/mt7915/mac.c b/mt7915/mac.c
 index 8b706c7..3de22c6 100644
 --- a/mt7915/mac.c
 +++ b/mt7915/mac.c
-@@ -102,11 +102,10 @@
+@@ -102,12 +102,11 @@
  	LIST_HEAD(sta_poll_list);
  	int i;
  
@@ -641,11 +641,12 @@ index 8b706c7..3de22c6 100644
  	spin_lock_bh(&dev->mt76.sta_poll_lock);
  	list_splice_init(&dev->mt76.sta_poll_list, &sta_poll_list);
  	spin_unlock_bh(&dev->mt76.sta_poll_lock);
--
--	rcu_read_lock();
  
+-	rcu_read_lock();
+-
  	while (true) {
  		bool clear = false;
+ 		u32 addr, val;
 @@ -126,6 +125,8 @@
  		spin_unlock_bh(&dev->mt76.sta_poll_lock);
  
@@ -802,7 +803,7 @@ index 8b706c7..3de22c6 100644
  			if (v3) {
  				msdu = (info >> (15 * i)) & MT_TX_FREE_MSDU_ID_V3;
  				if (msdu == MT_TX_FREE_MSDU_ID_V3)
-@@ -944,13 +997,28 @@
+@@ -944,14 +997,29 @@
  				msdu = FIELD_GET(MT_TX_FREE_MSDU_ID, info);
  			}
  			count++;
@@ -820,19 +821,18 @@ index 8b706c7..3de22c6 100644
 +			if (sta && wcid)
 +				mt76_wcid_add_poll(&dev->mt76, wcid);
  			mt76_connac2_txwi_free(mdev, txwi, sta, &free_list);
--		}
--	}
 +			if (sw_ba >= 0)
 +				mt7915_zte_woe_done_sw_tx_ba(dev, sw_ba);
-+		}
-+	}
-+
+ 		}
+ 	}
+ 
 +	mt7915_zte_woe_tx_free_flush(dev, &woe_free);
 +	if (woe_pkts && sta && wcid)
 +		mt7915_zte_woe_tx_free_sta(dev, sta, wcid, woe_pkts);
- 
++
  	mt7915_mac_tx_free_done(dev, &free_list, wake);
  }
+ 
 @@ -975,12 +1043,16 @@
  	for (i = 0; i < count; i++) {
  		struct mt76_txwi_cache *txwi;
@@ -860,11 +860,10 @@ index 8b706c7..3de22c6 100644
  
  	wcidx = le32_get_bits(txs_data[2], MT_TXS2_WCID);
  	pid = le32_get_bits(txs_data[3], MT_TXS3_PID);
--
--	if (pid < MT_PACKET_ID_WED)
 +	woe_ppdu_txs = mt7915_zte_woe_is_active(dev) &&
 +		       le32_get_bits(txs_data[0], MT_TXS0_TXS_FORMAT) > 1;
-+
+ 
+-	if (pid < MT_PACKET_ID_WED)
 +	if (pid < MT_PACKET_ID_WED && !woe_ppdu_txs)
  		return;
  
@@ -893,7 +892,16 @@ index 8b706c7..3de22c6 100644
  
  out:
  	rcu_read_unlock();
-@@ -1480,11 +1561,22 @@
+@@ -1384,6 +1465,8 @@
+ 	if (ret)
+ 		goto out;
+ 
++	mt7915_zte_woe_ser_exit(dev);
++
+ 	/* set the necessary init items */
+ 	ret = mt7915_mcu_set_eeprom(dev);
+ 	if (ret)
+@@ -1480,11 +1563,22 @@
  
  	mt76_reset_device(&dev->mt76);
  
@@ -917,20 +925,38 @@ index 8b706c7..3de22c6 100644
  	dev->recovery.hw_full_reset = false;
  
  	mutex_unlock(&dev->mt76.mutex);
-@@ -1585,6 +1677,12 @@
- 	clear_bit(MT76_RESET, &dev->mphy.state);
+@@ -1563,6 +1657,8 @@
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
+ 		mtk_wed_device_stop(&dev->mt76.mmio.wed);
+ 
++	mt7915_zte_woe_ser_stop(dev);
++
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_STOPPED);
+ 
+ 	if (mt7915_wait_reset_state(dev, MT_MCU_CMD_RESET_DONE)) {
+@@ -1573,6 +1669,8 @@
+ 
+ 		mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_INIT);
+ 		mt7915_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
++	} else {
++		mt7915_zte_woe_ser_abort(dev);
+ 	}
+ 
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
+@@ -1586,6 +1684,12 @@
  	if (phy2)
  		clear_bit(MT76_RESET, &phy2->mt76->state);
-+
+ 
 +	if (is_mt7916(&dev->mt76))
 +		mt7915_mcu_set_auto_ba_trigger(dev,
 +					       mt7915_zte_woe_is_active(dev),
 +					       mt7915_zte_woe_is_active(dev) ?
 +					       256U : 0U);
- 
++
  	mt76_for_each_q_rx(&dev->mt76, i) {
  		napi_enable(&dev->mt76.napi[i]);
-@@ -2000,6 +2098,7 @@
+ 	}
+@@ -2000,6 +2104,7 @@
  	u32 changed;
  	LIST_HEAD(list);
  
@@ -938,7 +964,7 @@ index 8b706c7..3de22c6 100644
  	spin_lock_bh(&dev->mt76.sta_poll_lock);
  	list_splice_init(&dev->sta_rc_list, &list);
  
-@@ -2010,21 +2109,28 @@
+@@ -2010,21 +2115,28 @@
  		msta->changed = 0;
  		spin_unlock_bh(&dev->mt76.sta_poll_lock);
  
@@ -975,7 +1001,7 @@ index 8b706c7..3de22c6 100644
  }
  
  void mt7915_mac_work(struct work_struct *work)
-@@ -2052,6 +2158,7 @@
+@@ -2052,6 +2164,7 @@
  	mutex_unlock(&mphy->dev->mutex);
  
  	mt76_tx_status_check(mphy->dev, false);
@@ -983,8 +1009,6 @@ index 8b706c7..3de22c6 100644
  
  	ieee80211_queue_delayed_work(mphy->hw, &mphy->mac_work,
  				     MT7915_WATCHDOG_TIME);
-diff --git a/mt7915/main.c b/mt7915/main.c
-index 92dbc2e..6bf349e 100644
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
 @@ -29,7 +29,9 @@
@@ -1600,7 +1624,7 @@ new file mode 100644
 index 0000000..128ea1c
 --- /dev/null
 +++ b/mt7915/zte_woe.c
-@@ -0,0 +1,3197 @@
+@@ -0,0 +1,3248 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 0-CPU Hardware WOE Adapter for mt76 / mt7915e (MT7916)
@@ -4392,11 +4416,80 @@ index 0000000..128ea1c
 +}
 +
 +/* SER L0/L1 recovery hooks with bounded HW idle readiness poll */
++static void mt7915_zte_woe_ser_quiesce_hw(struct mt7915_dev *dev,
++					  struct mt7915_zte_woe_ctx *ctx)
++{
++	u32 i;
++
++	WRITE_ONCE(ctx->ser_in_progress, true);
++	WRITE_ONCE(ctx->state, ZWOE_STATE_SER_QUIESCED);
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		u32 loop;
++
++		if (!ctx->bands[i].configured)
++			continue;
++		WRITE_ONCE(ctx->bands[i].enabled, false);
++		woe_set_ser_mode(i, 1U);
++		for (loop = 0; loop < MT7915_ZTE_WOE_SER_READY_LOOPS; loop++) {
++			if (woe_get_ser_tx_ready(i) && woe_get_ser_rx_ready(i))
++				break;
++			udelay(100);
++		}
++		if (loop == MT7915_ZTE_WOE_SER_READY_LOOPS)
++			dev_warn(dev->mt76.dev,
++				 "mt7915-woe: SER idle timeout on WOE%u (tx=%u rx=%u)\n",
++				 i, woe_get_ser_tx_ready(i), woe_get_ser_rx_ready(i));
++	}
++}
++
++/*
++ * Hold WOE before host signals MT_MCU_INT_EVENT_DMA_STOPPED on L1 SER so NPU
++ * stops ringing WFDMA doorbells while the MCU resets WFDMA, matching upstream
++ * mtk_wed_device_stop() ordering.
++ */
++void mt7915_zte_woe_ser_stop(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++
++	if (!ctx || !READ_ONCE(ctx->active))
++		return;
++
++	mt7915_zte_woe_ser_quiesce_hw(dev, ctx);
++}
++
++/*
++ * Release WOE without touching WFDMA/WOE ring indices if L1 SER timed out
++ * waiting for MT_MCU_CMD_RESET_DONE and mt7915_dma_reset() was skipped.
++ */
++void mt7915_zte_woe_ser_abort(struct mt7915_dev *dev)
++{
++	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++	bool any_enabled = false;
++	u32 i;
++
++	if (!ctx || !READ_ONCE(ctx->active) || !READ_ONCE(ctx->ser_in_progress))
++		return;
++
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		if (!b->configured)
++			continue;
++		woe_set_ser_mode(i, 0U);
++		if (b->slab_ready && b->tx_q && b->rx_q) {
++			WRITE_ONCE(b->enabled, true);
++			any_enabled = true;
++		}
++	}
++	WRITE_ONCE(ctx->ser_in_progress, false);
++	if (any_enabled)
++		WRITE_ONCE(ctx->state, ZWOE_STATE_ACTIVE);
++}
++
 +void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev)
 +{
 +	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
 +	unsigned long flags, now = jiffies;
-+	u32 i;
 +
 +	if (!ctx || !READ_ONCE(ctx->active))
 +		return;
@@ -4419,25 +4512,7 @@ index 0000000..128ea1c
 +		WRITE_ONCE(ctx->fallback_pending, true);
 +	spin_unlock_irqrestore(&ctx->ser_rl_lock, flags);
 +
-+	WRITE_ONCE(ctx->ser_in_progress, true);
-+	WRITE_ONCE(ctx->state, ZWOE_STATE_SER_QUIESCED);
-+	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
-+		u32 loop;
-+
-+		if (!ctx->bands[i].configured)
-+			continue;
-+		WRITE_ONCE(ctx->bands[i].enabled, false);
-+		woe_set_ser_mode(i, 1U);
-+		for (loop = 0; loop < MT7915_ZTE_WOE_SER_READY_LOOPS; loop++) {
-+			if (woe_get_ser_tx_ready(i) && woe_get_ser_rx_ready(i))
-+				break;
-+			udelay(100);
-+		}
-+		if (loop == MT7915_ZTE_WOE_SER_READY_LOOPS)
-+			dev_warn(dev->mt76.dev,
-+				 "mt7915-woe: SER idle timeout on WOE%u (tx=%u rx=%u)\n",
-+				 i, woe_get_ser_tx_ready(i), woe_get_ser_rx_ready(i));
-+	}
++	mt7915_zte_woe_ser_quiesce_hw(dev, ctx);
 +}
 +
 +void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev)
@@ -4798,12 +4873,9 @@ index 0000000..128ea1c
 +	(void)dir;
 +}
 +#endif /* CONFIG_DEBUG_FS */
-diff --git a/mt7915/zte_woe.h b/mt7915/zte_woe.h
-new file mode 100644
-index 0000000..11b5061
 --- /dev/null
 +++ b/mt7915/zte_woe.h
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,326 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef __MT7915_ZTE_WOE_H
 +#define __MT7915_ZTE_WOE_H
@@ -4898,6 +4970,8 @@ index 0000000..11b5061
 +			   struct mt7915_sta *msta,
 +			   u16 wcid, u8 tid, u16 ssn);
 +
++void mt7915_zte_woe_ser_stop(struct mt7915_dev *dev);
++void mt7915_zte_woe_ser_abort(struct mt7915_dev *dev);
 +void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev);
 +void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev);
 +void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev);
@@ -5109,6 +5183,8 @@ index 0000000..11b5061
 +	(void)tid;
 +	(void)ssn;
 +}
++static inline void mt7915_zte_woe_ser_stop(struct mt7915_dev *dev) { (void)dev; }
++static inline void mt7915_zte_woe_ser_abort(struct mt7915_dev *dev) { (void)dev; }
 +static inline void mt7915_zte_woe_ser_enter(struct mt7915_dev *dev) { (void)dev; }
 +static inline void mt7915_zte_woe_ser_reset(struct mt7915_dev *dev) { (void)dev; }
 +static inline void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev) { (void)dev; }
@@ -5126,8 +5202,6 @@ index 0000000..11b5061
 +
 +#endif /* CONFIG_MT7915_ZTE_WOE */
 +#endif /* __MT7915_ZTE_WOE_H */
-diff --git a/tx.c b/tx.c
-index 963fcaf..f337419 100644
 --- a/tx.c
 +++ b/tx.c
 @@ -45,6 +45,38 @@ mt76_tx_status_lock(struct mt76_dev *dev, struct sk_buff_head *list)

@@ -11758,8 +11758,15 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  				  cpumask_of(cpumask_local_spread(0, dev_to_node(dev))));
  	irq_set_affinity_and_hint(eth->irqs[4],
  				  cpumask_of(cpumask_local_spread(1, dev_to_node(dev))));
-@@ -2114,7 +2197,25 @@
+@@ -2112,9 +2195,32 @@
+ 	.driver = {
+ 		.name = "zx279133-eth",
  		.of_match_table = zx279133_eth_of_match,
++		/*
++		 * No .remove: Wi-Fi/WOE/PON/FTTR exports keep using the eth
++		 * pointer and MMIO base after probe, so sysfs unbind would UAF.
++		 */
++		.suppress_bind_attrs = true,
  	},
  };
 -module_platform_driver(zx279133_eth_driver);
