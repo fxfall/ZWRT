@@ -346,8 +346,12 @@ seed_enroll_file() {
 	rm -f "${tmp}.in"
 }
 
+# Give the local Wi-Fi back once: sync-local-wifi --restore removes all its
+# marks (zmesh_orig_*, the guest and IoT sections), and without them there is
+# nothing to restore on the reloads that follow while Mesh is off
 restore_local_wifi_if_disabled() {
 	local en slave rl
+	grep -qE 'zmesh_(orig|guest|iot)_' /etc/config/wireless 2>/dev/null || return 0
 	en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 1)"
 	slave="$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)"
 	rl="$(uci -q get zmesh.global.role 2>/dev/null || echo controller)"
@@ -422,11 +426,16 @@ reload_service() {
 	config_get_bool enabled global enabled 1
 	mode=$(zmesh_mode)
 	if [ "$enabled" -ne 1 ] && [ "$mode" = off ]; then
-		# start, which runs no instance now, rather than stop: the service
-		# stays in procd with its reload triggers, so that Mesh switched on
-		# through uci, or RoomPON when the FTTR master is switched on,
-		# starts zmeshd again
-		start
+		if enabled; then
+			# Runs no instance now, but unlike stop it keeps the service
+			# and its reload triggers registered, so that Mesh switched on
+			# through uci, or RoomPON when the FTTR master is switched on,
+			# starts zmeshd again. With the init script disabled the
+			# service stays out of procd.
+			start
+		else
+			stop
+		fi
 		return 0
 	fi
 	# Going from or to --mgmt-only takes a restart
