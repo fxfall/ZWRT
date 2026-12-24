@@ -3605,10 +3605,14 @@ const methods = {
 			const mkey = '' + (p.mesh_key ?? '');
 			if (length(mkey) > 0 && (length(mkey) < 8 || length(mkey) > 63))
 				return { ok: false, error: '802.11s 回程 SAE 密钥长度需为 8..63 个字符（留空则保持原密钥）' };
+			if (match(mkey, /[[:cntrl:]"\\]/))
+				return { ok: false, error: '802.11s 回程 SAE 密钥不能包含双引号、反斜杠或控制字符' };
 
 			const mid = clean_text(p.mesh_id || 'ZMesh-11S-BACKHAUL', 32);
 			if (length(mid) < 1)
 				return { ok: false, error: '802.11s Mesh ID 不能为空' };
+			if (match(mid, /["\\]/))
+				return { ok: false, error: '802.11s Mesh ID 不能包含双引号或反斜杠' };
 
 			const msign = trim('' + (p.market_sign ?? '8000'));
 			if (!match(msign, /^[0-9A-Za-z_-]{1,16}$/))
