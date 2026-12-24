@@ -1020,6 +1020,7 @@ load_uci_cfg() {
 	esac
 	config_get CFG_GEOIP_URL config geoip_url ""
 	config_get CFG_GEOSITE_URL config geosite_url ""
+	config_get CFG_MRS_GEOSITE_URL config mrs_geosite_url ""
 	config_get CFG_SRS_GEOIP_URL config srs_geoip_url ""
 	config_get CFG_SRS_GEOSITE_URL config srs_geosite_url ""
 	config_get CFG_CHN_URL config chnroute_url ""
@@ -1225,13 +1226,14 @@ resolve_geox_urls() {
 	local _p="https" _s="://" _ghd="github"".com" _jsd="testingcf.jsdelivr"".net"
 	local _rgd="raw.githubusercontent"".com"
 	local _mr="MetaCubeX/meta-rules-dat" _sgi="SagerNet/sing-geoip" _sgs="SagerNet/sing-geosite"
-	local proxy_clean="" custom_geo="" custom_site="" custom_srs_geo="" custom_srs_site="" custom_chn4="" custom_chn6="" url_noq=""
+	local proxy_clean="" custom_geo="" custom_site="" custom_mrs_site="" custom_srs_geo="" custom_srs_site="" custom_chn4="" custom_chn6="" url_noq=""
 	proxy_clean="$(normalize_github_proxy "$CFG_GH_PROXY" 2>/dev/null || true)"
 
 	if [ -n "$proxy_clean" ]; then
 		EFF_GEOIP_URL="${proxy_clean}/${_p}${_s}${_ghd}/${_mr}/releases/download/latest/geoip-lite.metadb"
 		EFF_GEOIP_DAT_URL="${proxy_clean}/${_p}${_s}${_ghd}/${_mr}/releases/download/latest/geoip.dat"
 		EFF_GEOSITE_URL="${proxy_clean}/${_p}${_s}${_ghd}/${_mr}/releases/download/latest/geosite.dat"
+		EFF_MRS_GEOSITE_URL="${proxy_clean}/${_p}${_s}${_rgd}/${_mr}/meta/geo/geosite/cn.mrs"
 		EFF_GEOASN_URL="${proxy_clean}/${_p}${_s}${_ghd}/${_mr}/releases/download/latest/GeoLite2-ASN.mmdb"
 		EFF_SRS_GEOIP_URL="${proxy_clean}/${_p}${_s}${_rgd}/${_sgi}/rule-set/geoip-cn.srs"
 		EFF_SRS_GEOSITE_URL="${proxy_clean}/${_p}${_s}${_rgd}/${_sgs}/rule-set/geosite-cn.srs"
@@ -1239,6 +1241,7 @@ resolve_geox_urls() {
 		EFF_GEOIP_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/geoip-lite.metadb"
 		EFF_GEOIP_DAT_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/geoip.dat"
 		EFF_GEOSITE_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/geosite.dat"
+		EFF_MRS_GEOSITE_URL="${_p}${_s}${_jsd}/gh/${_mr}@meta/geo/geosite/cn.mrs"
 		EFF_GEOASN_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/GeoLite2-ASN.mmdb"
 		EFF_SRS_GEOIP_URL="${_p}${_s}${_jsd}/gh/${_sgi}@rule-set/geoip-cn.srs"
 		EFF_SRS_GEOSITE_URL="${_p}${_s}${_jsd}/gh/${_sgs}@rule-set/geosite-cn.srs"
@@ -1259,6 +1262,9 @@ resolve_geox_urls() {
 	fi
 	if custom_site="$(normalize_http_url "$CFG_GEOSITE_URL" 2>/dev/null)"; then
 		EFF_GEOSITE_URL="$(apply_github_proxy "$proxy_clean" "$custom_site")"
+	fi
+	if custom_mrs_site="$(normalize_http_url "$CFG_MRS_GEOSITE_URL" 2>/dev/null)"; then
+		EFF_MRS_GEOSITE_URL="$(apply_github_proxy "$proxy_clean" "$custom_mrs_site")"
 	fi
 	if custom_srs_geo="$(normalize_http_url "$CFG_SRS_GEOIP_URL" 2>/dev/null)"; then
 		EFF_SRS_GEOIP_URL="$(apply_github_proxy "$proxy_clean" "$custom_srs_geo")"
@@ -4412,24 +4418,28 @@ cmd_update_geodata() {
 			"$RUNTIME_DIR/geoip.dat" "$RUNTIME_DIR/GeoIP.dat" "$RUNTIME_DIR/geoip-lite.metadb" 2>/dev/null || true
 	fi
 
-	set -- "${EFF_GEOIP_FILE}|${EFF_GEOIP_URL}"
+	set -- "${EFF_GEOIP_FILE}|${EFF_GEOIP_URL}" "geosite-cn.mrs|${EFF_MRS_GEOSITE_URL}"
 	if [ "$req_mode" = "all" ] || [ -n "$CFG_GEOSITE_URL" ] || profile_uses_geosite "$CFG_PROFILE"; then
 		set -- "$@" "GeoSite.dat|${EFF_GEOSITE_URL}"
 	fi
 
-	local item name url tmp ok_cnt=0 fail_list="" geo_sz=0 site_sz=0
+	local item name url tmp ok_cnt=0 fail_list="" geo_sz=0 site_sz=0 mrs_site_sz=0 min_sz=2048
 	for item in "$@"; do
 		name="${item%%|*}"
 		url="${item#*|}"
 		tmp="$RUNTIME_DIR/${name}.tmp.$$"
+		min_sz=2048
+		[ "$name" = "geosite-cn.mrs" ] && min_sz=512
 		if fetch_url "$url" "$tmp" "prism-geodata/2.0" 2>/dev/null && \
 		   ! is_html_error_payload "$tmp" && \
-		   [ "$(file_size_bytes "$tmp")" -gt 2048 ]; then
+		   [ "$(file_size_bytes "$tmp")" -gt "$min_sz" ]; then
 			mv -f "$tmp" "$CFG_STORAGE/geodata/$name"
 			ln -sfn "$CFG_STORAGE/geodata/$name" "$RUNTIME_DIR/$name"
 			if [ "$name" = "GeoSite.dat" ]; then
 				rm -f "$CFG_STORAGE/geodata/geosite.dat" "$RUNTIME_DIR/geosite.dat" 2>/dev/null || true
 				site_sz="$(file_size_bytes "$CFG_STORAGE/geodata/$name")"
+			elif [ "$name" = "geosite-cn.mrs" ]; then
+				mrs_site_sz="$(file_size_bytes "$CFG_STORAGE/geodata/$name")"
 			else
 				geo_sz="$(file_size_bytes "$CFG_STORAGE/geodata/$name")"
 			fi
@@ -4452,6 +4462,7 @@ cmd_update_geodata() {
 	json_add_string geoip_file "$EFF_GEOIP_FILE"
 	json_add_int geoip_bytes "$geo_sz"
 	json_add_int geosite_bytes "$site_sz"
+	json_add_int mrs_geosite_bytes "$mrs_site_sz"
 	json_dump
 	echo ""
 	return 0
@@ -5671,7 +5682,7 @@ cmd_status() {
 		[ -n "$mem_json" ] || mem_json="{}"
 	fi
 
-	local cn4_cnt=0 cn6_cnt=0 nft_active=0 mmdb_ok=0 geoip_ok=0 geosite_ok=0 srs_geoip_ok=0 srs_geosite_ok=0 geodata_bytes=0 gf
+	local cn4_cnt=0 cn6_cnt=0 nft_active=0 mmdb_ok=0 geoip_ok=0 geosite_ok=0 mrs_geosite_ok=0 srs_geoip_ok=0 srs_geosite_ok=0 geodata_bytes=0 gf
 	[ -s "$CFG_STORAGE/cn_ipv4.txt" ] && cn4_cnt="$(wc -l < "$CFG_STORAGE/cn_ipv4.txt" | tr -d ' ')"
 	[ -s "$CFG_STORAGE/cn_ipv6.txt" ] && cn6_cnt="$(wc -l < "$CFG_STORAGE/cn_ipv6.txt" | tr -d ' ')"
 	if [ -s "$CFG_STORAGE/geodata/geoip.metadb" ] || [ -s "$CFG_STORAGE/geodata/Country.mmdb" ] || \
@@ -5687,13 +5698,16 @@ cmd_status() {
 	   [ -s "$RUNTIME_DIR/GeoSite.dat" ] || [ -s "$RUNTIME_DIR/geosite.dat" ]; then
 		geosite_ok=1
 	fi
+	if [ -s "$CFG_STORAGE/geodata/geosite-cn.mrs" ] || [ -s "$RUNTIME_DIR/geosite-cn.mrs" ]; then
+		mrs_geosite_ok=1
+	fi
 	if [ -s "$CFG_STORAGE/geodata/geoip-cn.srs" ] || [ -s "$RUNTIME_DIR/geoip-cn.srs" ]; then
 		srs_geoip_ok=1
 	fi
 	if [ -s "$CFG_STORAGE/geodata/geosite-cn.srs" ] || [ -s "$RUNTIME_DIR/geosite-cn.srs" ]; then
 		srs_geosite_ok=1
 	fi
-	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat "$CFG_STORAGE/geodata"/*.srs; do
+	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat "$CFG_STORAGE/geodata"/*.mrs "$CFG_STORAGE/geodata"/*.srs; do
 		[ -f "$gf" ] || continue
 		geodata_bytes=$((geodata_bytes + $(file_size_bytes "$gf")))
 	done
@@ -5726,6 +5740,7 @@ cmd_status() {
 	json_add_boolean geodata_mmdb "$mmdb_ok"
 	json_add_boolean geodata_geoip "$geoip_ok"
 	json_add_boolean geodata_geosite "$geosite_ok"
+	json_add_boolean mrs_geosite "$mrs_geosite_ok"
 	json_add_boolean srs_geoip "$srs_geoip_ok"
 	json_add_boolean srs_geosite "$srs_geosite_ok"
 	json_add_int geodata_bytes "$geodata_bytes"
