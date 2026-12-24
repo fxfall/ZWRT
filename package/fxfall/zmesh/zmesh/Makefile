@@ -277,6 +277,7 @@ define Package/zmeshd/install
 		$(1)/etc/config \
 		$(1)/etc/init.d \
 		$(1)/etc/hotplug.d/button \
+		$(1)/etc/hotplug.d/ieee80211 \
 		$(1)/etc/uci-defaults \
 		$(1)/lib/upgrade/keep.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmeshd $(1)/usr/sbin/zmeshd
@@ -285,6 +286,7 @@ define Package/zmeshd/install
 	$(INSTALL_BIN) ./files/zmeshd.init $(1)/etc/init.d/zmeshd
 	$(INSTALL_BIN) ./files/zmesh-backhaul.init $(1)/etc/init.d/zmesh-backhaul
 	$(INSTALL_BIN) ./files/50-zmesh-wps $(1)/etc/hotplug.d/button/50-zmesh-wps
+	$(INSTALL_BIN) ./files/20-zmesh-local-wifi $(1)/etc/hotplug.d/ieee80211/20-zmesh-local-wifi
 	$(INSTALL_BIN) ./files/90-zmesh-migrate $(1)/etc/uci-defaults/90-zmesh-migrate
 	$(INSTALL_BIN) ./files/sync-local-wifi.uc $(1)/usr/libexec/zmesh/sync-local-wifi
 	$(INSTALL_BIN) ./files/10-bridge-fdb.sh $(1)/usr/libexec/zmesh/hooks.d/roam.d/10-bridge-fdb.sh
