@@ -47,7 +47,8 @@ sync_ov() {
 	{
 		printf "config zmesh 'global'\n\toption enabled '1'\n\toption role 'controller'\n"
 		printf "\toption onboard_state 'configured'\n\toption roam_11r '0'\n\toption ssid 'Home'\n"
-		printf "\toption passphrase 'pass-2g-1234'\n\toption beacon_interval '%s'\n\n" "${BI:-100}"
+		printf "\toption passphrase 'pass-2g-1234'\n\toption beacon_interval '%s'\n" "${BI:-100}"
+		printf "${OFF:+\toption band_${OFF}_disabled '1'\n}\n"
 		if [ $# -gt 0 ]; then
 			printf "config node 'node_me'\n\toption node_id '02:00:00:00:00:01'\n"
 			for o in "$@"; do printf "\toption %s '%s'\n" "${o%%=*}" "${o#*=}"; done
@@ -223,6 +224,15 @@ BI=200 sync_ov band_5g_beacon_int=300
 check "beacon of the profile" "$(opt "$W" radio0 beacon_int)" 200
 check "beacon of the node" "$(opt "$W" radio1 beacon_int)" 300
 
+# A band off for the whole mesh: both 5G radios, the other band stays
+start; radio radio2 5g path=p-5g+1 channel=100 htmode=HE80 >> "$W"
+OFF=5g sync_ov band_5g_channel=36
+check "5G off everywhere" "$(opt "$W" radio0 disabled) $(opt "$W" radio1 disabled) $(opt "$W" radio2 disabled)" "<unset> 1 1"
+check "5G off everywhere: own settings stay" "$(opt "$W" radio1 channel)" 36
+sync_ov band_5g_disabled=1
+check "on again, one stays off for this unit" "$(opt "$W" radio1 disabled) $(opt "$W" radio2 disabled)" "1 <unset>"
+
+start
 # Mesh off puts everything back
 sync_ov band_5g_channel=36
 ZMESH_UCI_CONFDIR="$T/c" ZMESH_DRY_RUN=1 LD_LIBRARY_PATH="${UCODE_LIB:-}" "$UCODE" "$SCRIPT" --restore

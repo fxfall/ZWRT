@@ -312,6 +312,30 @@ static void test_node_radio(void)
 	load(st, one);
 	assert(st->node_rcfg_count == 1U && st->node_renew[0].bands == ZMESH_RENEW_BANDS);
 
+	/* A band off on every node: asked again once, with the M2 on top of its own settings */
+	(void)m2_radio(st, 1U, CAP_RADIO);
+	fp = fopen(g_conf, "w");
+	assert(fp);
+	fprintf(fp, "{ %s, \"node_radio_cfg\": [{\"al_mac\": \"*\", \"band\": \"2g\", \"disabled\": true}, "
+		"{\"al_mac\": \"*\", \"band\": \"5g\", \"channel\": 36}, "
+		"{\"al_mac\": \"02:00:00:00:00:01\", \"band\": \"2g\", \"channel\": \"0\", \"htmode\": \"HE40\"}] }\n", one);
+	fclose(fp);
+	assert(load_json_config(st, g_conf) && st->node_renew[0].bands == 0U && st->bands_off == 1U);
+	assert(st->node_rcfg_count == 1U && st->node_rcfg[0].r[0].set == 0x03U);
+	p = m2_radio(st, 1U, CAP_RADIO);
+	assert(p && p[8] == 1U && p[12] == (ZMESH_SET_DISABLED | 0x03U) && p[19] == 1U);
+	p = m2_radio(st, 2U, CAP_RADIO);
+	assert(p && p[8] == 1U && p[10] == 0U && p[12] == ZMESH_SET_DISABLED && p[19] == 1U);
+	(void)m2_radio(st, 1U, CAP_RADIO);
+	assert(load_json_config(st, g_conf) && st->node_renew[0].bands == ZMESH_RENEW_BANDS);
+	fp = fopen(g_conf, "w");
+	assert(fp);
+	fprintf(fp, "{ %s, \"node_radio_cfg\": [{\"al_mac\": \"02:00:00:00:00:01\", \"band\": \"2g\", "
+		"\"channel\": \"0\", \"htmode\": \"HE40\"}] }\n", one);
+	fclose(fp);
+	assert(load_json_config(st, g_conf) && st->node_renew[0].bands == 0U && st->bands_off == 0U);
+	(void)m2_radio(st, 1U, CAP_RADIO);
+
 	/* One node only, and no intent with the key to an agent that fetches its M2 */
 	radio_state(st, ZMESH_CMDU_TOPO_RESPONSE, 2U, CAP_RADIO, rs, 1U, false, NULL, 0U);
 	g_renews = g_renews_uc = g_intents = 0;

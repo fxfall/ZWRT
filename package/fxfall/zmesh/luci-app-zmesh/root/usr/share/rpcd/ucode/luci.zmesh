@@ -1403,6 +1403,11 @@ function requested_radio(ov, band, level_only) {
 	};
 }
 
+/* Is the band switched off for the whole mesh (quick setup)? */
+function band_off_everywhere(g, band) {
+	return g[`band_${(band == '5gh') ? '5g' : band}_disabled`] == '1';
+}
+
 /* Did sync-local-wifi put the stored settings into the wifi-device? */
 function local_cfg_state(rq, sec) {
 	if (!length(rq.channel) && !length(rq.htmode) && !rq.txpower && !length(rq.power_level) && !rq.disabled)
@@ -1453,6 +1458,7 @@ function read_local_wireless(net_maps, g, client_meta, acl_mode, acl_set, ov) {
 			live: false,
 			up: false,
 			disabled: off,
+			mesh_off: band_off_everywhere(g, d.subband),
 			/* netifd is setting it up, or waits for the radar check (CAC) */
 			starting: !off && !!(st?.up || st?.pending),
 			channel: null,
@@ -2023,6 +2029,8 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 
 		const norm_proto = normalize_proto(r.proto_id || r.proto || ov.proto);
 		const r_radios = normalize_remote_radios(r.radios, norm_proto, ov);
+		for (let x in r_radios)
+			x.mesh_off = band_off_everywhere(g, x.subband);
 		const r_ports = (type(r.ports) == 'array') ? r.ports : [];
 		const raw_caps = (type(r.capabilities) == 'object') ? r.capabilities : {};
 		const is_tp_node = (norm_proto == 'tplink-easymesh' || lc('' + (r.vendor || '')) == 'tp-link');
@@ -2645,6 +2653,36 @@ function stored_radio_cfg(sec, band) {
 	return out;
 }
 
+/*
+ * A band was switched for the whole mesh. A ZMesh agent gets that from zmeshd,
+ * the other nodes that can do it are told here; one that has the band off for
+ * itself keeps it off.
+ */
+function switch_bands_direct(g, bands) {
+	const errs = [];
+	const nd_r = zmesh_call_ready([ 'nodes' ]);
+	const uci = cursor();
+	uci.load('zmesh');
+	for (let n in (nd_r.ok ? (nd_r.result?.nodes || []) : [])) {
+		const proto = normalize_proto(n.proto_id || n.proto);
+		if (proto == 'zmesh-ext' || proto == 'zte-1905' || !n.capabilities?.radio_cfg || n.online === false)
+			continue;
+		const mac = raw_node_mac(n);
+		const own = uci.get_all('zmesh', safe_node_sec(mac)) || {};
+		for (let r in normalize_remote_radios(n.radios, proto, own)) {
+			if (!(((r.subband == '5gh') ? '5g' : r.subband) in bands))
+				continue;
+			const off = band_off_everywhere(g, r.subband) || own[`band_${r.subband}_disabled`] == '1';
+			if (off == r.disabled)
+				continue;
+			const a = node_action(mac, 'radio_cfg', { band: r.subband, disabled: off }, proto);
+			if (!a.ok)
+				push(errs, `${own.alias || mac} ${BAND_LABEL[r.subband]}：${a.error}`);
+		}
+	}
+	return errs;
+}
+
 const methods = {
 	/*
 	 * High-frequency 5s polling endpoint:
@@ -2950,6 +2988,8 @@ const methods = {
 				key_5gh: (g.key_5gh != null) ? ('' + g.key_5gh) : ((g.key_5g != null) ? ('' + g.key_5g) : key_val),
 				encryption_5gh: g.encryption_5gh || g.encryption_5g || enc_base,
 				hidden: g.hidden == '1',
+				band_2g_disabled: g.band_2g_disabled == '1',
+				band_5g_disabled: g.band_5g_disabled == '1',
 				smart_connect: g.smart_connect != '0',
 				essid_suffix: sfx,
 				mlo_enable: g.mlo_enable != '0',
@@ -3268,6 +3308,17 @@ const methods = {
 			const was_en = (uci.get('zmesh', 'global', 'enabled') == '1');
 			if (!uci.get('zmesh', 'global'))
 				uci.set('zmesh', 'global', 'zmesh');
+			if (p.band_5g_disabled && want_en &&
+			    ((uci.get('zmesh', 'global', 'backhaul_policy') || 'wired') in [ 'auto', 'wireless' ]))
+				return { ok: false, error: '无线回程使用 5G，关闭 5G 前请先在「高级设置」把回程改为有线' };
+			const bands_switched = [];
+			for (let b in [ '2g', '5g' ]) {
+				const o = `band_${b}_disabled`;
+				if (p[o] == null || !!p[o] == (uci.get('zmesh', 'global', o) == '1'))
+					continue;
+				push(bands_switched, b);
+				p[o] ? uci.set('zmesh', 'global', o, '1') : uci.delete('zmesh', 'global', o);
+			}
 
 			uci.set('zmesh', 'global', 'enabled', want_en ? '1' : '0');
 			if (want_en && (!was_en || role == 'agent'))
@@ -3368,7 +3419,10 @@ const methods = {
 			if (want_en)
 				sync_local_wifi(true);
 			const running = ensure_zmeshd(want_en, want_en, ssid);
-			return { ok: true, enabled: want_en, service_running: running };
+			let warning = '';
+			if (want_en && role != 'agent' && length(bands_switched))
+				warning = join('；', switch_bands_direct(uci.get_all('zmesh', 'global'), bands_switched));
+			return { ok: true, enabled: want_en, service_running: running, warning };
 		}
 	},
 
@@ -3601,6 +3655,8 @@ const methods = {
 			const bh_policy = (p.backhaul_mode in [ 'auto', 'wireless' ]) ? p.backhaul_mode : 'wired';
 			if (bh_policy != 'wired' && +bh_ch >= 52 && +bh_ch <= 144)
 				return { ok: false, error: '无线回程不能使用 DFS 雷达信道，请选择 36..48 或 149..165' };
+			if (bh_policy != 'wired' && cursor().get('zmesh', 'global', 'band_5g_disabled') == '1')
+				return { ok: false, error: '无线回程使用 5G，请先在「快速设置」打开 5G Wi-Fi' };
 
 			const mkey = '' + (p.mesh_key ?? '');
 			if (length(mkey) > 0 && (length(mkey) < 8 || length(mkey) > 63))

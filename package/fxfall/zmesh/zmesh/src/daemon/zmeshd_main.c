@@ -229,6 +229,7 @@ struct zmeshd_state {
 	struct zmesh_node_ext      node_ext[ZMESH_MAX_NODES]; /* parallel to nodes[] */
 	struct zmesh_node_rcfg     node_rcfg[ZMESH_MAX_NODES];
 	size_t                     node_rcfg_count;
+	uint8_t                    bands_off;	/* bit per band: off on every node */
 	uint64_t                   ft_transitions;
 	uint64_t                   last_hapd_poll_ms;
 	uint64_t                   nr_sync_pushes;
@@ -694,6 +695,36 @@ static bool rcfg_same(const struct zmesh_node_rcfg *a, const struct zmesh_node_r
 	return true;
 }
 
+/* The settings of a node together with the bands that are off on every node */
+static void rcfg_effective(const struct zmeshd_state *st, const uint8_t al_mac[6],
+			   struct zmesh_node_rcfg *out)
+{
+	static const uint8_t slot[ZMESH_MAX_RADIO_CFG][2] = { { 0U, 0U }, { 1U, 0U }, { 1U, 1U }, { 2U, 0U } };
+	const struct zmesh_node_rcfg *n = rcfg_find(st->node_rcfg, st->node_rcfg_count, al_mac);
+	uint8_t b, i;
+
+	memset(out, 0, sizeof(*out));
+	if (n)
+		*out = *n;
+	for (b = 0U; b < ZMESH_MAX_RADIO_CFG; ++b) {
+		if ((st->bands_off & (1U << slot[b][0])) == 0U)
+			continue;
+		for (i = 0U; i < out->count; ++i)
+			if (out->r[i].band == slot[b][0] && out->r[i].subband == slot[b][1])
+				break;
+		if (i == ZMESH_MAX_RADIO_CFG)
+			continue;
+		if (i == out->count) {
+			memset(&out->r[i], 0, sizeof(out->r[i]));
+			out->r[i].band    = slot[b][0];
+			out->r[i].subband = slot[b][1];
+			out->count++;
+		}
+		out->r[i].disabled = true;
+		out->r[i].set |= ZMESH_SET_DISABLED;
+	}
+}
+
 /* "2g", "5g", "5gh" (second 5G radio), "6g" and the names LuCI shows */
 static bool parse_band_str(const char *s, uint8_t *band, uint8_t *subband)
 {
@@ -799,7 +830,8 @@ static const char *radio_keys_to_cfg(const struct zmesh_action_ir *act,
 
 /*
  * node_radio_cfg: [{"al_mac": .., "band": .., ...}, ...]. Without the key the
- * settings stay. A node whose settings changed has to fetch an M2.
+ * settings stay. A node whose settings changed has to fetch an M2. The al_mac
+ * "*" is every node and takes "disabled" only.
  */
 ZMESH_NOINLINE
 static void load_node_radio_cfg(struct zmeshd_state *st, const char *json)
@@ -807,6 +839,7 @@ static void load_node_radio_cfg(struct zmeshd_state *st, const char *json)
 	const char *p = json_find_key_val(json, "node_radio_cfg"), *e;
 	struct zmesh_node_rcfg *tab;
 	size_t cnt = 0U, i;
+	uint8_t bands_off = 0U;
 
 	if (!p || *p != '[')
 		return;
@@ -828,7 +861,11 @@ static void load_node_radio_cfg(struct zmeshd_state *st, const char *json)
 		(void)snprintf(obj, sizeof(obj), "%.*s",
 			       (int)(e - p < 255 ? e - p : 255), p);
 		memset(&act, 0, sizeof(act));
-		if (json_get_str(obj, "al_mac", ms, sizeof(ms)) && zmesh_parse_mac(ms, mac)) {
+		if (json_get_str(obj, "al_mac", ms, sizeof(ms)) && strcmp(ms, "*") == 0) {
+			err = parse_radio_keys(obj, &act);
+			if (!err[0] && act.disabled)
+				bands_off |= (uint8_t)(1U << act.band);
+		} else if (zmesh_parse_mac(ms, mac)) {
 			err = parse_radio_keys(obj, &act);
 			if (!err[0])
 				err = radio_keys_to_cfg(&act, &rc);
@@ -842,12 +879,14 @@ static void load_node_radio_cfg(struct zmeshd_state *st, const char *json)
 		const uint8_t *al = st->nodes[i].al_mac;
 
 		if ((st->node_ext[i].caps & ZMESH_EXT_CAP_RADIO_CFG) != 0U &&
-		    !rcfg_same(rcfg_find(st->node_rcfg, st->node_rcfg_count, al),
-			       rcfg_find(tab, cnt, al)))
+		    (bands_off != st->bands_off ||
+		     !rcfg_same(rcfg_find(st->node_rcfg, st->node_rcfg_count, al),
+				rcfg_find(tab, cnt, al))))
 			memset(&st->node_renew[i], 0, sizeof(st->node_renew[i]));
 	}
 	memcpy(st->node_rcfg, tab, sizeof(st->node_rcfg));
 	st->node_rcfg_count = cnt;
+	st->bands_off = bands_off;
 	free(tab);
 }
 
@@ -4638,8 +4677,8 @@ static void wsc_m2_sent(struct zmeshd_state *st, const uint8_t src_mac[6], int w
 /* Everything this unit manages on the radios of the node, for its M2 */
 static void fill_wsc_radio_cfg(struct zmeshd_state *st, const uint8_t al_mac[6])
 {
-	const struct zmesh_node_rcfg *n = rcfg_find(st->node_rcfg, st->node_rcfg_count, al_mac);
 	struct zmesh_wsc_radio_cfg *rc = &st->wsc_sess.rcfg;
+	struct zmesh_node_rcfg n;
 
 	memset(rc, 0, sizeof(*rc));
 	rc->present = true;
@@ -4651,10 +4690,9 @@ static void fill_wsc_radio_cfg(struct zmeshd_state *st, const uint8_t al_mac[6])
 	if (st->effective_11r)
 		rc->policy |= ZMESH_WSC_POLICY_11R;
 	rc->mdid = st->roam_cfg.mobility_domain ? st->roam_cfg.mobility_domain : 0x5A4DU;
-	if (n) {
-		rc->count = n->count;
-		memcpy(rc->r, n->r, sizeof(rc->r));
-	}
+	rcfg_effective(st, al_mac, &n);
+	rc->count = n.count;
+	memcpy(rc->r, n.r, sizeof(rc->r));
 }
 
 ZMESH_NOINLINE
@@ -5155,6 +5193,7 @@ static bool append_radio_json(struct zmeshd_state *st, size_t idx, uint8_t r,
 	const uint16_t v = st->nodes[idx].online ? rd->valid : 0U;
 	char ruid_s[18], bssid_s[18], essid[72], eht[24], epwr[32], etxlbl[32];
 	char ch[8], bw[8], txp[8], util[8], sta[8], ht[28];
+	struct zmesh_node_rcfg eff;
 	const char *cst;
 	size_t pos = *pos_io;
 	unsigned int k, g, w, cnt;
@@ -5191,11 +5230,16 @@ static bool append_radio_json(struct zmeshd_state *st, size_t idx, uint8_t r,
 	if (rd->cfg_known)
 		RADIO_PUT(",\"cfg_channel\":%u,\"cfg_htmode\":\"%s\",\"cfg_txpower\":%d",
 			  (unsigned)rd->cfg_channel, rd->cfg_htmode, (int)rd->cfg_txpower);
-	cst = radio_cfg_state(strcmp(st->nodes[idx].proto_id, "zmesh_ext") == 0 &&
-			      (st->node_ext[idx].caps & ZMESH_EXT_CAP_RADIO_CFG) != 0U ?
-			      &st->node_renew[idx] : NULL,
-			      rcfg_band(rcfg_find(st->node_rcfg, st->node_rcfg_count,
-						  st->nodes[idx].al_mac), rd->band, rd->subband), rd);
+	if (strcmp(st->nodes[idx].proto_id, "zmesh_ext") == 0 &&
+	    (st->node_ext[idx].caps & ZMESH_EXT_CAP_RADIO_CFG) != 0U) {
+		rcfg_effective(st, st->nodes[idx].al_mac, &eff);
+		cst = radio_cfg_state(&st->node_renew[idx],
+				      rcfg_band(&eff, rd->band, rd->subband), rd);
+	} else {
+		cst = radio_cfg_state(NULL, rcfg_band(rcfg_find(st->node_rcfg, st->node_rcfg_count,
+								st->nodes[idx].al_mac),
+						      rd->band, rd->subband), rd);
+	}
 	RADIO_PUT(",\"cfg_state\":\"%s\",\"cfg_error\":\"%s\"", cst,
 		  rd->cfg_err < sizeof(err_name) / sizeof(err_name[0]) &&
 		  strcmp(cst, rd->cfg_err == ZMESH_RCFG_WAIT ? "pending" : "rejected") == 0 ?

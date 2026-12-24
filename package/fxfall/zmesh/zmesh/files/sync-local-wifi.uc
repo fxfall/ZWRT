@@ -617,7 +617,9 @@ function apply_radio(r, ov) {
 	} else {
 		restore_dev(dev, 'txpower');
 	}
-	(val('disabled') == '1') ? set_dev(dev, 'disabled', '1') : restore_dev(dev, 'disabled');
+	/* Off for this unit, or for the whole mesh */
+	(val('disabled') == '1' || g[`band_${base_band(r.band)}_disabled`] == '1') ?
+		set_dev(dev, 'disabled', '1') : restore_dev(dev, 'disabled');
 
 	/* 100 ms is the default of the profile and of hostapd: leave the option alone */
 	const bi = +val('beacon_int') || +(g.beacon_interval || 0);

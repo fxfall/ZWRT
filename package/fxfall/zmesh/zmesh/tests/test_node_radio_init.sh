@@ -43,4 +43,9 @@ got="$(node_radio_cfg_json)"
 
 SECTIONS=""
 [ -z "$(node_radio_cfg_json)" ] || { echo "FAIL: not empty without nodes"; exit 1; }
+
+# A band switched off for the whole mesh
+c_global_band_5g_disabled='1'
+[ "$(node_radio_cfg_json)" = '{"al_mac": "*", "band": "5g", "disabled": true}' ] ||
+	{ echo "FAIL: band off for all: $(node_radio_cfg_json)"; exit 1; }
 echo "test_node_radio_init: OK"

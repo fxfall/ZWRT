@@ -67,8 +67,14 @@ _zmesh_append_node_radio() {
 }
 
 node_radio_cfg_json() {
-	local node_radio_json=""
+	local node_radio_json="" _b _v
 
+	# Bands switched off for the whole mesh
+	for _b in 2g 5g; do
+		config_get _v global "band_${_b}_disabled"
+		[ "$_v" = "1" ] || continue
+		node_radio_json="${node_radio_json:+$node_radio_json, }{\"al_mac\": \"*\", \"band\": \"$_b\", \"disabled\": true}"
+	done
 	config_foreach _zmesh_append_node_radio node
 	printf '%s' "$node_radio_json"
 }

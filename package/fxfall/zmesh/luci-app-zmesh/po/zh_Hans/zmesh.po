@@ -2076,3 +2076,12 @@ msgstr "从猫拒绝了射频设置"
 
 msgid "Settings Not Applied"
 msgstr "设置未生效"
+
+msgid "Wi-Fi Bands"
+msgstr "Wi-Fi 频段开关"
+
+msgid "Applies to this unit and all nodes. To switch a band off on one node only, use the Nodes page."
+msgstr "对本机和所有节点生效。只想关闭某一个节点的频段，请到「节点管理」设置。"
+
+msgid "This band is switched off for all nodes in Quick Setup."
+msgstr "该频段已在「快速设置」中对所有节点关闭。"

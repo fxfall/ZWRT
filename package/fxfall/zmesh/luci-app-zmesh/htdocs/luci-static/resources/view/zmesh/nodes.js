@@ -302,7 +302,7 @@ return view.extend({
 			/* This unit and ZMesh agents get the settings as a wish; others are switched directly */
 			var declarative = !!(isLocal || node.proto === 'zmesh-ext');
 			var storedOff = (curOv[k + '_disabled'] === '1');
-			var disChk = is1905 ? null : E('input', { 'type': 'checkbox',
+			var disChk = (is1905 || r.mesh_off) ? null : E('input', { 'type': 'checkbox',
 				'checked': (storedOff || (!declarative && r.disabled)) ? 'checked' : null });
 
 			/* Taking a setting off a device that is switched directly means its default */
@@ -356,7 +356,9 @@ return view.extend({
 			});
 			return E('div', { 'class': 'zmesh-node-card', 'style': 'margin-top:8px;' }, card.concat([
 				disChk ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Disable Radio Band')), disChk ]) : '',
-				(declarative && r.disabled && !storedOff) ? E('div', { 'class': 'zmesh-sub' },
+				(r.mesh_off && !is1905) ? E('div', { 'class': 'zmesh-sub' },
+					_('This band is switched off for all nodes in Quick Setup.')) : '',
+				(declarative && r.disabled && !storedOff && !r.mesh_off) ? E('div', { 'class': 'zmesh-sub' },
 					_('This radio is switched off on the node itself; switch it on there.')) : '',
 				E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Channel')), chSel ]),
 				E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Channel Width')), htSel ])

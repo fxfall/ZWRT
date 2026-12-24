@@ -64,6 +64,12 @@ const page = (n, local) => text(view.renderBody([ { enabled: true, local_node_id
 		band_5g_power_level: '', band_5g_txpower: '' }, 'agent: payload');
 	check(note, [ 'Saved. The node takes it over with the next Wi-Fi profile', 'notice' ], 'agent: what is told');
 
+	view.openNodeEditor(node({ radios: [ radio({ disabled: true, mesh_off: true }) ] }), {}, null, false);
+	check([ text(modal).includes('for all nodes in Quick Setup'), text(modal).includes('on the node itself'), text(modal).includes('Disable Radio Band') ],
+		[ true, false, false ], 'band off for the whole mesh: said so, no switch');
+	await press('Save & Dispatch');
+	check('band_5g_disabled' in sent, false, 'band off for the whole mesh: not stored for the node');
+
 	view.openSignalPowerModal(node({ proto: 'zte-1905' }), { band_5g_power_level: '60' }, null);
 	check([ find('select', 0).value, find('input', 0) ], [ '60', undefined ], 'stock slave: percent, no dBm');
 	reply = { ok: true, warning: '5G: x' };

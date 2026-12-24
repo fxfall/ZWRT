@@ -1972,3 +1972,12 @@ msgstr ""
 
 msgid "Settings Not Applied"
 msgstr ""
+
+msgid "Wi-Fi Bands"
+msgstr ""
+
+msgid "Applies to this unit and all nodes. To switch a band off on one node only, use the Nodes page."
+msgstr ""
+
+msgid "This band is switched off for all nodes in Quick Setup."
+msgstr ""

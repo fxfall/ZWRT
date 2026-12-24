@@ -324,4 +324,33 @@ push(fst.onus, { sn: 'ZTEG00000001', state: 'ONLINE', onu_id: 1 });
 check(fttr_ids(), [ [ '', false, false ], [ '', true, false ], [ 'ZTEG00000002', false, false ], [ 'ZTEG00000001', false, true ] ],
 	'FTTR: two ONUs: not guessed; the alias of an ONU is used');
 
+/* 8. A band off for the whole mesh: agents through zmeshd.json, others directly */
+function quick(o) {
+	writefile(D + '/ctl.args', '');
+	return m.save_quick.call({ args: { payload: { enabled: true, role: 'controller', ssid: 'Home', key: 'pass-1234', ...o } } });
+}
+const glob_opt = (o) => cursor().get('zmesh', 'global', o);
+const owrt = (mac, off5) => ({ al_mac: mac, proto_id: 'owrt_ubus', online: true, capabilities: { radio_cfg: true }, radios: [
+	{ band: '2.4g', disabled: false }, { band: '5g', disabled: off5 } ] });
+fst = null;
+reply('radio_cfg', { ok: true });
+reply('nodes', { nodes: [ { al_mac: N, proto_id: 'zmesh_ext', online: true, capabilities: { radio_cfg: true }, radios: [ ext_radio ] },
+	owrt(S, false), owrt(C, false) ] });
+conf(nodesec(C, { band_5g_disabled: '1' }));
+r = quick({ band_2g_disabled: false, band_5g_disabled: true });
+check([ r.ok, r.warning, glob_opt('band_5g_disabled'), glob_opt('band_2g_disabled') ], [ true, '', '1', null ], 'mesh-wide: stored');
+check(map(sent(), action), [ [ S, 'radio_cfg', { band: '5g', disabled: true } ], [ C, 'radio_cfg', { band: '5g', disabled: true } ] ],
+	'mesh-wide off: only the nodes that are switched directly');
+check([ m.get_config.call().config?.band_5g_disabled ?? m.get_config.call().band_5g_disabled, map(topo([ owrt(S, true) ]).nodes[1]?.radios || [], (x) => x.mesh_off) ],
+	[ true, [ false, true ] ], 'mesh-wide off: the pages know it');
+r = quick({ band_5g_disabled: true });
+check([ r.ok, sent() ], [ true, [] ], 'mesh-wide: unchanged, nothing sent');
+reply('nodes', { nodes: [ owrt(S, true), owrt(C, true) ] });
+r = quick({ band_5g_disabled: false });
+check([ glob_opt('band_5g_disabled'), map(sent(), action) ], [ null, [ [ S, 'radio_cfg', { band: '5g', disabled: false } ] ] ],
+	'mesh-wide on again: a node that has it off for itself keeps it off');
+conf('', "\toption backhaul_policy 'auto'\n");
+r = quick({ band_5g_disabled: true });
+check([ r.ok, glob_opt('band_5g_disabled') ], [ false, null ], '5G stays on while it carries the backhaul');
+
 exit(fails ? 1 : 0);
