@@ -231,6 +231,10 @@ test: bins plugins
 		tests/test_radio_m2.c $(EXPORT_FLAG) $(DL_LIBS) \
 		-o $(BUILD_DIR)/tests/test_radio_m2
 	$(BUILD_DIR)/tests/test_radio_m2
+	$(CC) $(CFLAGS) $(SAN_FLAGS) \
+		$(COMMON_SRCS) tests/test_tpds_radio.c \
+		-o $(BUILD_DIR)/tests/test_tpds_radio
+	$(BUILD_DIR)/tests/test_tpds_radio
 	sh tests/test_node_radio_init.sh
 ifeq ($(ZMESH_ZTE_ROOMPON),1)
 	$(CC) $(CFLAGS) $(SAN_FLAGS) -Isrc/modules/zte_roompon \
