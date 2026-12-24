@@ -121,88 +121,11 @@ jobs:
       - name: Configure G7615AV5 Lite & apply ZTE-BootWeb support
         run: |
           cd zwrt
-          cat > .config <<'EOF'
-          CONFIG_TARGET_zte=y
-          CONFIG_TARGET_zte_zx279133=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615av5=y
-          # CONFIG_TARGET_ROOTFS_INITRAMFS is not set
-          CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024
-          CONFIG_DEVEL=y
-          CONFIG_CCACHE=y
-
-          # Native OpenWrt Bootstrap theme only (no design/argon/winbox)
-          CONFIG_PACKAGE_luci-theme-bootstrap=y
-          # CONFIG_PACKAGE_luci-theme-design is not set
-
-          # Safe ZX279133 cpufreq (500-1000 MHz schedutil + 60s boot guard);
-          # keep LuCI cpufreq UI disabled to prevent manual overclocking bootloops
-          CONFIG_PACKAGE_cpufreq=y
-          # CONFIG_PACKAGE_luci-app-cpufreq is not set
-          # CONFIG_PACKAGE_luci-i18n-cpufreq-zh-cn is not set
-
-          # Drop unused VPN/tunnel userspace & LuCI protocol packages (Note: tunnel
-          # kmods such as kmod-wireguard/kmod-gre/kmod-ipsec are hard-selected by
-          # kmod-zte-fnoffload for NPU flowtable offload and stay in the kernel)
-          # CONFIG_PACKAGE_wireguard-tools is not set
-          # CONFIG_PACKAGE_luci-proto-wireguard is not set
-          # CONFIG_PACKAGE_gre is not set
-          # CONFIG_PACKAGE_luci-proto-gre is not set
-          # CONFIG_PACKAGE_6in4 is not set
-          # CONFIG_PACKAGE_6rd is not set
-          # CONFIG_PACKAGE_ds-lite is not set
-          # CONFIG_PACKAGE_xfrm is not set
-          # CONFIG_PACKAGE_luci-proto-xfrm is not set
-          # CONFIG_PACKAGE_kmod-macsec is not set
-
-          # Drop optional FullCone NAT, zram-swap, and fwupdate web UI
-          # CONFIG_PACKAGE_kmod-nft-fullcone is not set
-          # CONFIG_PACKAGE_zram-swap is not set
-          # CONFIG_PACKAGE_kmod-zram is not set
-          # CONFIG_PACKAGE_luci-app-fwupdate is not set
-          # CONFIG_PACKAGE_fwupdate is not set
-
-          # Essential packages for secondary router + AdGuardHome + sslocal stack
-          CONFIG_PACKAGE_adguardhome=y
-          CONFIG_PACKAGE_kmod-tcp-bbr=y
-          CONFIG_PACKAGE_bind-dig=y
-          CONFIG_PACKAGE_curl=y
-          CONFIG_PACKAGE_htop=y
-          CONFIG_PACKAGE_iperf3=y
-          CONFIG_PACKAGE_openssh-sftp-server=y
-          EOF
+          cp configs/g7615av5-lite.config .config
           SHORT_SHA7=$(git rev-parse --short=7 HEAD)
-          cat >> .config <<EOF
-          CONFIG_IMAGEOPT=y
-          CONFIG_VERSIONOPT=y
-          CONFIG_VERSION_DIST="ImmortalWrt"
-          CONFIG_VERSION_NUMBER="25.12-G7615AV5"
-          CONFIG_VERSION_CODE="(${BUILD_DATE}-${SHORT_SHA7})"
-          EOF
+          echo "CONFIG_VERSION_CODE=\"(${BUILD_DATE}-${SHORT_SHA7})\"" >> .config
           make defconfig
-          # Fail fast before compiling if required packages are missing or
-          # excluded packages got pulled back in by defconfig defaults.
-          for pkg in kmod-zte-direct-ge kmod-zte-npu-pon kmod-zte-zx279201 \
-                     kmod-zte-npu kmod-zte-fnoffload dnsmasq-full firewall4 wpad-openssl \
-                     kmod-mt7915e luci-base luci-app-zte-npu-status dropbear uhttpd; do
-            grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config || {
-              echo "ERROR: required package '${pkg}' not enabled in .config after defconfig" >&2
-              exit 1
-            }
-          done
-          for pkg in luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
-                     luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
-                     sqm-npu-policy npu-qos \
-                     luci-app-zte-fttr luci-app-zte-mesh luci-theme-design \
-                     wireguard-tools luci-proto-wireguard \
-                     gre luci-proto-gre 6in4 6rd ds-lite xfrm luci-proto-xfrm \
-                     kmod-macsec zte-fttrd zte-meshd \
-                     kmod-nft-fullcone zram-swap kmod-zram \
-                     luci-app-fwupdate fwupdate; do
-            if grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
-              echo "ERROR: excluded package '${pkg}' enabled in .config after defconfig" >&2
-              exit 1
-            fi
-          done
+          bash configs/check-g7615av5-lite.sh --config .config
           make download -j"$(nproc)"
           bash ../toolkit/scripts/apply_bootweb_support.sh --with-userland .
 
@@ -219,30 +142,7 @@ jobs:
           MANIFEST=$(ls "$BIN_DIR"/*g7615av5*.manifest | head -n1)
           cp -v "$SYSUPG" release_assets/zwrt-zte-zx279133-zte_g7615av5-lite-squashfs-sysupgrade.bin
           cp -v "$MANIFEST" release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest
-          # Guard against incomplete images: the inherited ONU common package
-          # set must be present, and the dropped ZTE UI packages must be absent.
-          for pkg in kmod-zte-direct-ge kmod-zte-npu-pon kmod-zte-zx279201 \
-                     kmod-zte-npu kmod-zte-fnoffload dnsmasq-full firewall4 wpad-openssl \
-                     kmod-mt7915e luci-base luci-app-zte-npu-status dropbear uhttpd; do
-            grep -q "^${pkg} " release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest || {
-              echo "ERROR: required package '${pkg}' missing from manifest" >&2
-              exit 1
-            }
-          done
-          for pkg in luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
-                     luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
-                     sqm-npu-policy npu-qos \
-                     luci-app-zte-fttr luci-app-zte-mesh luci-theme-design \
-                     wireguard-tools luci-proto-wireguard \
-                     gre luci-proto-gre 6in4 6rd ds-lite xfrm luci-proto-xfrm \
-                     kmod-macsec zte-fttrd zte-meshd \
-                     kmod-nft-fullcone zram-swap kmod-zram \
-                     luci-app-fwupdate fwupdate; do
-            if grep -q "^${pkg} " release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest; then
-              echo "ERROR: excluded package '${pkg}' present in manifest" >&2
-              exit 1
-            fi
-          done
+          bash zwrt/configs/check-g7615av5-lite.sh --manifest release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest
           (cd release_assets && sha256sum zwrt-zte-zx279133-zte_g7615av5-lite-squashfs-sysupgrade.bin > sha256sums)
           ls -lh release_assets/
           cat release_assets/sha256sums
