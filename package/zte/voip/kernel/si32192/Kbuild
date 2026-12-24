@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += si32192.o
+si32192-objs := si32192_main.o si32192_initdata.o

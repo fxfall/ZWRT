@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += zx279133-fxs.o
+zx279133-fxs-objs := zx279133_fxs.o

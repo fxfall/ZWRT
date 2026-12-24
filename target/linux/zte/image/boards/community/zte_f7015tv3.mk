@@ -12,5 +12,7 @@ define Device/zte_f7015tv3
   DEVICE_DTS := zx279133-zte-f7015tv3
   KERNEL_SIZE := 16384k
   SUPPORTED_DEVICES := zte,f7015tv3 zte,zxhn-f7015tv3
+  DEVICE_PACKAGES += kmod-fxs-core kmod-zx-tdm kmod-si32192 \
+	kmod-zx279133-fxs
 endef
 TARGET_DEVICES += zte_f7015tv3

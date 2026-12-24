@@ -1,0 +1,327 @@
+--- a/drivers/clk/clk-zx279133.c
++++ b/drivers/clk/clk-zx279133.c
+@@ -74,8 +74,28 @@
+ #define ZX279133_I2C_PCLK_GATE	0
+ #define ZX279133_I2C_WCLK_GATE	1
+ #define ZX279133_I2C_WCLK_MUX	9
+-#define ZX279133_LSP1_NUM_CLKS	(ZX279133_LSP1_CLK_SSP0_WCLK + 1)
+-#define ZX279133_LSP1_NUM_RESETS	(ZX279133_LSP1_RESET_SSP0 + 1)
++#define ZX279133_LSP1_NUM_CLKS	(ZX279133_LSP1_CLK_TDM1_WCLK + 1)
++#define ZX279133_LSP1_NUM_RESETS	(ZX279133_LSP1_RESET_TDM1_WCLK + 1)
++#define ZX279133_SSP1_CLK_CTRL		0x18
++#define ZX279133_ZSI0_CLK_CTRL		0x1c
++#define ZX279133_ZSI1_CLK_CTRL		0x20
++#define ZX279133_ISI0_CLK_CTRL		0x24
++#define ZX279133_ISI1_CLK_CTRL		0x28
++#define ZX279133_TDM0_CLK_CTRL		0x2c
++#define ZX279133_TDM1_CLK_CTRL		0x30
++#define ZX279133_VOIP_PCLK_GATE		0
++#define ZX279133_VOIP_WCLK_GATE		1
++#define ZX279133_SSP_WCLK_MUX_SHIFT	9
++#define ZX279133_SSP_WCLK_DIV_SHIFT	11
++#define ZX279133_SSP_WCLK_DIV_WIDTH	6
++#define ZX279133_ZSI_RESET		4
++#define ZX279133_ISI_WCLK_DIV_SHIFT	8
++#define ZX279133_ISI_WCLK_DIV_WIDTH	2
++#define ZX279133_ISI_RESET		3
++#define ZX279133_TDM_WCLK_DIV_SHIFT	8
++#define ZX279133_TDM_WCLK_DIV_WIDTH	6
++#define ZX279133_TDM_PCLK_RESET		4
++#define ZX279133_TDM_WCLK_RESET		5
+ #define ZX279133_TOPCRM_PVT_PCLK_GATE_CTRL	0x30
+ #define ZX279133_TOPCRM_PVT_PCLK_GATE	12
+ #define ZX279133_TOPCRM_MISC_DIV_CTRL	0x58
+@@ -113,6 +133,7 @@
+ 	ZX279133_PARENT_CLK32K,
+ 	ZX279133_PARENT_CLK172M,
+ 	ZX279133_PARENT_CLK_PON_125M,
++	ZX279133_PARENT_CLK49M152,
+ 	ZX279132_PARENT_CLK154M,
+ 	ZX279132_PARENT_CLK308M,
+ 	ZX279132_PARENT_CLK615M,
+@@ -205,10 +226,19 @@
+ 	struct clk_mux ssp0_mux;
+ 	struct clk_divider ssp0_divider;
+ 	struct clk_gate ssp0_gate;
++	struct clk_mux ssp1_mux;
++	struct clk_divider ssp1_divider;
++	struct clk_gate ssp1_gate;
++	struct clk_divider isi_dividers[2];
++	struct clk_gate isi_gates[2];
++	struct clk_divider tdm_dividers[2];
++	struct clk_gate tdm_gates[2];
++	struct clk_gate zsi_gates[2][2];
+ 	struct clk_mux i2c_muxes[2];
+ 	struct clk_gate i2c_gates[2];
+ 	struct reset_controller_dev rcdev;
+ 	void __iomem *reset_regs[ZX279133_LSP1_NUM_RESETS];
++	u8 reset_bits[ZX279133_LSP1_NUM_RESETS];
+ 	struct clk_hw_onecell_data data;
+ };
+ 
+@@ -266,6 +296,9 @@
+ 	[ZX279133_PARENT_CLK_PON_125M] = {
+ 		.name = "clk_pon_125m", .fw_name = "pll-fpp", .mult = 1, .div = 20,
+ 	},
++	[ZX279133_PARENT_CLK49M152] = {
++		.name = "clk49m152", .fw_name = "pll-1376m", .mult = 1, .div = 28,
++	},
+ 	[ZX279132_PARENT_CLK154M] = {
+ 		.name = "clk154m", .fw_name = "pll-2458m", .mult = 1, .div = 16,
+ 	},
+@@ -356,6 +389,13 @@
+ 		.bit_idx = 21,
+ 		.parent = ZX279133_PARENT_CLK25M,
+ 	},
++	[ZX279133_TOPCRM_CLK_LSP1_49M152] = {
++		.name = "lsp1_49m152",
++		.flags = 0,
++		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
++		.bit_idx = 25,
++		.parent = ZX279133_PARENT_CLK49M152,
++	},
+ 	[ZX279133_TOPCRM_CLK_TEMPSENSOR_WCLK] = {
+ 		.name = "tempsensor_wclk",
+ 		.flags = 0,
+@@ -1406,6 +1446,10 @@
+ 	.fw_name = "wclk100m",
+ };
+ 
++static const struct clk_parent_data lsp1_wclk49m_parent = {
++	.fw_name = "wclk49m152",
++};
++
+ static const struct clk_parent_data lsp1_i2c_wclk_parents[] = {
+ 	{ .fw_name = "wclk25m" },
+ 	{ .fw_name = "wclk100m" },
+@@ -1425,9 +1469,9 @@
+ 	spin_lock_irqsave(&priv->lock, flags);
+ 	value = readl(priv->reset_regs[id]);
+ 	if (deassert)
+-		value |= BIT(ZX279133_MDIO_RESET);
++		value |= BIT(priv->reset_bits[id] ?: ZX279133_MDIO_RESET);
+ 	else
+-		value &= ~BIT(ZX279133_MDIO_RESET);
++		value &= ~BIT(priv->reset_bits[id] ?: ZX279133_MDIO_RESET);
+ 	writel(value, priv->reset_regs[id]);
+ 	spin_unlock_irqrestore(&priv->lock, flags);
+ 
+@@ -1478,7 +1522,8 @@
+ 	if (id >= ARRAY_SIZE(priv->reset_regs) || !priv->reset_regs[id])
+ 		return -EINVAL;
+ 
+-	return !(readl(priv->reset_regs[id]) & BIT(ZX279133_MDIO_RESET));
++	return !(readl(priv->reset_regs[id]) &
++		 BIT(priv->reset_bits[id] ?: ZX279133_MDIO_RESET));
+ }
+ 
+ static const struct reset_control_ops zx279133_lsp1_reset_ops = {
+@@ -1731,6 +1776,160 @@
+ 				     "SSP0 WCLK registration failed\n");
+ 	priv->data.hws[ZX279133_LSP1_CLK_SSP0_WCLK] = hw;
+ 
++	/* SSP1 mirrors SSP0. */
++	reg = base + ZX279133_SSP1_CLK_CTRL;
++	priv->reset_regs[ZX279133_LSP1_RESET_SSP1] = reg;
++	priv->reset_bits[ZX279133_LSP1_RESET_SSP1] = ZX279133_MDIO_RESET;
++	hw = devm_clk_hw_register_gate_parent_data(dev, "ssp1_pclk",
++						   &lsp1_pclk_parent,
++						   ZX279133_VOIP_PCLK_GATE, reg,
++						   ZX279133_VOIP_PCLK_GATE, 0,
++						   &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "SSP1 PCLK registration failed\n");
++	priv->data.hws[ZX279133_LSP1_CLK_SSP1_PCLK] = hw;
++
++	priv->ssp1_mux.reg = reg;
++	priv->ssp1_mux.shift = ZX279133_SSP_WCLK_MUX_SHIFT;
++	priv->ssp1_mux.mask = 1;
++	priv->ssp1_mux.lock = &priv->lock;
++	priv->ssp1_divider.reg = reg;
++	priv->ssp1_divider.shift = ZX279133_SSP_WCLK_DIV_SHIFT;
++	priv->ssp1_divider.width = ZX279133_SSP_WCLK_DIV_WIDTH;
++	priv->ssp1_divider.flags = CLK_DIVIDER_ONE_BASED;
++	priv->ssp1_divider.lock = &priv->lock;
++	priv->ssp1_gate.reg = reg;
++	priv->ssp1_gate.bit_idx = ZX279133_VOIP_WCLK_GATE;
++	priv->ssp1_gate.lock = &priv->lock;
++	hw = devm_clk_hw_register_composite_pdata(dev, "ssp1_wclk",
++			lsp1_i2c_wclk_parents, ARRAY_SIZE(lsp1_i2c_wclk_parents),
++			&priv->ssp1_mux.hw, &clk_mux_ops,
++			&priv->ssp1_divider.hw, &clk_divider_ops,
++			&priv->ssp1_gate.hw, &clk_gate_ops, 0);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "SSP1 WCLK registration failed\n");
++	priv->data.hws[ZX279133_LSP1_CLK_SSP1_WCLK] = hw;
++
++	/* ZSI0/ZSI1: fixed 25 MHz working clock with gate and reset. */
++	for (index = 0; index < 2; index++) {
++		static const char * const zsi_pclk_names[] = { "zsi0_pclk", "zsi1_pclk" };
++		static const char * const zsi_wclk_names[] = { "zsi0_wclk", "zsi1_wclk" };
++		unsigned int clk_id = ZX279133_LSP1_CLK_ZSI0_PCLK + index * 2;
++		void __iomem *clk_reg = base + ZX279133_ZSI0_CLK_CTRL + index * 4;
++
++		priv->reset_regs[ZX279133_LSP1_RESET_ZSI0 + index] = clk_reg;
++		priv->reset_bits[ZX279133_LSP1_RESET_ZSI0 + index] =
++			ZX279133_ZSI_RESET;
++		hw = devm_clk_hw_register_gate_parent_data(dev,
++				zsi_pclk_names[index], &lsp1_pclk_parent, 0,
++				clk_reg, ZX279133_VOIP_PCLK_GATE, 0,
++				&priv->lock);
++		if (IS_ERR(hw))
++			return dev_err_probe(dev, PTR_ERR(hw),
++					     "ZSI%u PCLK registration failed\n",
++					     index);
++		priv->data.hws[clk_id] = hw;
++
++		hw = devm_clk_hw_register_gate_parent_data(dev,
++				zsi_wclk_names[index], &lsp1_wclk25m_parent, 0,
++				clk_reg, ZX279133_VOIP_WCLK_GATE, 0,
++				&priv->lock);
++		if (IS_ERR(hw))
++			return dev_err_probe(dev, PTR_ERR(hw),
++					     "ZSI%u WCLK registration failed\n",
++					     index);
++		priv->data.hws[clk_id + 1] = hw;
++	}
++
++	/* ISP/ISI clocks: 49.152 MHz parent with /7..8 divider. */
++	for (index = 0; index < 2; index++) {
++		static const char * const isi_pclk_names[] = { "isi0_pclk", "isi1_pclk" };
++		static const char * const isi_wclk_names[] = { "isi0_wclk", "isi1_wclk" };
++		unsigned int clk_id = ZX279133_LSP1_CLK_ISI0_PCLK + index * 2;
++		void __iomem *clk_reg = base + ZX279133_ISI0_CLK_CTRL + index * 4;
++		struct clk_divider *divider = &priv->isi_dividers[index];
++		struct clk_gate *gate = &priv->isi_gates[index];
++
++		priv->reset_regs[ZX279133_LSP1_RESET_ISI0 + index] = clk_reg;
++		priv->reset_bits[ZX279133_LSP1_RESET_ISI0 + index] =
++			ZX279133_ISI_RESET;
++		hw = devm_clk_hw_register_gate_parent_data(dev,
++				isi_pclk_names[index], &lsp1_pclk_parent, 0,
++				clk_reg, ZX279133_VOIP_PCLK_GATE, 0,
++				&priv->lock);
++		if (IS_ERR(hw))
++			return dev_err_probe(dev, PTR_ERR(hw),
++					     "ISI%u PCLK registration failed\n",
++					     index);
++		priv->data.hws[clk_id] = hw;
++
++		divider->reg = clk_reg;
++		divider->shift = ZX279133_ISI_WCLK_DIV_SHIFT;
++		divider->width = ZX279133_ISI_WCLK_DIV_WIDTH;
++		divider->flags = CLK_DIVIDER_ONE_BASED;
++		divider->lock = &priv->lock;
++		gate->reg = clk_reg;
++		gate->bit_idx = ZX279133_VOIP_WCLK_GATE;
++		gate->lock = &priv->lock;
++		hw = devm_clk_hw_register_composite_pdata(dev,
++				isi_wclk_names[index], &lsp1_wclk49m_parent, 1,
++				NULL, NULL,
++				&divider->hw, &clk_divider_ops,
++				&gate->hw, &clk_gate_ops, 0);
++		if (IS_ERR(hw))
++			return dev_err_probe(dev, PTR_ERR(hw),
++					     "ISI%u WCLK registration failed\n",
++					     index);
++		priv->data.hws[clk_id + 1] = hw;
++	}
++
++	/* TDM clocks: 49.152 MHz parent div 47 -> 1.024 MHz (@8 kHz). */
++	for (index = 0; index < 2; index++) {
++		static const char * const tdm_pclk_names[] = { "tdm0_pclk", "tdm1_pclk" };
++		static const char * const tdm_wclk_names[] = { "tdm0_wclk", "tdm1_wclk" };
++		unsigned int clk_id = ZX279133_LSP1_CLK_TDM0_PCLK + index * 2;
++		void __iomem *clk_reg = base + ZX279133_TDM0_CLK_CTRL + index * 4;
++		struct clk_divider *divider = &priv->tdm_dividers[index];
++		struct clk_gate *gate = &priv->tdm_gates[index];
++
++		priv->reset_regs[ZX279133_LSP1_RESET_TDM0 + index * 2] = clk_reg;
++		priv->reset_bits[ZX279133_LSP1_RESET_TDM0 + index * 2] =
++			ZX279133_TDM_PCLK_RESET;
++		priv->reset_regs[ZX279133_LSP1_RESET_TDM0_WCLK + index * 2] = clk_reg;
++		priv->reset_bits[ZX279133_LSP1_RESET_TDM0_WCLK + index * 2] =
++			ZX279133_TDM_WCLK_RESET;
++		hw = devm_clk_hw_register_gate_parent_data(dev,
++				tdm_pclk_names[index], &lsp1_pclk_parent, 0,
++				clk_reg, ZX279133_VOIP_PCLK_GATE, 0,
++				&priv->lock);
++		if (IS_ERR(hw))
++			return dev_err_probe(dev, PTR_ERR(hw),
++					     "TDM%u PCLK registration failed\n",
++					     index);
++		priv->data.hws[clk_id] = hw;
++
++		divider->reg = clk_reg;
++		divider->shift = ZX279133_TDM_WCLK_DIV_SHIFT;
++		divider->width = ZX279133_TDM_WCLK_DIV_WIDTH;
++		divider->flags = CLK_DIVIDER_ONE_BASED;
++		divider->lock = &priv->lock;
++		gate->reg = clk_reg;
++		gate->bit_idx = ZX279133_VOIP_WCLK_GATE;
++		gate->lock = &priv->lock;
++		hw = devm_clk_hw_register_composite_pdata(dev,
++				tdm_wclk_names[index], &lsp1_wclk49m_parent, 1,
++				NULL, NULL,
++				&divider->hw, &clk_divider_ops,
++				&gate->hw, &clk_gate_ops, 0);
++		if (IS_ERR(hw))
++			return dev_err_probe(dev, PTR_ERR(hw),
++					     "TDM%u WCLK registration failed\n",
++					     index);
++		priv->data.hws[clk_id + 1] = hw;
++	}
++
+ 	priv->data.num = ZX279133_LSP1_NUM_CLKS;
+ 	data = &priv->data;
+ 	priv->rcdev.ops = &zx279133_lsp1_reset_ops;
+--- a/include/dt-bindings/clock/zte,zx279133-lsp.h
++++ b/include/dt-bindings/clock/zte,zx279133-lsp.h
+@@ -25,5 +25,19 @@
+ #define ZX279133_LSP1_CLK_I2C1_WCLK	15
+ #define ZX279133_LSP1_CLK_SSP0_PCLK	16
+ #define ZX279133_LSP1_CLK_SSP0_WCLK	17
++#define ZX279133_LSP1_CLK_SSP1_PCLK	18
++#define ZX279133_LSP1_CLK_SSP1_WCLK	19
++#define ZX279133_LSP1_CLK_ZSI0_PCLK	20
++#define ZX279133_LSP1_CLK_ZSI0_WCLK	21
++#define ZX279133_LSP1_CLK_ZSI1_PCLK	22
++#define ZX279133_LSP1_CLK_ZSI1_WCLK	23
++#define ZX279133_LSP1_CLK_ISI0_PCLK	24
++#define ZX279133_LSP1_CLK_ISI0_WCLK	25
++#define ZX279133_LSP1_CLK_ISI1_PCLK	26
++#define ZX279133_LSP1_CLK_ISI1_WCLK	27
++#define ZX279133_LSP1_CLK_TDM0_PCLK	28
++#define ZX279133_LSP1_CLK_TDM0_WCLK	29
++#define ZX279133_LSP1_CLK_TDM1_PCLK	30
++#define ZX279133_LSP1_CLK_TDM1_WCLK	31
+ 
+ #endif
+--- a/include/dt-bindings/clock/zte,zx279133-topcrm.h
++++ b/include/dt-bindings/clock/zte,zx279133-topcrm.h
+@@ -38,5 +38,6 @@
+ #define ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK	33
+ #define ZX279133_TOPCRM_CLK_PCIE_REF		34
+ #define ZX279133_TOPCRM_CLK_PCIE_40M		35
++#define ZX279133_TOPCRM_CLK_LSP1_49M152	36
+ 
+ #endif
+--- a/include/dt-bindings/reset/zte,zx279133-lsp.h
++++ b/include/dt-bindings/reset/zte,zx279133-lsp.h
+@@ -10,5 +10,14 @@
+ #define ZX279133_LSP1_RESET_I2C0	2
+ #define ZX279133_LSP1_RESET_I2C1	3
+ #define ZX279133_LSP1_RESET_SSP0	4
++#define ZX279133_LSP1_RESET_SSP1	5
++#define ZX279133_LSP1_RESET_ZSI0	6
++#define ZX279133_LSP1_RESET_ZSI1	7
++#define ZX279133_LSP1_RESET_ISI0	8
++#define ZX279133_LSP1_RESET_ISI1	9
++#define ZX279133_LSP1_RESET_TDM0	10
++#define ZX279133_LSP1_RESET_TDM0_WCLK	11
++#define ZX279133_LSP1_RESET_TDM1	12
++#define ZX279133_LSP1_RESET_TDM1_WCLK	13
+ 
+ #endif

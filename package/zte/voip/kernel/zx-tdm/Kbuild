@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += zx-tdm.o
+zx-tdm-objs := zx_tdm.o

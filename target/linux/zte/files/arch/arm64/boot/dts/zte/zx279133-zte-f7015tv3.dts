@@ -90,6 +90,23 @@
 	status = "okay";
 };
 
+/* POTS: Si32192 ProSLIC on SSP0 CS0, PCM on TDM0. */
+&ssp0 {
+	status = "okay";
+	zte,frame-format = <2>;
+
+	si32192: slic@0 {
+		compatible = "skyworks,si32192";
+		reg = <0>;
+		spi-max-frequency = <500000>;
+		reset-gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;
+	};
+};
+
+&tdm0 {
+	status = "okay";
+};
+
 &mdio0 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&mdio0_pins>;
