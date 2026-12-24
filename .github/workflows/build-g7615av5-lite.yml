@@ -173,14 +173,16 @@ jobs:
           # Fail fast before compiling if required packages are missing or
           # excluded packages got pulled back in by defconfig defaults.
           for pkg in kmod-zte-direct-ge kmod-zte-npu-pon kmod-zte-zx279201 \
-                     kmod-zte-npu dnsmasq-full firewall4 wpad-openssl \
-                     kmod-mt7915e luci-base luci-app-zte-sqm dropbear uhttpd; do
+                     kmod-zte-npu kmod-zte-fnoffload dnsmasq-full firewall4 wpad-openssl \
+                     kmod-mt7915e luci-base luci-app-zte-npu-status dropbear uhttpd; do
             grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config || {
               echo "ERROR: required package '${pkg}' not enabled in .config after defconfig" >&2
               exit 1
             }
           done
           for pkg in luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
+                     luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
+                     sqm-npu-policy npu-qos \
                      luci-app-zte-fttr luci-app-zte-mesh luci-theme-design \
                      wireguard-tools luci-proto-wireguard \
                      gre luci-proto-gre 6in4 6rd ds-lite xfrm luci-proto-xfrm \
@@ -211,14 +213,16 @@ jobs:
           # Guard against incomplete images: the inherited ONU common package
           # set must be present, and the dropped ZTE UI packages must be absent.
           for pkg in kmod-zte-direct-ge kmod-zte-npu-pon kmod-zte-zx279201 \
-                     kmod-zte-npu dnsmasq-full firewall4 wpad-openssl \
-                     kmod-mt7915e luci-base luci-app-zte-sqm dropbear uhttpd; do
+                     kmod-zte-npu kmod-zte-fnoffload dnsmasq-full firewall4 wpad-openssl \
+                     kmod-mt7915e luci-base luci-app-zte-npu-status dropbear uhttpd; do
             grep -q "^${pkg} " release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest || {
               echo "ERROR: required package '${pkg}' missing from manifest" >&2
               exit 1
             }
           done
           for pkg in luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
+                     luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
+                     sqm-npu-policy npu-qos \
                      luci-app-zte-fttr luci-app-zte-mesh luci-theme-design \
                      wireguard-tools luci-proto-wireguard \
                      gre luci-proto-gre 6in4 6rd ds-lite xfrm luci-proto-xfrm \

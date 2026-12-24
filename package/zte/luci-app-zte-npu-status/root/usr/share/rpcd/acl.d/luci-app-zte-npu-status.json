@@ -1,0 +1,10 @@
+{
+	"luci-app-zte-npu-status": {
+		"description": "Read-only access to ZTE ZX279133 NPU offload status",
+		"read": {
+			"ubus": {
+				"luci.zte-npu-status": [ "status" ]
+			}
+		}
+	}
+}

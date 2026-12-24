@@ -5,7 +5,7 @@
 - 基础：ImmortalWrt 25.12-SNAPSHOT / Linux 7.3.10（ZX279133 目标）
 - 定位：**轻量级二级路由 / 旁路由固件**，面向日常路由 + Wi-Fi 6 AP 场景
 - 布局：兼容 ZTE-BootWeb 185 MiB 统一 UBI
-- 界面：官方 `immortalwrt/luci`（`openwrt-25.12`）+ 原生 bootstrap 主题；仅保留英文 `luci-app-zte-sqm` 用于 NPU 转发/队列遥测与硬件流控
+- 界面：官方 `immortalwrt/luci`（`openwrt-25.12`）+ 原生 bootstrap 主题；内置极简只读 `Status → NPU Offload`（`luci-app-zte-npu-status`）与首页摘要卡片
 
 ---
 
@@ -59,8 +59,8 @@
 - 自动集成 [vhu231/ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5) 的 `apply_bootweb_support.sh --with-userland`（BootWeb 布局兼容、内置 `zte-boot`）。
 - **预装**：`luci-theme-bootstrap`、`cpufreq`、`adguardhome`、`kmod-tcp-bbr`、`bind-dig`、`curl`、`htop`、`iperf3`、`openssh-sftp-server`。
 - **排除**：`luci-theme-design`、`luci-app-cpufreq`、`luci-i18n-cpufreq-zh-cn`、`ttyd`、`usteer`、`wireguard-tools`、`luci-proto-wireguard`、`gre`、`luci-proto-gre`、`6in4`、`6rd`、`ds-lite`、`xfrm`、`luci-proto-xfrm`、`kmod-macsec`、`zte-fttrd`、`zte-meshd`、`kmod-nft-fullcone`、`zram-swap`、`kmod-zram`、`luci-app-fwupdate`、`fwupdate`（注：隧道类内核模块因被 `kmod-zte-fnoffload` 硬件流表卸载强依赖而保留在内核中）。
-- **G7615AV5 Lite 自定义 UI**：保留 `luci-app-zte-sqm`，用于查看 NPU 转发/队列遥测与硬件流控；不安装 `luci-app-zte-pon`(+i18n)、`luci-app-zte-fttr`、`luci-app-zte-mesh`。
-  - 底层 `zte-pon-tools` / `sqm-npu-policy` 仍保留；其他板卡不受影响。
+- **G7615AV5 Lite 自定义 UI**：使用轻量只读的 `luci-app-zte-npu-status`（`Status → NPU Offload` + `Status → Overview` 摘要），直接读取内核 `debugfs` 展示 NPU 流表、WOE、BA Reorder 与温控；不安装 `luci-app-zte-sqm`、`sqm-npu-policy`、`npu-qos`、`luci-app-zte-pon`(+i18n)、`luci-app-zte-fttr`、`luci-app-zte-mesh`。
+  - 底层 NPU 硬件转发（`kmod-zte-npu` / `kmod-zte-fnoffload`）与 `zte-pon-tools` 仍保留；其他板卡不受影响。
 - **LuCI / 软件源**：`feeds.conf.default` 使用官方 `immortalwrt/luci`（`openwrt-25.12`，pin `3724a7e1`）与 `immortalwrt/packages`；默认 APK 镜像为 `downloads.immortalwrt.org`。
 - **NTP**：`97-zte-ntp-defaults` 在旧配置缺失 `system.ntp.server` 时补入国内优先的 NTP 列表，避免时钟停留在构建时间导致 Shadowsocks AEAD-2022 握手失败；上游 `default-settings` 保证非默认 NTP 列表不会被覆盖。
 
