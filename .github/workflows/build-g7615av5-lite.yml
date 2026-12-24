@@ -123,7 +123,7 @@ jobs:
           cd zwrt
           cp configs/g7615av5-lite.config .config
           SHORT_SHA7=$(git rev-parse --short=7 HEAD)
-          echo "CONFIG_VERSION_CODE=\"(${BUILD_DATE}-${SHORT_SHA7})\"" >> .config
+          echo "CONFIG_VERSION_CODE=\"${BUILD_DATE}-${SHORT_SHA7}\"" >> .config
           make defconfig
           bash configs/check-g7615av5-lite.sh --config .config
           make download -j"$(nproc)"
