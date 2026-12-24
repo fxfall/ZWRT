@@ -8,7 +8,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
 
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-mcast.h
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,54 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _ZX279133_MCAST_H
 +#define _ZX279133_MCAST_H
@@ -24,6 +24,8 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
 +struct zx279133_mcast_manager;
 +
 +#define ZX279133_MCAST_MAX_GROUPS	64U
++/* MDB entries read per bridge, before link-local and control groups are dropped */
++#define ZX279133_MCAST_MDB_ENTRIES	256U
 +#define ZX279133_MCAST_MAX_PORTS	16U
 +#define ZX279133_MCAST_GROUP_BASE	1024U
 +#define ZX279133_MCAST_GROUP_STRIDE	ZX279133_MCAST_MAX_PORTS
@@ -1254,7 +1256,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
 +	ingress_is_pon = mc_wan_cnt == 1 ? mc_wan_is_pon : uc_wan_is_pon;
 +	unfiltered_in_vid = mc_wan_cnt == 1 ? mc_wan_vid : uc_wan_vid;
 +
-+	snap_cnt = br_mdb_snapshot(br, snap, ZX279133_MCAST_MAX_GROUPS);
++	snap_cnt = br_mdb_snapshot(br, snap, ZX279133_MCAST_MDB_ENTRIES);
 +	if (snap_cnt <= 0)
 +		return;
 +
@@ -1560,7 +1562,7 @@ generalized ZCAM key allocation (<= 48B) and zcam_lock serialization.
 +	if (enabled) {
 +		desired = kvcalloc(ZX279133_MCAST_MAX_GROUPS, sizeof(*desired),
 +				   GFP_KERNEL);
-+		snap = kvcalloc(ZX279133_MCAST_MAX_GROUPS, sizeof(*snap),
++		snap = kvcalloc(ZX279133_MCAST_MDB_ENTRIES, sizeof(*snap),
 +				GFP_KERNEL);
 +		if (!desired || !snap)
 +			goto out_free;
