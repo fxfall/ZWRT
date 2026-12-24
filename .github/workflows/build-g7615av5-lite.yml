@@ -115,6 +115,7 @@ jobs:
         run: |
           cd zwrt
           ./scripts/feeds update -a
+          git -C feeds/luci checkout -B openwrt-25.12
           ./scripts/feeds install -a
 
       - name: Configure G7615AV5 Lite & apply ZTE-BootWeb support
@@ -168,6 +169,14 @@ jobs:
           CONFIG_PACKAGE_htop=y
           CONFIG_PACKAGE_iperf3=y
           CONFIG_PACKAGE_openssh-sftp-server=y
+          EOF
+          SHORT_SHA7=$(git rev-parse --short=7 HEAD)
+          cat >> .config <<EOF
+          CONFIG_IMAGEOPT=y
+          CONFIG_VERSIONOPT=y
+          CONFIG_VERSION_DIST="ImmortalWrt"
+          CONFIG_VERSION_NUMBER="25.12-G7615AV5"
+          CONFIG_VERSION_CODE="(${BUILD_DATE}-${SHORT_SHA7})"
           EOF
           make defconfig
           # Fail fast before compiling if required packages are missing or
