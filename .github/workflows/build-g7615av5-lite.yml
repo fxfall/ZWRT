@@ -153,17 +153,21 @@ jobs:
           # CONFIG_PACKAGE_luci-proto-xfrm is not set
           # CONFIG_PACKAGE_kmod-macsec is not set
 
+          # Drop optional FullCone NAT, zram-swap, and fwupdate web UI
+          # CONFIG_PACKAGE_kmod-nft-fullcone is not set
+          # CONFIG_PACKAGE_zram-swap is not set
+          # CONFIG_PACKAGE_kmod-zram is not set
+          # CONFIG_PACKAGE_luci-app-fwupdate is not set
+          # CONFIG_PACKAGE_fwupdate is not set
+
           # Essential packages for secondary router + AdGuardHome + sslocal stack
           CONFIG_PACKAGE_adguardhome=y
           CONFIG_PACKAGE_kmod-tcp-bbr=y
           CONFIG_PACKAGE_bind-dig=y
-          CONFIG_PACKAGE_zram-swap=y
-          CONFIG_PACKAGE_kmod-zram=y
           CONFIG_PACKAGE_curl=y
           CONFIG_PACKAGE_htop=y
           CONFIG_PACKAGE_iperf3=y
           CONFIG_PACKAGE_openssh-sftp-server=y
-          CONFIG_PACKAGE_luci-app-fwupdate=y
           EOF
           make defconfig
           # Fail fast before compiling if required packages are missing or
@@ -180,7 +184,9 @@ jobs:
                      luci-app-zte-fttr luci-app-zte-mesh luci-theme-design \
                      wireguard-tools luci-proto-wireguard \
                      gre luci-proto-gre 6in4 6rd ds-lite xfrm luci-proto-xfrm \
-                     kmod-macsec zte-fttrd zte-meshd; do
+                     kmod-macsec zte-fttrd zte-meshd \
+                     kmod-nft-fullcone zram-swap kmod-zram \
+                     luci-app-fwupdate fwupdate; do
             if grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
               echo "ERROR: excluded package '${pkg}' enabled in .config after defconfig" >&2
               exit 1
@@ -216,7 +222,9 @@ jobs:
                      luci-app-zte-fttr luci-app-zte-mesh luci-theme-design \
                      wireguard-tools luci-proto-wireguard \
                      gre luci-proto-gre 6in4 6rd ds-lite xfrm luci-proto-xfrm \
-                     kmod-macsec zte-fttrd zte-meshd; do
+                     kmod-macsec zte-fttrd zte-meshd \
+                     kmod-nft-fullcone zram-swap kmod-zram \
+                     luci-app-fwupdate fwupdate; do
             if grep -q "^${pkg} " release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest; then
               echo "ERROR: excluded package '${pkg}' present in manifest" >&2
               exit 1
@@ -268,8 +276,8 @@ jobs:
 
           - Target: \`zte_g7615av5\` (ZTE-BootWeb 185 MiB unified UBI compatible + \`zte-boot\` built-in)
           - Theme: Native OpenWrt \`bootstrap\` only
-          - Pre-installed: \`cpufreq\` (500-1000 MHz \`schedutil\` + 60s boot guard), \`adguardhome\`, \`kmod-tcp-bbr\`, \`bind-dig\`, \`zram-swap\`, \`curl\`, \`htop\`, \`iperf3\`, \`openssh-sftp-server\`, \`luci-app-fwupdate\`
-          - Excluded: \`luci-app-cpufreq\`, \`luci-theme-design\`, \`ttyd\`, \`usteer\`
+          - Pre-installed: \`cpufreq\` (500-1000 MHz \`schedutil\` + 60s boot guard), \`adguardhome\`, \`kmod-tcp-bbr\`, \`bind-dig\`, \`curl\`, \`htop\`, \`iperf3\`, \`openssh-sftp-server\`
+          - Excluded: \`luci-app-cpufreq\`, \`luci-theme-design\`, \`ttyd\`, \`usteer\`, \`kmod-nft-fullcone\`, \`zram-swap\`, \`luci-app-fwupdate\`
           EOF
           )
           gh release delete "$TAG" --repo "${GITHUB_REPOSITORY}" --yes 2>/dev/null || true
