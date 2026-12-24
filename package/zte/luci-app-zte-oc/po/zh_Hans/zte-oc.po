@@ -42,6 +42,9 @@ msgstr "原厂独立通道 mux 7"
 msgid "Low-power independent mux 5"
 msgstr "低功耗独立通道 mux 5"
 
+msgid "hangs some devices"
+msgstr "部分设备会死机"
+
 msgid "Sync with NPU, mux 6"
 msgstr "与 NPU 同频 mux 6"
 
@@ -54,8 +57,8 @@ msgstr "真机实测推荐预设"
 msgid "Stock (688 / 688 / 416)"
 msgstr "原厂默认 (688 / 688 / 416)"
 
-msgid "CCI+SEC Sweet Spot (800 / 800 / 500)"
-msgstr "CCI/SEC 甜点 (800 / 800 / 500)"
+msgid "Moderate NPU (800 / 500 / 500)"
+msgstr "NPU 适中 (800 / 500 / 500)"
 
 msgid "High-Margin NPU (1000 / 500 / 500)"
 msgstr "高余量 NPU (1000 / 500 / 500)"
@@ -75,8 +78,8 @@ msgstr "同步等比缩放 PPU (1x)、SE/PLCR/以太网 TM (1/2) 与 PVT (1/4)�
 msgid "CCI Bus Frequency (Independent Mux)"
 msgstr "CCI 总线频率（独立多路开关）"
 
-msgid "Independent TOPCRM mux. 500 MHz (mux 7) is completely decoupled from NPU. Options exceeding the 800 MHz safe ceiling (825 MHz physical wall) are automatically filtered out."
-msgstr "独立切换 TOPCRM 多路开关：500 MHz (mux 7) 与 NPU 完全解耦；超过 800 MHz 安全线（825 MHz 物理墙）的危险组合已自动隐藏。"
+msgid "Independent TOPCRM mux. 500 MHz (mux 7) is completely decoupled from NPU. Auto never goes above the stock 688 MHz. Sync at 750 or 800 MHz hangs some devices (G7615AV5) until they reboot."
+msgstr "独立切换 TOPCRM 多路开关：500 MHz (mux 7) 与 NPU 完全解耦；自动档不会超过原厂的 688 MHz；与 NPU 同频设到 750 或 800 MHz 时，部分设备（如 G7615AV5）会死机，直到重启。"
 
 msgid "NPPT / WOE1 / PON USCH Frequency"
 msgstr "NPPT / WOE1 / PON 传输壳频率"

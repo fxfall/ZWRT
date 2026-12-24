@@ -34,7 +34,7 @@ var callRollback = rpc.declare({
 var NPU_CHOICES = [
 	{ val: 688,  label: '688 MHz (原厂默认 · SE/TM 344 MHz)' },
 	{ val: 750,  label: '750 MHz (+9% · SE/TM 375 MHz)' },
-	{ val: 800,  label: '800 MHz (+16% · 联超 CCI 800M 甜点 · SE/TM 400 MHz)' },
+	{ val: 800,  label: '800 MHz (+16% · SE/TM 400 MHz)' },
 	{ val: 900,  label: '900 MHz (+31% · SE/TM 450 MHz)' },
 	{ val: 1000, label: '1000 MHz (+45% · 追平 132 原厂高余量 · SE/TM 500 MHz)' },
 	{ val: 1100, label: '1100 MHz (+60% · 可配 CCI 550M · SE/TM 550 MHz)' },
@@ -67,7 +67,7 @@ function fmtMv(uv) {
 
 function buildCciOptions(npuMhz) {
 	var opts = [];
-	var autoMhz = (npuMhz <= 800) ? npuMhz : ((npuMhz >= 1100) ? Math.floor(npuMhz / 2) : 500);
+	var autoMhz = (npuMhz <= 688) ? npuMhz : ((npuMhz >= 1100) ? Math.floor(npuMhz / 2) : 500);
 	opts.push({
 		val: 'auto',
 		label: _('Auto optimal safe') + ' (' + autoMhz + ' MHz)'
@@ -83,7 +83,8 @@ function buildCciOptions(npuMhz) {
 	if (npuMhz <= 800) {
 		opts.push({
 			val: 'sync',
-			label: npuMhz + ' MHz (' + _('Sync with NPU, mux 6') + ')'
+			label: npuMhz + ' MHz (' + _('Sync with NPU, mux 6') + ')' +
+				(npuMhz > 688 ? ' · ' + _('hangs some devices') : '')
 		});
 	}
 	if (npuMhz >= 1000) {
@@ -461,7 +462,7 @@ return view.extend({
 				E('h3', {}, _('Quick Verified Presets')),
 				E('div', { 'class': 'zte-oc-actions' }, [
 					makePresetBtn(_('Stock (688 / 688 / 416)'), 688, 'auto', 416),
-					makePresetBtn(_('CCI+SEC Sweet Spot (800 / 800 / 500)'), 800, 'sync', 500),
+					makePresetBtn(_('Moderate NPU (800 / 500 / 500)'), 800, '500', 500),
 					makePresetBtn(_('High-Margin NPU (1000 / 500 / 500)'), 1000, '500', 500),
 					makePresetBtn(_('Max Verified (1200 / 600 / 500)'), 1200, 'half', 500)
 				])
@@ -481,7 +482,7 @@ return view.extend({
 					E('div', { 'class': 'cbi-value-field' }, [
 						cciSelect,
 						E('div', { 'class': 'cbi-value-description' },
-							_('Independent TOPCRM mux. 500 MHz (mux 7) is completely decoupled from NPU. Options exceeding the 800 MHz safe ceiling (825 MHz physical wall) are automatically filtered out.'))
+							_('Independent TOPCRM mux. 500 MHz (mux 7) is completely decoupled from NPU. Auto never goes above the stock 688 MHz. Sync at 750 or 800 MHz hangs some devices (G7615AV5) until they reboot.'))
 					])
 				]),
 				E('div', { 'class': 'cbi-value' }, [
