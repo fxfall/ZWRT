@@ -2,10 +2,10 @@
 
 **ZTE ZXHN G7615AV5（Lite）专用固件仓库**，基于上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) 的 `next` 分支维护。
 
-- 基础：ImmortalWrt 25.12-SNAPSHOT / Linux 7.3.10（ZX279133 目标）
-- 定位：**轻量级二级路由 / 旁路由固件**，面向日常路由 + Wi-Fi 6 AP 场景
+- 基础：ImmortalWrt 25.12-G7615AV5 / Linux 7.3.10（ZX279133 目标）
+- 定位：**轻量级二级路由 / AP 固件**，面向日常路由 + Wi-Fi 6 AP 场景，尽量贴近官方 ImmortalWrt 风格
 - 布局：兼容 ZTE-BootWeb 185 MiB 统一 UBI
-- 界面：官方 `immortalwrt/luci`（`openwrt-25.12`）+ 原生 bootstrap 主题；内置极简只读 `Status → NPU Offload`（`luci-app-zte-npu-status`）与首页摘要卡片
+- 界面：官方 `immortalwrt/luci`（`openwrt-25.12` 分支）+ 原生 Bootstrap 主题 + 官方 ImmortalWrt SSH Banner；内置极简只读 `Status → NPU Offload`（`luci-app-zte-npu-status`）与 `Status → Overview` 摘要卡片
 
 ---
 
@@ -19,8 +19,8 @@
 | **1G 网口（`lan2..lan4`）** | 内置 GE PHY `0xb/0xc/0xd` @ MDIO0 | 直连 SMAC1..3，由 `zx279133-ge` 管理 |
 | **Wi-Fi 6（DBDC）** | MT7916（PCIe0 HIF2 `14c3:790a` + PCIe1 主控 `14c3:7906`） | `mt7915e` + 32 MiB WOE DDR（`0x93000000`）0-CPU 卸载；硬件 BA Reorder（M0–M6 加固、自动 BA、Per-STA 硬件 AQL、卡死自动回退软件重排）；校准由 `zte-wlan-caldata` 从 `/dev/mtd3(wlan)` 只读提取 |
 | **NPU 硬件转发** | `zx279133-eth`（19000000.ethernet） | 4-way DDR 流表 + Cuckoo Hash + 硬件老化；与 WOE Wi-Fi 卸载、ZX279201 UNI56/57 卸载共存 |
-| **硬件加解密** | BTTL SEC + TRNG（`zx279133-ipsec`） | 200 MHz，24 种算法 + `hw-aes-gcm-sg-zc`；PD1..PD3 被原厂 TrustZone 锁定，自动降级为 `1Q-Mux(PD0)` 复用模式（cached arena / 0-IRQ PD0-mux / NIC SG-GSO） |
-| **PON / FTTR** | GN28L95 (XG-PON) + GN25L95 (GPON) / UX3326 (FTTR) | 纯二级路由场景默认关闭光发射（`npu-pon disable_tx=1`，`pon.main.enabled=0`，`zte_fttr.enabled=0`）；底层 `zte-fttrd` 与内核支持保留，Lite 镜像不装其 LuCI 页面 |
+| **硬件加解密** | BTTL SEC + TRNG（`zx279133-ipsec`） | 200 MHz，24 种算法 + `hw-aes-gcm-sg-zc`；PD1..PD3 被原厂 TrustZone 锁定，自动降级为 `1Q-Mux(PD0)` 复用模式（cached arena / 0-IRQ PD0-mux / PD0 队列满自动排队 backlog / NIC SG-GSO） |
+| **PON / FTTR** | GN28L95 (XG-PON) + GN25L95 (GPON) / UX3326 (FTTR) | 纯二级路由场景默认关闭光发射（`npu-pon disable_tx=1`）；不安装 `zte-fttrd`、`zte-meshd` 及 PON/FTTR/Mesh LuCI 页面 |
 | **温控 / LED** | `zx279133-pvt` / `leds-zx279133-sr` | 无风扇被动散热；板级 thermal trips：85°C CPU 降频、100°C critical 关机；16-bit 串行移位寄存器前面板 LED |
 | **物理按键** | `gpio-keys` | `reset`（gpio1.9）、`wps`（gpio2.15）、`wlan`（gpio3.0）；长按 reset 5 秒全灯闪烁并恢复出厂 |
 
@@ -53,10 +53,12 @@
 
 ## 3. 软件与构建
 
-### 3.1 构建流水线
+### 3.1 构建流水线与配置源
 
-- 工作流：`.github/workflows/build-g7615av5-lite.yml`
+- 单一配置与守卫源：`configs/g7615av5-lite.config` + `configs/check-g7615av5-lite.sh`（GitHub Actions 与本机 Podman 构建共用）。
+- 工作流：`.github/workflows/build-g7615av5-lite.yml`（已移除上游无关工作流）。
 - 自动集成 [vhu231/ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5) 的 `apply_bootweb_support.sh --with-userland`（BootWeb 布局兼容、内置 `zte-boot`）。
+- **版本与横幅**：固件显示为 `ImmortalWrt 25.12-G7615AV5 (YYYY.MM.DD-<sha>) / LuCI openwrt-25.12 branch ...`，SSH 登录横幅恢复为官方 ImmortalWrt 风格。
 - **预装**：`luci-theme-bootstrap`、`cpufreq`、`adguardhome`、`kmod-tcp-bbr`、`bind-dig`、`curl`、`htop`、`iperf3`、`openssh-sftp-server`。
 - **排除**：`luci-theme-design`、`luci-app-cpufreq`、`luci-i18n-cpufreq-zh-cn`、`ttyd`、`usteer`、`wireguard-tools`、`luci-proto-wireguard`、`gre`、`luci-proto-gre`、`6in4`、`6rd`、`ds-lite`、`xfrm`、`luci-proto-xfrm`、`kmod-macsec`、`zte-fttrd`、`zte-meshd`、`kmod-nft-fullcone`、`zram-swap`、`kmod-zram`、`luci-app-fwupdate`、`fwupdate`（注：隧道类内核模块因被 `kmod-zte-fnoffload` 硬件流表卸载强依赖而保留在内核中）。
 - **G7615AV5 Lite 自定义 UI**：使用轻量只读的 `luci-app-zte-npu-status`（`Status → NPU Offload` + `Status → Overview` 摘要），直接读取内核 `debugfs` 展示 NPU 流表、WOE、BA Reorder 与温控；不安装 `luci-app-zte-sqm`、`sqm-npu-policy`、`npu-qos`、`luci-app-zte-pon`(+i18n)、`luci-app-zte-fttr`、`luci-app-zte-mesh`。
@@ -78,8 +80,8 @@
 
 - 内核：Linux 7.3.10 + ZX279133/ZX279201 平台补丁（NPU、WOE、IPsec、2.5G PHY、硬件桥、PPU）。
 - MT7916 WOE：M0–M6 融合加固、WA 自动 BA、Per-STA 硬件 AQL、WOE L1/full SER 时序修复；**WOE 重排卡死自动回退软件重排**（`zte_woe_reorder_heal=0` 可关闭）。
-- 网络卸载：4-way DDR hash 流表 + companion 端口 pacing；tunnel netdev 作为 software-only flowtable 成员；IPv6 路由 UDP checksum 0xffff 保真；`sqm-npu-policy` v6.1（默认 Q0 平面单队列）。
-- 硬件加解密：BTTL SEC cached arena / 0-IRQ PD0-mux、NIC SG/GSO。
+- 网络卸载：4-way DDR hash 流表 + companion 端口 pacing；tunnel netdev 作为 software-only flowtable 成员；IPv6 路由 UDP checksum 0xffff 保真；纯硬件流表转发（不装 `sqm-npu-policy`/`npu-qos`）。
+- 硬件加解密：BTTL SEC cached arena / 0-IRQ PD0-mux、PD0 队列满 `MAY_BACKLOG` 自动排队修复（上游 #533）、NIC SG/GSO。
 - BootWeb 统一 UBI sysupgrade（上游 #403 版本，含 FIT magic / rootfs 类型 / 容量预算校验）。
 
 ---
@@ -100,7 +102,7 @@ gh workflow run build-g7615av5-lite.yml \
 ### 4.2 路由器升级
 
 - 首次从原厂进入本固件：按 ZTE-BootWeb / `vhu231/ZWRT-G7615AV5` 流程建立 185 MiB 统一 UBI 并刷入。
-- 后续升级：LuCI（`系统 → 备份与升级` / `luci-app-fwupdate`）或 SSH `sysupgrade`，勾选保留配置即可。
+- 后续升级：LuCI（`System → Backup / Flash Firmware`）或 SSH `sysupgrade`，勾选保留配置即可。
 - **不要**在 BootWeb 布局下使用 `sysupgrade -F` 强刷，也不要执行会重新格式化原厂分区的操作。
 - 配置与 `/usr/local/bin/` 等持久化文件会保留；需要的手动软件可用 `apk add` 补装（如 `shadowsocks-rust`）。
 
@@ -120,9 +122,13 @@ gh workflow run build-g7615av5-lite.yml \
 ## 6. 关键文件索引
 
 ```text
+configs/
+  ├── g7615av5-lite.config                                     # G7615AV5 Lite 单一配置源
+  └── check-g7615av5-lite.sh                                   # defconfig / manifest 共享包守卫
 .github/workflows/build-g7615av5-lite.yml                      # Lite 固件构建与发布流水线
 target/linux/zte/files/arch/arm64/boot/dts/zte/
   ├── zx279133-zte-g7615av5.dts                                # G7615AV5 板级设备树
+  ├── zx279133-zte-g7615av5-thermal.dtsi                       # 85°C passive / 100°C critical 热保护
   ├── zx279133-xgpon-onu.dtsi                                  # ZX279133 XG-PON ONU 公共模板
   └── zx279133.dtsi                                            # SoC 基础定义
 target/linux/zte/image/
@@ -131,6 +137,7 @@ target/linux/zte/image/
   └── boards/community/zte_g7615av5.mk                         # G7615AV5 镜像与默认包定义
 target/linux/zte/patches-7.3/
   ├── 257-crypto-zx279133-ipsec.patch                          # BTTL SEC 硬件加解密
+  ├── 258-crypto-zx279133-ipsec-ktls-opt.patch                 # PD0 复用优化与 SEC 队列满 backlog 排队
   ├── 260-net-phy-zx279051.patch                               # ZX279051 2.5G PHY 驱动（含千兆降速修复）
   ├── 428-net-zx279133-wifi-woe-offload.patch                  # WOE 0-CPU 卸载、M0–M6 加固、硬件 BA Reorder / 软件重排回退
   ├── 431-net-zx279133-10gbaser-qmg32b-companion.patch         # ZX279201 10GBASE-R 伴生交换机通道
@@ -138,6 +145,7 @@ target/linux/zte/patches-7.3/
   ├── 739-net-zx279133-fttr-uni56-datapath.patch               # FTTR UNI56 数据路径（内核侧）
   └── 741-net-zx279132-g7615-wan-lan-up-port.patch             # WAN/LAN 多端口、硬件桥与流表
 package/kernel/mt76/                                           # MT7916 驱动与 200-zte-mt7915-woe-0cpu-offload.patch
+package/zte/luci-app-zte-npu-status/                           # 极简只读 Status -> NPU Offload 与首页摘要
 package/zte/zte-wlan-caldata/                                  # preinit / hotplug Wi-Fi 校准提取
 target/linux/zte/zx279133/base-files/etc/uci-defaults/
   └── 97-zte-ntp-defaults                                      # NTP 服务器兜底
