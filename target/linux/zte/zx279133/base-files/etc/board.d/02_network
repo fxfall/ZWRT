@@ -220,6 +220,9 @@ case "$(board_name)" in
 zte,g100s-17n3)
 	ucidef_set_compat_version "2.0"
 	;;
+zte,g100p-17n3-256m)
+	ucidef_set_compat_version "1.0"
+	;;
 esac
 
 board_config_flush

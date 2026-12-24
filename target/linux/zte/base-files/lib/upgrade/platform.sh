@@ -1148,10 +1148,22 @@ zte_g100_check_layout() {
 	ZTE_G100_KMTD=""
 	ZTE_G100_UMTD=""
 
-	zte_g100_check_part kernel 0x1000000 0x1c00000 || return 1
-	ZTE_G100_KMTD="$ZTE_G100_IDX"
-	zte_g100_check_part ubi 0x1d000000 0x2c00000 || return 1
-	ZTE_G100_UMTD="$ZTE_G100_IDX"
+	case "$(zte_board_name)" in
+	zte,g100p-17n3-256m)
+		ZTE_G100_BOARD_DIR="sysupgrade-zte_g100p-17n3-256m"
+		zte_g100_check_part kernel 0x1000000 0x1700000 || return 1
+		ZTE_G100_KMTD="$ZTE_G100_IDX"
+		zte_g100_check_part ubi 0xd500000 0x2700000 || return 1
+		ZTE_G100_UMTD="$ZTE_G100_IDX"
+		;;
+	*)
+		ZTE_G100_BOARD_DIR="sysupgrade-zte_g100s-17n3"
+		zte_g100_check_part kernel 0x1000000 0x1c00000 || return 1
+		ZTE_G100_KMTD="$ZTE_G100_IDX"
+		zte_g100_check_part ubi 0x1d000000 0x2c00000 || return 1
+		ZTE_G100_UMTD="$ZTE_G100_IDX"
+		;;
+	esac
 }
 
 # Static checks of the image; nothing is written. Bare FIT/UBI/UBIFS images
@@ -1180,7 +1192,7 @@ zte_g100_check_image() {
 		return 1
 	fi
 
-	nand_do_platform_check "zte,g100s-17n3" "$img" || return 1
+	nand_do_platform_check "$(zte_board_name)" "$img" || return 1
 
 	ktype="$(identify_tar "$img" "$cmd" "$ZTE_G100_BOARD_DIR/kernel")"
 	if [ "$ktype" != "fit" ]; then
@@ -1498,7 +1510,7 @@ zte_pure_ubi_check_image() {
 platform_check_image() {
 	local k1 k ubi rfs rdata
 	case "$(zte_board_name)" in
-		zte,g100s-17n3)
+		zte,g100s-17n3|zte,g100p-17n3-256m)
 			# 74: broken, not even -F may flash it (would brick).
 			zte_g100_check_image "$1" || return 74
 			;;
@@ -1570,7 +1582,7 @@ platform_check_image() {
 platform_do_upgrade() {
 	local k1 k ubi rfs rdata
 	case "$(zte_board_name)" in
-		zte,g100s-17n3)
+		zte,g100s-17n3|zte,g100p-17n3-256m)
 			# Returns only if the flash was not touched; reboots itself
 			# on success and never reboots a half-written flash.
 			zte_g100_do_upgrade "$1"
