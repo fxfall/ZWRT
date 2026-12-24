@@ -1,6 +1,6 @@
 # zwrt-g7615av5
 
-**ZTE ZXHN G7615AV5（Lite）专用固件仓库**，基于上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) 的 `next` 分支维护。
+**ZTE ZXHN G7615AV5专用固件仓库**，基于上游 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) 的 `next` 分支维护。
 
 - 基础：ImmortalWrt 25.12-G7615AV5 / Linux 7.3.10（ZX279133 目标）
 - 定位：**轻量级二级路由 / AP 固件**，面向日常路由 + Wi-Fi 6 AP 场景，尽量贴近官方 ImmortalWrt 风格
@@ -55,13 +55,13 @@
 
 ### 3.1 构建流水线与配置源
 
-- 单一配置与守卫源：`configs/g7615av5-lite.config` + `configs/check-g7615av5-lite.sh`（GitHub Actions 与本机 Podman 构建共用）。
-- 工作流：`.github/workflows/build-g7615av5-lite.yml`（已移除上游无关工作流）。
+- 单一配置与守卫源：`configs/g7615av5.config` + `configs/check-g7615av5.sh`（GitHub Actions 与本机 Podman 构建共用）。
+- 工作流：`.github/workflows/build-g7615av5.yml`（已移除上游无关工作流）。
 - 自动集成 [vhu231/ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5) 的 `apply_bootweb_support.sh --with-userland`（BootWeb 布局兼容、内置 `zte-boot`）。
 - **版本与横幅**：固件显示为 `ImmortalWrt 25.12-G7615AV5 (YYYY.MM.DD-<sha>) / LuCI openwrt-25.12 branch ...`，SSH 登录横幅恢复为官方 ImmortalWrt 风格。
 - **预装**：`luci-theme-bootstrap`、`cpufreq`、`adguardhome`、`kmod-tcp-bbr`、`bind-dig`、`curl`、`htop`、`iperf3`、`openssh-sftp-server`。
 - **排除**：`luci-theme-design`、`luci-app-cpufreq`、`luci-i18n-cpufreq-zh-cn`、`ttyd`、`usteer`、`wireguard-tools`、`luci-proto-wireguard`、`gre`、`luci-proto-gre`、`6in4`、`6rd`、`ds-lite`、`xfrm`、`luci-proto-xfrm`、`kmod-macsec`、`zte-fttrd`、`zte-meshd`、`kmod-nft-fullcone`、`zram-swap`、`kmod-zram`、`luci-app-fwupdate`、`fwupdate`（注：隧道类内核模块因被 `kmod-zte-fnoffload` 硬件流表卸载强依赖而保留在内核中）。
-- **G7615AV5 Lite 自定义 UI**：使用轻量只读的 `luci-app-zte-npu-status`（`Status → NPU Offload` + `Status → Overview` 摘要），直接读取内核 `debugfs` 展示 NPU 流表、WOE、BA Reorder 与温控；不安装 `luci-app-zte-sqm`、`sqm-npu-policy`、`npu-qos`、`luci-app-zte-pon`(+i18n)、`luci-app-zte-fttr`、`luci-app-zte-mesh`。
+- **G7615AV5 自定义 UI**：使用轻量只读的 `luci-app-zte-npu-status`（`Status → NPU Offload` + `Status → Overview` 摘要），直接读取内核 `debugfs` 展示 NPU 流表、WOE、BA Reorder 与温控；不安装 `luci-app-zte-sqm`、`sqm-npu-policy`、`npu-qos`、`luci-app-zte-pon`(+i18n)、`luci-app-zte-fttr`、`luci-app-zte-mesh`。
   - 底层 NPU 硬件转发（`kmod-zte-npu` / `kmod-zte-fnoffload`）与 `zte-pon-tools` 仍保留；其他板卡不受影响。
 - **LuCI / 软件源**：`feeds.conf.default` 使用官方 `immortalwrt/luci`（`openwrt-25.12`，pin `3724a7e1`）与 `immortalwrt/packages`；默认 APK 镜像为 `downloads.immortalwrt.org`。
 - **NTP**：`97-zte-ntp-defaults` 在旧配置缺失 `system.ntp.server` 时补入国内优先的 NTP 列表，避免时钟停留在构建时间导致 Shadowsocks AEAD-2022 握手失败；上游 `default-settings` 保证非默认 NTP 列表不会被覆盖。
@@ -91,13 +91,13 @@
 ### 4.1 触发 GitHub Actions 云编译
 
 ```bash
-gh workflow run build-g7615av5-lite.yml \
+gh workflow run build-g7615av5.yml \
   --repo oneshu/zwrt-g7615av5 \
   --ref next \
   -f publish_release=true
 ```
 
-完成后自动发布 `zwrt-zte-zx279133-zte_g7615av5-lite-squashfs-sysupgrade.bin` 到 GitHub Releases（约 20–30 分钟）。
+完成后自动发布 `zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin` 到 GitHub Releases（约 20–30 分钟）。
 
 ### 4.2 路由器升级
 
@@ -114,7 +114,7 @@ gh workflow run build-g7615av5-lite.yml \
 
 - 纳入：`zx279133` 公共驱动（NPU/WOE/BA Reorder/IPsec/PHY `zx279051`）、`zx279133-zte-g7615av5.dts`、`package/kernel/mt76/`、G7615AV5 实际使用的 `package/zte/*` 底层包、`target/linux/zte/image/` 平台文件。
 - 安全与 LuCI：跟随官方 `immortalwrt/luci` / `immortalwrt/packages` 的 `openwrt-25.12` 分支；不重新引入 `fxfall/luci` 的自定义界面提交。
-- 跳过：其他板卡（F7615 系列、G7615V2/A、G7715V5、HX5-FM1Pro、ZX279131/128 等）、已移除的 Lite UI 包、`zmesh` 迁移、`luci-app-prism` / `lumen` / `iptv` 等未启用重型套件。
+- 跳过：其他板卡（F7615 系列、G7615V2/A、G7715V5、HX5-FM1Pro、ZX279131/128 等）、已移除的 自定义 UI 包、`zmesh` 迁移、`luci-app-prism` / `lumen` / `iptv` 等未启用重型套件。
 - 特别不合并：`PON 光模块默认开启 / 自动 GPON`（与二级路由关光发射定位相反）、G7615V2 专用 FTTR 接收配置等。
 
 ---
@@ -123,9 +123,9 @@ gh workflow run build-g7615av5-lite.yml \
 
 ```text
 configs/
-  ├── g7615av5-lite.config                                     # G7615AV5 Lite 单一配置源
-  └── check-g7615av5-lite.sh                                   # defconfig / manifest 共享包守卫
-.github/workflows/build-g7615av5-lite.yml                      # Lite 固件构建与发布流水线
+  ├── g7615av5.config                                     # G7615AV5 单一配置源
+  └── check-g7615av5.sh                                   # defconfig / manifest 共享包守卫
+.github/workflows/build-g7615av5.yml                      # 固件构建与发布流水线
 target/linux/zte/files/arch/arm64/boot/dts/zte/
   ├── zx279133-zte-g7615av5.dts                                # G7615AV5 板级设备树
   ├── zx279133-zte-g7615av5-thermal.dtsi                       # 85°C passive / 100°C critical 热保护

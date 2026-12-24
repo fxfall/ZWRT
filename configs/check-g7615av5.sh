@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Shared package guard for G7615AV5 Lite builds.
+# Shared package guard for G7615AV5 builds.
 # Usage:
-#   configs/check-g7615av5-lite.sh --config   .config
-#   configs/check-g7615av5-lite.sh --manifest path/to/image.manifest
+#   configs/check-g7615av5.sh --config   .config
+#   configs/check-g7615av5.sh --manifest path/to/image.manifest
 set -euo pipefail
 
 MODE="${1:-}"
