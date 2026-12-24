@@ -139,6 +139,20 @@ jobs:
           # CONFIG_PACKAGE_luci-app-cpufreq is not set
           # CONFIG_PACKAGE_luci-i18n-cpufreq-zh-cn is not set
 
+          # Drop unused VPN/tunnel userspace & LuCI protocol packages (Note: tunnel
+          # kmods such as kmod-wireguard/kmod-gre/kmod-ipsec are hard-selected by
+          # kmod-zte-fnoffload for NPU flowtable offload and stay in the kernel)
+          # CONFIG_PACKAGE_wireguard-tools is not set
+          # CONFIG_PACKAGE_luci-proto-wireguard is not set
+          # CONFIG_PACKAGE_gre is not set
+          # CONFIG_PACKAGE_luci-proto-gre is not set
+          # CONFIG_PACKAGE_6in4 is not set
+          # CONFIG_PACKAGE_6rd is not set
+          # CONFIG_PACKAGE_ds-lite is not set
+          # CONFIG_PACKAGE_xfrm is not set
+          # CONFIG_PACKAGE_luci-proto-xfrm is not set
+          # CONFIG_PACKAGE_kmod-macsec is not set
+
           # Essential packages for secondary router + AdGuardHome + sslocal stack
           CONFIG_PACKAGE_adguardhome=y
           CONFIG_PACKAGE_kmod-tcp-bbr=y
@@ -163,7 +177,10 @@ jobs:
             }
           done
           for pkg in luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
-                     luci-app-zte-fttr luci-app-zte-mesh luci-theme-design; do
+                     luci-app-zte-fttr luci-app-zte-mesh luci-theme-design \
+                     wireguard-tools luci-proto-wireguard \
+                     gre luci-proto-gre 6in4 6rd ds-lite xfrm luci-proto-xfrm \
+                     kmod-macsec zte-fttrd zte-meshd; do
             if grep -q "^CONFIG_PACKAGE_${pkg}=y$" .config; then
               echo "ERROR: excluded package '${pkg}' enabled in .config after defconfig" >&2
               exit 1
@@ -196,7 +213,10 @@ jobs:
             }
           done
           for pkg in luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
-                     luci-app-zte-fttr luci-app-zte-mesh luci-theme-design; do
+                     luci-app-zte-fttr luci-app-zte-mesh luci-theme-design \
+                     wireguard-tools luci-proto-wireguard \
+                     gre luci-proto-gre 6in4 6rd ds-lite xfrm luci-proto-xfrm \
+                     kmod-macsec zte-fttrd zte-meshd; do
             if grep -q "^${pkg} " release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest; then
               echo "ERROR: excluded package '${pkg}' present in manifest" >&2
               exit 1

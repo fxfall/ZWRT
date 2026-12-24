@@ -36,8 +36,16 @@ define Device/zte_g7615av5
 	kmod-mt7916-firmware \
 	wpad-openssl \
 	zte-wlan-caldata \
-	zte-fttrd \
-	zte-meshd
+	-wireguard-tools \
+	-luci-proto-wireguard \
+	-gre \
+	-luci-proto-gre \
+	-6in4 \
+	-6rd \
+	-ds-lite \
+	-xfrm \
+	-luci-proto-xfrm \
+	-kmod-macsec
   SUPPORTED_DEVICES := zte,g7615av5 zte,zxhn-g7615av5
 endef
 TARGET_DEVICES += zte_g7615av5
