@@ -706,6 +706,12 @@ static char g_uplink_if[16]; /* bridge port the controller was last seen on */
 /* Mesh and client interfaces on the air: each may be the way to the controller */
 static struct { char phy[16]; uint8_t band, channel; } g_uplinks[4];
 static size_t g_uplink_n;
+static uint8_t g_uplink_reserved; /* 5 GHz channel of a backhaul to come, 0: none */
+
+void zmesh_zwrt_reserve_uplink(uint8_t channel)
+{
+	g_uplink_reserved = channel;
+}
 
 static void live_reset(void)
 {
@@ -1711,7 +1717,7 @@ static bool radio_has_uplink(size_t i)
 				     g_uplinks[j].channel))
 			return true;
 	}
-	return false;
+	return g_uplink_reserved && radio_on_channel(i, "", 1U, g_uplink_reserved);
 }
 
 /*

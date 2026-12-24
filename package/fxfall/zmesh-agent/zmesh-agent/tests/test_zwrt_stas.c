@@ -753,6 +753,18 @@ static void check_dual_5g(void)
 	assert(g_live[1].cfg_err == ZMESH_RCFG_ERR_BACKHAUL && cfg_is("low", "channel", "auto"));
 	assert(g_live[0].cfg_err == ZMESH_RCFG_OK && cfg_is("high", "channel", "165"));
 
+	/* Reserved for a mesh0 that is not there yet */
+	zput("iwdev", "");
+	zput("etc/config/wireless", RADIO_5G("high", "1", "") RADIO_5G("low", "0", ""));
+	live_expire();
+	zmesh_zwrt_reserve_uplink(44U);
+	apply_cfg(&in, ZMESH_OK);
+	assert(g_live[1].cfg_err == ZMESH_RCFG_ERR_BACKHAUL && cfg_is("low", "channel", "auto"));
+	assert(g_live[0].cfg_err == ZMESH_RCFG_OK && cfg_is("high", "channel", "165"));
+	zmesh_zwrt_reserve_uplink(0U);
+	apply_cfg(&in, ZMESH_OK);
+	assert(g_live[1].cfg_err == ZMESH_RCFG_OK && cfg_is("low", "channel", "36"));
+
 	/* The part of each radio is not known: no channel is taken for its own */
 	put_pretty("etc/board.json", "{\"wlan\":{\"phy0\":{\"path\":\"soc/pcie\",\"info\":{\"bands\":{"
 		   "\"5G\":{\"modes\":[\"HE20\"]}}}}}}\n");
