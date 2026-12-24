@@ -1,4 +1,4 @@
-name: Build ZWRT G7615AV5 Lite
+name: Build ZWRT G7615AV5
 
 on:
   workflow_dispatch:
@@ -13,12 +13,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-g7615av5-lite
+  group: build-g7615av5
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build zte_g7615av5 Lite (BootWeb UBI)
+    name: Build zte_g7615av5 (BootWeb UBI)
     runs-on: ubuntu-24.04
     timeout-minutes: 240
 
@@ -118,18 +118,18 @@ jobs:
           git -C feeds/luci checkout -B openwrt-25.12
           ./scripts/feeds install -a
 
-      - name: Configure G7615AV5 Lite & apply ZTE-BootWeb support
+      - name: Configure G7615AV5 & apply ZTE-BootWeb support
         run: |
           cd zwrt
-          cp configs/g7615av5-lite.config .config
+          cp configs/g7615av5.config .config
           SHORT_SHA7=$(git rev-parse --short=7 HEAD)
           echo "CONFIG_VERSION_CODE=\"${BUILD_DATE}-${SHORT_SHA7}\"" >> .config
           make defconfig
-          bash configs/check-g7615av5-lite.sh --config .config
+          bash configs/check-g7615av5.sh --config .config
           make download -j"$(nproc)"
           bash ../toolkit/scripts/apply_bootweb_support.sh --with-userland .
 
-      - name: Compile ZWRT G7615AV5 Lite
+      - name: Compile ZWRT G7615AV5
         run: |
           cd zwrt
           make -j"$(nproc)" || make -j1 V=s
@@ -140,10 +140,10 @@ jobs:
           BIN_DIR="zwrt/bin/targets/zte/zx279133"
           SYSUPG=$(ls "$BIN_DIR"/*g7615av5*squashfs-sysupgrade.bin | head -n1)
           MANIFEST=$(ls "$BIN_DIR"/*g7615av5*.manifest | head -n1)
-          cp -v "$SYSUPG" release_assets/zwrt-zte-zx279133-zte_g7615av5-lite-squashfs-sysupgrade.bin
-          cp -v "$MANIFEST" release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest
-          bash zwrt/configs/check-g7615av5-lite.sh --manifest release_assets/zwrt-zte-zx279133-zte_g7615av5-lite.manifest
-          (cd release_assets && sha256sum zwrt-zte-zx279133-zte_g7615av5-lite-squashfs-sysupgrade.bin > sha256sums)
+          cp -v "$SYSUPG" release_assets/zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin
+          cp -v "$MANIFEST" release_assets/zwrt-zte-zx279133-zte_g7615av5.manifest
+          bash zwrt/configs/check-g7615av5.sh --manifest release_assets/zwrt-zte-zx279133-zte_g7615av5.manifest
+          (cd release_assets && sha256sum zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin > sha256sums)
           ls -lh release_assets/
           cat release_assets/sha256sums
 
@@ -174,7 +174,7 @@ jobs:
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: zwrt-g7615av5-lite-${{ env.UPSTREAM_SHA }}
+          name: zwrt-g7615av5-${{ env.UPSTREAM_SHA }}
           path: release_assets/*
           retention-days: 14
 
@@ -183,9 +183,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="g7615av5-lite-${BUILD_DATE}-${UPSTREAM_SHA}"
+          TAG="g7615av5-${BUILD_DATE}-${UPSTREAM_SHA}"
           NOTES=$(cat <<EOF
-          ZWRT G7615AV5 Lite build from \`${UPSTREAM_SHA}\` (${UPSTREAM_MSG}).
+          ZWRT G7615AV5 build from \`${UPSTREAM_SHA}\` (${UPSTREAM_MSG}).
 
           - Target: \`zte_g7615av5\` (ZTE-BootWeb 185 MiB unified UBI compatible + \`zte-boot\` built-in)
           - Theme: Native OpenWrt \`bootstrap\` only
@@ -196,5 +196,5 @@ jobs:
           gh release delete "$TAG" --repo "${GITHUB_REPOSITORY}" --yes 2>/dev/null || true
           gh release create "$TAG" release_assets/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "ZWRT G7615AV5 Lite (${BUILD_DATE} / ${UPSTREAM_SHA})" \
+            --title "ZWRT G7615AV5 (${BUILD_DATE} / ${UPSTREAM_SHA})" \
             --notes "$NOTES"
