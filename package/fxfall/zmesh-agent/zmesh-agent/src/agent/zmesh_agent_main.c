@@ -210,7 +210,9 @@ static void sync_and_notify_sta_assoc(struct zmesh_agent_ctx *ag,
 				}
 			}
 		}
-		for (j = 0U; j < g_prev_sta_count; ++j) {
+		/* With a full list a missing client may only have been cut off */
+		for (j = 0U; j < g_prev_sta_count &&
+			     ag->sta_count < ZMESH_MAX_AGENT_STAS; ++j) {
 			bool still_here = false;
 			for (i = 0U; i < ag->sta_count && i < ZMESH_MAX_AGENT_STAS; ++i) {
 				uint8_t bss[6];
