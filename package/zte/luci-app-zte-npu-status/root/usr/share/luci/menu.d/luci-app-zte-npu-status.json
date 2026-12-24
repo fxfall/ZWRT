@@ -1,0 +1,13 @@
+{
+	"admin/status/npu-offload": {
+		"title": "NPU Offload",
+		"order": 45,
+		"action": {
+			"type": "view",
+			"path": "status/npu-offload"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-npu-status" ]
+		}
+	}
+}

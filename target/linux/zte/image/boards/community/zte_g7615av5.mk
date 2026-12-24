@@ -19,11 +19,12 @@ define Device/zte_g7615av5
   # $(DEVICE_PACKAGES) here would be expanded before the subdevice macro's
   # assignment runs (inside one eval), silently wiping out all common
   # packages (including kmod-zte-direct-ge, dnsmasq-full and firewall4).
-  # Keep English-only luci-app-zte-sqm for NPU forwarding/telemetry UI;
-  # drop its Chinese i18n plus the other unused ZTE UIs.
+  # Drop unused ZTE UIs and SQM/QoS shaping stack (NPU flowtable offload
+  # itself only needs kmod-zte-npu + kmod-zte-fnoffload + firewall4);
+  # install the lightweight read-only luci-app-zte-npu-status instead.
   DEVICE_PACKAGES := $(filter-out \
 	luci-app-zte-pon luci-i18n-zte-pon-zh-cn \
-	luci-i18n-zte-sqm-zh-cn \
+	npu-qos sqm-npu-policy luci-app-zte-sqm luci-i18n-zte-sqm-zh-cn \
 	luci-theme-design,$(ZTE_ONU_COMMON_PACKAGES))
   DEVICE_VENDOR := ZTE
   DEVICE_MODEL := ZXHN G7615AV5
@@ -36,6 +37,7 @@ define Device/zte_g7615av5
 	kmod-mt7916-firmware \
 	wpad-openssl \
 	zte-wlan-caldata \
+	luci-app-zte-npu-status \
 	-wireguard-tools \
 	-luci-proto-wireguard \
 	-gre \
