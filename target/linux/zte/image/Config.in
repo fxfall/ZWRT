@@ -52,19 +52,10 @@ config ZTE_ZX279133_PLATFORM_COMMON
 	select PACKAGE_kmod-xfrm-interface
 	select PACKAGE_kmod-nft-xfrm
 	select PACKAGE_nftables-json
-	select PACKAGE_ds-lite
-	select PACKAGE_6in4
-	select PACKAGE_6rd
-	select PACKAGE_gre
-	select PACKAGE_xfrm
-	select PACKAGE_wireguard-tools
 	select PACKAGE_zx-sec-ctl
 	select PACKAGE_kmod-tls
 	select PACKAGE_libopenssl-devcrypto if PACKAGE_libopenssl && !OPENSSL_ENGINE_BUILTIN
 	select PACKAGE_luci-proto-ipv6 if PACKAGE_luci-mod-admin-full
-	select PACKAGE_luci-proto-gre if PACKAGE_luci-mod-admin-full
-	select PACKAGE_luci-proto-wireguard if PACKAGE_luci-mod-admin-full
-	select PACKAGE_luci-proto-xfrm if PACKAGE_luci-mod-admin-full
 
 config ZTE_ZX279133_ROUTER_DSA_DEPS
 	bool

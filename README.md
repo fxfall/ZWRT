@@ -58,9 +58,9 @@
 - 工作流：`.github/workflows/build-g7615av5-lite.yml`
 - 自动集成 [vhu231/ZWRT-G7615AV5](https://github.com/vhu231/ZWRT-G7615AV5) 的 `apply_bootweb_support.sh --with-userland`（BootWeb 布局兼容、内置 `zte-boot`）。
 - **预装**：`luci-theme-bootstrap`、`cpufreq`、`adguardhome`、`kmod-tcp-bbr`、`bind-dig`、`zram-swap`、`kmod-zram`、`curl`、`htop`、`iperf3`、`openssh-sftp-server`、`luci-app-fwupdate`。
-- **排除**：`luci-theme-design`、`luci-app-cpufreq`、`luci-i18n-cpufreq-zh-cn`、`ttyd`、`usteer`。
-- **G7615AV5 Lite 自定义 UI**：保留英文版 `luci-app-zte-sqm`（不装 `luci-i18n-zte-sqm-zh-cn`），用于查看 NPU 转发/队列遥测与硬件流控；不安装 `luci-app-zte-pon`(+i18n)、`luci-app-zte-fttr`、`luci-app-zte-mesh`。
-  - 底层 `zte-pon-tools` / `sqm-npu-policy` / `zte-fttrd` / `zte-meshd` 等工具与 daemon 仍保留；其他板卡不受影响。
+- **排除**：`luci-theme-design`、`luci-app-cpufreq`、`luci-i18n-cpufreq-zh-cn`、`ttyd`、`usteer`、`wireguard-tools`、`luci-proto-wireguard`、`gre`、`luci-proto-gre`、`6in4`、`6rd`、`ds-lite`、`xfrm`、`luci-proto-xfrm`、`kmod-macsec`、`zte-fttrd`、`zte-meshd`（注：隧道类内核模块因被 `kmod-zte-fnoffload` 硬件流表卸载强依赖而保留在内核中）。
+- **G7615AV5 Lite 自定义 UI**：保留 `luci-app-zte-sqm`，用于查看 NPU 转发/队列遥测与硬件流控；不安装 `luci-app-zte-pon`(+i18n)、`luci-app-zte-fttr`、`luci-app-zte-mesh`。
+  - 底层 `zte-pon-tools` / `sqm-npu-policy` 仍保留；其他板卡不受影响。
 - **LuCI / 软件源**：`feeds.conf.default` 使用官方 `immortalwrt/luci`（`openwrt-25.12`，pin `3724a7e1`）与 `immortalwrt/packages`；默认 APK 镜像为 `downloads.immortalwrt.org`。
 - **NTP**：`97-zte-ntp-defaults` 在旧配置缺失 `system.ntp.server` 时补入国内优先的 NTP 列表，避免时钟停留在构建时间导致 Shadowsocks AEAD-2022 握手失败；上游 `default-settings` 保证非默认 NTP 列表不会被覆盖。
 
