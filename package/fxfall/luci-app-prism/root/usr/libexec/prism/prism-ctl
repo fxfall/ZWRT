@@ -1625,7 +1625,7 @@ hydrate_reserved_mem() {
 	fi
 
 	local gf base cf
-	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat "$CFG_STORAGE/geodata"/*.srs; do
+	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat "$CFG_STORAGE/geodata"/*.srs "$CFG_STORAGE/geodata"/*.mrs; do
 		[ -s "$gf" ] || continue
 		base="$(basename "$gf")"
 		ln -sfn "$gf" "$RUNTIME_DIR/$base"
@@ -1976,6 +1976,26 @@ append_custom_rule_item() {
 	printf '%s\n' "$v" >> "$YAML_CRULES_FILE"
 }
 
+mihomo_profile_has_rule_provider() {
+	local profile="${1:-}" target="${2:-}"
+	[ -r "$profile" ] && [ -n "$target" ] || return 1
+	tr -d '\r' < "$profile" 2>/dev/null | awk -v tgt="$target" '
+		/^rule-providers[[:space:]]*:/ { in_rp=1; next }
+		in_rp && /^[A-Za-z0-9_][A-Za-z0-9_-]*[[:space:]]*:/ { in_rp=0 }
+		in_rp && /^[[:space:]]+[^[:space:]#][^:]*:/ {
+			k=$0
+			sub(/^[[:space:]]+/, "", k)
+			sub(/[[:space:]]*:.*/, "", k)
+			if ((substr(k, 1, 1) == "\"" && substr(k, length(k), 1) == "\"") ||
+			    (substr(k, 1, 1) == "\047" && substr(k, length(k), 1) == "\047")) {
+				k = substr(k, 2, length(k) - 2)
+			}
+			if (k == tgt) { found=1; exit 0 }
+		}
+		END { exit(found ? 0 : 1) }
+	'
+}
+
 write_runtime_yaml_to() {
 	local src_profile="$1" dst_yaml="$2" record_state="${3:-1}"
 	load_uci_cfg
@@ -2108,10 +2128,23 @@ EOF
 		printf '  fake-ip-range6: %s\n' "${CFG_FAKE6:-fc00::/18}" >> "$out"
 	fi
 
-	local has_geosite=0
+	local has_geosite=0 cn_dns_matcher="" inject_cn_mrs_path=""
 	if [ -s "$CFG_STORAGE/geodata/GeoSite.dat" ] || [ -s "$CFG_STORAGE/geodata/geosite.dat" ] || \
 	   [ -s "$RUNTIME_DIR/GeoSite.dat" ] || [ -s "$RUNTIME_DIR/geosite.dat" ]; then
 		has_geosite=1
+	fi
+	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && [ "$ACL_EFF_WAN_MODE" != "whitelist" ]; then
+		if mihomo_profile_has_rule_provider "$src_profile" "geosite-cn"; then
+			cn_dns_matcher="rule-set:geosite-cn"
+		elif [ -s "$RUNTIME_DIR/geosite-cn.mrs" ] || [ -s "$CFG_STORAGE/geodata/geosite-cn.mrs" ]; then
+			inject_cn_mrs_path="./geosite-cn.mrs"
+			cn_dns_matcher="rule-set:prism-geosite-cn"
+		elif [ -s "$RUNTIME_DIR/ruleset/geosite-cn.mrs" ] || [ -s "$CFG_STORAGE/ruleset/geosite-cn.mrs" ]; then
+			inject_cn_mrs_path="./ruleset/geosite-cn.mrs"
+			cn_dns_matcher="rule-set:prism-geosite-cn"
+		elif [ "$has_geosite" -eq 1 ]; then
+			cn_dns_matcher="geosite:cn"
+		fi
 	fi
 
 	local local_dns_names="" local_dns_name
@@ -2126,7 +2159,7 @@ EOF
 	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && [ "$ACL_EFF_WAN_MODE" != "whitelist" ]; then
 		append_yaml_fakeip_filter_item "+.cn" "$out"
 		append_yaml_fakeip_filter_item "+.china" "$out"
-		[ "$has_geosite" -eq 1 ] && append_yaml_fakeip_filter_item "geosite:cn" "$out"
+		[ -n "$cn_dns_matcher" ] && append_yaml_fakeip_filter_item "$cn_dns_matcher" "$out"
 	fi
 	for local_dns_name in $local_dns_names; do
 		append_yaml_fakeip_filter_item "$local_dns_name" "$out"
@@ -2171,7 +2204,7 @@ EOF
 	fi
 	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && [ "$ACL_EFF_WAN_MODE" != "whitelist" ]; then
 		local pol_keys='"+.cn,+.china"'
-		[ "$has_geosite" -eq 1 ] && pol_keys='"+.cn,+.china,geosite:cn"'
+		[ -n "$cn_dns_matcher" ] && pol_keys="\"+.cn,+.china,${cn_dns_matcher}\""
 		printf '    %s:\n' "$pol_keys" >> "$out"
 		if [ "$has_cndns" -gt 0 ]; then
 			config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
@@ -2481,6 +2514,31 @@ EOF
 	' >> "$out"
 
 	rm -f "$crules_file"
+	if [ -n "$inject_cn_mrs_path" ]; then
+		local out_rp="${out}.rp"
+		awk -v mrsp="$inject_cn_mrs_path" '
+			BEGIN { done_rp = 0; line_rp = sprintf("  prism-geosite-cn: { type: file, behavior: domain, format: mrs, path: \"%s\" }", mrsp) }
+			!done_rp && /^rule-providers:[[:space:]]*(\{[[:space:]]*\}|null|Null|NULL|~)[[:space:]]*(#.*)?$/ {
+				print "rule-providers:"
+				print line_rp
+				done_rp = 1
+				next
+			}
+			!done_rp && /^rule-providers:[[:space:]]*(#.*)?$/ {
+				print $0
+				print line_rp
+				done_rp = 1
+				next
+			}
+			{ print $0 }
+			END {
+				if (!done_rp) {
+					print "rule-providers:"
+					print line_rp
+				}
+			}
+		' "$out" > "$out_rp" && mv -f "$out_rp" "$out"
+	fi
 	if [ -n "$CFG_XFRMI_DEV" ] && ! grep -Eq 'name:[[:space:]]*["\047]?XFRMI-DIRECT["\047]?([[:space:],}]|$)' "$out" 2>/dev/null; then
 		local out_xf="${out}.xf"
 		awk -v xdev="$CFG_XFRMI_DEV" '
