@@ -1792,8 +1792,8 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  			ndev = rcu_dereference_protected(
  				sl->ndev,
  				lockdep_is_held(&zx279133_wifi_reg_lock));
-@@ -1407,16 +1445,20 @@
- 		}
+@@ -1413,16 +1451,20 @@
+ 		return -ENODEV;
  	}
  
 +	if (slot && slot->is_usb) {
@@ -1815,7 +1815,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  				if (!eth->wifi_slots[i].used) {
  					slot = &eth->wifi_slots[i];
  					break;
-@@ -1460,7 +1502,7 @@
+@@ -1466,7 +1508,7 @@
  				struct zx279133_wifi_slot *ns = NULL;
  
  				want_parity = band_idx & 1U;
@@ -1824,7 +1824,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  					if (!eth->wifi_slots[i].used &&
  					    (i & 1U) == want_parity) {
  						ns = &eth->wifi_slots[i];
-@@ -1538,7 +1580,7 @@
+@@ -1544,7 +1586,7 @@
  			break;
  		}
  	}
@@ -1833,7 +1833,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  		mutex_unlock(&zx279133_wifi_reg_lock);
  		return;
  	}
-@@ -1572,11 +1614,97 @@
+@@ -1578,11 +1620,97 @@
  	queue_work(system_percpu_wq, &eth->wifi_sync_work);
  }
  
@@ -1932,7 +1932,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  		return -EINVAL;
  	rcu_read_lock();
  	eth = rcu_dereference(zx279133_wifi_primary_eth);
-@@ -1789,10 +1917,10 @@
+@@ -1795,10 +1923,10 @@
  	rcu_read_lock();
  	eth = rcu_dereference(zx279133_wifi_primary_eth);
  	if (eth) {
@@ -1945,7 +1945,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  			    rcu_dereference(sl->ndev) != dev)
  				continue;
  			ret = 0;
-@@ -1918,7 +2046,8 @@
+@@ -1924,7 +2052,8 @@
  	u32 extra_flags;
  	int ret = -ENODEV;
  
@@ -1955,7 +1955,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  		return -EINVAL;
  	rcu_read_lock();
  	eth = rcu_dereference(zx279133_wifi_primary_eth);
-@@ -2317,7 +2446,7 @@
+@@ -2323,7 +2452,7 @@
  				bool mul_ok = false;
  				bool want_mul =
  					snap.vport >= ZX279133_WIFI_VPORT_BASE &&
@@ -1964,7 +1964,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  					READ_ONCE(eth->wifi_slots[snap.vport -
  						ZX279133_WIFI_VPORT_BASE].mc2uc);
  
-@@ -3355,6 +3484,9 @@
+@@ -3361,6 +3490,9 @@
  
  	if (!dev || !net_eq(dev_net(dev), &init_net))
  		return NOTIFY_DONE;
@@ -1974,7 +1974,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	if (ops && ops->netdev_event)
  		ops->netdev_event(eth, event, dev);
  	return NOTIFY_DONE;
-@@ -3521,10 +3653,10 @@
+@@ -3527,10 +3659,10 @@
  	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
  
  	mutex_lock(&zx279133_wifi_reg_lock);

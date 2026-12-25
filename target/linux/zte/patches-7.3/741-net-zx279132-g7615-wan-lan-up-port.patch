@@ -11263,7 +11263,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  static struct net_device *
-@@ -2262,6 +2308,9 @@
+@@ -2268,6 +2314,9 @@
  				zx279133_wan_port_schedule_sync(eth);
  				WRITE_ONCE(eth->wifi_iso_l2br_first, true);
  			}
@@ -11273,7 +11273,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			queue_work(system_percpu_wq, &eth->wifi_sync_work);
  			if (flag_bit == ZX279133_WIFI_VPORT_F_MC2UC) {
  				unsigned long flags;
-@@ -3361,6 +3410,11 @@
+@@ -3367,6 +3416,11 @@
  		zx279133_nppt_queue_l2_fdb_sync(np);
  		zx279133_flow_offload_resync(eth);
  	}

@@ -1042,7 +1042,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#endif /* _ZX279133_WIFI_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -0,0 +1,3718 @@
+@@ -0,0 +1,3724 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 unified WLAN vport & WLTBL hardware offload manager
@@ -2450,6 +2450,12 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +			slot = &eth->wifi_slots[i];
 +			break;
 +		}
++	}
++
++	/* The bridge still reports the port it lets go after NETDEV_UNREGISTER */
++	if (!slot && dev->reg_state > NETREG_REGISTERED) {
++		mutex_unlock(&zx279133_wifi_reg_lock);
++		return -ENODEV;
 +	}
 +
 +	if (!slot) {
