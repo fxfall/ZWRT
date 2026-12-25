@@ -3685,7 +3685,7 @@ void zx201_olt_los_tick(struct fttr_ctx *ctx)
 
 bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 {
-	uint32_t rogue = 0, ploam_cnt = 0;
+	uint32_t ploam_cnt = 0;
 	unsigned int garbled = 0;
 	bool mask_changed = false;
 	bool active = false;
@@ -3696,23 +3696,11 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 
 	ctx->poll_tick++;
 
-	/* 1. Check hardware rogue continuous-laser detector */
-	if (ctx->cfg.rogue_detect &&
-	    zx201_reg_read(ctx, ZX201_REG_ROGUE_RESULT, &rogue) == 0 &&
-	    (rogue & 0x80000000U)) {
-		uint8_t bad_id = (uint8_t)(rogue & 0x0fU);
-		ctx->rogue_alarm = true;
-		ctx->rogue_slot = bad_id;
-		active = true;
-		if (ctx->onus[bad_id].present && !ctx->onus[bad_id].blocked)
-			(void)zx201_olt_isolate_onu(ctx, bad_id, true);
-	}
-
-	/* 2. Drain any pending upstream PLOAMu messages first */
+	/* 1. Drain any pending upstream PLOAMu messages first */
 	if (zx201_drain_ploamu(ctx, &mask_changed, &garbled))
 		active = true;
 
-	/* 3. Process any ONUs waiting in O4 (Ranging) */
+	/* 2. Process any ONUs waiting in O4 (Ranging) */
 	bool has_ranging = false;
 	for (int i = 0; i < FTTR_MAX_ONUS && !ctx->relight_pending; i++) {
 		struct fttr_onu *o = &ctx->onus[i];
@@ -3737,7 +3725,7 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		}
 	}
 
-	/* 4. Periodically broadcast Upstream_Overhead (0x01) + Extended_Burst_Length (0x14)
+	/* 3. Periodically broadcast Upstream_Overhead (0x01) + Extended_Burst_Length (0x14)
 	 *    + SN_Request Quiet Window (O2->O3)
 	 */
 	bool mixed_t3;
@@ -3755,14 +3743,14 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		zx201_garbled_relight(ctx, round_garbled, decoded, has_ranging);
 	}
 
-	/* 5. Monitor verified upstream PLOAM CRC-OK counter (0x030234) */
+	/* 4. Monitor verified upstream PLOAM CRC-OK counter (0x030234) */
 	if (zx201_reg_read(ctx, ZX201_REG_PLOAMU_OK, &ploam_cnt) == 0 &&
 	    (ploam_cnt & 0xffffU) > 0)
 		active = true;
 
 	zx201_burst_tick(ctx);
 
-	/* 6. Age out silent ONUs using monotonic clock & sample live burst RSSI */
+	/* 5. Age out silent ONUs using monotonic clock & sample live burst RSSI */
 	for (int i = 0; i < FTTR_MAX_ONUS && !ctx->relight_pending; i++) {
 		struct fttr_onu *o = &ctx->onus[i];
 		if (!o->present || !o->online)

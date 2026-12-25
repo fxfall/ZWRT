@@ -252,7 +252,6 @@ enum fttr_lease_state {
 #define ZX201_REG_GPON_INIT_DONE	0x030035U /* gpon_initial_done */
 #define ZX201_REG_GREG_XGPON_SEL	0x03004aU /* BIT11=oversampling_sel, BIT10=gpon_sym_sel */
 #define ZX201_REG_ROGUE_CFG0		0x030055U /* greg_rogue_cfg0 */
-#define ZX201_REG_ROGUE_RESULT		0x030058U /* greg_rogue_result */
 #define ZX201_REG_GIANT_FRAME_EN	0x030064U /* giant_frame_en */
 #define ZX201_REG_OPT_CTRL_CFG		0x030065U /* opt_ctrl_cfg: BIT3=tdm_opt_sel, BIT2=opt_txdis_pol, BIT1=opt_larst_pol, BIT0=opt_rssi_pol */
 #define ZX201_REG_URX_IND_CMD		0x030205U /* urx_ind_cmd: [28]=rw(0=WR,1=RD),[27:20]=mem_id,[19:0]=addr */
@@ -708,7 +707,6 @@ struct fttr_cfg {
 	bool hairpin;
 	bool hw_upstream;
 	uint8_t mcast_unicast;	/* enum fttr_mc_uc_mode */
-	bool rogue_detect;
 	uint8_t drift_mode;	/* enum fttr_drift_mode */
 	uint8_t drift_limit;	/* stock drift_control_limit */
 	uint16_t drift_interval_ms;	/* stock drift_control_interval */
@@ -813,8 +811,6 @@ struct fttr_ctx {
 	uint8_t host_mac[6];
 	bool hw_ready;
 	bool laser_on;
-	bool rogue_alarm;
-	int rogue_slot;
 	bool sysfs_synced;
 	uint32_t last_onu_mask;
 	bool last_hairpin;
