@@ -1,0 +1,91 @@
+From: vhu231 <bocchi@ukr.net>
+Subject: [PATCH] net: zx279133: SPA MAC slots for bridges with Wi-Fi ports only
+
+The PPU forwards a routed frame in hardware only when its destination is in
+one of the 8 ONU MAC slots. The slots are filled from the bridges of the
+Ethernet and PON ports, so the MAC of a bridge that has only Wi-Fi ports, such
+as a guest network, is missing: its uploads go through the CPU, although the
+flow is installed and the downloads are in hardware.
+
+Walk the offloaded Wi-Fi interfaces too, after the wired bridges and before
+the MACs of enslaved ports. Interfaces with the WAN role are left out.
+
+A bridge gets its slot only while it has an address, so fill the slots again
+when an address comes or goes, and when the Wi-Fi offload is (re)armed.
+
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1068,6 +1068,33 @@
+ 	rcu_read_unlock();
+ }
+ 
++/*
++ * The bridge of an AP is found above only when it has a wired port as well.
++ * Take the bridges of the Wi-Fi interfaces too, and an AP that is routed
++ * itself: on a guest network without wired ports what the clients send to the
++ * router would go to the CPU, although the flow is in hardware.
++ */
++static void zx279133_spa_add_wifi_l3_macs(struct zx279133_eth *eth,
++					  u8 addrs[][ETH_ALEN],
++					  unsigned int *n, unsigned int max_n,
++					  const u8 *primary)
++{
++	struct net_device *dev;
++
++	rcu_read_lock();
++	for_each_netdev_rcu(&init_net, dev) {
++		bool is_wan = false;
++
++		if (zx279133_wifi_dev_vport(eth, dev, NULL, &is_wan) || is_wan ||
++		    zx279133_wifi_compute_is_wan(dev))
++			continue;
++		if (netdev_master_upper_dev_get_rcu(dev) ||
++		    zx279133_dev_terminates_l3_rcu(dev))
++			zx279133_spa_add_l3_macs(dev, addrs, n, max_n, primary);
++	}
++	rcu_read_unlock();
++}
++
+ static void zx279133_spa_add_dev_macs(struct net_device *ndev,
+ 				      u8 addrs[][ETH_ALEN], unsigned int *n,
+ 				      unsigned int max_n, const u8 *primary)
+@@ -1187,6 +1214,8 @@
+ 			zx279133_spa_add_l3_macs(
+ 				READ_ONCE(eth->phys_ports[i].ndev),
+ 				addrs, &n, max_slots, ndev->dev_addr);
++		zx279133_spa_add_wifi_l3_macs(eth, addrs, &n, max_slots,
++					      ndev->dev_addr);
+ 
+ 		zx279133_spa_add_dev_macs(pon, addrs, &n, max_slots,
+ 					  ndev->dev_addr);
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1436,10 +1436,12 @@
+ 		return NOTIFY_DONE;
+ 	if (event != NETDEV_UP && event != NETDEV_DOWN)
+ 		return NOTIFY_DONE;
+-	if (!READ_ONCE(eth->tun_cfg.enabled))
+-		return NOTIFY_DONE;
+ 
+ 	mutex_lock(&eth->datapath_lock);
++	/* A bridge has an ONU MAC slot only while it has an address */
++	if (eth->hardware_prepared &&
++	    zx279133_netdev_is_owned_port_or_bridge(eth, dev))
++		zx279133_program_spa_uc_macs(eth);
+ 	if (eth->tun_cfg.enabled)
+ 		(void)zx279133_tun_refresh_locked(eth, NULL, NULL);
+ 	mutex_unlock(&eth->datapath_lock);
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -1734,8 +1734,10 @@
+ 	}
+ 
+ 	mutex_lock(&eth->datapath_lock);
+-	if (eth->hardware_prepared)
++	if (eth->hardware_prepared) {
+ 		zx279133_wifi_hw_reprogram_locked(eth);
++		zx279133_program_spa_uc_macs(eth);
++	}
+ 	mutex_unlock(&eth->datapath_lock);
+ 
+ 	if (eth->flow_offload)
