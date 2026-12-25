@@ -2997,6 +2997,16 @@ const methods = {
 				});
 			});
 
+			/* sync-local-wifi leaves MLO APs alone, the MAC list too */
+			let acl_mlo = false;
+			uci.load('wireless');
+			uci.foreach('wireless', 'wifi-iface', (s) => {
+				if ((s.mode || 'ap') == 'ap' && s.disabled != '1' &&
+				    (s.mlo == '1' || s.mld != null ||
+				     (type(s.device) == 'array' && length(s.device) > 1)))
+					acl_mlo = true;
+			});
+
 			const timers = [];
 			uci.foreach('zmesh', 'timer', (s) => {
 				const raw_sc = s.scope || s.target || 'all';
@@ -3085,6 +3095,7 @@ const methods = {
 				mesh_v2: g.mesh_v2 == '1',
 				acl_mode: (g.acl_mode in [ 'deny', 'allow' ]) ? g.acl_mode : 'disabled',
 				acl_macs: acl_macs,
+				acl_mlo: acl_mlo,
 				extra_bss: extra_bss,
 				timers: timers,
 				timers_wait: length(timers) > 0 && !access('/var/run/zmesh/time-valid'),

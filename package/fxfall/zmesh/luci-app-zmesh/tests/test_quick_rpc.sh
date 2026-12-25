@@ -30,7 +30,7 @@ sed -e "s|^import { connect } from 'ubus';|const connect = () => null;|" \
     -e "s|^const CTL_BIN = .*|const CTL_BIN = '$T/zmesh-ctl';|" \
     -e "s|^const SOCK_PATH = .*|const SOCK_PATH = '$T/sock';|" \
     -e "s|\([^_a-z]\)cursor()|\1cursor('$T/etc', '$T/save')|g" \
-    -e "s|^function sync_local_wifi(force) {|&\n\treturn;|" \
+    -e "s|^function sync_local_wifi(force) {|&\n\tglobal.__sync++; return;|" \
     -e "s|^function ensure_zmeshd(want_en, wait_ready, sync_ssid) {|&\n\treturn true;|" \
     -e "s|^function guest_possible() {|&\n\treturn global.__router;|" \
     -e "s|^function sched_state() {|&\n\treturn global.__sched;|" \

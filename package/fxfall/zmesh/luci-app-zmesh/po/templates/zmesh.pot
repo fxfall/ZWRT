@@ -1376,9 +1376,6 @@ msgstr ""
 msgid "Disable MAC Access Control"
 msgstr ""
 
-msgid "Blacklist (Block listed clients across all nodes and kick immediately)"
-msgstr ""
-
 msgid "Whitelist (Allow only listed clients to associate)"
 msgstr ""
 
@@ -1395,9 +1392,6 @@ msgid "Cannot add multicast, broadcast, or all-zero MAC addresses"
 msgstr ""
 
 msgid "MAC access control list supports up to 32 clients"
-msgstr ""
-
-msgid "List is empty. Added entries will sync to the controller and all compatible Mesh agents."
 msgstr ""
 
 msgid "Native Support"
@@ -1632,9 +1626,6 @@ msgid "Schedule Rules"
 msgstr ""
 
 msgid "MAC Access Control"
-msgstr ""
-
-msgid "Configure whitelist/blacklist and sync across all Mesh nodes to prevent roaming bypass"
 msgstr ""
 
 msgid "Control Mode"
@@ -1992,4 +1983,16 @@ msgid "Wi-Fi off (this unit and nodes that support it)"
 msgstr ""
 
 msgid "Wi-Fi is off by schedule and comes back by itself. Wired connections and the backhaul keep working."
+msgstr ""
+
+msgid "Blacklist (listed clients cannot connect)"
+msgstr ""
+
+msgid "The list applies to all Wi-Fi networks of this unit and to the main Wi-Fi of nodes with the same firmware. Nodes of other makers and older firmware do not take it"
+msgstr ""
+
+msgid "The list is empty"
+msgstr ""
+
+msgid "Wi-Fi 7 MLO networks on this unit do not use the list: a blocked client can still connect there"
 msgstr ""

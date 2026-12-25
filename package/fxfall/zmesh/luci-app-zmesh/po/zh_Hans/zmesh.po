@@ -1384,9 +1384,6 @@ msgstr "重复星期"
 msgid "Disable MAC Access Control"
 msgstr "关闭 MAC 访问控制"
 
-msgid "Blacklist (Block listed clients across all nodes and kick immediately)"
-msgstr "黑名单模式（禁止列表内终端连入全网任一节点并立即踢下线）"
-
 msgid "Whitelist (Allow only listed clients to associate)"
 msgstr "白名单模式（仅允许列表内终端接入 Wi-Fi）"
 
@@ -1404,9 +1401,6 @@ msgstr "不可添加组播、广播或全零 MAC 地址"
 
 msgid "MAC access control list supports up to 32 clients"
 msgstr "MAC 访问控制列表最多支持 32 个终端"
-
-msgid "List is empty. Added entries will sync to the controller and all compatible Mesh agents."
-msgstr "当前列表为空。添加后将同步至主路由与所有兼容的 Mesh 子节点。"
 
 msgid "Native Support"
 msgstr "原生支持"
@@ -1641,9 +1635,6 @@ msgstr "定时计划"
 
 msgid "MAC Access Control"
 msgstr "MAC 地址访问控制"
-
-msgid "Configure whitelist/blacklist and sync across all Mesh nodes to prevent roaming bypass"
-msgstr "配置黑白名单并同步至各 Mesh 节点，避免被限制终端在节点间漫游绕过"
 
 msgid "Control Mode"
 msgstr "控制模式"
@@ -2097,3 +2088,15 @@ msgstr "关闭 Wi-Fi（本机和支持的节点）"
 
 msgid "Wi-Fi is off by schedule and comes back by itself. Wired connections and the backhaul keep working."
 msgstr "Wi-Fi 正按定时计划关闭，到时自动恢复。有线连接和回程不受影响。"
+
+msgid "Blacklist (listed clients cannot connect)"
+msgstr "黑名单（名单中的终端不能连接）"
+
+msgid "The list applies to all Wi-Fi networks of this unit and to the main Wi-Fi of nodes with the same firmware. Nodes of other makers and older firmware do not take it"
+msgstr "名单对本机的所有 Wi-Fi 以及同固件节点的主 Wi-Fi 生效。其他厂商的节点和旧固件节点不接收名单"
+
+msgid "The list is empty"
+msgstr "名单为空"
+
+msgid "Wi-Fi 7 MLO networks on this unit do not use the list: a blocked client can still connect there"
+msgstr "本机的 Wi-Fi 7 MLO 网络不使用名单：被拦截的终端仍能连上它"

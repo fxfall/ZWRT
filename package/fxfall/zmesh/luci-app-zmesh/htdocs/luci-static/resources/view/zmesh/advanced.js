@@ -195,7 +195,7 @@ return view.extend({
 
 		var aclModeSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr }, [
 			E('option', { 'value': 'disabled', 'selected': cfg.acl_mode !== 'deny' && cfg.acl_mode !== 'allow' ? 'selected' : null }, _('Disable MAC Access Control')),
-			E('option', { 'value': 'deny', 'selected': cfg.acl_mode === 'deny' ? 'selected' : null }, _('Blacklist (Block listed clients across all nodes and kick immediately)')),
+			E('option', { 'value': 'deny', 'selected': cfg.acl_mode === 'deny' ? 'selected' : null }, _('Blacklist (listed clients cannot connect)')),
 			E('option', { 'value': 'allow', 'selected': cfg.acl_mode === 'allow' ? 'selected' : null }, _('Whitelist (Allow only listed clients to associate)'))
 		]);
 		var aclMacs = Array.isArray(cfg.acl_macs) ? cfg.acl_macs.slice() : [];
@@ -247,7 +247,7 @@ return view.extend({
 		function renderAclTags() {
 			if (!aclMacs.length) {
 				dom.content(aclTagsHost, E('div', { 'class': 'zmesh-sub' },
-					_('List is empty. Added entries will sync to the controller and all compatible Mesh agents.')));
+					_('The list is empty')));
 				return;
 			}
 			dom.content(aclTagsHost, E('div', { 'class': 'zmesh-mac-tags' }, aclMacs.map(function(m, idx) {
@@ -563,7 +563,7 @@ return view.extend({
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, _('MAC Access Control')),
-						E('div', { 'class': 'zmesh-sub' }, _('Configure whitelist/blacklist and sync across all Mesh nodes to prevent roaming bypass'))
+						E('div', { 'class': 'zmesh-sub' }, _('The list applies to all Wi-Fi networks of this unit and to the main Wi-Fi of nodes with the same firmware. Nodes of other makers and older firmware do not take it'))
 					])
 				]),
 				E('div', { 'class': 'zmesh-form', 'style': 'margin-bottom:12px;' }, [
@@ -577,6 +577,9 @@ return view.extend({
 						])
 					]) : ''
 				]),
+				cfg.acl_mlo ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+					E('span', {}, _('Wi-Fi 7 MLO networks on this unit do not use the list: a blocked client can still connect there'))
+				]) : '',
 				aclTagsHost,
 				!isAgent ? E('div', { 'style': 'margin-top:16px;' }, [ saveAdvBtn ]) : ''
 			]),

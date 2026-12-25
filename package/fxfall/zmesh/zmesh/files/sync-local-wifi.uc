@@ -1038,6 +1038,23 @@ uci.foreach('zmesh', 'bss', (s) => {
 		});
 });
 
+/* MAC list from the time as an agent (zmesh-agent), the user's own one back */
+uci.foreach('wireless', 'wifi-iface', (s) => {
+	if (s.zmesh_acl == null)
+		return;
+	const sn = s['.name'];
+	for (let opt in [ 'macfilter', 'maclist' ]) {
+		if (s[`zmesh_acl_${opt}`] != null) {
+			uci.set('wireless', sn, opt, s[`zmesh_acl_${opt}`]);
+			uci.delete('wireless', sn, `zmesh_acl_${opt}`);
+		} else {
+			uci.delete('wireless', sn, opt);
+		}
+	}
+	uci.delete('wireless', sn, 'zmesh_acl');
+	changed = true;
+});
+
 const all_ifaces = [];
 uci.foreach('wireless', 'wifi-iface', (s) => {
 	push(all_ifaces, s);

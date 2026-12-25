@@ -6,6 +6,7 @@ import { cursor } from 'uci';
 global.__router = true;
 global.__sched = {};
 global.__sched_reload = 0;
+global.__sync = 0;
 global.__leds = [];
 
 const m = loadfile(ARGV[0])()['luci.zmesh'];
@@ -74,5 +75,17 @@ check([ apply({ led: true }), global.__leds ], [ [], [ [ true, false ] ] ], 'sch
 writefile(D + '/ctl.args', ''); global.__leds = [];
 r = m.mesh_action.call({ args: { payload: { cmd: 'all_leds_off' } } });
 check([ r.ok, r.affected_remote, sent(), global.__leds ], [ true, 1, [ `node-action ${S} led_off` ], [ [ false, true ] ] ], 'all LEDs off: stored');
+
+/* 3. MAC list: a client blocked by hand is on the local APs too; MLO is told */
+conf();
+global.__sync = 0;
+r = m.client_action.call({ args: { payload: { mac: C, action: 'block' } } });
+check([ r.ok, r.acl_mode, r.count, glob_opt('acl_mac'), global.__sync ], [ true, 'deny', 1, [ C ], 1 ], 'client blocked: list written, APs synced');
+global.__sync = 0;
+r = m.client_action.call({ args: { payload: { mac: C, action: 'unban' } } });
+check([ r.ok, r.count, glob_opt('acl_mac'), global.__sync ], [ true, 0, null, 1 ], 'client unblocked');
+check(m.get_config.call({}).acl_mlo, false, 'no MLO AP');
+writefile(D + '/etc/wireless', "config wifi-iface 'mlo'\n\toption mode 'ap'\n\tlist device 'radio0'\n\tlist device 'radio1'\n");
+check(m.get_config.call({}).acl_mlo, true, 'MLO AP: the page warns');
 
 exit(fails ? 1 : 0);

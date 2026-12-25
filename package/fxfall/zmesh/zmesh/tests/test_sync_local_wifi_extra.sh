@@ -125,6 +125,16 @@ run
 check "MAC list off" "$(opt zmesh_bss_1_radio1 macfilter) $(opt zmesh_bss_1_radio1 maclist) $(opt default_radio0 macfilter)" "<unset> <unset> <unset>"
 check "Wi-Fi 5 off" "$(opt zmesh_iot_radio0 hostapd_bss_options)" "<unset>"
 
+# The unit was an agent: the list of that controller goes, an own one is back
+cp "$W" "$W.keep"
+sed -i "/config wifi-iface 'default_radio0'/a\\\toption macfilter 'deny'\\n\\tlist maclist '10:00:00:00:00:01'\\n\\toption zmesh_acl '2-1-0'" "$W"
+printf "config wifi-iface 'second'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption network 'lan'\n\toption ssid 'Second'\n\toption macfilter 'deny'\n\toption zmesh_acl '2-1-0'\n\toption zmesh_acl_macfilter 'allow'\n\tlist zmesh_acl_maclist '10:00:00:00:00:99'\n" >> "$W"
+run
+check "former agent: list gone" "$(opt default_radio0 macfilter) $(opt default_radio0 maclist)" "<unset> <unset>"
+check "former agent: own list back" "$(opt second macfilter) $(opt second maclist)" "allow 10:00:00:00:00:99"
+check "former agent: no mark" "$(grep -c zmesh_acl "$W" || true)" 0
+mv "$W.keep" "$W"
+
 # Slots removed, Mesh off
 echo "" | zmesh
 run
