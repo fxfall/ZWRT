@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Skyworth SK-D849L (China Telecom 10G PON ONU + MT7916AN Wi-Fi 6, HW V1.0,
+# Skyworth SK-D849L (China Mobile 10G PON ONU + MT7916AN Wi-Fi 6, HW V1.0,
 # vid=0 / TDY09):
 #  - ZX279133 (dual Cortex-A53), 512 MiB DDR, 256 MiB SPI-NAND
 #    (Winbond W25N02KVZEIR, JEDEC ef:aa:22, 2 KiB page / 128 KiB eraseblock).

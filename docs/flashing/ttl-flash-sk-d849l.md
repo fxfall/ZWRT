@@ -1,6 +1,6 @@
-# Skyworth SK-D849L（中国电信 Wi-Fi 6 光猫）TTL / 免拆刷机教程
+# Skyworth SK-D849L（中国移动 Wi-Fi 6 光猫）TTL / 免拆刷机教程
 
-- **适用机型**：Skyworth SK-D849L（中国电信，`vid=0` / `TDY09`，HW V1.0，双频 MT7916 Wi-Fi 6）— **🔵 测试中（待真机刷入反馈）**
+- **适用机型**：Skyworth SK-D849L（中国移动，`vid=0` / `TDY09`，HW V1.0，双频 MT7916 Wi-Fi 6）— **🔵 测试中（待真机刷入反馈）**
 - **Target Profile**：`skyworth_sk-d849l`
 - **硬件规格**：`ZX279133`（双核 A53 @ 1.0 GHz）、512 MiB DDR（含 32 MiB NPU SE-DDR 与 32 MiB Wi-Fi WOE 预留）、256 MiB SPI-NAND（`W25N02KVZEIR`，2 KiB 页 / 128 KiB 块）、10G XG-PON/GPON/10G-EPON + **4× 1G（内部 GE PHY `0xa..0xd`，无外置 2.5G PHY）** + 双 USB 3.1 + 双路 PCIe MT7916 Wi-Fi 6
 - **引导特点**：**`zxboot-ubi` 零环境变量修改方案**，原厂 `U-Boot 2.0.0 20240221113239`（`bootcmd=run ub_boot;zxboot`）自动跳过已格为 UBI 的 `kernel0` 并直启 `kernel1`（`#conf@133`）

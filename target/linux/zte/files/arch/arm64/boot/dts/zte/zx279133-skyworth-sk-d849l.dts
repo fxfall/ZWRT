@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /*
- * Device Tree for Skyworth SK-D849L (China Telecom / 10G PON ONU + MT7916
+ * Device Tree for Skyworth SK-D849L (China Mobile / 10G PON ONU + MT7916
  * Wi-Fi 6, HW V1.0, vid=0 / TDY09)
  *
  * Derived from the unit's own stock backup (full 256 MiB SPI-NAND dump) and
