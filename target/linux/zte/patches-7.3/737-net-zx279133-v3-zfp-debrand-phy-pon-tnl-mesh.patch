@@ -25,7 +25,8 @@ ZX279132 NPU/PON/companion drivers:
    ZFP_MESH_PC (11180..11195), isolate 802.11s MESH_POINT from WOE WLTBL while
    exempting 4-addr WDS AP_VLAN backhaul from front-haul isolation, enforce STP
    BR_STATE_FORWARDING on hardware L2 bridge ports, and implement <1ms roaming
-   flush ioctl ZTE_NPU_CTL_IOC_MESH_ROAM (0x0b).
+   flush ioctl ZTE_NPU_CTL_IOC_MESH_ROAM (0x0b). It also retires the netfilter
+   flows to that MAC (nf_flow_table_mac_moved() of 319).
 
 Signed-off-by: ZWRT Team <dev@zwrt.org>
 ---
@@ -9832,7 +9833,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  					   !!(qreq.flags_val &
  					      ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED));
  		}
-@@ -4214,6 +4894,51 @@
+@@ -4214,6 +4894,53 @@
  		kfree(treq);
  		break;
  	}
@@ -9876,6 +9877,8 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +			zte_nppt_end(o->np);
 +		}
 +		mreq.flushed_flows = flow_flushed;
++		if (!all_bh)
++			nf_flow_table_mac_moved(&init_net, mreq.sta_mac, 0, NULL);
 +		schedule_work(&zx279133_ft_resync_work);
 +		if (copy_to_user(uarg, &mreq, sizeof(mreq)))
 +			ret = -EFAULT;
@@ -9884,7 +9887,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	default:
  		ret = -ENOTTY;
  		break;
-@@ -4225,6 +4950,9 @@
+@@ -4225,6 +4952,9 @@
  
  static const struct file_operations zx279133_ctl_fops = {
  	.owner = THIS_MODULE,
@@ -9894,7 +9897,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	.unlocked_ioctl = zx279133_ctl_ioctl,
  	.compat_ioctl = compat_ptr_ioctl,
  };
-@@ -4243,26 +4971,40 @@
+@@ -4243,26 +4973,40 @@
  	ret = register_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
  	if (ret)
  		return ret;
@@ -9951,7 +9954,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	return ret;
  }
  
-@@ -4272,6 +5014,10 @@
+@@ -4272,6 +5016,10 @@
  				 &zx279133_indr_cookie,
  				 zx279133_flow_block_release);
  	misc_deregister(&zx279133_ctl_misc);
