@@ -1843,8 +1843,13 @@ static bool wsc_put_acl(uint8_t *buf, size_t cap, size_t *off,
  * scratch is IV and ciphertext.
  */
 #define WSC_PLAIN_MAX 560U
-#define WSC_M2_MAX    1024U
+#define WSC_M2_MAX    1152U
 #define WSC_CFG_MAX   (WSC_PLAIN_MAX - 12U)
+_Static_assert(136U + 106U + (13U + ZMESH_MAX_RADIO_CFG * 11U) + (11U + ZMESH_WSC_MAX_ACL * 6U) <=
+	       WSC_CFG_MAX, "the settings of an M2 at their longest must fit");
+/* IV, and up to one block of padding */
+_Static_assert(sizeof(((struct zmesh_wsc_session *)0)->scratch) >= 2U * WSC_PLAIN_MAX + 32U,
+	       "scratch must hold a full plaintext and its ciphertext");
 
 /*
  * Build one WSC M2 attribute blob for @intent into m2[0..m2_cap) with
@@ -2061,8 +2066,8 @@ zmesh_err_t zmesh_wsc_build_m2_tlvs(struct zmesh_wsc_session *sess,
 		if (off + 3U + 3U >= cap)
 			return ZMESH_ERR_NOSPC;
 		room = cap - off - 3U - 3U;  /* keep room for the EOM TLV */
-		if (room > 768U)
-			room = 768U;
+		if (room > WSC_M2_MAX)
+			room = WSC_M2_MAX;
 		rc = wsc_build_m2_attrs(sess, ruid, &intents[i], rf_bands, manufacturer,
 					buf + off + 3U, room, &m2_len);
 		if (rc != ZMESH_OK)
