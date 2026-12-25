@@ -678,6 +678,9 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_u8(&b, "blocked", o->blocked);
 		blobmsg_add_u8(&b, "whitelisted", o->whitelisted);
 		blobmsg_add_string(&b, "state", onu_state_name(o->state));
+		blobmsg_add_string(&b, "offline_reason", o->online ? "" :
+				   o->offline_why == FTTR_OFFLINE_POWER ? "power_off" :
+				   o->offline_why == FTTR_OFFLINE_SILENT ? "no_signal" : "");
 		blobmsg_add_double(&b, "distance_m", o->distance_m);
 		blobmsg_add_u32(&b, "eqd_bits", o->eqd_bits + o->eqd_adj);
 		blobmsg_add_u32(&b, "eqd_adj", o->eqd_adj);
@@ -983,6 +986,15 @@ static void drift_timer_cb(struct uloop_timeout *t)
 
 static struct uloop_timeout g_drift_timer = { .cb = drift_timer_cb };
 
+static void los_timer_cb(struct uloop_timeout *t)
+{
+	if (g_ctx.cfg.enabled)
+		zx201_olt_los_tick(&g_ctx);
+	uloop_timeout_set(t, FTTR_LOS_SCAN_MS);
+}
+
+static struct uloop_timeout g_los_timer = { .cb = los_timer_cb };
+
 static void poll_timer_cb(struct uloop_timeout *t)
 {
 	int next_ms = 2000;
@@ -1194,6 +1206,7 @@ int main(int argc, char **argv)
 	uloop_timeout_set(&g_poll_timer, 1000);
 	uloop_timeout_set(&g_lease_timer, FTTR_LASER_LEASE_FEED_MS);
 	uloop_timeout_set(&g_drift_timer, 1000);
+	uloop_timeout_set(&g_los_timer, FTTR_LOS_SCAN_MS);
 	uloop_run();
 
 	cancel_pending_relight();
