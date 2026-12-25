@@ -1770,7 +1770,7 @@ new file mode 100644
 index 0000000..bc5b55b
 --- /dev/null
 +++ b/mt7915/zte_woe.c
-@@ -0,0 +1,4688 @@
+@@ -0,0 +1,4695 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 0-CPU Hardware WOE Adapter for mt76 / mt7915e (MT7916)
@@ -1849,10 +1849,10 @@ index 0000000..bc5b55b
 +MODULE_PARM_DESC(zte_woe_sw_hold_s,
 +		 "Seconds in software reorder before a healed TID returns to NPU reorder (needs a fresh SN seen through mt76); doubles on repeated faults; 0 = stay software until the next ADDBA (default=30)");
 +
-+static uint zte_woe_desync_ms = 3000;
++static uint zte_woe_desync_ms = 5000;
 +module_param(zte_woe_desync_ms, uint, 0644);
 +MODULE_PARM_DESC(zte_woe_desync_ms,
-+		 "NPU reorder desync watchdog: act on a BAID whose head has not moved for this long while frames of the TID are dropped, or for three such windows of RX airtime that no frame explains; 0 = off (default=3000)");
++		 "NPU reorder desync watchdog: act on a BAID whose head has not moved for this long while frames of the TID are dropped, or for three such windows of RX airtime that no frame explains; 0 = off (default=5000)");
 +
 +#define MT7915_ZTE_WOE_CPU_TXD_MAX_LEN	128U
 +#define MT7915_ZTE_WOE_BATCH_MAX	128U
@@ -1921,7 +1921,7 @@ index 0000000..bc5b55b
 + * in this many windows in a row. The counter gives an idle 2.4 GHz phone up to
 + * 1900 us per null frame (window average on a G7615AV5), at 5 GHz 140 us.
 + */
-+#define MT7915_WOE_REO_WD_MIN_AIR_US	5000U
++#define MT7915_WOE_REO_WD_MIN_AIR_US	8000U
 +#define MT7915_WOE_REO_WD_NODATA_US	4000U
 +#define MT7915_WOE_REO_WD_AIR_WINDOWS	3U
 +/* A false airtime verdict doubles the watchdog gap of the TID, up to 16x */
@@ -5240,6 +5240,7 @@ index 0000000..bc5b55b
 +	struct mt7915_woe_reo *reo = ctx->reo;
 +	struct mt7915_woe_reo_tid *st = &reo->tid[job->wcid * 8U + job->tid];
 +	unsigned long now = mt7915_woe_reo_now();
++	bool false_alarm = st->probe == MT7915_WOE_REO_PROBE_IN_STEP;
 +
 +	st->gen++;
 +	st->pending = 0U;
@@ -5247,16 +5248,22 @@ index 0000000..bc5b55b
 +	mt7915_woe_reo_stamp(st, now);
 +	clear_bit(job->tid, &wcid->zte_sw_reorder);
 +	/* after a false alarm keep the stamp of the last real return */
-+	if (st->probe != MT7915_WOE_REO_PROBE_IN_STEP)
++	if (!false_alarm)
 +		st->hw_since = now;
 +	WRITE_ONCE(st->probe, MT7915_WOE_REO_PROBE_OFF);
 +	WRITE_ONCE(st->reason, MT7915_WOE_REO_HW);
 +	WRITE_ONCE(st->sw_since, 0UL);
 +	atomic_long_inc(&reo->sw2hw);
-+	dev_info_ratelimited(ctx->dev->mt76.dev,
-+			     "mt7915-woe: wcid %u tid %u SW->HW reorder (baid %d, ssn %u -> %u)\n",
-+			     job->wcid, job->tid, job->baid, st->pending_ssn,
-+			     job->fresh);
++	if (false_alarm)
++		dev_dbg(ctx->dev->mt76.dev,
++			"mt7915-woe: wcid %u tid %u SW->HW reorder (false alarm, baid %d, ssn %u -> %u)\n",
++			job->wcid, job->tid, job->baid, st->pending_ssn,
++			job->fresh);
++	else
++		dev_info_ratelimited(ctx->dev->mt76.dev,
++				     "mt7915-woe: wcid %u tid %u SW->HW reorder (baid %d, ssn %u -> %u)\n",
++				     job->wcid, job->tid, job->baid,
++				     st->pending_ssn, job->fresh);
 +}
 +
 +/*

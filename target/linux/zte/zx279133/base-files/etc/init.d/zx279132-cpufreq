@@ -24,6 +24,11 @@ is_zx279132_soc() {
 	tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -qx 'zte,zx279132'
 }
 
+is_zx279133_soc() {
+	[ -r /proc/device-tree/compatible ] || return 1
+	tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -qx 'zte,zx279133'
+}
+
 set_irq_affinity_by_pat() {
 	local pat="$1" mask="$2" irq
 
@@ -81,6 +86,19 @@ apply_zx279132_tuning() {
 	fi
 }
 
+apply_zx279133_irq_tuning() {
+	local ncpu
+
+	is_zx279133_soc || return 0
+	ncpu="$(grep -c '^processor[[:space:]]*:' /proc/cpuinfo 2>/dev/null || echo 1)"
+	if [ "$ncpu" -eq 2 ] 2>/dev/null && [ -d /sys/devices/system/cpu/cpu1 ]; then
+		# Balance dual-core ZX279133 interrupts across CPU0 and CPU1:
+		#  * CPU0 (0x1): ethernet + zx279133-idm-local + mt7915e-hif
+		#  * CPU1 (0x2): mt7915e + zx-woe-tx/rx + zx279133-idm-wifi
+		set_irq_affinity_by_pat 'zx279133-idm-local|mt7915e[-_]hif' 1
+	fi
+}
+
 apply_conntrack_tuning() {
 	local mem_kb ct_max ct_buckets
 
@@ -113,10 +131,12 @@ apply_conntrack_tuning() {
 
 boot() {
 	apply_zx279132_tuning
+	apply_zx279133_irq_tuning
 	apply_conntrack_tuning
 }
 
 start() {
 	apply_zx279132_tuning
+	apply_zx279133_irq_tuning
 	apply_conntrack_tuning
 }

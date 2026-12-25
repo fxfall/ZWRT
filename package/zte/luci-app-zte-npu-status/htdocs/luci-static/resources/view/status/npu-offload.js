@@ -240,7 +240,7 @@ function buildContent(data, history) {
 		kvTable(flowRows)
 	]));
 
-	/* 2. Wi-Fi WOE 0-CPU Offload */
+	/* 2. Wi-Fi WOE NPU Offload (Zero-CPU) */
 	var woeTable = E('table', { 'class': 'table' }, [
 		E('tr', { 'class': 'tr table-titles' }, [
 			E('th', { 'class': 'th' }, [ _('Engine') ]),
@@ -278,7 +278,7 @@ function buildContent(data, history) {
 		]));
 	}
 	sections.push(E('div', { 'class': 'cbi-section' }, [
-		E('h3', {}, [ _('Wi-Fi WOE 0-CPU Offload') ]),
+		E('h3', {}, [ _('Wi-Fi WOE NPU Offload (Zero-CPU)') ]),
 		woeTable
 	]));
 
