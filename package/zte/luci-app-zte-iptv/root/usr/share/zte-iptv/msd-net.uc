@@ -18,8 +18,15 @@ const networks = [];
 const receivers = {};
 const zone = 'msd_extra';
 
-function fail(message) {
-	print(message);
+// Preserve a readable CLI error and pass the untranslated format to LuCI.
+function fail(message, argument) {
+	const result = { ok: false, error: message };
+	if (argument != null) {
+		result.msgid = message;
+		result.argument = argument;
+		result.error = sprintf(message, argument);
+	}
+	print(result);
 	exit(1);
 }
 
@@ -34,15 +41,15 @@ function list(v) {
 	return type(v) == 'array' ? v : split(v || '', /\s+/);
 }
 
-function check(v, pattern, label) {
+function check(v, pattern, message) {
 	if (type(v) != 'string' || !match(v, pattern))
-		fail('无效的' + label);
+		fail(message);
 	return v;
 }
 
 for (let pkg in [ 'network', 'firewall', 'zte_msd' ])
 	if (!c.load(pkg))
-		fail('无法加载 ' + pkg);
+		fail('Unable to load %s.', pkg);
 
 const pending = c.changes();
 c.foreach('network', null, (s) => {
@@ -79,29 +86,29 @@ c.foreach('firewall', null, (s) => {
 function add_line(s) {
 	if (s.enabled != '1' || !s.access || s.access == 'existing')
 		return;
-	const port = check(s.port, /^[1-9][0-9]{3,4}$/, 'HTTP 端口');
+	const port = check(s.port, /^[1-9][0-9]{3,4}$/, 'Invalid HTTP port.');
 	if (+port < 1024 || +port > 65535 || ports[port])
-		fail('附加线路端口冲突或超出范围：' + port);
+		fail('Port %s is already in use or out of range.', port);
 	ports[port] = true;
 
 	const id = 'msdx_' + port;
-	const parent = check(s.parent, /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,14}$/, '父接口');
+	const parent = check(s.parent, /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,14}$/, 'Invalid parent interface.');
 	const path = '/sys/class/net/' + parent;
 	if (bridged[parent] || trim(readfile(path + '/type') || '') != '1' || access(path + '/master') ||
 	    access(path + '/bridge') || access(path + '/wireless') ||
 	    match(parent, /^(br-|wlan|ppp|tun|tap|wg|ifb)/))
-		fail('请选择存在且未加入网桥的以太网口：' + parent);
+		fail('Ethernet device %s is unavailable or part of a bridge.', parent);
 
 	let dev = parent;
 	if (s.access == 'vlan') {
-		const vid = check(s.vid, /^[1-9][0-9]{0,3}$/, 'VLAN ID');
+		const vid = check(s.vid, /^[1-9][0-9]{0,3}$/, 'Invalid VLAN ID.');
 		if (+vid > 4094 || index(reserved, vid) >= 0)
-			fail('VLAN ID 越界或为硬件保留：' + vid);
+			fail('VLAN ID %s is out of range or reserved by the hardware.', vid);
 		dev += '.' + vid;
 		if (length(dev) > 15 || tags[dev] || (access('/sys/class/net/' + dev) &&
 		    !some(values(owned.network), (d) => d.name == dev)))
-			fail('VLAN 已占用或设备名过长：' + dev);
-		const pcp = check(s.pcp ?? '0', /^[0-7]$/, 'VLAN 优先级');
+			fail('VLAN %s is already in use or its device name is too long.', dev);
+		const pcp = check(s.pcp ?? '0', /^[0-7]$/, 'Invalid VLAN priority.');
 		plan.network[id + '_dev'] = {
 			'.type': 'device', msd_owner: 'zte_msd', name: dev, type: '8021q',
 			ifname: parent, vid, ipv6: '0', rpfilter: '0',
@@ -109,16 +116,16 @@ function add_line(s) {
 		};
 	}
 	else if (s.access != 'physical')
-		fail('未知的附加线路接入方式');
+		fail('Unknown access mode for the additional network.');
 	if (used[dev] || receivers[dev] || bridged[dev] || access('/sys/class/net/' + dev + '/master'))
-		fail('设备已被其他接口或网桥使用：' + dev);
+		fail('Another interface or bridge already uses device %s.', dev);
 	receivers[dev] = true;
 
-	const proto = check(s.proto ?? 'dhcp', /^(dhcp|static|none)$/, '地址协议');
+	const proto = check(s.proto ?? 'dhcp', /^(dhcp|static|none)$/, 'Invalid address assignment protocol.');
 	// Keep even DHCP classless routes outside the main routing table.
 	const table = '' + (100000 + int(port));
 	if (tables[table])
-		fail('附加线路路由表已被使用：' + table);
+		fail('Routing table %s is already in use.', table);
 	const net = {
 		'.type': 'interface', msd_owner: 'zte_msd', device: dev, proto,
 		defaultroute: '0', peerdns: '0', ipv6: '0', delegate: '0',
@@ -128,7 +135,7 @@ function add_line(s) {
 		const parts = split(s.address || '', '/');
 		if (length(parts) != 2 || length(iptoarr(parts[0])) != 4 ||
 		    !match(parts[1], /^([1-9]|[12][0-9]|3[0-2])$/))
-			fail('请输入带前缀长度的 IPv4 地址');
+			fail('Enter an IPv4 address with a prefix length.');
 		net.ipaddr = s.address;
 	}
 	plan.network[id] = net;
@@ -150,7 +157,7 @@ if (length(networks)) {
 			return;
 		if (s.name == zone || some(list(s.network), (n) => index(networks, n) >= 0) ||
 		    some(list(s.device), (dev) => receivers[dev]))
-			fail('防火墙区域或接口已被占用');
+			fail('The firewall zone or interface is already in use.');
 	});
 	plan.firewall.msdx_zone = {
 		'.type': 'zone', type: 'zte_msd', name: zone, network: networks,
@@ -186,21 +193,21 @@ for (let pkg, sections in plan) {
 		if (sections[id] && same(old, sections[id]))
 			continue;
 		if (pkg == 'network' && old['.type'] == 'device' && (used[old.name] || bridged[old.name]))
-			fail('其他网络仍在使用 ' + old.name);
+			fail('Another network still uses %s.', old.name);
 		if (!c.delete(pkg, id))
-			fail('无法清理 ' + id);
+			fail('Unable to remove %s.', id);
 		changed = true;
 	}
 	for (let id, section in sections) {
 		if (same(owned[pkg][id], section))
 			continue;
 		if (c.get(pkg, id))
-			fail('已有同名配置：' + id);
+			fail('Configuration section %s already exists.', id);
 		if (!c.set(pkg, id, section['.type']))
-			fail('无法创建 ' + id);
+			fail('Unable to create %s.', id);
 		for (let k, v in section)
 			if (k != '.type' && !c.set(pkg, id, k, v))
-				fail('无法配置 ' + id + '.' + k);
+				fail('Unable to configure %s.', id + '.' + k);
 		changed = true;
 	}
 	if (changed)
@@ -209,9 +216,9 @@ for (let pkg, sections in plan) {
 
 for (let pkg in dirty)
 	if (length(pending[pkg]))
-		fail('请先应用或撤销待处理的 ' + pkg + ' 更改');
+		fail('Apply or revert pending changes to %s first.', pkg);
 for (let pkg in dirty)
 	if (!c.commit(pkg))
-		fail('无法提交 ' + pkg);
+		fail('Unable to commit changes to %s.', pkg);
 if (length(dirty))
 	print('reload');

@@ -46,9 +46,13 @@ json_escape() {
 }
 
 fail_json() {
-	local msg="$*"
+	local msg="$*" fields=""
+	if [ "$#" -eq 2 ]; then
+		msg="$(printf "$1" "$2")"
+		fields="$(printf ',"msgid":"%s","argument":"%s"' "$(json_escape "$1")" "$(json_escape "$2")")"
+	fi
 	logger -t zte-iptv -p daemon.err "${msg}" 2>/dev/null || true
-	printf '{"ok":false,"error":"%s"}\n' "$(json_escape "${msg}")"
+	printf '{"ok":false,"error":"%s"%s}\n' "$(json_escape "$msg")" "$fields"
 	exit 1
 }
 
@@ -1371,7 +1375,7 @@ apply_config() {
 	# Also guard against assigning a managed receiver VLAN to the primary line.
 	for rvid in "$vlan_id" ${mcast_vlan}; do
 		if uci -q show network | grep '^network\.msdx_[0-9]*_dev\.name=' | grep -Fq "='$wan_dev.$rvid'"; then
-			fail_json "VLAN $wan_dev.$rvid 已由附加线路使用"
+			fail_json 'An additional network already uses VLAN %s.' "$wan_dev.$rvid"
 		fi
 	done
 
@@ -1929,13 +1933,17 @@ stop_omc_service() {
 
 sync_msd_networks() {
 	local result
-	result="$(ucode /usr/share/zte-iptv/msd-net.uc "$(detect_dsa_reserved_vids)")" ||
-		fail_json "${result:-附加线路配置失败}"
+	if ! result="$(ucode /usr/share/zte-iptv/msd-net.uc "$(detect_dsa_reserved_vids)")"; then
+		[ -n "$result" ] || fail_json "Failed to configure additional networks."
+		logger -t zte-iptv -p daemon.err "$result" 2>/dev/null || true
+		printf '%s\n' "$result"
+		exit 1
+	fi
 	[ "$result" = reload ] || [ -f "$STATE_DIR/msd-reload" ] || return 0
 	mkdir -p "$STATE_DIR"
 	touch "$STATE_DIR/msd-reload"
-	ubus call network reload >/dev/null 9>&- || fail_json "附加线路网络重载失败，请重新应用"
-	/sbin/fw4 reload >/dev/null 9>&- || fail_json "附加线路防火墙重载失败，请重新应用"
+	ubus call network reload >/dev/null 9>&- || fail_json "Failed to reload the network. Apply the changes again."
+	/sbin/fw4 reload >/dev/null 9>&- || fail_json "Failed to reload the firewall. Apply the changes again."
 	rm -f "$STATE_DIR/msd-reload"
 }
 
