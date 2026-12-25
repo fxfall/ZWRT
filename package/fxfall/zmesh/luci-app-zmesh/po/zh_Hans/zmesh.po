@@ -964,18 +964,6 @@ msgstr "组网模式"
 msgid "Node Role"
 msgstr "节点角色"
 
-msgid "Wireless Backhaul Pairing Support"
-msgstr "无线回程配对支持"
-
-msgid "Enable hidden wireless backhaul interface for button-pairing EasyMesh, TP-Link Mesh+, and ZTE agent nodes"
-msgstr "启用隐藏无线回程接口，支持 EasyMesh、TP-Link 易展及中兴子节点按键配对接入"
-
-msgid "Agent WAN Port Auto-Bridge"
-msgstr "子节点 WAN 口盲插"
-
-msgid "When joining as an agent, automatically bridge the WAN port into br-lan if the uplink cable is plugged into WAN"
-msgstr "作为子节点接入时，若上联网线插在 WAN 口则自动并入局域网网桥"
-
 msgid "Wireless Network Settings"
 msgstr "无线网络设置"
 
@@ -996,9 +984,6 @@ msgstr "显示密码"
 
 msgid "Hide Main Wi-Fi SSID"
 msgstr "隐藏主 Wi-Fi SSID"
-
-msgid "Enable Multi-Link Operation (MLO) for local Wi-Fi 7 radios and compatible agents"
-msgstr "对支持 Wi-Fi 7 的本机射频及兼容子节点启用多链路聚合 (MLO)"
 
 msgid "Wi-Fi 5 Compatibility Mode"
 msgstr "Wi-Fi 5 兼容模式"
@@ -1366,9 +1351,6 @@ msgstr "六"
 msgid "Sun"
 msgstr "日"
 
-msgid "FT-over-Air (Default)"
-msgstr "FT-over-Air（默认）"
-
 msgid "Wired first; auto-failover to wireless backhaul"
 msgstr "有线优先，断开后自动切换无线回程"
 
@@ -1609,9 +1591,6 @@ msgstr "802.11r 快速漫游 (FT)"
 msgid "Mobility Domain"
 msgstr "移动域 (Mobility Domain)"
 
-msgid "802.11r Transition Mode"
-msgstr "802.11r 切换模式"
-
 msgid "802.11k Neighbor Reports"
 msgstr "802.11k 邻居报告"
 
@@ -1656,15 +1635,6 @@ msgstr "新设备配对窗口门控"
 
 msgid "Only issue wireless credentials to new devices while the pairing window is open; paired agents auto-sync updates (recommended)"
 msgstr "仅在开启配对窗口期间向新设备下发无线凭据；已配对子节点可自动同步配置变更（建议开启）"
-
-msgid "ZTE MarketSign"
-msgstr "中兴市场码 (MarketSign)"
-
-msgid "Strict MarketSign Verification"
-msgstr "严格市场码校验"
-
-msgid "Disabled by default for compatibility with both retail and carrier ZTE devices"
-msgstr "默认关闭，以兼容零售版及运营商版中兴设备"
 
 msgid "Schedule Rules"
 msgstr "定时计划"

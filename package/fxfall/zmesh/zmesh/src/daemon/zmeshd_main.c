@@ -78,18 +78,15 @@ typedef enum {
 
 struct zmeshd_roam_cfg {
 	bool             smart_connect;
-	bool             mlo_enable;
 	bool             band_steering;
 	bool             roam_11k;
 	bool             roam_11v;
 	zmesh_11r_mode_t roam_11r_mode;
 	uint16_t         mobility_domain;
-	bool             ft_over_ds;
 	int8_t           roam_rssi_2g;
 	int8_t           roam_rssi_5g;
 	int8_t           roam_rssi_threshold;
 	int8_t           roam_hysteresis;
-	uint16_t         roam_cooldown_sec;
 	bool             roam_auto_steer;
 	bool             roam_force;
 	bool             fast_roam_offload;
@@ -427,18 +424,15 @@ static void init_default_roam_cfg(struct zmeshd_roam_cfg *rc)
 {
 	memset(rc, 0, sizeof(*rc));
 	rc->smart_connect       = true;
-	rc->mlo_enable          = true;
 	rc->band_steering       = true;
 	rc->roam_11k            = true;
 	rc->roam_11v            = true;
 	rc->roam_11r_mode       = ZMESH_11R_AUTO;
 	rc->mobility_domain     = 0x5A4DU;
-	rc->ft_over_ds          = false;
 	rc->roam_rssi_2g        = -78;
 	rc->roam_rssi_5g        = -74;
 	rc->roam_rssi_threshold = -74;
 	rc->roam_hysteresis     = 8;
-	rc->roam_cooldown_sec   = 45U;
 	rc->roam_auto_steer     = true;
 	rc->roam_force          = false;
 	rc->fast_roam_offload   = true;
@@ -1009,8 +1003,6 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 		st->roam_cfg.smart_connect = bv;
 		st->intent.split_band = !bv;
 	}
-	if (json_get_bool(buf, "mlo_enable", &bv))
-		st->roam_cfg.mlo_enable = bv;
 	if (json_get_bool(buf, "band_steering", &bv)) {
 		st->roam_cfg.band_steering = bv;
 		st->intent.band_steering = bv;
@@ -1040,8 +1032,6 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 		if (md > 0UL && md <= 0xFFFFUL)
 			st->roam_cfg.mobility_domain = (uint16_t)md;
 	}
-	if (json_get_bool(buf, "ft_over_ds", &bv))
-		st->roam_cfg.ft_over_ds = bv;
 	if (json_get_int(buf, "roam_rssi_2g", &iv) && iv >= -100 && iv <= -30)
 		st->roam_cfg.roam_rssi_2g = (int8_t)iv;
 	if (json_get_int(buf, "roam_rssi_5g", &iv) && iv >= -100 && iv <= -30)
@@ -1050,8 +1040,6 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
 		st->roam_cfg.roam_rssi_threshold = (int8_t)iv;
 	if (json_get_int(buf, "roam_hysteresis", &iv) && iv >= 2 && iv <= 25)
 		st->roam_cfg.roam_hysteresis = (int8_t)iv;
-	if (json_get_int(buf, "roam_cooldown", &iv) && iv >= 5 && iv <= 3600)
-		st->roam_cfg.roam_cooldown_sec = (uint16_t)iv;
 	if (json_get_bool(buf, "roam_auto_steer", &bv))
 		st->roam_cfg.roam_auto_steer = bv;
 	if (json_get_bool(buf, "roam_force", &bv))
