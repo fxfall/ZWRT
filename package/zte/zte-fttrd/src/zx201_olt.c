@@ -3604,6 +3604,20 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 			mask_changed = true;
 			continue;
 		}
+		/* A lone slave whose OMCI runs keep timing out can be left
+		 * with its OMCI stack wedged in O5, even though its PON
+		 * ranging still answers. With no other slave in service,
+		 * bounce the laser as a daemon restart does so both sides
+		 * start OMCI from scratch; zx201_relock() backs off.
+		 */
+		if (o->state == ONU_STATE_O5_OPERATION && !o->prov_phase &&
+		    fttr_onu_service_open(ctx, o) &&
+		    o->omci_timeouts >= FTTR_REREG_TIMEOUTS &&
+		    !zx201_other_onu_in_service(ctx, o) &&
+		    zx201_relock(ctx, o, mono_now, true)) {
+			mask_changed = true;
+			continue;
+		}
 		(void)zx201_reg_write(ctx, ZX201_REG_RSSI_TRIG,
 				      0xc100002bU | ((uint32_t)o->onu_id << 8));
 		usleep(1000);
