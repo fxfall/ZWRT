@@ -9,6 +9,11 @@
  * On a wifi-device zmesh_set_<opt> also keeps what was written: when the current
  * value differs from it, the user changed the option later and that value stays.
  *
+ *   --force        also sync an untouched default profile
+ *   --restore      put the saved user values back, drop the zmesh_* sections
+ *   --guest-check  exit 0 when this unit can run a guest network, else 1
+ *   --no-reload    commit without reloading anything
+ *
  * M5-T2 / FG-ZRM-19, 32, 35:
  *  - Deterministic Zero-Wire-Key FT-SAE wildcard R0KH/R1KH derivation:
  *      kh_key = LowerHex32(Trunc128(HMAC-SHA256(passphrase, "ZMESH-FT-KH-v1:" + mdid + ":" + vap_ssid)))
@@ -161,6 +166,212 @@ const uci = confdir ? cursor(confdir) : cursor();
 
 const ZMESH_UNSET = '__unset__';
 
+function reload_wifi() {
+	if (!dry_run && !no_reload)
+		system('ubus call network reload >/dev/null 2>&1 || (/sbin/wifi reload >/dev/null 2>&1 &)');
+}
+
+/* Guest and IoT APs, made by this script */
+function extra_section(sn) {
+	return index(sn, 'zmesh_guest_') == 0 || index(sn, 'zmesh_iot_') == 0;
+}
+
+/*
+ * The guest APs get a network of their own: a bridge without any LAN port, a
+ * DHCP pool and a firewall zone that only leads to the WAN zone. Rules on
+ * br-lan would not do, the hardware forwards inside a bridge on its own.
+ * Everything here has a fixed section name, so it can be taken away again
+ * without touching networks of the user.
+ */
+const GUEST_NET = 'zmesh_guest';
+const GUEST_DEV = 'br-zmguest';
+const GUEST_ZONE = 'zmguest';
+const GUEST_SECTIONS = {
+	network: [ 'zmesh_guest_dev', GUEST_NET ],
+	dhcp: [ GUEST_NET ],
+	firewall: [ 'zmesh_guest_zone', 'zmesh_guest_wan', 'zmesh_guest_dhcp',
+		    'zmesh_guest_dns', 'zmesh_guest_dhcpv6', 'zmesh_guest_icmpv6' ]
+};
+
+function as_list(v) {
+	if (type(v) == 'array')
+		return v;
+	return filter(split(trim('' + (v ?? '')), /\s+/), (x) => length(x) > 0);
+}
+
+/* Zones that zte-fttr-mgmt and zte-pon-mgmt make to reach other units: masqueraded too, no way out */
+const MGMT_ZONES = [ 'fttr_mgmtdn', 'pon_mgmt' ];
+
+/* The WAN zone LAN traffic is routed to; null: this unit is no router */
+function guest_wan_zone() {
+	if (!uci.load('network') || !uci.load('firewall'))
+		return null;
+	const lan = uci.get_all('network', 'lan') || {};
+	/* An access point has its address from, or its gateway in, the LAN */
+	if ((lan.proto || 'static') != 'static' || length('' + (lan.gateway ?? '')))
+		return null;
+	const zones = [];
+	uci.foreach('firewall', 'zone', (s) => { push(zones, s); });
+	const lan_zone = filter(zones, (z) => 'lan' in as_list(z.network))[0];
+	if (!lan_zone)
+		return null;
+	const dests = {};
+	uci.foreach('firewall', 'forwarding', (s) => {
+		if (s.src == lan_zone.name && s.enabled != '0')
+			dests[s.dest] = true;
+	});
+	const wan = filter(zones, (z) => z != lan_zone && dests[z.name] &&
+		(z.name == 'wan' || z.masq == '1') && !(z.name in MGMT_ZONES) &&
+		length(filter(as_list(z.network), (n) => {
+			const i = uci.get_all('network', n);
+			return i && i['.type'] == 'interface' && i.disabled != '1' &&
+				i.proto != 'none' && i.proto != 'wireguard';
+		})) > 0);
+	return (filter(wan, (z) => z.name == 'wan')[0] || wan[0])?.name;
+}
+
+function ip4_num(s) {
+	const m = match('' + (s ?? ''), /^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$/);
+	return m ? +m[1] * 16777216 + +m[2] * 65536 + +m[3] * 256 + +m[4] : null;
+}
+
+/* A /24 that no other network of this unit uses, the present one if it still fits */
+function guest_addr() {
+	const used = [];
+	const add = (addr, mask) => {
+		const a = split('' + (addr ?? ''), '/');
+		const ip = ip4_num(a[0]);
+		let plen = (a[1] != null) ? +a[1] : (type(mask) == 'int') ? mask : 24;
+		const mn = (a[1] == null && type(mask) != 'int') ? ip4_num(mask) : null;
+		if (mn != null)
+			for (plen = 0; plen < 32 && (mn & (1 << (31 - plen))); plen++);
+		if (ip == null || !(plen > 0 && plen <= 32))
+			return;
+		const size = 1 << (32 - ((plen > 24) ? 24 : plen));
+		push(used, { from: ip - ip % size, to: ip - ip % size + size });
+	};
+	uci.foreach('network', 'interface', (s) => {
+		if (s['.name'] != GUEST_NET)
+			for (let a in as_list(s.ipaddr))
+				add(a, s.netmask);
+	});
+	if (!confdir) {
+		/* Also addresses given by an upstream router */
+		try {
+			for (let i in require('ubus').connect()?.call('network.interface', 'dump')?.interface)
+				if (i.interface != GUEST_NET)
+					for (let a in i['ipv4-address'])
+						add(a.address, a.mask);
+		} catch (e) {}
+	}
+	const free = (ip) => {
+		const n = ip4_num(ip);
+		return n != null && !length(filter(used, (u) => n >= u.from && n < u.to));
+	};
+	const cur = uci.get('network', GUEST_NET, 'ipaddr');
+	if (cur && free(cur))
+		return cur;
+	for (let net in [ '192.168', '10.254' ])
+		for (let i = 60; i < 250; i++)
+			if (free(`${net}.${i}.1`))
+				return `${net}.${i}.1`;
+	return null;
+}
+
+/* Write @want into its section; false: it was there like this already */
+function put_section(conf, sn, stype, want) {
+	const cur = uci.get_all(conf, sn);
+	let dirty = false;
+	if (!cur || cur['.type'] != stype) {
+		if (cur)
+			uci.delete(conf, sn);
+		uci.set(conf, sn, stype);
+		dirty = true;
+	}
+	for (let k, v in want) {
+		if (!dirty && sprintf('%J', cur?.[k]) == sprintf('%J', v))
+			continue;
+		uci.set(conf, sn, k, v);
+		dirty = true;
+	}
+	return dirty;
+}
+
+/* Firewall first: it knows the bridge by name, before a client can use it */
+function guest_net_reload(dirty) {
+	if (no_reload || dry_run)
+		return;
+	if (dirty.firewall)
+		system('/etc/init.d/firewall reload >/dev/null 2>&1');
+	if (dirty.network)
+		system('ubus call network reload >/dev/null 2>&1');
+	if (dirty.dhcp)
+		system('/etc/init.d/dnsmasq reload >/dev/null 2>&1; [ ! -x /etc/init.d/odhcpd ] || /etc/init.d/odhcpd reload >/dev/null 2>&1');
+}
+
+function guest_net_up(wan) {
+	uci.load('dhcp');
+	const ip = guest_addr();
+	if (!ip)
+		return false;
+	const dirty = {};
+	const put = (conf, sn, stype, want) => {
+		if (put_section(conf, sn, stype, want))
+			dirty[conf] = true;
+	};
+	put('network', 'zmesh_guest_dev', 'device', { name: GUEST_DEV, type: 'bridge', bridge_empty: '1' });
+	put('network', GUEST_NET, 'interface', {
+		device: GUEST_DEV, proto: 'static', ipaddr: ip, netmask: '255.255.255.0', ip6assign: '64'
+	});
+	put('dhcp', GUEST_NET, 'dhcp', {
+		interface: GUEST_NET, start: '10', limit: '240', leasetime: '2h', ra: 'server', dhcpv6: 'server'
+	});
+	put('firewall', 'zmesh_guest_zone', 'zone', {
+		name: GUEST_ZONE, network: [ GUEST_NET ], device: [ GUEST_DEV ],
+		input: 'REJECT', output: 'ACCEPT', forward: 'REJECT'
+	});
+	put('firewall', 'zmesh_guest_wan', 'forwarding', { src: GUEST_ZONE, dest: wan });
+	put('firewall', 'zmesh_guest_dhcp', 'rule', {
+		name: 'ZMesh-Guest-DHCP', src: GUEST_ZONE, family: 'ipv4', proto: 'udp', dest_port: '67', target: 'ACCEPT'
+	});
+	put('firewall', 'zmesh_guest_dns', 'rule', {
+		name: 'ZMesh-Guest-DNS', src: GUEST_ZONE, proto: 'tcp udp', dest_port: '53', target: 'ACCEPT'
+	});
+	put('firewall', 'zmesh_guest_dhcpv6', 'rule', {
+		name: 'ZMesh-Guest-DHCPv6', src: GUEST_ZONE, family: 'ipv6', proto: 'udp', dest_port: '547', target: 'ACCEPT'
+	});
+	/* Without these no IPv6 address and no neighbour is found */
+	put('firewall', 'zmesh_guest_icmpv6', 'rule', {
+		name: 'ZMesh-Guest-ICMPv6', src: GUEST_ZONE, family: 'ipv6', proto: 'icmp',
+		icmp_type: [ 'router-solicitation', 'neighbour-solicitation', 'neighbour-advertisement' ],
+		target: 'ACCEPT'
+	});
+	for (let conf in dirty)
+		uci.commit(conf);
+	guest_net_reload(dirty);
+	return true;
+}
+
+function guest_net_down() {
+	const dirty = {};
+	for (let conf, secs in GUEST_SECTIONS) {
+		if (!uci.load(conf))
+			continue;
+		for (let sn in secs) {
+			if (!uci.get(conf, sn))
+				continue;
+			uci.delete(conf, sn);
+			dirty[conf] = true;
+		}
+		if (dirty[conf])
+			uci.commit(conf);
+	}
+	guest_net_reload(dirty);
+}
+
+if ('--guest-check' in ARGV)
+	exit(guest_wan_zone() ? 0 : 1);
+
 if (do_restore) {
 	let rchanged = false;
 	uci.load('wireless');
@@ -169,7 +380,7 @@ if (do_restore) {
 	const set_marks = [];
 	uci.foreach('wireless', 'wifi-iface', (s) => {
 		const sn = s['.name'] || '';
-		if (index(sn, 'zmesh_guest_') == 0 || index(sn, 'zmesh_iot_') == 0) {
+		if (extra_section(sn)) {
 			push(del_secs, sn);
 			return;
 		}
@@ -215,16 +426,33 @@ if (do_restore) {
 	}
 	if (rchanged) {
 		uci.commit('wireless');
-		if (!dry_run && !no_reload)
-			system('ubus call network reload >/dev/null 2>&1 || (/sbin/wifi reload >/dev/null 2>&1 &)');
+		reload_wifi();
 	}
+	guest_net_down();
 	exit(0);
 }
 
 uci.load('zmesh');
 const g = uci.get_all('zmesh', 'global') || {};
 
-if (g.enabled != '1' || g.role == 'agent' || g.fttr_slave == '1')
+if (g.role == 'agent' || g.fttr_slave == '1') {
+	/* Left from the time as a controller: zmesh-agent would take them for its own APs */
+	const left = [];
+	uci.load('wireless');
+	uci.foreach('wireless', 'wifi-iface', (s) => {
+		if (extra_section(s['.name'] || ''))
+			push(left, s['.name']);
+	});
+	for (let sn in left)
+		uci.delete('wireless', sn);
+	if (length(left)) {
+		uci.commit('wireless');
+		reload_wifi();
+	}
+	guest_net_down();
+	exit(0);
+}
+if (g.enabled != '1')
 	exit(0);
 
 const ssid = trim('' + (g.ssid || ''));
@@ -661,6 +889,19 @@ function normalize_sec(req_enc, req_key, band) {
 }
 
 /*
+ * Security of a guest or IoT AP: no key is open by choice, null for a key
+ * hostapd would refuse. The caller then leaves the AP out, it is never opened.
+ */
+function extra_sec(k) {
+	const n = length(k);
+	if (!n)
+		return { enc: 'none', key: '' };
+	if ((n >= 8 && n <= 63) || (n == 64 && match(k, /^[0-9a-fA-F]+$/)))
+		return { enc: 'psk2', key: k };
+	return null;
+}
+
+/*
  * M5-T1: Resolve tri-state roam_11r ('auto' | '0' | '1') via live zmeshd
  * ft_runtime.json, falling back to persisted roam_cluster_state.json at boot.
  */
@@ -706,20 +947,54 @@ const acl_mode = trim('' + (g.acl_mode || 'disabled'));
 const raw_acl = g.acl_mac;
 const acl_list = (type(raw_acl) == 'array') ? raw_acl : (raw_acl ? [ raw_acl ] : []);
 
-const guest_en = (g.guest_enabled == '1' && length(trim('' + (g.guest_ssid || ''))) > 0);
+let guest_en = (g.guest_enabled == '1' && length(trim('' + (g.guest_ssid || ''))) > 0);
 const guest_ssid = trim('' + (g.guest_ssid || 'ZMesh-Guest'));
 const guest_key = trim('' + (g.guest_key || g.guest_passphrase || ''));
 const iot_en = (g.iot_enabled == '1' && length(trim('' + (g.iot_ssid || ''))) > 0);
 const iot_ssid = trim('' + (g.iot_ssid || 'ZMesh-IoT'));
 const iot_key = trim('' + (g.iot_key || g.iot_passphrase || ''));
 
+/* No router, no guest network: in the home LAN a guest would reach everything */
+const guest_wan = guest_en ? guest_wan_zone() : null;
+if (guest_en && !guest_wan) {
+	warn('sync-local-wifi: this unit does not route to a WAN, guest Wi-Fi not started\n');
+	guest_en = false;
+}
+/* A key hostapd would refuse: no AP, no network either */
+if (guest_en && !extra_sec(guest_key))
+	guest_en = false;
+if (guest_en && !guest_net_up(guest_wan)) {
+	warn('sync-local-wifi: no free address range, guest Wi-Fi not started\n');
+	guest_en = false;
+}
+
 const all_ifaces = [];
 uci.foreach('wireless', 'wifi-iface', (s) => {
 	push(all_ifaces, s);
 });
 
-const keep_guest = {};
-const keep_iot = {};
+const keep_extra = {};
+
+/* Guest or IoT AP on radio @dev; @sec null: not possible as asked */
+function put_extra_ap(sn, dev, opts, sec) {
+	if (!sec)
+		return;
+	keep_extra[sn] = true;
+	if (!uci.get('wireless', sn)) {
+		uci.set('wireless', sn, 'wifi-iface');
+		changed = true;
+	}
+	set_if_diff(sn, 'device', dev);
+	set_if_diff(sn, 'mode', 'ap');
+	for (let k, v in opts)
+		set_if_diff(sn, k, v);
+	set_if_diff(sn, 'encryption', sec.enc);
+	if (sec.enc == 'none')
+		del_if_set(sn, 'key');
+	else
+		set_if_diff(sn, 'key', sec.key);
+	set_if_diff(sn, 'disabled', '0');
+}
 
 for (let r in radios) {
 	const dev = r.name;
@@ -735,7 +1010,7 @@ for (let r in radios) {
 		if (s.device != dev || s.mode != 'ap')
 			continue;
 		const sn = s['.name'] || '';
-		if (index(sn, 'zmesh_guest_') == 0 || index(sn, 'zmesh_iot_') == 0 ||
+		if (extra_section(sn) ||
 		    index(sn, 'zmesh_extra_') == 0 || index(sn, 'zmesh_bh_') == 0)
 			continue;
 		if (s.network && s.network != 'lan')
@@ -806,55 +1081,19 @@ for (let r in radios) {
 		}
 	}
 
-	if (guest_en && (band == '2g' || band == '5g')) {
-		const gsec = `zmesh_guest_${dev}`;
-		keep_guest[gsec] = true;
-		if (!uci.get('wireless', gsec)) {
-			uci.set('wireless', gsec, 'wifi-iface');
-			changed = true;
-		}
-		const gcfg = normalize_sec(length(guest_key) >= 8 ? 'psk2' : 'none', guest_key, band);
-		set_if_diff(gsec, 'device', dev);
-		set_if_diff(gsec, 'network', 'lan');
-		set_if_diff(gsec, 'mode', 'ap');
-		set_if_diff(gsec, 'ssid', guest_ssid);
-		set_if_diff(gsec, 'encryption', gcfg.enc);
-		if (gcfg.enc == 'none')
-			del_if_set(gsec, 'key');
-		else
-			set_if_diff(gsec, 'key', gcfg.key);
-		set_if_diff(gsec, 'isolate', '1');
-		set_if_diff(gsec, 'disabled', '0');
-	}
-
-	if (iot_en && band == '2g') {
-		const isec = `zmesh_iot_${dev}`;
-		keep_iot[isec] = true;
-		if (!uci.get('wireless', isec)) {
-			uci.set('wireless', isec, 'wifi-iface');
-			changed = true;
-		}
-		const icfg = normalize_sec(length(iot_key) >= 8 ? 'psk2' : 'none', iot_key, band);
-		set_if_diff(isec, 'device', dev);
-		set_if_diff(isec, 'network', 'lan');
-		set_if_diff(isec, 'mode', 'ap');
-		set_if_diff(isec, 'ssid', iot_ssid);
-		set_if_diff(isec, 'encryption', icfg.enc);
-		if (icfg.enc == 'none')
-			del_if_set(isec, 'key');
-		else
-			set_if_diff(isec, 'key', icfg.key);
-		set_if_diff(isec, 'disabled', '0');
-	}
+	if (guest_en && (band == '2g' || band == '5g'))
+		put_extra_ap(`zmesh_guest_${dev}`, dev, {
+			network: GUEST_NET, ssid: guest_ssid, isolate: '1'
+		}, extra_sec(guest_key));
+	if (iot_en && band == '2g')
+		put_extra_ap(`zmesh_iot_${dev}`, dev, {
+			network: 'lan', ssid: iot_ssid
+		}, extra_sec(iot_key));
 }
 
 for (let s in all_ifaces) {
 	const sn = s['.name'] || '';
-	if (index(sn, 'zmesh_guest_') == 0 && !keep_guest[sn]) {
-		uci.delete('wireless', sn);
-		changed = true;
-	}
-	if (index(sn, 'zmesh_iot_') == 0 && !keep_iot[sn]) {
+	if (extra_section(sn) && !keep_extra[sn]) {
 		uci.delete('wireless', sn);
 		changed = true;
 	}
@@ -869,6 +1108,8 @@ if (waiting) {
 } else {
 	unlink(WAIT_FILE);
 }
-if (changed && !dry_run && !no_reload)
-	system('ubus call network reload >/dev/null 2>&1 || (/sbin/wifi reload >/dev/null 2>&1 &)');
+if (changed)
+	reload_wifi();
+if (!guest_en)
+	guest_net_down();
 exit(0);

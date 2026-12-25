@@ -153,7 +153,8 @@ return view.extend({
 			iotBox.style.display = iotEn.checked ? 'flex' : 'none';
 		});
 
-		var guestEn = E('input', { 'type': 'checkbox', 'checked': cfg.guest_enabled ? 'checked' : null });
+		var guestOk = cfg.guest_supported !== false;
+		var guestEn = E('input', { 'type': 'checkbox', 'checked': (guestOk && cfg.guest_enabled) ? 'checked' : null });
 		var guestSsid = E('input', { 'class': 'zmesh-input', 'type': 'text', 'value': cfg.guest_ssid || 'ZMesh-Guest' });
 		var guestKey = E('input', { 'class': 'zmesh-input', 'type': 'password', 'value': cfg.guest_key || '', 'placeholder': _('Leave empty for Open Guest Wi-Fi, or enter an 8~63 char passphrase') });
 		var guestDurSel = E('select', { 'class': 'zmesh-select' }, [
@@ -163,7 +164,7 @@ return view.extend({
 			E('option', { 'value': '8', 'selected': Number(cfg.guest_duration_hours) === 8 ? 'selected' : null }, _('Auto-off after 8 hours')),
 			E('option', { 'value': '24', 'selected': Number(cfg.guest_duration_hours) === 24 ? 'selected' : null }, _('Auto-off after 24 hours'))
 		]);
-		var guestBox = E('div', { 'style': 'display:' + (cfg.guest_enabled ? 'flex' : 'none') + ';flex-direction:column;gap:12px;' }, [
+		var guestBox = E('div', { 'style': 'display:' + (guestEn.checked ? 'flex' : 'none') + ';flex-direction:column;gap:12px;' }, [
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Guest Wi-Fi SSID')), guestSsid ]),
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Guest Wi-Fi Passphrase')), guestKey ]),
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Guest Auto-Off Timer')), guestDurSel ])
@@ -281,7 +282,7 @@ return view.extend({
 				hiddenChk, mloChk, wifi5CompatChk, iotEn, iotSsid, iotKey,
 				guestEn, guestSsid, guestKey, guestDurSel, addBssBtn
 			].forEach(function(el) {
-				if (lock)
+				if (lock || (el === guestEn && !guestOk))
 					el.setAttribute('disabled', 'disabled');
 				else
 					el.removeAttribute('disabled');
@@ -445,7 +446,14 @@ return view.extend({
 						])
 					]),
 					iotBox,
-					E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Guest Wi-Fi')), guestEn ]),
+					E('div', { 'class': 'zmesh-row' }, [
+						E('label', {}, _('Guest Wi-Fi')),
+						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
+							guestEn,
+							(' ' + (guestOk ? _('Guests reach the Internet only, not the home network. Runs on this unit only, not on the nodes')
+								: _('Not available: this unit does not route (for example access point mode), so guests could not be kept out of the home network')))
+						])
+					]),
 					guestBox
 				])
 			]),

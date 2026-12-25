@@ -2085,3 +2085,9 @@ msgstr "对本机和所有节点生效。只想关闭某一个节点的频段，
 
 msgid "This band is switched off for all nodes in Quick Setup."
 msgstr "该频段已在「快速设置」中对所有节点关闭。"
+
+msgid "Guests reach the Internet only, not the home network. Runs on this unit only, not on the nodes"
+msgstr "访客只能上网，不能访问家庭网络。仅在本机开启，不下发到子节点"
+
+msgid "Not available: this unit does not route (for example access point mode), so guests could not be kept out of the home network"
+msgstr "不可用：本机没有做路由（例如 AP 模式），无法把访客与家庭网络隔开"

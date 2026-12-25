@@ -489,6 +489,12 @@ function reload_zmeshd_conf() {
 	system('/etc/init.d/zmeshd reload >/dev/null 2>&1');
 }
 
+/* Guests need a unit that routes: only there they can be kept out of the home LAN */
+function guest_possible() {
+	return !access('/usr/libexec/zmesh/sync-local-wifi') ||
+	       system('/usr/libexec/zmesh/sync-local-wifi --guest-check >/dev/null 2>&1') == 0;
+}
+
 function ensure_zmeshd(want_en, wait_ready, sync_ssid) {
 	if (!want_en) {
 		/*
@@ -3004,6 +3010,7 @@ const methods = {
 				iot_ssid: g.iot_ssid || (ssid_base + '-IoT'),
 				iot_key: g.iot_key || '',
 				beacon_interval: +(g.beacon_interval || 100),
+				guest_supported: guest_possible(),
 				guest_enabled: g.guest_enabled == '1',
 				guest_ssid: g.guest_ssid || 'ZMesh-Guest',
 				guest_key: g.guest_key || '',
@@ -3260,6 +3267,8 @@ const methods = {
 			const g_dur = +(p.guest_duration_hours ?? 0);
 			if (g_dur < 0 || g_dur > 168)
 				return { ok: false, error: '访客网络限时需在 0..168 小时之间（0 表示长期开启）' };
+			if (guest_en && want_en && role in [ 'controller', 'auto' ] && !guest_possible())
+				return { ok: false, error: '本机没有做路由（例如 AP 模式），访客无法与家庭网络隔开，不能开启访客 Wi-Fi' };
 			if (guest_en) {
 				const g_err = validate_ssid_bytes(g_ssid, 32, '访客 Wi-Fi 名称');
 				if (g_err)

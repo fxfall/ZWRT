@@ -1981,3 +1981,9 @@ msgstr ""
 
 msgid "This band is switched off for all nodes in Quick Setup."
 msgstr ""
+
+msgid "Guests reach the Internet only, not the home network. Runs on this unit only, not on the nodes"
+msgstr ""
+
+msgid "Not available: this unit does not route (for example access point mode), so guests could not be kept out of the home network"
+msgstr ""

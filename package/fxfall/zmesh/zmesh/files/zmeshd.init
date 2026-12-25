@@ -442,12 +442,23 @@ restore_local_wifi_if_disabled() {
 	fi
 }
 
+# An agent or FTTR slave gets its Wi-Fi from the controller: guest and IoT APs
+# from its time as a controller go away, zmesh-agent would run them as its own
+drop_controller_aps() {
+	grep -qE 'zmesh_(guest|iot)_' /etc/config/wireless /etc/config/network 2>/dev/null || return 0
+	[ "$(uci_bool "$(uci -q get zmesh.global.fttr_slave)" 0)" = 1 ] || \
+		[ "$(uci -q get zmesh.global.role)" = agent ] || return 0
+	[ ! -x /usr/libexec/zmesh/sync-local-wifi ] || \
+		/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1 || true
+}
+
 start_service() {
 	local enabled role bridge ssid psk enc udp_port mod_dir profile_dir hook_dir ubus_user ubus_pass
 	config_load zmesh
 	config_get_bool enabled global enabled 1
 	generate_roompon_conf
 	[ "$enabled" -eq 1 ] || restore_local_wifi_if_disabled
+	drop_controller_aps
 	case "$(zmesh_mode)" in
 	off) return 0 ;;
 	mgmt) start_mgmt_only; return 0 ;;
@@ -505,6 +516,7 @@ reload_service() {
 	local enabled role mode
 	config_load zmesh
 	config_get_bool enabled global enabled 1
+	drop_controller_aps
 	mode=$(zmesh_mode)
 	if [ "$enabled" -ne 1 ] && [ "$mode" = off ]; then
 		if enabled; then
