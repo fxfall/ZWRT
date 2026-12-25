@@ -17,7 +17,7 @@
 | **Flash** | 256 MiB SPI-NAND（128 KiB PEB） | 原厂只读分区 + BootWeb 保留区 + 185 MiB 统一 UBI，详见[分区布局](#2-分区布局) |
 | **2.5G 网口（`lan1`）** | ZTE ZX279051 / RTL8226B @ MDIO0 PHY1 | 经 ZX279201A XMAC3（`2500base-x`/`sgmii`）接 SoC `eth0`（10GBASE-R，UNI57）；`preferred-slave` 时钟角色 |
 | **1G 网口（`lan2..lan4`）** | 内置 GE PHY `0xb/0xc/0xd` @ MDIO0 | 直连 SMAC1..3，由 `zx279133-ge` 管理 |
-| **Wi-Fi 6（DBDC）** | MT7916（PCIe0 HIF2 `14c3:790a` + PCIe1 主控 `14c3:7906`） | `mt7915e` + 32 MiB WOE DDR（`0x93000000`）0-CPU 卸载；硬件 BA Reorder（M0–M6 加固、自动 BA、Per-STA 硬件 AQL、卡死自动回退软件重排）；校准由 `zte-wlan-caldata` 从 `/dev/mtd3(wlan)` 只读提取 |
+| **Wi-Fi 6（DBDC）** | MT7916（PCIe0 HIF2 `14c3:790a` + PCIe1 主控 `14c3:7906`） | `mt7915e` + 32 MiB WOE DDR（`0x93000000`）NPU Offload（Zero-CPU 卸载）；硬件 BA Reorder（M0–M6 加固、自动 BA、Per-STA 硬件 AQL、卡死自动回退软件重排）；校准由 `zte-wlan-caldata` 从 `/dev/mtd3(wlan)` 只读提取 |
 | **NPU 硬件转发** | `zx279133-eth`（19000000.ethernet） | 4-way DDR 流表 + Cuckoo Hash + 硬件老化；与 WOE Wi-Fi 卸载、ZX279201 UNI56/57 卸载共存 |
 | **硬件加解密** | BTTL SEC + TRNG（`zx279133-ipsec`） | 200 MHz，24 种算法 + `hw-aes-gcm-sg-zc`；PD1..PD3 被原厂 TrustZone 锁定，自动降级为 `1Q-Mux(PD0)` 复用模式（cached arena / 0-IRQ PD0-mux / PD0 队列满自动排队 backlog / NIC SG-GSO） |
 | **PON / FTTR** | GN28L95 (XG-PON) + GN25L95 (GPON) / UX3326 (FTTR) | 纯二级路由场景默认关闭光发射（`npu-pon disable_tx=1`）；不安装 `zte-fttrd`、`zte-meshd` 及 PON/FTTR/Mesh LuCI 页面 |
@@ -61,7 +61,7 @@
 - **版本与横幅**：固件显示为 `ImmortalWrt 25.12-G7615AV5 (YYYY.MM.DD-<sha>) / LuCI openwrt-25.12 branch ...`，SSH 登录横幅恢复为官方 ImmortalWrt 风格。
 - **预装**：`luci-theme-bootstrap`、`cpufreq`、`adguardhome`、`kmod-tcp-bbr`、`bind-dig`、`curl`、`htop`、`iperf3`、`openssh-sftp-server`。
 - **排除**：`luci-theme-design`、`luci-app-cpufreq`、`luci-i18n-cpufreq-zh-cn`、`ttyd`、`usteer`、`wireguard-tools`、`luci-proto-wireguard`、`gre`、`luci-proto-gre`、`6in4`、`6rd`、`ds-lite`、`xfrm`、`luci-proto-xfrm`、`kmod-macsec`、`zte-fttrd`、`zte-meshd`、`kmod-nft-fullcone`、`zram-swap`、`kmod-zram`、`luci-app-fwupdate`、`fwupdate`（注：隧道类内核模块因被 `kmod-zte-fnoffload` 硬件流表卸载强依赖而保留在内核中）。
-- **G7615AV5 自定义 UI**：使用轻量只读的 `luci-app-zte-npu-status`（`Status → NPU Offload` + `Status → Overview` 摘要），直接读取内核 `debugfs` 展示 NPU 流表、WOE、BA Reorder 与温控；不安装 `luci-app-zte-sqm`、`sqm-npu-policy`、`npu-qos`、`luci-app-zte-pon`(+i18n)、`luci-app-zte-fttr`、`luci-app-zte-mesh`。
+- **G7615AV5 自定义 UI**：使用轻量只读的 `luci-app-zte-npu-status`（`Status → NPU Offload` 中的 `Wi-Fi WOE NPU Offload (Zero-CPU)` 与实时 SVG 吞吐图 + `Status → Overview` 摘要），直接读取内核 `debugfs` 展示 NPU 流表、WOE、BA Reorder 与温控；不安装 `luci-app-zte-sqm`、`sqm-npu-policy`、`npu-qos`、`luci-app-zte-pon`(+i18n)、`luci-app-zte-fttr`、`luci-app-zte-mesh`。
   - 底层 NPU 硬件转发（`kmod-zte-npu` / `kmod-zte-fnoffload`）与 `zte-pon-tools` 仍保留；其他板卡不受影响。
 - **LuCI / 软件源**：`feeds.conf.default` 使用官方 `immortalwrt/luci`（`openwrt-25.12`，pin `3724a7e1`）与 `immortalwrt/packages`；默认 APK 镜像为 `downloads.immortalwrt.org`。
 - **NTP**：`97-zte-ntp-defaults` 在旧配置缺失 `system.ntp.server` 时补入国内优先的 NTP 列表，避免时钟停留在构建时间导致 Shadowsocks AEAD-2022 握手失败；上游 `default-settings` 保证非默认 NTP 列表不会被覆盖。
@@ -79,7 +79,8 @@
 ### 3.3 关键驱动与卸载特性
 
 - 内核：Linux 7.3.10 + ZX279133/ZX279201 平台补丁（NPU、WOE、IPsec、2.5G PHY、硬件桥、PPU）。
-- MT7916 WOE：M0–M6 融合加固、WA 自动 BA、Per-STA 硬件 AQL、WOE L1/full SER 时序修复；**WOE 重排卡死自动回退软件重排**（`zte_woe_reorder_heal=0` 可关闭）。
+- MT7916 WOE：M0–M6 融合加固、WA 自动 BA、Per-STA 硬件 AQL、WOE L1/full SER 时序修复；ZX279133 WOE `CPU_DMAD` 中断合并（`THD=16`）与 `zx133_woe_tx_irq()` 热路径锁/MMIO 合并、TKPLA 普通优先级 tasklet；**WOE 重排卡死自动回退软件重排**（`zte_woe_desync_ms=5000`、`MIN_AIR_US=8000`、误报秒回切降级 `dev_dbg`，`zte_woe_reorder_heal=0` 可关闭）。
+- 双核 IRQ 分核：`zx279132-cpufreq` 新增双核 ZX279133 静态中断亲和性分配（CPU0 承接 `ethernet` + `zx279133-idm-local` + `mt7915e-hif`，CPU1 承接 `mt7915e` + `zx-woe-tx/rx` + `zx279133-idm-wifi`），避免默认全挤在 CPU1。
 - 网络卸载：4-way DDR hash 流表 + companion 端口 pacing；tunnel netdev 作为 software-only flowtable 成员；IPv6 路由 UDP checksum 0xffff 保真；纯硬件流表转发（不装 `sqm-npu-policy`/`npu-qos`）。
 - 硬件加解密：BTTL SEC cached arena / 0-IRQ PD0-mux、PD0 队列满 `MAY_BACKLOG` 自动排队修复（上游 #533）、NIC SG/GSO。
 - BootWeb 统一 UBI sysupgrade（上游 #403 版本，含 FIT magic / rootfs 类型 / 容量预算校验）。
@@ -139,7 +140,7 @@ target/linux/zte/patches-7.3/
   ├── 257-crypto-zx279133-ipsec.patch                          # BTTL SEC 硬件加解密
   ├── 258-crypto-zx279133-ipsec-ktls-opt.patch                 # PD0 复用优化与 SEC 队列满 backlog 排队
   ├── 260-net-phy-zx279051.patch                               # ZX279051 2.5G PHY 驱动（含千兆降速修复）
-  ├── 428-net-zx279133-wifi-woe-offload.patch                  # WOE 0-CPU 卸载、M0–M6 加固、硬件 BA Reorder / 软件重排回退
+  ├── 428-net-zx279133-wifi-woe-offload.patch                  # WOE NPU Offload（Zero-CPU）、TX IRQ 合并、M0–M6 加固、硬件 BA Reorder / 软件重排回退
   ├── 431-net-zx279133-10gbaser-qmg32b-companion.patch         # ZX279201 10GBASE-R 伴生交换机通道
   ├── 737-net-zx279133-v3-zfp-debrand-phy-pon-tnl-mesh.patch   # ZFP4/PPU 硬化、PON 与 reorder 调试
   ├── 739-net-zx279133-fttr-uni56-datapath.patch               # FTTR UNI56 数据路径（内核侧）
@@ -147,6 +148,8 @@ target/linux/zte/patches-7.3/
 package/kernel/mt76/                                           # MT7916 驱动与 200-zte-mt7915-woe-0cpu-offload.patch
 package/zte/luci-app-zte-npu-status/                           # 极简只读 Status -> NPU Offload 与首页摘要
 package/zte/zte-wlan-caldata/                                  # preinit / hotplug Wi-Fi 校准提取
+target/linux/zte/zx279133/base-files/etc/init.d/
+  └── zx279132-cpufreq                                         # 双核 ZX279133 / 四核 ZX279132 静态 IRQ 分核与 conntrack 自适应调优
 target/linux/zte/zx279133/base-files/etc/uci-defaults/
   └── 97-zte-ntp-defaults                                      # NTP 服务器兜底
 ```
@@ -164,6 +167,7 @@ target/linux/zte/zx279133/base-files/etc/uci-defaults/
 | `eth0 (uninitialized): fixed link full duplex 10000Mbps not recognised` | Linux `phylink` 解析 10G `fixed-link` 的常规日志噪音，随后正常以 `10Gbps/Full` 拉起 |
 | `i2c i2c-1: Not I2C compliant: can't read SCL` | 辅助 GPON 光模块总线 `i2c-gpon-bob` 使用 `i2c-gpio,scl-output-only`（匹配原厂焊盘） |
 | `hostapd: ACS: Survey for freq xxxx is missing noise floor` | 上游 `mt7915e` 在部分信道不上报底噪的常见现象，不影响 ACS 选道 |
+| `mt7915-woe: wcid ... HW->SW reorder` / `SW->HW reorder` | WOE 硬件 BA 重排自愈保护机制：检测到窗口失步时临时切回 `mt76` 软件重排防断流，对齐后自动切回硬件重排 |
 
 ---
 
