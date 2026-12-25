@@ -589,15 +589,6 @@ msgstr "多主控冲突告警：检测到另一台主控（"
 msgid ") also has pairing active. This device is locked as controller and will not demote; to adopt the other device as an agent, unbind or reset it first."
 msgstr "）也在发起配对。本机已锁定主控不会降级；如需纳管对方为子节点，请先解绑或重置对方。"
 
-msgid "Scheduled Quiet Hours active: fronthaul Wi-Fi across the mesh is sleeping on schedule (802.11s/WDS/wired backhaul remains online and will auto-resume)."
-msgstr "当前处于【定时静音时段】，全网前传 Wi-Fi 已按计划休眠（802.11s/WDS/有线回程保持在线，到点自动恢复）。"
-
-msgid "Guest Wi-Fi Quiet Hours active: Guest Wi-Fi broadcasting is paused."
-msgstr "当前处于【访客网络定时静音时段】，访客 Wi-Fi 已暂停广播。"
-
-msgid "Scheduled Night LED Off active: LEDs on all capable mesh nodes are turned off on schedule."
-msgstr "当前处于【指示灯定时夜间关闭时段】，全网支持灯光管控节点的机身指示灯已按计划熄灭。"
-
 msgid "Guest Wi-Fi timer active; auto-off in ~"
 msgstr "访客 Wi-Fi 限时开启中，预计剩余 "
 
@@ -1378,21 +1369,6 @@ msgstr "定时规则最多支持 8 条"
 msgid "+ Add Schedule Rule"
 msgstr "+ 添加定时规则"
 
-msgid "No schedule rules configured (supports mesh-wide night LED off, fronthaul/guest Wi-Fi quiet hours, and scheduled reboot; never triggers before NTP sync)."
-msgstr "暂未配置定时规则（支持全网指示灯夜间熄灭、前传/访客 Wi-Fi 定时静音及凌晨定时重启维护，未完成 NTP 校时前绝不误触发）。"
-
-msgid "Mesh-Wide Night LED Off"
-msgstr "全网面板指示灯夜间关闭"
-
-msgid "Mesh-Wide Fronthaul Wi-Fi Quiet"
-msgstr "全网前传 Wi-Fi 静音"
-
-msgid "Guest Wi-Fi Quiet Only"
-msgstr "仅访客 Wi-Fi 静音"
-
-msgid "Scheduled Reboot (Start Time Only)"
-msgstr "定时重启维护 (仅按开始时间)"
-
 msgid "Schedule Type"
 msgstr "计划类型"
 
@@ -1662,9 +1638,6 @@ msgstr "默认关闭，以兼容零售版及运营商版中兴设备"
 
 msgid "Schedule Rules"
 msgstr "定时计划"
-
-msgid "Configure scheduled LED off, Wi-Fi quiet hours, and maintenance reboots (supports overnight ranges)"
-msgstr "配置指示灯定时关闭、Wi-Fi 定时开关与定时重启维护（支持跨午夜时段）"
 
 msgid "MAC Access Control"
 msgstr "MAC 地址访问控制"
@@ -2094,3 +2067,33 @@ msgstr "最多再添加 4 个网络名称，接入家庭网络，仅在本机生
 
 msgid "Devices on this network cannot reach each other over Wi-Fi"
 msgstr "连接此网络的设备之间不能通过 Wi-Fi 互相访问"
+
+msgid "No schedule rules configured. Possible are: LEDs off at night, Wi-Fi or guest Wi-Fi off, and a reboot of this unit."
+msgstr "暂未配置定时规则。可设置：夜间关闭指示灯、关闭 Wi-Fi 或访客 Wi-Fi、重启本机。"
+
+msgid "LEDs off (this unit and nodes that support it)"
+msgstr "关闭指示灯（本机和支持的节点）"
+
+msgid "Guest Wi-Fi off"
+msgstr "关闭访客 Wi-Fi"
+
+msgid "Reboot this unit (start time only)"
+msgstr "重启本机（仅按开始时间）"
+
+msgid "Rules may run past midnight; the day is the one they start on. With the wireless backhaul on, 5G stays on"
+msgstr "规则可跨越午夜，日期以开始当天为准。启用无线回程时 5G 保持开启"
+
+msgid "Guest Wi-Fi is off by schedule and comes back by itself."
+msgstr "访客 Wi-Fi 正按定时计划关闭，到时自动恢复。"
+
+msgid "LEDs are off by schedule and come back by themselves."
+msgstr "指示灯正按定时计划关闭，到时自动恢复。"
+
+msgid "This unit has not got the time from a time server yet. No rule runs until then."
+msgstr "本机尚未从时间服务器获取时间，在此之前所有规则都不会执行。"
+
+msgid "Wi-Fi off (this unit and nodes that support it)"
+msgstr "关闭 Wi-Fi（本机和支持的节点）"
+
+msgid "Wi-Fi is off by schedule and comes back by itself. Wired connections and the backhaul keep working."
+msgstr "Wi-Fi 正按定时计划关闭，到时自动恢复。有线连接和回程不受影响。"

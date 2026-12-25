@@ -40,7 +40,8 @@ opt() {
 
 run() {
 	rc=0
-	ZMESH_UCI_CONFDIR="$C" ZMESH_DRY_RUN=1 \
+	ZMESH_UCI_CONFDIR="$C" ZMESH_DRY_RUN=1 ZMESH_SCHED_JSON="$T/sched.json" \
+	ZMESH_LOCAL_MAC=02:00:00:00:00:01 ZMESH_WIFI_WAIT_FILE="$T/wait" \
 	ZMESH_FT_RUNTIME_JSON="$T/none" ZMESH_CLUSTER_STATE_JSON="$T/none" \
 		LD_LIBRARY_PATH="${UCODE_LIB:-}" "$UCODE" "$SCRIPT" "$@" 2>"$T/err" || rc=$?
 }
@@ -134,6 +135,14 @@ check "open ports" "$(opt firewall zmesh_guest_dhcp dest_port) $(opt firewall zm
 sum=$(cat "$C"/[dfnw]* | md5sum)
 run
 check "second run changes nothing" "$(cat "$C"/[dfnw]* | md5sum)" "$sum"
+
+# Off by schedule: the AP waits, the network stays
+echo '{ "guest": true }' > "$T/sched.json"
+run
+check "schedule" "$(opt wireless zmesh_guest_radio0 disabled) $(opt network zmesh_guest device)" "1 br-zmguest"
+rm "$T/sched.json"
+run
+check "schedule over" "$(cat "$C"/[dfnw]* | md5sum)" "$sum"
 
 # The LAN takes the range: the guest network moves
 sed -i "s/192.168.1.1/192.168.62.1/" "$C/network"

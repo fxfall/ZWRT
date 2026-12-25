@@ -67,11 +67,20 @@ _zmesh_append_node_radio() {
 }
 
 node_radio_cfg_json() {
-	local node_radio_json="" _b _v
+	local node_radio_json="" _b _v _quiet=""
 
+	# Off by schedule (zmesh-sched.uc); 5G stays on for a wireless backhaul
+	if [ "$(jsonfilter -i "$RUN_DIR/sched.json" -e '@.all' 2>/dev/null)" = true ]; then
+		config_get _v global backhaul_policy 'wired'
+		case "$_v" in
+		auto|wireless) _quiet=" 2g " ;;
+		*) _quiet=" 2g 5g 6g " ;;
+		esac
+	fi
 	# Bands switched off for the whole mesh
-	for _b in 2g 5g; do
+	for _b in 2g 5g 6g; do
 		config_get _v global "band_${_b}_disabled"
+		case "$_quiet" in *" $_b "*) _v=1 ;; esac
 		[ "$_v" = "1" ] || continue
 		node_radio_json="${node_radio_json:+$node_radio_json, }{\"al_mac\": \"*\", \"band\": \"$_b\", \"disabled\": true}"
 	done
@@ -428,11 +437,12 @@ seed_enroll_file() {
 }
 
 # Give the local Wi-Fi back once: sync-local-wifi --restore removes all its
-# marks (zmesh_orig_*, the guest, IoT and additional sections), and without them there is
-# nothing to restore on the reloads that follow while Mesh is off
+# marks (zmesh_orig_*, zmesh_sched_off, the guest, IoT and additional sections),
+# and without them there is nothing to restore on the reloads that follow while
+# Mesh is off
 restore_local_wifi_if_disabled() {
 	local en slave rl
-	grep -qE 'zmesh_(orig|guest|iot|bss)_' /etc/config/wireless 2>/dev/null || return 0
+	grep -qE 'zmesh_(orig|guest|iot|bss|sched)_' /etc/config/wireless 2>/dev/null || return 0
 	en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 1)"
 	slave="$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)"
 	rl="$(uci -q get zmesh.global.role 2>/dev/null || echo controller)"
@@ -446,7 +456,7 @@ restore_local_wifi_if_disabled() {
 # additional APs from its time as a controller go away, zmesh-agent would run
 # them as its own
 drop_controller_aps() {
-	grep -qE 'zmesh_(guest|iot|bss)_' /etc/config/wireless /etc/config/network 2>/dev/null || return 0
+	grep -qE 'zmesh_(guest|iot|bss|sched)_' /etc/config/wireless /etc/config/network 2>/dev/null || return 0
 	[ "$(uci_bool "$(uci -q get zmesh.global.fttr_slave)" 0)" = 1 ] || \
 		[ "$(uci -q get zmesh.global.role)" = agent ] || return 0
 	[ ! -x /usr/libexec/zmesh/sync-local-wifi ] || \

@@ -370,12 +370,38 @@ function guest_net_down() {
 	guest_net_reload(dirty);
 }
 
+/*
+ * Radios off by schedule (zmesh-sched.uc) are switched by apply_radio, which
+ * marks them zmesh_sched_off. This gives them back where it does not run.
+ */
+function sched_undo() {
+	const devs = [];
+	uci.load('wireless');
+	uci.foreach('wireless', 'wifi-device', (s) => {
+		if (s.zmesh_sched_off != null)
+			push(devs, s);
+	});
+	for (let s in devs) {
+		const dev = s['.name'], was = s.zmesh_orig_disabled ?? ZMESH_UNSET;
+		/* Changed by the user since: that value stays */
+		if (s.disabled == '1' && s.zmesh_set_disabled == '1') {
+			if (was == ZMESH_UNSET)
+				uci.delete('wireless', dev, 'disabled');
+			else
+				uci.set('wireless', dev, 'disabled', was);
+		}
+		for (let o in [ 'zmesh_orig_disabled', 'zmesh_set_disabled', 'zmesh_sched_off' ])
+			if (s[o] != null)
+				uci.delete('wireless', dev, o);
+	}
+	return length(devs) > 0;
+}
+
 if ('--guest-check' in ARGV)
 	exit(guest_wan_zone() ? 0 : 1);
 
 if (do_restore) {
-	let rchanged = false;
-	uci.load('wireless');
+	let rchanged = sched_undo();
 	const del_secs = [];
 	const restore_jobs = [];
 	const set_marks = [];
@@ -438,15 +464,15 @@ const g = uci.get_all('zmesh', 'global') || {};
 
 if (g.role == 'agent' || g.fttr_slave == '1') {
 	/* Left from the time as a controller: zmesh-agent would take them for its own APs */
+	const undone = sched_undo();
 	const left = [];
-	uci.load('wireless');
 	uci.foreach('wireless', 'wifi-iface', (s) => {
 		if (extra_section(s['.name'] || ''))
 			push(left, s['.name']);
 	});
 	for (let sn in left)
 		uci.delete('wireless', sn);
-	if (length(left)) {
+	if (undone || length(left)) {
 		uci.commit('wireless');
 		reload_wifi();
 	}
@@ -456,16 +482,25 @@ if (g.role == 'agent' || g.fttr_slave == '1') {
 if (g.enabled != '1')
 	exit(0);
 
+/* Nothing to sync: only a radio that a schedule rule left off comes back */
+function no_profile() {
+	if (sched_undo()) {
+		uci.commit('wireless');
+		reload_wifi();
+	}
+	exit(0);
+}
+
 const ssid = trim('' + (g.ssid || ''));
 if (length(ssid) == 0)
-	exit(0);
+	no_profile();
 
 const key = trim('' + (g.passphrase || g.key || ''));
 const enc_raw = trim('' + (g.encryption || 'sae-mixed'));
 
 /* Protect factory-default Wi-Fi until user configures ZMesh or forces sync */
 if (!force && ssid == 'ZMesh' && length(key) == 0 && g.onboard_state != 'configured')
-	exit(0);
+	no_profile();
 
 uci.load('wireless');
 const radios = [];
@@ -803,6 +838,11 @@ function radio_max_power(hw, ch) {
 	return max;
 }
 
+/* Off by schedule. 5G carries the wireless backhaul, it stays on then */
+let quiet = {};
+try { quiet = json(readfile(getenv('ZMESH_SCHED_JSON') || '/var/run/zmesh/sched.json')) || {}; } catch (e) {}
+const wireless_backhaul = (g.backhaul_policy in [ 'auto', 'wireless' ]);
+
 /* Radio settings of this unit from its node section; what is not set goes back */
 function apply_radio(r, ov) {
 	const dev = r.name;
@@ -846,9 +886,14 @@ function apply_radio(r, ov) {
 	} else {
 		restore_dev(dev, 'txpower');
 	}
-	/* Off for this unit, or for the whole mesh */
-	(val('disabled') == '1' || g[`band_${base_band(r.band)}_disabled`] == '1') ?
+	/* Off for this unit, for the whole mesh, or by schedule */
+	const sched = !!quiet.all && (r.band == '2g' || !wireless_backhaul);
+	(val('disabled') == '1' || sched || g[`band_${base_band(r.band)}_disabled`] == '1') ?
 		set_dev(dev, 'disabled', '1') : restore_dev(dev, 'disabled');
+	if (sched != (uci.get('wireless', dev, 'zmesh_sched_off') != null)) {
+		sched ? uci.set('wireless', dev, 'zmesh_sched_off', '1') : uci.delete('wireless', dev, 'zmesh_sched_off');
+		marked = true;
+	}
 
 	/* 100 ms is the default of the profile and of hostapd: leave the option alone */
 	const bi = +val('beacon_int') || +(g.beacon_interval || 0);
@@ -1018,7 +1063,7 @@ function put_extra_ap(sn, dev, opts, sec) {
 		del_if_set(sn, 'key');
 	else
 		set_if_diff(sn, 'key', sec.key);
-	set_if_diff(sn, 'disabled', '0');
+	set_if_diff(sn, 'disabled', (quiet.guest && index(sn, 'zmesh_guest_') == 0) ? '1' : '0');
 	if (acl_on) {
 		set_if_diff(sn, 'macfilter', acl_mode);
 		set_list_if_diff(sn, 'maclist', acl_list);

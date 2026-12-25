@@ -122,7 +122,7 @@ return view.extend({
 		function renderTimers() {
 			if (!timerState.length) {
 				dom.content(timerHost, E('div', { 'class': 'zmesh-sub' },
-					_('No schedule rules configured (supports mesh-wide night LED off, fronthaul/guest Wi-Fi quiet hours, and scheduled reboot; never triggers before NTP sync).')));
+					_('No schedule rules configured. Possible are: LEDs off at night, Wi-Fi or guest Wi-Fi off, and a reboot of this unit.')));
 				return;
 			}
 			var rows = timerState.map(function(tr, idx) {
@@ -166,10 +166,10 @@ return view.extend({
 								endInput.removeAttribute('disabled');
 						}
 					}, [
-						E('option', { 'value': 'led', 'selected': tr.scope === 'led' ? 'selected' : null }, _('Mesh-Wide Night LED Off')),
-						E('option', { 'value': 'all', 'selected': tr.scope === 'all' ? 'selected' : null }, _('Mesh-Wide Fronthaul Wi-Fi Quiet')),
-						E('option', { 'value': 'guest', 'selected': tr.scope === 'guest' ? 'selected' : null }, _('Guest Wi-Fi Quiet Only')),
-						E('option', { 'value': 'reboot', 'selected': tr.scope === 'reboot' ? 'selected' : null }, _('Scheduled Reboot (Start Time Only)'))
+						E('option', { 'value': 'led', 'selected': tr.scope === 'led' ? 'selected' : null }, _('LEDs off (this unit and nodes that support it)')),
+						E('option', { 'value': 'all', 'selected': tr.scope === 'all' ? 'selected' : null }, _('Wi-Fi off (this unit and nodes that support it)')),
+						E('option', { 'value': 'guest', 'selected': tr.scope === 'guest' ? 'selected' : null }, _('Guest Wi-Fi off')),
+						E('option', { 'value': 'reboot', 'selected': tr.scope === 'reboot' ? 'selected' : null }, _('Reboot this unit (start time only)'))
 					])),
 					E('td', {}, E('input', { 'class': 'zmesh-input zmesh-input-sm', 'type': 'time', 'value': tr.start, 'disabled': disAttr, 'change': function() { tr.start = this.value; } })),
 					E('td', {}, endInput),
@@ -550,10 +550,13 @@ return view.extend({
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, _('Schedule Rules')),
-						E('div', { 'class': 'zmesh-sub' }, _('Configure scheduled LED off, Wi-Fi quiet hours, and maintenance reboots (supports overnight ranges)'))
+						E('div', { 'class': 'zmesh-sub' }, _('Rules may run past midnight; the day is the one they start on. With the wireless backhaul on, 5G stays on'))
 					]),
 					addTimerBtn
 				]),
+				cfg.timers_wait ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
+					E('span', {}, _('This unit has not got the time from a time server yet. No rule runs until then.'))
+				]) : '',
 				timerHost
 			]),
 			E('div', { 'class': 'zmesh-card' }, [
