@@ -1192,7 +1192,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	u32 frame_gap_us;
  	bool split_write;
  };
-@@ -1299,28 +1865,182 @@
+@@ -1321,28 +1887,182 @@
  	return devm_gpiochip_add_data(dev, &zg->gc, zg);
  }
  
@@ -1376,7 +1376,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	ret = of_property_read_u32(spi->dev.of_node, "reset-assert-us", &assert_us);
  	if (ret && ret != -EINVAL)
-@@ -1361,9 +2081,12 @@
+@@ -1383,9 +2103,12 @@
  		dev_info(&spi->dev, "ZX279201 management interface, chip ID %08x\n", id);
  	}
  
@@ -1392,7 +1392,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	ret = devm_add_action_or_reset(&spi->dev, zx201_disable_ports, regmap);
  	if (ret)
  		return ret;
-@@ -1371,15 +2094,40 @@
+@@ -1393,15 +2116,40 @@
  	ret = zx201_configure_cpu_port(regmap);
  	if (ret)
  		return dev_err_probe(&spi->dev, ret, "XMAC0 innerport 10GBASE-R setup failed\n");
