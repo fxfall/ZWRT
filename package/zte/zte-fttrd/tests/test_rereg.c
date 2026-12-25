@@ -261,7 +261,18 @@ static ssize_t sim_recv(int fd, void *buf, size_t n, int flags)
 /* The other files */
 void fttr_sync_datapath_sysfs(struct fttr_ctx *c, bool force) { (void)c; (void)force; }
 void fttr_flush_onu_datapath(uint8_t onu_id) { (void)onu_id; }
-void fttr_schedule_relight(struct fttr_ctx *c, int ms) { (void)c; (void)ms; laser_restarts++; }
+static bool cure_mute_on_relight;
+void fttr_schedule_relight(struct fttr_ctx *c, int ms)
+{
+	(void)c;
+	(void)ms;
+	laser_restarts++;
+	if (cure_mute_on_relight) {
+		cure_mute_on_relight = false;
+		sl[0].mute_me = 0U;
+		sl[0].sync = 1U;
+	}
+}
 double ux3326_sample_burst_rssi_dbm(struct fttr_ctx *c) { (void)c; return -20.0; }
 enum fttr_bob_chip ux3326_detect_chip(void) { return 0; }
 
@@ -509,6 +520,23 @@ static void test_due(void)
 	assert(!fttr_rereg_due(&o, 1000000));
 }
 
+/* A lone slave whose OMCI stack wedges in O5: the laser is bounced and it
+ * provisions again, without needing another slave in service.
+ */
+static void test_solo_omci_relock(void)
+{
+	start(FTTR_LOID_LEGACY, 0);
+	sl[1].here = false;
+	sl[0].sync = 0U;
+	sl[0].mute_me = 266U;
+	cure_mute_on_relight = true;
+	run(120, false);
+	printf("solo OMCI wedge: %u laser restart(s), state %u, timeouts %u\n",
+	       laser_restarts, ctx.onus[0].state, ctx.onus[0].omci_timeouts);
+	assert(laser_restarts == 1U);
+	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED);
+}
+
 int main(void)
 {
 	test_due();
@@ -522,6 +550,7 @@ int main(void)
 	test_mute_me(3000);
 	test_loss_over();
 	test_auth_timeouts();
+	test_solo_omci_relock();
 	printf("test_rereg: all passed\n");
 	return 0;
 }
