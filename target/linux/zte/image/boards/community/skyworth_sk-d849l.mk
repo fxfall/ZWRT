@@ -6,7 +6,7 @@
 #    (Winbond W25N02KVZEIR, JEDEC ef:aa:22, 2 KiB page / 128 KiB eraseblock).
 #  - 4x 1GbE internal GE PHYs 0xa..0xd (@ MDIO0 -> SMAC0..3 -> lan1..4),
 #    NO external 2.5G PHY (`outerphy_desc_name` all empty in stock DTB active
-#    node `tdy09_0@0`; live dmesg prints `sky: lan:[4]`), dual USB 3.1 +
+#    node `tdy09_0@0`; live dmesg prints `sky: lan:[4]`), 1x USB 3.1 + 1x USB 2.0 +
 #    MediaTek MT7916AN DBDC Wi-Fi 6 over dual PCIe + 32 MiB WOE offload.
 #  - Stock U-Boot 2.0.0 20240221113239 (`bootcmd=run ub_boot;zxboot`) uses the
 #    same A/B kernel slot + factory RO window layout as SK-D847N: `zxboot`

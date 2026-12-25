@@ -39,7 +39,7 @@
  *  - Wi-Fi 6:  MediaTek MT7916 DBDC over dual 1-lane PCIe (&pcie0 Gen2 +
  *              &pcie1 Gen1) + 32 MiB WOE hardware offload (&woe); RF caldata
  *              stays read-only in `wlan` / `parameter tags`.
- *  - USB:      Dual USB 3.1 xHCI (&usb2 @ 0x15008000 and &usb3 @ 0x15010000).
+ *  - USB:      1x USB 3.1 (&usb3 @ 0x15010000) + 1x USB 2.0 (&usb2 @ 0x15008000) xHCI.
  */
 /dts-v1/;
 
@@ -260,7 +260,7 @@
 	};
 };
 
-/* Enable second USB 3.1 xHCI controller (&usb3 is already enabled in template). */
+/* Enable the USB 2.0 xHCI controller (&usb3 is the USB 3.1 port, already enabled in the template). */
 &usb2 {
 	status = "okay";
 };
