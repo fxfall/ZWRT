@@ -140,7 +140,7 @@ return view.extend({
 				E('td', {}, E('strong', {}, [ o.display_name || o.alias || o.sn ])),
 				E('td', { 'style': 'font-family:var(--zfttr-mono);' }, [ o.sn || '' ]),
 				E('td', {}, [ o.model || '-' ]),
-				E('td', {}, api.pill(tone, o.state)),
+				E('td', {}, api.pill(tone, (!o.blocked && o.state === 'OFFLINE') ? api.offlineText(o.offline_reason) : o.state)),
 				E('td', {}, o.online ? (o.distance_m.toFixed(1) + ' m') : '-'),
 				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_rx_dbm)), api.opticalFixMark(o) ]),
 				E('td', {}, api.fmtDbm(o.olt_rx_dbm)),
