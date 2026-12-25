@@ -1753,7 +1753,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (!zx279133_lan_service_valid(port->service))
  		return -EOPNOTSUPP;
-@@ -228,80 +263,109 @@
+@@ -228,80 +263,110 @@
  						    type, type_data);
  }
  
@@ -1895,6 +1895,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	.get_link = zx279133_ge_get_link,
 +	.get_link_ksettings = zx279133_ge_get_link_ksettings,
 +	.set_link_ksettings = zx279133_ge_set_link_ksettings,
++	.nway_reset = phy_ethtool_nway_reset,
  };
  
 -static void sg351_ge_release_port(void *data)
@@ -1914,7 +1915,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (port->phydev) {
  		if (port->phy_started) {
-@@ -317,15 +381,15 @@
+@@ -317,15 +382,15 @@
  	}
  }
  
@@ -1935,7 +1936,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	struct net_device *ndev;
  	phy_interface_t iface;
  	u32 reg;
-@@ -384,7 +448,6 @@
+@@ -384,7 +449,6 @@
  	if (!phy_np)
  		return -EINVAL;
  
@@ -1943,7 +1944,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	phy_probe = of_phy_find_device(phy_np);
  	if (!phy_probe) {
  		of_node_put(phy_np);
-@@ -403,16 +466,17 @@
+@@ -403,16 +467,17 @@
  	SET_NETDEV_DEV(ndev, dev);
  	strscpy(ndev->name, name, IFNAMSIZ);
  	eth_hw_addr_random(ndev);
@@ -1965,7 +1966,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	if (!of_machine_is_compatible("zte,zx279132")) {
  		ndev->hw_features |= NETIF_F_HW_CSUM | NETIF_F_RXCSUM;
  		ndev->features |= NETIF_F_HW_CSUM | NETIF_F_RXCSUM;
-@@ -440,9 +504,9 @@
+@@ -440,9 +505,9 @@
  
  	ctx->ports[port_idx] = port;
  
@@ -1978,7 +1979,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		if (ret) {
  			of_node_put(port->phy_np);
  			port->phy_np = NULL;
-@@ -450,14 +514,7 @@
+@@ -450,14 +515,7 @@
  		}
  	}
  
@@ -1994,7 +1995,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	if (ret)
  		return ret;
  
-@@ -465,7 +522,7 @@
+@@ -465,7 +523,7 @@
  	if (ret)
  		return ret;
  
@@ -2003,7 +2004,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	if (ret)
  		return dev_err_probe(dev, ret, "%s: failed to bind PHY\n", name);
  
-@@ -474,11 +531,11 @@
+@@ -474,11 +532,11 @@
  	return 0;
  }
  
@@ -2017,7 +2018,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	int ret;
  
  	service = dev_get_drvdata(pdev->dev.parent);
-@@ -493,7 +550,7 @@
+@@ -493,7 +551,7 @@
  	for_each_available_child_of_node(pdev->dev.of_node, child) {
  		if (!of_node_name_eq(child, "port"))
  			continue;
@@ -2026,7 +2027,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		if (ret) {
  			of_node_put(child);
  			return ret;
-@@ -502,30 +559,25 @@
+@@ -502,30 +560,25 @@
  	return 0;
  }
  
