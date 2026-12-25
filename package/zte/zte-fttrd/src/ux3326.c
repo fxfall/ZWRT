@@ -18,6 +18,9 @@
 
 #include "zte_fttrd.h"
 
+/* stock UX3326.ko: from the release of the reset to the first access */
+#define UX3326_RESET_HIGH_MS	10U
+
 static void msleep(unsigned int ms)
 {
 	struct timespec ts = {
@@ -255,7 +258,7 @@ static int ux3326_find_i2c_bus(void)
 }
 
 /*
- * Pulse ZX279201 GPIO 6 low 11ms -> high 2ms via kernel-masked /dev/peripheral
+ * Pulse ZX279201 GPIO 6 low 11ms -> high 10ms via kernel-masked /dev/peripheral
  * regmap_update_bits (fixes R16-BUG-03 on Linux 7.3.8 without CONFIG_GPIO_SYSFS).
  */
 static bool ux3326_read_dt_str(const char *path, char *buf, size_t len)
@@ -330,7 +333,7 @@ static void ux3326_hw_reset(struct fttr_ctx *ctx)
 		msleep(11);
 		(void)zx201_reg_write(ctx, ZX201_REG_GPIO_OUT,
 				      ZX201_UX3326_RST_N_BIT);
-		msleep(2);
+		msleep(UX3326_RESET_HIGH_MS);
 		return;
 	}
 }
@@ -813,11 +816,19 @@ static bool ux3326_init_block_matches(int fd, const uint8_t cal[UX3326_CAL_SIZE]
 
 static int ux3326_program_static_init(struct ux3326_ctx *b)
 {
-	/* Write initial 40-byte register block (+0x000..0x027) at 1ms/byte */
-	for (uint8_t r = 0; r < 0x28U; r++) {
-		if (ux3326_i2c_write_reg(b->i2c_fd, r, b->cal_buf[r]) < 0)
-			return -EIO;
-		msleep(1);
+	/* Write initial 40-byte register block (+0x000..0x027) at 1ms/byte,
+	 * and once more if it does not read back
+	 */
+	for (int n = 0; n < 2; n++) {
+		for (uint8_t r = 0; r < 0x28U; r++) {
+			if (ux3326_i2c_write_reg(b->i2c_fd, r, b->cal_buf[r]) < 0)
+				return -EIO;
+			msleep(1);
+		}
+		if (ux3326_init_block_matches(b->i2c_fd, b->cal_buf))
+			break;
+		fprintf(stderr, "zte-fttrd: ux3326 registers did not read back as written%s\n",
+			n ? "" : ", writing them again");
 	}
 	b->last_lut_idx = -1;
 	b->calibrated = true;
@@ -936,7 +947,7 @@ int ux3326_init(struct fttr_ctx *ctx)
 		    !(gpio_cur & ZX201_UX3326_RST_N_BIT)) {
 			(void)zx201_reg_write(ctx, ZX201_REG_GPIO_OUT,
 					      ZX201_UX3326_RST_N_BIT);
-			msleep(5);
+			msleep(UX3326_RESET_HIGH_MS);
 		}
 	}
 
