@@ -153,10 +153,13 @@ LuCI 在「网络 → Mesh 组网 → 原厂从光猫」（编入了 RoomPON 并
 - 从光猫接受重启指令后显示为「重启中」（`rebooting`），重新登记或再次发来报文后恢复在线；如果它其实没有重启，最迟约两分钟后主动查询一次，有应答就恢复在线。
 - **RoomPON 没有认证，登记时也不核对对方是否在光纤侧**：`br-lan` 上的任何主机都能登记成从光猫（原厂主光猫也不认证）。监听只绑定 `listen_device`（默认 `br-lan`）；登记的 MAC 要通过 zmesh 自己的准入（`wps_gate_1905`）才会成为 Mesh 节点。
 
-### 4. 本机的访客 Wi-Fi
+### 4. 本机的访客 Wi-Fi 和附加网络
 
 - 访客 Wi-Fi 只在本机、且本机做路由时可用，用自己的网络：网桥 `br-zmguest`、接口和 DHCP `zmesh_guest`（空闲的 /24）、防火墙区域 `zmguest`（只能去 WAN，对路由器只开放 DHCP、DNS 和 IPv6 必需的 ICMPv6）。这些段由 `sync-local-wifi` 建立，关闭访客 Wi-Fi 或 Mesh 时全部删除；旧版本接在 LAN 上的访客 AP 在下次同步时移过来。
 - 不做路由的机器（LAN 从 DHCP 取址或设了网关、没有 WAN 区域）不建访客 AP，页面拒绝开启。FTTR/PON 管理区域和 WireGuard 不算 WAN。
+- 附加网络（`bss` 段，最多 4 个）和 IoT 网络在家庭网络内，也只在本机生效；密码不合法时不建该 AP，不会变成开放网络。例外：打开实验选项 `zte_acd` 时，隐藏名称、访客和 IoT 的名称仍会通过 ACD 交给原厂从光猫，那里的访客没有与家庭网络隔开。
+- MAC 名单（`acl_mode`/`acl_mac`）对本机的主 Wi-Fi、访客、IoT 和附加网络都生效。
+- `wifi5_compat` 去掉 IoT 和附加网络的 802.11ax/be，主 Wi-Fi 不变（原厂的同名设置也是按 SSID 的，只下发到每个频段的第 3、4 个 SSID）。
 
 ---
 

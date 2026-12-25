@@ -971,9 +971,6 @@ msgstr ""
 msgid "Wireless Network Settings"
 msgstr ""
 
-msgid "Configure Main Wi-Fi, IoT, and Guest networks; synced to joined agents upon saving"
-msgstr ""
-
 msgid "Smart Connect (Dual-Band Merge)"
 msgstr ""
 
@@ -995,22 +992,13 @@ msgstr ""
 msgid "Wi-Fi 5 Compatibility Mode"
 msgstr ""
 
-msgid "Improve compatibility with legacy printers, cameras, and older NICs by disabling Wi-Fi 6/7 extensions and mandatory PMF"
-msgstr ""
-
 msgid "2.4G IoT Network"
-msgstr ""
-
-msgid "Enable an isolated 2.4G WPA2-PSK network for 2.4G-only smart home devices"
 msgstr ""
 
 msgid "Guest Wi-Fi"
 msgstr ""
 
 msgid "Additional Wireless Networks (Multi-SSID)"
-msgstr ""
-
-msgid "Add up to 4 additional wireless networks, synced to compatible Mesh agents on save"
 msgstr ""
 
 msgid "5G High"
@@ -1986,4 +1974,19 @@ msgid "Guests reach the Internet only, not the home network. Runs on this unit o
 msgstr ""
 
 msgid "Not available: this unit does not route (for example access point mode), so guests could not be kept out of the home network"
+msgstr ""
+
+msgid "Names, passphrases and encryption of the main Wi-Fi are also sent to the joined nodes. Hidden name, IoT and guest networks apply to this unit only"
+msgstr ""
+
+msgid "For old printers and cameras: no Wi-Fi 6/7 on the IoT network and the additional networks. The main Wi-Fi is not changed"
+msgstr ""
+
+msgid "Separate 2.4G WPA2-PSK network name for smart home devices without 5G. They are in the home network like all others"
+msgstr ""
+
+msgid "Up to 4 more network names in the home network, on this unit only"
+msgstr ""
+
+msgid "Devices on this network cannot reach each other over Wi-Fi"
 msgstr ""

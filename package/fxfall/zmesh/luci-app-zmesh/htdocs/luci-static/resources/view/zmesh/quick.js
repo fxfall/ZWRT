@@ -255,7 +255,7 @@ return view.extend({
 						E('th', {}, _('SSID')),
 						E('th', {}, _('Encryption')),
 						E('th', {}, _('Passphrase')),
-						E('th', {}, _('Isolate')),
+						E('th', { 'title': _('Devices on this network cannot reach each other over Wi-Fi') }, _('Isolate')),
 						E('th', {}, _('Action'))
 					])),
 					E('tbody', {}, rows)
@@ -392,7 +392,7 @@ return view.extend({
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, _('Wireless Network Settings')),
-						E('div', { 'class': 'zmesh-sub' }, _('Configure Main Wi-Fi, IoT, and Guest networks; synced to joined agents upon saving'))
+						E('div', { 'class': 'zmesh-sub' }, _('Names, passphrases and encryption of the main Wi-Fi are also sent to the joined nodes. Hidden name, IoT and guest networks apply to this unit only'))
 					])
 				]),
 				E('div', { 'class': 'zmesh-form' }, [
@@ -435,14 +435,14 @@ return view.extend({
 						E('label', {}, _('Wi-Fi 5 Compatibility Mode')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
 							wifi5CompatChk,
-							(' ' + _('Improve compatibility with legacy printers, cameras, and older NICs by disabling Wi-Fi 6/7 extensions and mandatory PMF'))
+							(' ' + _('For old printers and cameras: no Wi-Fi 6/7 on the IoT network and the additional networks. The main Wi-Fi is not changed'))
 						])
 					]),
 					E('div', { 'class': 'zmesh-row' }, [
 						E('label', {}, _('2.4G IoT Network')),
 						E('label', { 'style': 'font-size:12.5px;color:var(--zmesh-muted);display:flex;align-items:center;gap:6px;' }, [
 							iotEn,
-							(' ' + _('Enable an isolated 2.4G WPA2-PSK network for 2.4G-only smart home devices'))
+							(' ' + _('Separate 2.4G WPA2-PSK network name for smart home devices without 5G. They are in the home network like all others'))
 						])
 					]),
 					iotBox,
@@ -461,7 +461,7 @@ return view.extend({
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
 						E('h3', { 'class': 'zmesh-title' }, _('Additional Wireless Networks (Multi-SSID)')),
-						E('div', { 'class': 'zmesh-sub' }, _('Add up to 4 additional wireless networks, synced to compatible Mesh agents on save'))
+						E('div', { 'class': 'zmesh-sub' }, _('Up to 4 more network names in the home network, on this unit only'))
 					]),
 					addBssBtn
 				]),

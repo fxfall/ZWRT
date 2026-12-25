@@ -428,11 +428,11 @@ seed_enroll_file() {
 }
 
 # Give the local Wi-Fi back once: sync-local-wifi --restore removes all its
-# marks (zmesh_orig_*, the guest and IoT sections), and without them there is
+# marks (zmesh_orig_*, the guest, IoT and additional sections), and without them there is
 # nothing to restore on the reloads that follow while Mesh is off
 restore_local_wifi_if_disabled() {
 	local en slave rl
-	grep -qE 'zmesh_(orig|guest|iot)_' /etc/config/wireless 2>/dev/null || return 0
+	grep -qE 'zmesh_(orig|guest|iot|bss)_' /etc/config/wireless 2>/dev/null || return 0
 	en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 1)"
 	slave="$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)"
 	rl="$(uci -q get zmesh.global.role 2>/dev/null || echo controller)"
@@ -442,10 +442,11 @@ restore_local_wifi_if_disabled() {
 	fi
 }
 
-# An agent or FTTR slave gets its Wi-Fi from the controller: guest and IoT APs
-# from its time as a controller go away, zmesh-agent would run them as its own
+# An agent or FTTR slave gets its Wi-Fi from the controller: guest, IoT and
+# additional APs from its time as a controller go away, zmesh-agent would run
+# them as its own
 drop_controller_aps() {
-	grep -qE 'zmesh_(guest|iot)_' /etc/config/wireless /etc/config/network 2>/dev/null || return 0
+	grep -qE 'zmesh_(guest|iot|bss)_' /etc/config/wireless /etc/config/network 2>/dev/null || return 0
 	[ "$(uci_bool "$(uci -q get zmesh.global.fttr_slave)" 0)" = 1 ] || \
 		[ "$(uci -q get zmesh.global.role)" = agent ] || return 0
 	[ ! -x /usr/libexec/zmesh/sync-local-wifi ] || \

@@ -202,6 +202,7 @@ struct zmeshd_state {
 	struct zmesh_cmdu_reasm    reasm[ZMESH_REASM_SLOTS];
 	uint8_t                    tx_frag_buf[4096];
 	uint8_t                    topo_resp_tlvs[4096];
+	struct zmesh_radio_ir      topo_radios[ZMESH_MAX_RADIOS];
 	struct zmesh_nr_entry_ir   nr_scratch[ZMESH_MAX_NR_ENTRIES];
 	uint32_t                   last_topo_nr_sig;
 	uint64_t                   nr_dirty_since_ms;
@@ -2839,6 +2840,30 @@ static const char *effective_radio_ssid(const struct zmeshd_state *st,
 	return "";
 }
 
+/*
+ * This unit's APs for the topology response, which has room for
+ * ZMESH_MAX_RADIOS: those of the main Wi-Fi first, then guest and others
+ */
+static size_t topo_local_radios(struct zmeshd_state *st)
+{
+	const struct zmesh_intent_ir *in = &st->intent;
+	size_t n = 0U;
+	uint8_t pass, r;
+
+	for (pass = 0U; pass < 2U; ++pass)
+		for (r = 0U; r < ZMESHD_LOCAL_MAX_VAPS && n < ZMESH_MAX_RADIOS; ++r) {
+			const struct zmesh_radio_ir *rad = &st->local_hapd.radios[r];
+			bool main_ap = strcmp(rad->ssid, in->ssid) == 0 ||
+				       (in->split_band && rad->band != 0U && rad->ssid[0] &&
+					(strcmp(rad->ssid, in->ssid_5g) == 0 ||
+					 strcmp(rad->ssid, in->ssid_5gh) == 0));
+
+			if (rad->present && !rad->disabled && main_ap == (pass == 0U))
+				st->topo_radios[n++] = *rad;
+		}
+	return n;
+}
+
 static bool nr_cand_already_listed(const struct zmesh_nr_entry_ir *list,
 				   size_t cnt, const uint8_t bssid[6])
 {
@@ -5050,7 +5075,7 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 			if (zmesh_1905_build_ctrl_topo_resp_tlvs(
 					st->topo_resp_tlvs, sizeof(st->topo_resp_tlvs), &txlen,
 					st->net.local_mac,
-					st->local_hapd.radios, st->local_hapd.radio_count,
+					st->topo_radios, topo_local_radios(st),
 					st->local_hapd.clients, st->local_hapd.client_count,
 					has_ext ? &ext : NULL) == ZMESH_OK) {
 				(void)host_send_cmdu_frag(st, src_mac, ZMESH_CMDU_TOPO_RESPONSE,

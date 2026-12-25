@@ -979,9 +979,6 @@ msgstr "作为子节点接入时，若上联网线插在 WAN 口则自动并入�
 msgid "Wireless Network Settings"
 msgstr "无线网络设置"
 
-msgid "Configure Main Wi-Fi, IoT, and Guest networks; synced to joined agents upon saving"
-msgstr "配置主 Wi-Fi、IoT 与访客网络，保存后同步至已接入的子节点"
-
 msgid "Smart Connect (Dual-Band Merge)"
 msgstr "双频合一"
 
@@ -1003,23 +1000,14 @@ msgstr "对支持 Wi-Fi 7 的本机射频及兼容子节点启用多链路聚合
 msgid "Wi-Fi 5 Compatibility Mode"
 msgstr "Wi-Fi 5 兼容模式"
 
-msgid "Improve compatibility with legacy printers, cameras, and older NICs by disabling Wi-Fi 6/7 extensions and mandatory PMF"
-msgstr "提升老旧打印机、摄像头与旧款网卡的兼容性，关闭 Wi-Fi 6/7 扩展特性及强制 PMF"
-
 msgid "2.4G IoT Network"
 msgstr "2.4G IoT 专用网络"
-
-msgid "Enable an isolated 2.4G WPA2-PSK network for 2.4G-only smart home devices"
-msgstr "启用独立的 2.4G WPA2-PSK 网络，适配仅支持 2.4G 的智能家居设备"
 
 msgid "Guest Wi-Fi"
 msgstr "访客 Wi-Fi"
 
 msgid "Additional Wireless Networks (Multi-SSID)"
 msgstr "额外无线网络 (多 SSID)"
-
-msgid "Add up to 4 additional wireless networks, synced to compatible Mesh agents on save"
-msgstr "最多可添加 4 个附加无线网络，保存后同步至兼容的 Mesh 子节点"
 
 msgid "5G High"
 msgstr "5G 高频"
@@ -2091,3 +2079,18 @@ msgstr "访客只能上网，不能访问家庭网络。仅在本机开启，不
 
 msgid "Not available: this unit does not route (for example access point mode), so guests could not be kept out of the home network"
 msgstr "不可用：本机没有做路由（例如 AP 模式），无法把访客与家庭网络隔开"
+
+msgid "Names, passphrases and encryption of the main Wi-Fi are also sent to the joined nodes. Hidden name, IoT and guest networks apply to this unit only"
+msgstr "主 Wi-Fi 的名称、密码和加密方式会同时下发到已入网节点；隐藏名称、IoT 和访客网络只对本机生效"
+
+msgid "For old printers and cameras: no Wi-Fi 6/7 on the IoT network and the additional networks. The main Wi-Fi is not changed"
+msgstr "用于老旧打印机和摄像头：IoT 网络和附加网络不使用 Wi-Fi 6/7，主 Wi-Fi 不变"
+
+msgid "Separate 2.4G WPA2-PSK network name for smart home devices without 5G. They are in the home network like all others"
+msgstr "给不支持 5G 的智能家居设备单独一个 2.4G WPA2-PSK 网络名称，设备仍在家庭网络内"
+
+msgid "Up to 4 more network names in the home network, on this unit only"
+msgstr "最多再添加 4 个网络名称，接入家庭网络，仅在本机生效"
+
+msgid "Devices on this network cannot reach each other over Wi-Fi"
+msgstr "连接此网络的设备之间不能通过 Wi-Fi 互相访问"
