@@ -1,0 +1,230 @@
+From: vhu231 <bocchi@ukr.net>
+Subject: [PATCH] net: zx279133: 1G ports: obey PAUSE frames of the link partner
+
+The direct 1G ports advertise 802.3x flow control because phylib keeps the
+abilities of the PHY, but the MAC never enables it. A host whose receive FIFO
+fills up sends PAUSE frames, the port ignores them and the host drops the rest
+of the burst. This hits traffic that arrives in bursts from a faster side,
+such as Wi-Fi A-MPDUs.
+
+Set the RX flow control bit of the SMAC (vendor smac_set_rx_flow()) from the
+negotiated result. The MAC does not send PAUSE frames itself. ethtool -a/-A
+shows and changes the setting.
+
+Signed-off-by: vhu231 <bocchi@ukr.net>
+---
+diff --git a/drivers/net/ethernet/zte/zx279133-ge.c b/drivers/net/ethernet/zte/zx279133-ge.c
+--- a/drivers/net/ethernet/zte/zx279133-ge.c
++++ b/drivers/net/ethernet/zte/zx279133-ge.c
+@@ -44,21 +44,25 @@
+ {
+ 	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 	struct phy_device *phydev = port->phydev;
++	bool tx_pause = false, rx_pause = false;
+ 
+ 	if (!phydev || !port->service || !port->service->ops)
+ 		return;
+ 
+ 	if (phydev->link) {
++		phy_get_pause(phydev, &tx_pause, &rx_pause);
+ 		if (port->service->ops->ge_link_up)
+ 			port->service->ops->ge_link_up(port->service,
+ 						       port->mac_idx,
+ 						       phydev->speed,
+-						       phydev->duplex);
++						       phydev->duplex,
++						       rx_pause);
+ 		netif_carrier_on(ndev);
+ 		netif_tx_wake_all_queues(ndev);
+-		netdev_info(ndev, "Link is Up - %dMbps/%s\n",
++		netdev_info(ndev, "Link is Up - %dMbps/%s - flow control %s\n",
+ 			    phydev->speed,
+-			    phydev->duplex == DUPLEX_FULL ? "Full" : "Half");
++			    phydev->duplex == DUPLEX_FULL ? "Full" : "Half",
++			    rx_pause ? "rx" : "off");
+ 	} else {
+ 		netif_carrier_off(ndev);
+ 		if (port->service->ops->ge_link_down)
+@@ -134,6 +138,8 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* The MAC obeys PAUSE frames but does not send any. */
++	phy_support_asym_pause(phydev);
+ 	port->phydev = phydev;
+ 	return 0;
+ }
+@@ -351,7 +357,37 @@
+ 	return port->phydev ? port->phydev->link : 0;
+ }
+ 
++static void zx279133_ge_get_pauseparam(struct net_device *ndev,
++				       struct ethtool_pauseparam *pause)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
++
++	if (!port->phydev)
++		return;
++
++	pause->autoneg = port->phydev->autoneg;
++	pause->rx_pause = linkmode_test_bit(ETHTOOL_LINK_MODE_Pause_BIT,
++					    port->phydev->advertising);
++}
++
++static int zx279133_ge_set_pauseparam(struct net_device *ndev,
++				      struct ethtool_pauseparam *pause)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
++
++	if (!port->phydev)
++		return -ENODEV;
++	if (pause->tx_pause || pause->autoneg != port->phydev->autoneg ||
++	    !phy_validate_pause(port->phydev, pause))
++		return -EINVAL;
++
++	phy_set_asym_pause(port->phydev, pause->rx_pause, false);
++	return 0;
++}
++
+ static const struct ethtool_ops zx279133_ge_ethtool_ops = {
++	.get_pauseparam = zx279133_ge_get_pauseparam,
++	.set_pauseparam = zx279133_ge_set_pauseparam,
+ 	.get_drvinfo = zx279133_ge_get_drvinfo,
+ 	.get_link = zx279133_ge_get_link,
+ 	.get_link_ksettings = zx279133_ge_get_link_ksettings,
+diff --git a/drivers/net/ethernet/zte/zx279133-lan.h b/drivers/net/ethernet/zte/zx279133-lan.h
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -78,7 +78,8 @@
+ 	int (*ge_open)(struct zx279133_lan_service *service, u8 port_idx);
+ 	void (*ge_stop)(struct zx279133_lan_service *service, u8 port_idx);
+ 	void (*ge_link_up)(struct zx279133_lan_service *service,
+-				 u8 mac_idx, int speed, int duplex);
++				 u8 mac_idx, int speed, int duplex,
++				 bool rx_pause);
+ 	void (*ge_link_down)(struct zx279133_lan_service *service,
+ 				   u8 mac_idx);
+ 	netdev_tx_t (*ge_xmit)(struct zx279133_lan_service *service,
+diff --git a/drivers/net/ethernet/zte/zx279133-mac.c b/drivers/net/ethernet/zte/zx279133-mac.c
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -1251,7 +1251,7 @@
+ }
+ 
+ void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
+-			   int speed, int duplex)
++			   int speed, int duplex, bool rx_pause)
+ {
+ 	void __iomem *smac = eth->base + ZX279133_SMAC_BASE(smac_idx);
+ 	u32 conf = 0x00fa2203; /* Includes RX_EN (BIT 0) | TX_EN (BIT 1) */
+@@ -1286,6 +1286,18 @@
+ 			conf = (conf & ~0x6000) | 0x8000;
+ 	}
+ 
++	/*
++	 * Vendor smac_set_rx_flow(): stop sending while the link partner asks
++	 * for it. Without this a burst from Wi-Fi or a faster port, sent at
++	 * line rate, overruns the receive FIFO of a slower host.
++	 */
++	val = readl(smac + ZX279133_SMAC_RX_FLOW_CTRL);
++	if (rx_pause && duplex == DUPLEX_FULL)
++		val |= ZX279133_SMAC_RX_FLOW_EN;
++	else
++		val &= ~ZX279133_SMAC_RX_FLOW_EN;
++	writel(val, smac + ZX279133_SMAC_RX_FLOW_CTRL);
++
+ 	writel(conf, smac + 0x0000);
+ 
+ 	/* Update SOPC duplex in 0x343f0 (0 = Full, 1 = Half) */
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -301,7 +301,8 @@
+ 			if (eth->phys_ports[p].link_up)
+ 				zx279133_smac_link_up(eth, mac_idx,
+ 						      eth->phys_ports[p].speed,
+-						      eth->phys_ports[p].duplex);
++						      eth->phys_ports[p].duplex,
++						      eth->phys_ports[p].rx_pause);
+ 			else
+ 				zx279133_smac_init(eth, mac_idx);
+ 		}
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -3279,7 +3279,8 @@
+ 		if (eth->phys_ports[port_idx].link_up)
+ 			zx279133_smac_link_up(eth, mac_idx,
+ 					      eth->phys_ports[port_idx].speed,
+-					      eth->phys_ports[port_idx].duplex);
++					      eth->phys_ports[port_idx].duplex,
++					      eth->phys_ports[port_idx].rx_pause);
+ 		else
+ 			zx279133_smac_init(eth, mac_idx);
+ 		mutex_unlock(&eth->xmac_lock);
+@@ -3352,7 +3353,8 @@
+ }
+ 
+ static void zx279133_ge_link_up(struct zx279133_lan_service *service,
+-				      u8 mac_idx, int speed, int duplex)
++				      u8 mac_idx, int speed, int duplex,
++				      bool rx_pause)
+ {
+ 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
+ 	int p;
+@@ -3364,10 +3366,11 @@
+ 			eth->phys_ports[p].link_up = true;
+ 			eth->phys_ports[p].speed = speed;
+ 			eth->phys_ports[p].duplex = duplex;
++			eth->phys_ports[p].rx_pause = rx_pause;
+ 		}
+ 	}
+ 	if (eth->hardware_prepared)
+-		zx279133_smac_link_up(eth, mac_idx, speed, duplex);
++		zx279133_smac_link_up(eth, mac_idx, speed, duplex, rx_pause);
+ 	mutex_unlock(&eth->xmac_lock);
+ 	zx279133_wan_port_schedule_sync(eth);
+ }
+diff --git a/drivers/net/ethernet/zte/zx279133-usb.c b/drivers/net/ethernet/zte/zx279133-usb.c
+--- a/drivers/net/ethernet/zte/zx279133-usb.c
++++ b/drivers/net/ethernet/zte/zx279133-usb.c
+@@ -256,7 +256,7 @@
+ 
+ 	msleep(10);
+ 	mutex_lock(&eth->xmac_lock);
+-	zx279133_smac_link_up(eth, 0, SPEED_1000, DUPLEX_FULL);
++	zx279133_smac_link_up(eth, 0, SPEED_1000, DUPLEX_FULL, false);
+ 	mutex_unlock(&eth->xmac_lock);
+ 
+ 	ret = zx279133_np_usb_smac0_setup_locked(eth, true);
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -981,6 +981,10 @@
+ #define ZX279133_XMAC_STAT_RX_OCTETS	0x2420
+ 
+ /* DW GMAC MMC 32-bit counters at SMAC0..3 (0x40000 * (i + 1) + 0x07xx). */
++/* GMAC RX flow control: BIT(0) = obey PAUSE frames of the link partner */
++#define ZX279133_SMAC_RX_FLOW_CTRL	0x0090
++#define ZX279133_SMAC_RX_FLOW_EN	BIT(0)
++
+ #define ZX279133_SMAC_STAT_TX_OCTETS	0x0714
+ #define ZX279133_SMAC_STAT_TX_FRAMES	0x0718
+ #define ZX279133_SMAC_STAT_RX_FRAMES	0x0780
+@@ -1359,6 +1363,7 @@
+ 	int speed;
+ 	int duplex;
+ 	bool link_up;
++	bool rx_pause;
+ 	bool opened;
+ };
+ 
+@@ -2174,7 +2179,7 @@
+ int zx279133_spa_install_zx201_tpids(struct zx279133_eth *eth);
+ void zx279133_smac_init(struct zx279133_eth *eth, unsigned int smac_idx);
+ void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
+-			   int speed, int duplex);
++			   int speed, int duplex, bool rx_pause);
+ void zx279133_smac_link_down(struct zx279133_eth *eth, unsigned int smac_idx);
+ int zx279133_pon_prepare(struct zx279133_eth *eth, bool datapath);
+ void zx279133_pon_detach(struct zx279133_eth *eth, struct net_device *ndev);
