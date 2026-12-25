@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+USE_PROCD=1
+
+start_service() {
+	case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+	zte,g7615v2|zte,zxhn-g7615v2) ;;
+	*) return 0 ;;
+	esac
+
+	procd_open_instance
+	procd_set_param command /usr/bin/zte-pon-led
+	procd_set_param respawn
+	procd_close_instance
+}

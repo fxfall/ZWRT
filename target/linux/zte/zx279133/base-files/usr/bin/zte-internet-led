@@ -1,0 +1,50 @@
+#!/bin/sh
+# Drive the panel "宽带" LED from WAN/Internet state:
+# on only when interface wan is up with an IPv4 address and a default route.
+# Drives green:internet; falls back to green:wan / green:pon for preserved configs.
+#
+# G7615V2 only: other ZX279133 boards use different LEDs.
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+zte,g7615v2|zte,zxhn-g7615v2) ;;
+*) exit 0 ;;
+esac
+
+find_led() {
+	for n in green:internet green:wan green:pon; do
+		if [ -w "/sys/class/leds/$n/brightness" ]; then
+			echo "/sys/class/leds/$n/brightness"
+			return 0
+		fi
+	done
+	return 1
+}
+
+LED="$(find_led)" || exit 0
+
+while true; do
+	on=0
+	if [ ! -e /var/run/zte-leds-muted ]; then
+		st="$(ubus call network.interface.wan status 2>/dev/null)"
+		if [ -n "$st" ]; then
+			up="$(printf '%s' "$st" | jsonfilter -e '@.up' 2>/dev/null)"
+			addr="$(printf '%s' "$st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
+			route="$(printf '%s' "$st" | jsonfilter -e '@.route[0].target' 2>/dev/null)"
+			if [ "$up" = "true" ] && [ -n "$addr" ] && [ "$route" = "0.0.0.0" ]; then
+				on=1
+			fi
+		fi
+	fi
+
+	cur="$(cat "$LED" 2>/dev/null)"
+	if [ "$on" = "1" ]; then
+		if [ "$cur" != "1" ]; then
+			echo none > "$(dirname "$LED")/trigger" 2>/dev/null
+			echo 1 > "$LED"
+		fi
+	else
+		if [ "$cur" != "0" ]; then
+			echo 0 > "$LED"
+		fi
+	fi
+	sleep 2
+done

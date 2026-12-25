@@ -94,13 +94,13 @@
 		led_power: led-power {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_POWER;
-			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
 			default-state = "on";
 		};
 
-		led-pon {
+		led-internet {
 			color = <LED_COLOR_ID_GREEN>;
-			function = "pon";
+			function = "internet";
 			gpios = <&gpio1 12 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
@@ -115,8 +115,7 @@
 		led-wlan {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WLAN;
-			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
-			linux,default-trigger = "phy0tpt";
+			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
 
@@ -140,6 +139,18 @@
 			color = <LED_COLOR_ID_GREEN>;
 			function = "phone";
 			gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/*
+		 * Downstream FTTR LED on ZX279201 GPIO1, active-low. OEM drives it
+		 * through the mini-OLT event path (ledlib ids 154/155); zte-fttrd
+		 * updates green:fttr from laser + slave-online state.
+		 */
+		led-fttr {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "fttr";
+			gpios = <&zx279201 1 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
 

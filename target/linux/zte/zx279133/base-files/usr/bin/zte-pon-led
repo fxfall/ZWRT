@@ -1,0 +1,102 @@
+#!/bin/sh
+# Drive the panel "光纤接入" LED (PWM3) from PON registration state:
+# - O5 Operation and RX LOS clear: steady on
+# - no signal / LOS / O7 / downstream not synced: off
+# - other states (O1-O4 registering): 2 Hz blink (250ms on / 250ms off)
+#
+# G7615V2 only: other ZX279133 boards use different LEDs/PWM channels.
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+zte,g7615v2|zte,zxhn-g7615v2) ;;
+*) exit 0 ;;
+esac
+
+PWM=/sys/class/pwm/pwmchip0
+LED=/sys/class/leds/green:fiber/brightness
+have_pwm=0
+
+pwm_init() {
+	[ -d "$PWM/pwm3" ] || echo 3 > "$PWM/export" 2>/dev/null
+	[ -d "$PWM/pwm3" ] || return 1
+	echo 0 > "$PWM/pwm3/enable" 2>/dev/null
+	echo 1000000 > "$PWM/pwm3/period" 2>/dev/null
+	echo inversed > "$PWM/pwm3/polarity" 2>/dev/null
+	echo 0 > "$PWM/pwm3/duty_cycle" 2>/dev/null
+	echo 1 > "$PWM/pwm3/enable" 2>/dev/null
+	return 0
+}
+
+led_write() {
+	if [ -w "$LED" ]; then
+		if [ "$1" = "on" ]; then
+			echo 255 > "$LED"
+		else
+			echo 0 > "$LED"
+		fi
+	elif [ "$have_pwm" = "1" ]; then
+		if [ "$1" = "on" ]; then
+			echo 1000000 > "$PWM/pwm3/duty_cycle" 2>/dev/null
+		else
+			echo 0 > "$PWM/pwm3/duty_cycle" 2>/dev/null
+		fi
+		echo 1 > "$PWM/pwm3/enable" 2>/dev/null
+	fi
+}
+
+get_mode() {
+	if [ -e /var/run/zte-leds-muted ]; then
+		echo "off"
+		return
+	fi
+
+	raw="$(ubus call luci.zte-pon status_json 2>/dev/null)"
+	if [ -z "$raw" ]; then
+		echo "off"
+		return
+	fi
+	st="$(printf '%s' "$raw" | jsonfilter -e '@.stdout' 2>/dev/null)"
+	if [ -z "$st" ]; then
+		echo "off"
+		return
+	fi
+
+	state="$(printf '%s' "$st" | jsonfilter -e '@.driver.onu_state_num' 2>/dev/null)"
+	los="$(printf '%s' "$st" | jsonfilter -e '@.driver.rx_los' 2>/dev/null)"
+	sync="$(printf '%s' "$st" | jsonfilter -e '@.driver.ds_synced' 2>/dev/null)"
+
+	if [ "$state" = "5" ] && [ "$los" = "0" ]; then
+		echo "on"
+	elif [ "$los" = "1" ] || [ "$sync" = "0" ] || [ "$state" = "7" ]; then
+		echo "off"
+	elif [ -n "$state" ]; then
+		echo "blink"
+	else
+		echo "off"
+	fi
+}
+
+[ -w "$LED" ] || { pwm_init && have_pwm=1; }
+
+while true; do
+	mode="$(get_mode)"
+	case "$mode" in
+	on)
+		led_write on
+		sleep 2
+		;;
+	off)
+		led_write off
+		sleep 2
+		;;
+	blink)
+		# two 250ms cycles per second, then re-check state
+		i=0
+		while [ "$i" -lt 2 ]; do
+			led_write on
+			usleep 250000
+			led_write off
+			usleep 250000
+			i=$((i + 1))
+		done
+		;;
+	esac
+done

@@ -1,0 +1,89 @@
+#!/bin/sh
+# Drive the panel "无线" LED (green:wlan) in the usual ONT way:
+# - all radios down/disabled: off
+# - any radio up and idle: steady on
+# - WLAN traffic: blink
+#
+# G7615V2 only: other ZX279133 boards use different LEDs.
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+zte,g7615v2|zte,zxhn-g7615v2) ;;
+*) exit 0 ;;
+esac
+
+LED=/sys/class/leds/green:wlan
+[ -w "$LED/brightness" ] || exit 0
+
+cur_mode=""
+
+led_set() {
+	[ "$cur_mode" = "$1" ] && return 0
+	case "$1" in
+	off)
+		echo none > "$LED/trigger" 2>/dev/null
+		echo 0 > "$LED/brightness" 2>/dev/null
+		;;
+	solid)
+		echo none > "$LED/trigger" 2>/dev/null
+		echo 1 > "$LED/brightness" 2>/dev/null
+		;;
+	blink)
+		echo timer > "$LED/trigger" 2>/dev/null
+		echo 100 > "$LED/delay_on" 2>/dev/null
+		echo 100 > "$LED/delay_off" 2>/dev/null
+		echo 1 > "$LED/brightness" 2>/dev/null
+		;;
+	esac
+	cur_mode="$1"
+}
+
+wireless_enabled() {
+	st="$(ubus call network.wireless status 2>/dev/null)"
+	[ -n "$st" ] || return 1
+	for radio in radio0 radio1; do
+		up="$(printf '%s' "$st" | jsonfilter -e "@.$radio.up" 2>/dev/null)"
+		[ "$up" = "true" ] && return 0
+	done
+	return 1
+}
+
+wlan_bytes() {
+	total=0
+	for path in /sys/class/net/phy*-ap*/statistics/*_bytes; do
+		[ -r "$path" ] || continue
+		n="$(cat "$path" 2>/dev/null)"
+		[ -n "$n" ] && total=$((total + n))
+	done
+	echo "$total"
+}
+
+cleanup() {
+	echo none > "$LED/trigger" 2>/dev/null
+	if [ ! -e /var/run/zte-leds-muted ] && wireless_enabled; then
+		echo 1 > "$LED/brightness" 2>/dev/null
+	else
+		echo 0 > "$LED/brightness" 2>/dev/null
+	fi
+}
+trap cleanup EXIT INT TERM
+
+prev="$(wlan_bytes)"
+idle=1
+
+while true; do
+	if [ -e /var/run/zte-leds-muted ] || ! wireless_enabled; then
+		led_set off
+		prev="$(wlan_bytes)"
+		idle=1
+	else
+		now="$(wlan_bytes)"
+		if [ "$now" != "$prev" ]; then
+			led_set blink
+			idle=0
+		else
+			idle=$((idle + 1))
+			[ "$idle" -ge 2 ] && led_set solid
+		fi
+		prev="$now"
+	fi
+	sleep 1
+done
