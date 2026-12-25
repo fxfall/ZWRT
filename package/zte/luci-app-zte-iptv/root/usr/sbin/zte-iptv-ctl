@@ -2022,6 +2022,33 @@ read_json_file_or_null() {
 	printf 'null'
 }
 
+# A different receiver may be alive while the primary one is waiting.
+read_msd_status() {
+	local file="$1" pid data
+	[ -r "$file" ] || return 1
+	data="$(cat "$file" 2>/dev/null)" || return 1
+	pid="$(printf '%s' "$data" | jsonfilter -e '@.pid' 2>/dev/null)" || return 1
+	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = /usr/sbin/zte-iptv-msd ] || return 1
+	tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$file" || return 1
+	printf '%s' "$data"
+}
+
+emit_extra_msd() {
+	local file port data sep=""
+	printf '{'
+	for file in "${MSD_STATUS_FILE%/*}"/extra_*.json; do
+		[ -f "$file" ] || continue
+		port="${file##*/extra_}"
+		port="${port%.json}"
+		case "$port" in ''|*[!0-9]*) continue ;; esac
+		data="$(read_msd_status "$file")" || continue
+		printf '%s"%s":%s' "$sep" "$port" "$data"
+		sep=,
+	done
+	printf '}'
+}
+
 emit_status_json() {
 	local enabled mode active="false" br_sec full_pool cur_br_ports pulled_ports wan_dev wan_cands reserved_vids
 	local vlan_id mcast_vlan table_id auth_type bridge_ipoe bridge_snoop opt60_prev="" opt60_act=""
@@ -2230,7 +2257,6 @@ emit_status_json() {
 	# Companion Daemon 2: zte-iptv-msd
 	[ -x /usr/sbin/zte-iptv-msd ] && msd_inst="true"
 	[ "$(uci -q get zte_msd.main.enabled 2>/dev/null || echo 0)" = "1" ] && msd_en="true"
-	pgrep -f '/usr/sbin/zte-iptv-msd' >/dev/null 2>&1 && msd_run="true"
 	msd_port="$(uci -q get zte_msd.main.port 2>/dev/null || echo 4022)"
 	case "${msd_port}" in ''|*[!0-9]*) msd_port=4022 ;; esac
 	msd_scope="$(uci -q get zte_msd.main.bind_scope 2>/dev/null || echo all)"
@@ -2239,8 +2265,8 @@ emit_status_json() {
 	msd_def_fcc="$(uci -q get zte_msd.main.default_fcc 2>/dev/null || true)"
 	msd_rtsp="$(uci -q get zte_msd.main.enable_rtsp 2>/dev/null || echo 1)"
 	msd_tok="$(uci -q get zte_msd.main.token 2>/dev/null || true)"
-	if [ "${msd_run}" = "true" ]; then
-		msd_daemon_json="$(read_json_file_or_null "${MSD_STATUS_FILE}")"
+	if msd_daemon_json="$(read_msd_status "$MSD_STATUS_FILE")"; then
+		msd_run="true"
 	else
 		msd_daemon_json="null"
 	fi
@@ -2316,7 +2342,9 @@ emit_status_json() {
 	printf '"enable_fcc":%s,"default_fcc":"%s","enable_rtsp":%s,"has_token":%s,' \
 		"$([ "${msd_fcc}" = "1" ] && echo true || echo false)" "$(json_escape "${msd_def_fcc}")" \
 		"$([ "${msd_rtsp}" = "1" ] && echo true || echo false)" "$([ -n "${msd_tok}" ] && echo true || echo false)"
-	printf '"url_lan":"http://%s:%d","url_iptv":"http://%s:%d","daemon":%s},' \
+	printf '"extra":'
+	emit_extra_msd
+	printf ',"url_lan":"http://%s:%d","url_iptv":"http://%s:%d","daemon":%s},' \
 		"$(json_escape "${main_lan_ip}")" "${msd_port}" "$(json_escape "${lan_ip}")" "${msd_port}" "${msd_daemon_json}"
 
 	printf '"pon":{"available":%s,"datapath":%s,"status":%s}' \

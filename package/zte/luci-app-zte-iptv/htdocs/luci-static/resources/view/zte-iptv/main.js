@@ -622,7 +622,8 @@ return view.extend({
 			uci.load('zte_iptv'),
 			uci.load('zte_omcproxy').catch(function() { return null; }),
 			uci.load('zte_msd').catch(function() { return null; }),
-			this.fetchStatus()
+			this.fetchStatus(),
+			uci.load('network')
 		]).then(function(res) {
 			if (!uci.get('zte_iptv', 'main'))
 				uci.add('zte_iptv', 'iptv', 'main');
@@ -1202,6 +1203,20 @@ return view.extend({
 			]);
 		}
 
+		var extraRows = uci.sections('zte_msd', 'extra').map(function(line) {
+			var info = (msd.extra || {})[line.port];
+			var enabled = msd.enabled && line.enabled === '1';
+			var state = !enabled ? _('未启用') : !info ? _('未运行') :
+				_('运行中 · %d 个客户端 · %s Mbps').format(info.active_clients || 0,
+					((info.total_kbps || 0) / 1000).toFixed(2));
+			return E('tr', {}, [
+				E('td', {}, document.createTextNode(line.label || line.mcast_iface || '-')),
+				E('td', {}, line.mcast_iface || '-'),
+				E('td', {}, ':' + (line.port || '-')),
+				E('td', {}, state)
+			]);
+		});
+
 		var mcastIf = d.mcast_iface || 'any';
 		var igmpIf = d.igmp_iface || mcastIf;
 		var ucastIf = d.ucast_iface || 'any';
@@ -1265,7 +1280,14 @@ return view.extend({
 						_('同频道多终端共享单个环形缓冲区，自动剥离 12B RTP 头输出纯净 MPEG-TS'))
 				])
 			]),
-			chTable
+			chTable,
+			extraRows.length ? E('table', { 'class': 'ziptv-mini-table' }, [
+				E('thead', {}, E('tr', {}, [
+					E('th', {}, _('附加线路')), E('th', {}, _('组播接口')),
+					E('th', {}, _('端口')), E('th', {}, _('状态'))
+				])),
+				E('tbody', {}, extraRows)
+			]) : ''
 		]);
 	},
 
@@ -2196,6 +2218,51 @@ return view.extend({
 		o = s.taboption('fcc_rtsp', form.Value, 'token', _('HTTP 播放鉴权密钥（可选）'),
 			_('设置后访问播放与监控路径需附带鉴权参数，防止外网扫端口盗刷带宽。'));
 		o.placeholder = _('留空表示局域网免密播放');
+
+		var extra = m.section(form.TableSection, 'extra', _('附加组播线路'),
+			_('随单播转换总开关启停，仅监听家庭 LAN 的 IPv4 地址。请选择已配置并隔离的 IPTV 网络接口，自行放行所需的 IGMP 和组播 UDP。附加线路不启用 FCC 或 RTSP。'));
+		extra.anonymous = true;
+		extra.addremove = true;
+		extra.addbtntitle = _('添加线路');
+
+		o = extra.option(form.Flag, 'enabled', _('启用'));
+		o.default = '0';
+		o.rmempty = false;
+		o = extra.option(form.Value, 'label', _('线路名称'));
+		o.placeholder = _('可选');
+
+		var src = extra.option(form.ListValue, 'mcast_iface', _('组播接口'));
+		src.rmempty = false;
+		var upstream = extra.option(form.ListValue, 'igmp_iface', _('IGMP 上游'));
+		upstream.value('', _('跟随组播接口'));
+		upstream.optional = true;
+		uci.sections('network', 'interface').forEach(function(net) {
+			var name = net['.name'];
+			if (!/^[a-zA-Z0-9_]+$/.test(name) || ['lan', 'loopback', 'wan', 'wan6'].includes(name))
+				return;
+			src.value(name, name);
+			upstream.value(name, name);
+		});
+
+		o = extra.option(form.Value, 'port', _('HTTP 端口'));
+		o.datatype = 'range(1024,65535)';
+		o.rmempty = false;
+		o.validate = function(id, value) {
+			if (!/^[1-9][0-9]{3,4}$/.test(value))
+				return _('请输入 1024 至 65535 之间的端口号');
+			if (extra.formvalue(id, 'enabled') !== '1')
+				return true;
+			if (+value === +s.formvalue('main', 'port') || extra.cfgsections().some(function(other) {
+				return other !== id && extra.formvalue(other, 'enabled') === '1' &&
+					+extra.formvalue(other, 'port') === +value;
+			}))
+				return _('该端口已由其他单播转换线路使用');
+			return true;
+		};
+
+		o = extra.option(form.Value, 'token', _('播放密钥'));
+		o.password = true;
+		o.placeholder = _('可选');
 
 		return m;
 	},
