@@ -1204,14 +1204,16 @@ return view.extend({
 		}
 
 		var extraRows = uci.sections('zte_msd', 'extra').map(function(line) {
+			var device = line.access === 'vlan' ? line.parent + '.' + line.vid :
+				line.access === 'physical' ? line.parent : line.mcast_iface;
 			var info = (msd.extra || {})[line.port];
 			var enabled = msd.enabled && line.enabled === '1';
 			var state = !enabled ? _('未启用') : !info ? _('未运行') :
 				_('运行中 · %d 个客户端 · %s Mbps').format(info.active_clients || 0,
 					((info.total_kbps || 0) / 1000).toFixed(2));
 			return E('tr', {}, [
-				E('td', {}, document.createTextNode(line.label || line.mcast_iface || '-')),
-				E('td', {}, line.mcast_iface || '-'),
+				E('td', {}, document.createTextNode(line.label || device || '-')),
+				E('td', {}, document.createTextNode(device || '-')),
 				E('td', {}, ':' + (line.port || '-')),
 				E('td', {}, state)
 			]);
@@ -2082,7 +2084,7 @@ return view.extend({
 		return m;
 	},
 
-	buildMsdMap: function() {
+	buildMsdMap: function(st) {
 		var self = this;
 		var m = new form.Map('zte_msd', null, null);
 		var s = m.section(form.NamedSection, 'main', 'msd', _('单播转换双擎参数配置 (zte-iptv-msd)'));
@@ -2219,8 +2221,8 @@ return view.extend({
 			_('设置后访问播放与监控路径需附带鉴权参数，防止外网扫端口盗刷带宽。'));
 		o.placeholder = _('留空表示局域网免密播放');
 
-		var extra = m.section(form.TableSection, 'extra', _('附加组播线路'),
-			_('随单播转换总开关启停，仅监听家庭 LAN 的 IPv4 地址。请选择已配置并隔离的 IPTV 网络接口，自行放行所需的 IGMP 和组播 UDP。附加线路不启用 FCC 或 RTSP。'));
+		var extra = m.section(form.TypedSection, 'extra', _('附加组播线路'),
+			_('随单播转换总开关启停，仅监听家庭 LAN 的 IPv4 地址。已有接口需自行配置隔离及收流规则。物理网口和 VLAN 模式自动管理接口与防火墙，停用或删除并应用时清理。附加线路不启用 FCC 或 RTSP。'));
 		extra.anonymous = true;
 		extra.addremove = true;
 		extra.addbtntitle = _('添加线路');
@@ -2231,14 +2233,92 @@ return view.extend({
 		o = extra.option(form.Value, 'label', _('线路名称'));
 		o.placeholder = _('可选');
 
+		var mode = extra.option(form.ListValue, 'access', _('接入方式'));
+		mode.value('existing', _('已有网络接口'));
+		mode.value('physical', _('独立物理网口（不打标签）'));
+		mode.value('vlan', _('802.1Q VLAN'));
+		mode.default = 'existing';
+		mode.rmempty = false;
+
+		var parent = extra.option(form.Value, 'parent', _('父接口'),
+			_('填写已脱离网桥的以太网设备名。共享宽带口时请选择 VLAN，并确保上游透传对应标签。'));
+		parent.depends('access', 'physical');
+		parent.depends('access', 'vlan');
+		parent.rmempty = false;
+		parent.placeholder = 'lan4';
+		parent.validate = function(id, value) {
+			return /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,14}$/.test(value) || _('请输入有效的父接口名称');
+		};
+		var devices = (st && st.wan_candidates || []).slice();
+		(st && st.br_lan && st.br_lan.all_ports || []).forEach(function(p) {
+			devices.push(p.name);
+		});
+		uci.sections('network', 'interface').forEach(function(net) {
+			if (net.device)
+				devices.push(net.device.split('.')[0]);
+		});
+		devices.forEach(function(dev, i) {
+			if (dev && devices.indexOf(dev) === i && !/^(lo$|br-|@)/.test(dev))
+				parent.value(dev, dev);
+		});
+
+		var checkVid = makeVlanValidator(this, false);
+		o = extra.option(form.Value, 'vid', _('VLAN ID'));
+		o.depends('access', 'vlan');
+		o.rmempty = false;
+		o.validate = function(id, value) {
+			var valid = checkVid(id, value);
+			if (valid !== true)
+				return valid;
+			if (value.charAt(0) === '0')
+				return _('VLAN ID 不能以 0 开头');
+			var dev = extra.formvalue(id, 'parent');
+			if (extra.formvalue(id, 'enabled') === '1' && extra.cfgsections().some(function(other) {
+				return other !== id && extra.formvalue(other, 'enabled') === '1' &&
+					extra.formvalue(other, 'access') === 'vlan' &&
+					extra.formvalue(other, 'parent') === dev && extra.formvalue(other, 'vid') === value;
+			}))
+				return _('同一父接口上的 VLAN ID 不能重复');
+			return true;
+		};
+		o = extra.option(form.ListValue, 'pcp', _('VLAN 优先级（802.1p）'));
+		o.depends('access', 'vlan');
+		for (var prio = 0; prio <= 7; prio++)
+			o.value(String(prio));
+		o.default = '0';
+
+		o = extra.option(form.ListValue, 'proto', _('获取地址方式'));
+		o.depends('access', 'physical');
+		o.depends('access', 'vlan');
+		o.value('dhcp', _('DHCP（忽略默认路由和 DNS）'));
+		o.value('static', _('静态 IPv4'));
+		o.value('none', _('无协议'));
+		o.default = 'dhcp';
+		o.rmempty = false;
+		o = extra.option(form.Value, 'address', _('IPv4 地址 / 前缀长度'));
+		o.depends({ access: 'physical', proto: 'static' });
+		o.depends({ access: 'vlan', proto: 'static' });
+		o.placeholder = '192.0.2.10/24';
+		o.rmempty = false;
+		o.validate = function(id, value) {
+			var parts = value.split('/');
+			if (parts.length === 2 && /^([1-9]|[12][0-9]|3[0-2])$/.test(parts[1]) &&
+			    /^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(parts[0]) &&
+			    parts[0].split('.').every(function(n) { return +n <= 255; }))
+				return true;
+			return _('请填写 IPv4 地址及前缀长度');
+		};
+
+
 		var src = extra.option(form.ListValue, 'mcast_iface', _('组播接口'));
+		src.depends('access', 'existing');
 		src.rmempty = false;
 		var upstream = extra.option(form.ListValue, 'igmp_iface', _('IGMP 上游'));
 		upstream.value('', _('跟随组播接口'));
 		upstream.optional = true;
 		uci.sections('network', 'interface').forEach(function(net) {
 			var name = net['.name'];
-			if (!/^[a-zA-Z0-9_]+$/.test(name) || ['lan', 'loopback', 'wan', 'wan6'].includes(name))
+			if (/^msdx_/.test(name) || !/^[a-zA-Z0-9_]+$/.test(name) || ['lan', 'loopback', 'wan', 'wan6'].includes(name))
 				return;
 			src.value(name, name);
 			upstream.value(name, name);

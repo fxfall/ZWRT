@@ -1368,6 +1368,13 @@ apply_config() {
 		fi
 	fi
 
+	# Also guard against assigning a managed receiver VLAN to the primary line.
+	for rvid in "$vlan_id" ${mcast_vlan}; do
+		if uci -q show network | grep '^network\.msdx_[0-9]*_dev\.name=' | grep -Fq "='$wan_dev.$rvid'"; then
+			fail_json "VLAN $wan_dev.$rvid 已由附加线路使用"
+		fi
+	done
+
 	old_pulled="$(get_tracked_pulled_ports)"
 	bridge_ipoe="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0)"
 
@@ -1920,12 +1927,25 @@ stop_omc_service() {
 	fi
 }
 
+sync_msd_networks() {
+	local result
+	result="$(ucode /usr/share/zte-iptv/msd-net.uc "$(detect_dsa_reserved_vids)")" ||
+		fail_json "${result:-附加线路配置失败}"
+	[ "$result" = reload ] || [ -f "$STATE_DIR/msd-reload" ] || return 0
+	mkdir -p "$STATE_DIR"
+	touch "$STATE_DIR/msd-reload"
+	ubus call network reload >/dev/null 9>&- || fail_json "附加线路网络重载失败，请重新应用"
+	/sbin/fw4 reload >/dev/null 9>&- || fail_json "附加线路防火墙重载失败，请重新应用"
+	rm -f "$STATE_DIR/msd-reload"
+}
+
 apply_msd_service() {
 	local en msd_port cur_fw_port
 	[ -f /etc/config/zte_msd ] || touch /etc/config/zte_msd
 	uci -q get zte_msd.main >/dev/null 2>&1 || uci set zte_msd.main='msd'
 	uci -q commit zte_msd 2>/dev/null || true
 
+	sync_msd_networks
 	msd_port="$(uci -q get zte_msd.main.port 2>/dev/null || echo 4022)"
 	case "${msd_port}" in ''|*[!0-9]*) msd_port=4022 ;; esac
 	if uci -q get firewall.zte_iptv_lan_msd >/dev/null 2>&1; then
@@ -1959,6 +1979,7 @@ stop_msd_service() {
 	uci -q get zte_msd.main >/dev/null 2>&1 || uci set zte_msd.main='msd'
 	uci set zte_msd.main.enabled='0'
 	uci commit zte_msd
+	sync_msd_networks
 	if [ -x /etc/init.d/zte-iptv-msd ]; then
 		/etc/init.d/zte-iptv-msd stop >/dev/null 2>&1 9>&- || true
 		/etc/init.d/zte-iptv-msd disable >/dev/null 2>&1 9>&- || true
