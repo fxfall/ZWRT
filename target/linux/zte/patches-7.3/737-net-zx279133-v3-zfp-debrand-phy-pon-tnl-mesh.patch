@@ -11908,7 +11908,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		ret = zx279133_lan_port_bringup(eth);
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -776,6 +776,38 @@
+@@ -788,6 +788,38 @@
  		xdp_flush_frame_bulk(&bq);
  		u64_stats_add(&stats->rx_tun_ring_drops, cnt - (unsigned int)sent);
  	}
@@ -11947,7 +11947,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  }
  
  static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
-@@ -886,6 +918,17 @@
+@@ -898,6 +930,17 @@
  		else
  			return false;
  		l3_offset = 10;
@@ -11965,7 +11965,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	}
  
  	if (unlikely(is_multicast_ether_addr(data) || !is_valid_ether_addr(data)))
-@@ -1677,13 +1720,14 @@
+@@ -1689,13 +1732,14 @@
  					atomic64_inc(&eth->wifi_q16_23_rx_packets);
  
  				/*
@@ -11982,7 +11982,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				    (reorder_flag || low_power_flag ||
  				     trap_type == ZX279133_PPU_TRAP_WIFI_RX_ERR ||
  				     trap_type == ZX279133_PPU_TRAP_WIFI_RX_NOBA)) {
-@@ -1708,6 +1752,23 @@
+@@ -1720,6 +1764,23 @@
  							   trap_type);
  					} else {
  						atomic64_inc(&eth->wifi_trap63_rx_packets);
@@ -12006,7 +12006,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  					}
  
  					void *trap_priv;
-@@ -3015,9 +3076,17 @@
+@@ -3028,9 +3089,17 @@
  		if (eth->lan_ndev && i < eth->lan_ndev->num_tx_queues)
  			netdev_tx_reset_queue(netdev_get_tx_queue(eth->lan_ndev, i));
  		{

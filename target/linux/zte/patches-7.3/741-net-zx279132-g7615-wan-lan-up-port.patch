@@ -10707,7 +10707,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  void zx279133_idm_set_masked(struct zx279133_eth *eth, u32 mask, bool masked)
  {
-@@ -1436,6 +1438,45 @@
+@@ -1448,6 +1450,45 @@
  	return false;
  }
  
@@ -10753,7 +10753,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
  					 struct napi_struct *napi,
  					 const struct zx279133_tun_ctx *tun_ctx,
-@@ -1491,6 +1532,8 @@
+@@ -1503,6 +1544,8 @@
  		}
  		word1 = le32_to_cpu(READ_ONCE(desc->length_flags));
  		len = word1 & GENMASK(13, 0);
@@ -10762,7 +10762,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		if (unlikely(!valid_dma)) {
  			u64_stats_inc(&stats->rx_invalid_dma);
  		} else if (!zx279133_idm_rx_take_buffer(eth, dma, &buffer)) {
-@@ -2189,6 +2232,11 @@
+@@ -2201,6 +2244,11 @@
  						rx_fixup(skb);
  						len = skb->len;
  					}
@@ -10774,7 +10774,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  				} else {
  					rx_ndev = eth->ndev;
  				}
-@@ -2250,8 +2298,18 @@
+@@ -2263,8 +2311,18 @@
  			}
  			skb_record_rx_queue(skb, eth->xsk_pool ? 0 : (queue & 7) >> 2);
  			if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
@@ -10795,7 +10795,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			skb->protocol = eth_type_trans(skb, rx_ndev);
  			napi_gro_receive(napi, skb);
  			if ((source_port < ZX279133_WIFI_VPORT_BASE ||
-@@ -3806,3 +3864,96 @@
+@@ -3819,3 +3877,96 @@
  	return 0;
  }
  EXPORT_SYMBOL_GPL(zx279133_idm_epon_oam_xmit);

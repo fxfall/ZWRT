@@ -912,7 +912,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (lan_source)
  		return port == ZX279133_LAN_TX_PORT ||
-@@ -673,12 +676,61 @@
+@@ -685,12 +688,61 @@
  	return false;
  }
  
@@ -976,7 +976,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	for (i = 0; i < ctx->bypass_mac_cnt; i++) {
  		if (ether_addr_equal(src_mac, ctx->bypass_macs[i]))
  			return true;
-@@ -708,11 +760,28 @@
+@@ -720,11 +772,28 @@
  	return false;
  }
  
@@ -1005,7 +1005,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		.saddr = saddr_be,
  		.daddr = daddr_be,
  	};
-@@ -726,13 +795,32 @@
+@@ -738,13 +807,32 @@
  }
  
  static struct net_device *
@@ -1040,7 +1040,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	memcpy(fl6.saddr.s6_addr, saddr_raw, 16);
  	memcpy(fl6.daddr.s6_addr, daddr_raw, 16);
-@@ -742,6 +830,13 @@
+@@ -754,6 +842,13 @@
  			out_dev = zx279133_idm_tun_match_dev(ctx, dst->dev);
  		dst_release(dst);
  	}
@@ -1054,7 +1054,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	return out_dev;
  #else
  	return NULL;
-@@ -808,6 +903,26 @@
+@@ -820,6 +915,26 @@
  	if (doff < 5 || (unsigned int)doff * 4 > payload_len)
  		return false;
  	return get_unaligned_be16(ip + l4) || get_unaligned_be16(ip + l4 + 2);
@@ -1081,7 +1081,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  }
  
  static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
-@@ -867,17 +982,26 @@
+@@ -879,17 +994,26 @@
  		u8 source_port = (word1 >> 16) & 0x3f;
  		u16 eth_proto;
  
@@ -1113,7 +1113,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		else if (source_port == 4)
  			rx_ndev = eth->phys_ports[0].ndev;
  		else if (source_port == 3)
-@@ -920,6 +1044,14 @@
+@@ -932,6 +1056,14 @@
  		l3_offset = 10;
  	}
  
@@ -1128,7 +1128,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	if (unlikely(ctx->classify_tcp && ctx->tcp_bypass_all) &&
  	    (meta3 & ZX279133_PPU_META3_TCP_CLASS)) {
  		if (zx279133_idm_tun_tcp_classify((const u8 *)data + l3_offset,
-@@ -939,12 +1071,14 @@
+@@ -951,12 +1083,14 @@
  		goto out_maybe_fallback;
  
  	has_src_mac = (l3_offset >= ETH_HLEN);
@@ -1144,7 +1144,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			u64_stats_inc(&stats->rx_tun_bypass_hits);
  			return false;
  		}
-@@ -986,18 +1120,32 @@
+@@ -998,18 +1132,32 @@
  			     ipv4_is_linklocal_169(daddr_be) ||
  			     zx279133_idm_tun_is_local_v4(ctx, daddr_be)))
  			goto out_maybe_fallback;
@@ -1186,7 +1186,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		}
  		payload_len = ip_len - sizeof(struct iphdr);
  		if (proto == IPPROTO_TCP) {
-@@ -1011,10 +1159,8 @@
+@@ -1023,10 +1171,8 @@
  				goto out_maybe_fallback;
  			sport = get_unaligned_be16(l3_tail + 18);
  			dport = get_unaligned_be16(l3_tail + 20);
@@ -1199,7 +1199,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				u64_stats_inc(&stats->rx_tun_bypass_hits);
  				return false;
  			}
-@@ -1028,10 +1174,8 @@
+@@ -1040,10 +1186,8 @@
  				goto out_maybe_fallback;
  			sport = get_unaligned_be16(l3_tail + 18);
  			dport = get_unaligned_be16(l3_tail + 20);
@@ -1212,7 +1212,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				u64_stats_inc(&stats->rx_tun_bypass_hits);
  				return false;
  			}
-@@ -1046,6 +1190,23 @@
+@@ -1058,6 +1202,23 @@
  		    (daddr_be & ctx->fakeip4_mask_be) == ctx->fakeip4_net_be) {
  			target_dev = ctx->devs[ctx->fakeip_idx];
  		} else if (ctx->route_fib) {
@@ -1236,7 +1236,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			target_dev = zx279133_idm_tun_lookup_v4(ctx, saddr_be,
  								daddr_be);
  			if (target_dev)
-@@ -1054,17 +1215,15 @@
+@@ -1066,17 +1227,15 @@
  		if (!target_dev)
  			goto out_maybe_fallback;
  	} else {
@@ -1257,7 +1257,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		payload_len = get_unaligned_be16(l3_tail + 2);
  		ip_len = sizeof(struct ipv6hdr) + payload_len;
  		if (unlikely(payload_len < 8 || ip_len > avail_len))
-@@ -1075,12 +1234,32 @@
+@@ -1087,12 +1246,32 @@
  			     (nexthdr != IPPROTO_TCP && nexthdr != IPPROTO_UDP &&
  			      !(ctx->route_fib && nexthdr == IPPROTO_ICMPV6))))
  			goto out_maybe_fallback;
@@ -1291,7 +1291,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		if (nexthdr == IPPROTO_TCP) {
  			u8 doff;
  
-@@ -1092,10 +1271,8 @@
+@@ -1104,10 +1283,8 @@
  				goto out_maybe_fallback;
  			sport = get_unaligned_be16(l3_tail + 38);
  			dport = get_unaligned_be16(l3_tail + 40);
@@ -1304,7 +1304,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				u64_stats_inc(&stats->rx_tun_bypass_hits);
  				return false;
  			}
-@@ -1109,10 +1286,8 @@
+@@ -1121,10 +1298,8 @@
  				goto out_maybe_fallback;
  			sport = get_unaligned_be16(l3_tail + 38);
  			dport = get_unaligned_be16(l3_tail + 40);
@@ -1317,7 +1317,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				u64_stats_inc(&stats->rx_tun_bypass_hits);
  				return false;
  			}
-@@ -1124,10 +1299,31 @@
+@@ -1136,10 +1311,31 @@
  		}
  		if (ctx->fakeip_idx >= 0 && ctx->fakeip6_mask_hi_be &&
  		    (daddr_hi_be & ctx->fakeip6_mask_hi_be) ==
@@ -1351,7 +1351,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  								l3_tail + 22);
  			if (target_dev)
  				route_hit = true;
-@@ -1148,6 +1344,15 @@
+@@ -1160,6 +1356,15 @@
  		     hard_start + ZX279133_RX_PAGE_SIZE -
  		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
  		goto fallback;
@@ -1367,7 +1367,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	/* Safe point of no return: commit 2B L3 header (10B DSA) and decrement TTL. */
  	if (l3_offset != ETH_HLEN)
-@@ -1212,6 +1417,8 @@
+@@ -1224,6 +1429,8 @@
  	u64_stats_add(&stats->rx_tun_xmit_bytes, ip_len);
  	if (route_hit)
  		u64_stats_inc(&stats->rx_tun_route_hits);
@@ -1376,7 +1376,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	if (eth->tun_xdp_cnt[secondary] &&
  	    eth->tun_xdp_dev[secondary] != target_dev)
  		zx279133_idm_tun_flush(eth, secondary, stats);
-@@ -1836,6 +2043,7 @@
+@@ -1848,6 +2055,7 @@
  			} else if (eth->multi_port_mode) {
  				bool zx201_rx = eth->zx201_tagging &&
  					(source_port == eth->primary_hw_port ||
@@ -1384,7 +1384,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  					 source_port == ZX279133_ZX201_UNI_PORT ||
  					 source_port == ZX279133_ZX201_RJ45_RX_PORT);
  
-@@ -1860,11 +2068,67 @@
+@@ -1872,11 +2080,67 @@
  					rcu_read_unlock();
  					goto release_desc;
  				}
@@ -1455,7 +1455,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				     (eth->zx201_tagging &&
  				      source_port == eth->primary_hw_port &&
  				      skb->len >= VLAN_ETH_HLEN &&
-@@ -1961,10 +2225,11 @@
+@@ -1974,10 +2238,11 @@
  				skb->ip_summed = CHECKSUM_UNNECESSARY;
  				u64_stats_inc(&stats->rx_hw_csum_packets);
  			}
@@ -1469,7 +1469,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
  				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
  				bool esp_valid = !l4_valid &&
-@@ -2270,7 +2535,7 @@
+@@ -2283,7 +2548,7 @@
  	rcu_read_lock();
  	{
  		const struct zx279133_tun_ctx *tun_ctx =
@@ -1478,7 +1478,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  		if (!group) {
  			void __iomem *idm = eth->base + ZX279133_IDM_BASE;
-@@ -2830,6 +3095,16 @@
+@@ -2843,6 +3108,16 @@
  		    netif_running(miniolt) &&
  		    __netif_subqueue_stopped(miniolt, queue))
  			netif_wake_subqueue(miniolt, queue);
@@ -1495,7 +1495,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		rcu_read_unlock();
  		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
  			struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
-@@ -3078,6 +3353,8 @@
+@@ -3091,6 +3366,8 @@
  		{
  			struct net_device *c_lan =
  				rcu_access_pointer(eth->companion_lan_ndev);
@@ -1504,7 +1504,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			struct net_device *miniolt =
  				rcu_access_pointer(eth->miniolt_ndev);
  			struct net_device *pon = READ_ONCE(eth->pon_ndev);
-@@ -3085,6 +3362,8 @@
+@@ -3098,6 +3375,8 @@
  
  			if (c_lan && i < c_lan->num_tx_queues)
  				netdev_tx_reset_queue(netdev_get_tx_queue(c_lan, i));
