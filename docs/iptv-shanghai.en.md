@@ -238,7 +238,9 @@ Verified on a temporary Shanghai Telecom B-plane interface (`bp85t`, without tou
 
 ### 9.4 4022 HTTP endpoints and M3U
 
-- `http://<main-LAN-IP>:4022/` (`/index.html` and `/status` serve the same page): status page with prominent M3U links and asynchronously loaded channel buttons that open the corresponding `/rtp/...` stream.
+- `http://<main-LAN-IP>:4022/` (`/index.html` and `/status` serve the same page): status page with prominent M3U links and asynchronously loaded channel buttons. On success the "正在加载频道列表..." placeholder is cleared; a hint is shown only when `playlist.m3u` is missing or fails to load. Clicking a channel opens `http://<main-LAN-IP>:4022/player?url=<stream-path>&name=<channel-name>`.
+- `http://<main-LAN-IP>:4022/player` (same page as `/player.html`, since `zte-iptv-msd 1.0.0-r10`): HTML5 web player using the local self-hosted `/mpegts.min.js` (mpegts.js 1.8.0, Apache-2.0, installed under `/usr/share/zte-iptv-msd/`) + MSE to play `/rtp/<multicast-IP>:<port>`. It provides a `<video controls>` element, a back-to-channels link, the channel name and stream URL, loading/error status, a reconnect button, and PotPlayer/VLC direct-link and M3U links. Only same-origin `/rtp/...` or `/udp/...` URLs are accepted; no public CDN is needed.
+- `http://<main-LAN-IP>:4022/mpegts.min.js`: self-hosted mpegts.js asset (`application/javascript; charset=utf-8`, cacheable for one day); `mpegts.LICENSE` is installed with the package.
 - `http://<main-LAN-IP>:4022/playlist.m3u` (alias `http://<main-LAN-IP>:4022/iptv.m3u`): reads the newest M3U on every request and returns `Content-Type: audio/x-mpegurl; charset=utf-8` plus `Content-Disposition: inline; filename="playlist.m3u"`. Open this URL via “Open URL” in PotPlayer / VLC to load the channel list, or download it.
 - Standard `#EXTM3U`: each entry has `#EXTINF:-1 tvg-id="..." tvg-chno="..." tvg-name="..." group-title="IPTV",<name>` followed by `http://<main-LAN-IP>:4022/rtp/<multicast-IP>:<port>`; no channel address is hard-coded.
 - `http://192.168.1.1:4022/status.json` exposes MSD runtime state; `ubus call luci.zte-iptv status` and `zte-iptv-ctl status` expose a matching `playlist` object (`enabled`, `m3u_url`, `status` with `ok`/`last_success`/`channel_count`/`last_error`).
@@ -256,6 +258,7 @@ Verified on the STB's F7005TV3 managed solely by `luci-app-zte-iptv` (legacy `ip
 - With `playlist_interval=0`, an MSD restart kept the old M3U and sent no automatic auth requests; switching back to `900` and restarting fetched automatically again;
 - `zte-iptv-ctl apply-msd`, `stop-msd` + re-enable, and a simulated `lan` hotplug (delete `br-lan.85`, then `ACTION=ifupdate INTERFACE=lan`) all rebuilt `br-lan.85`, restarted MSD and refetched the playlist; the A-plane lease `192.168.1.210`, the A+B bridge and the NPU L2 slot stayed healthy.
 - Authentication requirement: no cookie / 4kLogAuth only / missing parameters all failed to return the channel list, while the full `4kLogAuth → ottauth` chain returned 217 channels (see 9.3); anonymous `curl http://192.168.1.1:4022/playlist.m3u` returned 200, confirming there is no token auth on 4022 today.
+- Web player / placeholder fix (2026-12-26): `GET /` returns 200; after executing the page JS in headless Edge the DOM no longer contains the "正在加载频道列表..." placeholder and channel buttons point to `/player?url=...&name=...`; `GET /player?url=%2Frtp%2F233.18.204.79%3A5140&name=CCTV-13HD` and `GET /mpegts.min.js` (273,227 bytes, `application/javascript; charset=utf-8`) both return 200; `/playlist.m3u` still returns 200 with 217 entries and `/rtp/...` streaming is unchanged. Headless Edge did not finish decoding/rendering video; page/JS logic was verified with DOM and local mock tests; real browser decoding depends on codec support (H.264 usually works, 4K HEVC may not).
 
 ### 9.6 Known limitations
 
@@ -264,6 +267,7 @@ Verified on the STB's F7005TV3 managed solely by `luci-app-zte-iptv` (legacy `ip
 - Channel names and counts depend on the operator EPG response.
 - The UserID must be the real STB IPTV account; SN/MAC must be non-empty (random works in current testing, real values recommended). Use this only on your own equipment and never commit these values to public repos, issues or PRs.
 - The `/playlist.m3u` and playback/status endpoints on 4022 have no separate authentication and are open to the LAN by default; do not expose port 4022 to untrusted networks.
+- The browser player relies on MSE/H.264; 4K HEVC or other unsupported codecs may show a black screen or error, and the page suggests PotPlayer / VLC or the M3U. There is no public CDN fallback; it uses only the self-hosted `/mpegts.min.js`.
 
 ## 10. Capturing the IPTV UserID / SN / MAC
 

@@ -50,6 +50,8 @@
 #define HTTP_REQ_MAX		2048
 #define HTTP_HDR_OUT_MAX	1024
 #define PLAYLIST_PATH		"/var/run/zte-iptv-msd/playlist.m3u"
+#define PLAYER_HTML_PATH	"/usr/share/zte-iptv-msd/player.html"
+#define MPEGTS_JS_PATH		"/usr/share/zte-iptv-msd/mpegts.min.js"
 #define RTSP_BUF_MAX		8192
 #define RTSP_RING_SIZE		(512U * 1024U)
 
@@ -1757,7 +1759,8 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 			"<h2>zte-iptv-msd Stream Hub</h2>"
 			"<div class='m3u'><b>IPTV 播放列表 / M3U：</b> <a href='/playlist.m3u'>/playlist.m3u</a>"
 			" &nbsp;<small>备用：<a href='/iptv.m3u'>/iptv.m3u</a> · 可在 PotPlayer / VLC 中打开或下载</small>"
-			"<div id='chlist' class='chlist'>正在加载频道列表...</div></div>"
+			"<div id='chlist' class='chlist'>正在加载频道列表...</div>"
+			"<div style='font-size:12px;color:#555;margin-top:6px'>点击频道可在浏览器网页播放器打开（需支持 H.264/MSE；4K HEVC 可能无法解码，请用 PotPlayer / VLC）。</div></div>"
 			"<p>Uptime: %" PRIu64 "s &middot; Multicast IF: <b>%s</b> &middot; IGMP IF: <b>%s</b> &middot; Unicast/FCC IF: <b>%s</b> "
 			"&middot; Active Channels: <b>%d</b> &middot; Clients: <b>%d</b> &middot; Bitrate: <b>%.2f Mbps</b></p>"
 			"<table><tr><th>Channel / Target</th><th>State</th><th>Clients</th><th>Bitrate</th><th>Transferred</th></tr>",
@@ -1782,13 +1785,14 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 		buf_appendf(buf, cap, &pos, "</table>");
 		buf_appendf(buf, cap, &pos, "%s",
 			"<script>"
-			"fetch('/playlist.m3u').then(function(r){return r.ok?r.text():'';}).then(function(t){"
+			"fetch('/playlist.m3u').then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.text();}).then(function(t){"
 			"var box=document.getElementById('chlist'); if(!box)return;"
+			"box.textContent='';"
 			"var lines=t.split(/\\r?\\n/), name='', n=0;"
 			"for(var i=0;i<lines.length;i++){var l=lines[i];"
 			"if(l.indexOf('#EXTINF')===0){var p=l.lastIndexOf(','); name=p>=0?l.substring(p+1):'';}"
-			"else if(l.indexOf('http://')===0){n++; var x=l.indexOf('/rtp/'); var a=document.createElement('a');"
-			"a.href=x>=0?l.substring(x):l; a.target='_blank'; a.textContent=name||a.href; box.appendChild(a); name='';}"
+			"else if(l.indexOf('http://')===0||l.indexOf('https://')===0){n++; var x=l.indexOf('/rtp/'); if(x<0)x=l.indexOf('/udp/'); var stream=x>=0?l.substring(x):l;"
+			"var a=document.createElement('a'); a.href='/player?url='+encodeURIComponent(stream)+'&name='+encodeURIComponent(name||stream); a.target='_blank'; a.rel='noopener noreferrer'; a.title='在浏览器网页播放器中打开'; a.textContent=name||stream; box.appendChild(a); name='';}"
 			"}"
 			"if(!n) box.textContent='playlist.m3u 尚未生成，请在插件「单播转换 → 播放列表获取配置」中刷新。';"
 			"}).catch(function(){var b=document.getElementById('chlist'); if(b)b.textContent='playlist.m3u 尚未生成或加载失败';});"
@@ -2017,6 +2021,31 @@ static bool parse_ip_port(const char *s, struct in_addr *ip_out, uint16_t *port_
 	return true;
 }
 
+static bool serve_static_file(struct http_client *c, const char *file_path,
+			      const char *content_type, const char *cache_control,
+			      size_t max_len, bool is_head)
+{
+	size_t len = 0;
+	char *body = read_file_alloc(file_path, &len, max_len);
+	if (!body)
+		return false;
+	c->static_body = body;
+	c->static_len = is_head ? 0 : len;
+	c->static_sent = 0;
+	c->mode = CLI_STATIC_RESP;
+	c->hdr_sent = 0;
+	c->hdr_len = (size_t)snprintf(c->hdr_buf, sizeof(c->hdr_buf),
+		"HTTP/1.1 200 OK\r\n"
+		"Server: zte-iptv-msd/1.0\r\n"
+		"Content-Type: %s\r\n"
+		"Cache-Control: %s\r\n"
+		"Connection: close\r\n"
+		"Content-Length: %zu\r\n\r\n",
+		content_type, cache_control, len);
+	flush_client_stream(c);
+	return true;
+}
+
 static void handle_http_request(struct http_client *c)
 {
 	char method[16] = "", url[1024] = "";
@@ -2092,6 +2121,20 @@ static void handle_http_request(struct http_client *c)
 			"Connection: close\r\n"
 			"Content-Length: %zu\r\n\r\n", plen);
 		flush_client_stream(c);
+		return;
+	}
+
+	if (strcmp(path, "/player") == 0 || strcmp(path, "/player.html") == 0) {
+		if (!serve_static_file(c, PLAYER_HTML_PATH, "text/html; charset=utf-8",
+				       "no-store", 4U * 1024U * 1024U, is_head))
+			send_http_error(c, 404, "Player page not installed. Update zte-iptv-msd.\n");
+		return;
+	}
+
+	if (strcmp(path, "/mpegts.min.js") == 0) {
+		if (!serve_static_file(c, MPEGTS_JS_PATH, "application/javascript; charset=utf-8",
+				       "public, max-age=86400", 4U * 1024U * 1024U, is_head))
+			send_http_error(c, 404, "mpegts.js not installed. Update zte-iptv-msd.\n");
 		return;
 	}
 
