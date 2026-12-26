@@ -861,7 +861,7 @@ return view.extend({
 		}).then(function() {
 			syncUiChangesIndicator();
 			ui.addTimeLimitedNotification(null, E('p',
-				_('已填入上海电信 EPG 预设（认证服务器 222.68.208.73:7001、刷新间隔 900 秒）。请填写本机机顶盒 UserID / SN / MAC 并启用播放列表获取后保存。')), 5000, 'notice');
+				_('已填入上海电信 EPG 预设（认证服务器 222.68.208.73:7001、刷新间隔 900 秒）。请填写机顶盒真实 UserID（必填，伪造会返回 2001 用户不存在）、SN 与 MAC（建议真实，非空即可；MAC 需合法格式）并启用播放列表获取后保存。')), 5000, 'notice');
 		}).catch(function(err) {
 			ui.addNotification(null, E('p',
 				_('填入播放列表预设失败：%s').format(err && err.message ? err.message : String(err))), 'warning');
@@ -2332,7 +2332,7 @@ return view.extend({
 						'class': 'btn cbi-button cbi-button-action',
 						'click': function() { self.applyPlaylistPreset(); }
 					}, _('一键填入上海电信预设')),
-					E('small', { 'style': 'opacity:0.8;' }, _('认证服务器 222.68.208.73:7001 · 刷新间隔 900 秒（0=仅手动）；请填写本机机顶盒 UserID / SN / MAC，预设不包含真实凭证'))
+					E('small', { 'style': 'opacity:0.8;' }, _('认证服务器 222.68.208.73:7001 · 刷新间隔 900 秒（0=仅手动）；请填写机顶盒真实 UserID（必填）、SN 与 MAC（建议真实，非空即可）；预设不包含真实凭证'))
 				])
 			]);
 		};
@@ -2342,14 +2342,15 @@ return view.extend({
 		o.default = '0';
 
 		o = s.taboption('playlist', form.Value, 'playlist_userid', _('机顶盒 UserID'),
-			_('上海电信 IPTV 业务账号（通常形如 12345678@etv1，不是宽带账号）。'));
+			_('必须填写机顶盒真实 IPTV 业务账号，不能伪造，否则 ottauth 返回 2001「用户不存在」。通常形如 12345678@etv1，不是宽带账号。'));
 		o.placeholder = '12345678@etv1';
 
 		o = s.taboption('playlist', form.Value, 'playlist_sn', _('机顶盒序列号 (SN / STBID)'),
-			_('机顶盒的 STBID/SN，可在机顶盒系统信息或认证日志中查看。'));
+			_('必须非空。实测上海电信只要求 SN 非空：可填机顶盒真实 SN / STBID（建议，可在系统信息中查看），也可填随机非空值。'));
+		o.placeholder = '12345678901234567890';
 
 		o = s.taboption('playlist', form.Value, 'playlist_mac', _('机顶盒 MAC 地址'),
-			_('机顶盒的 MAC 地址，用于上海电信 ottauth 认证。'));
+			_('必须非空且符合 MAC 格式。实测可填随机合法 MAC，建议填写真实 MAC（可填机顶盒背面标签 MAC）。'));
 		o.placeholder = 'AA:BB:CC:DD:EE:FF';
 		o.validate = function(section_id, value) {
 			if (!value)
@@ -2358,15 +2359,16 @@ return view.extend({
 		};
 
 		o = s.taboption('playlist', form.Value, 'playlist_auth_host', _('认证服务器 (Auth Host)'),
-			_('上海电信 4kLogAuth / ottauth 入口地址，格式 IP:端口。默认 222.68.208.73:7001。'));
+			_('上海电信 4kLogAuth / ottauth 认证入口地址，格式 IP:端口；默认/预设 222.68.208.73:7001（可点击上方预设按钮填入）。'));
 		o.default = '222.68.208.73:7001';
 		o.placeholder = '222.68.208.73:7001';
 		o.rmempty = false;
 
 		o = s.taboption('playlist', form.Value, 'playlist_interval', _('自动刷新间隔（秒）'),
-			_('建议 900 秒；0 表示仅手动刷新。小于 60 秒会按 60 秒处理以避免频繁请求认证服务器。首次启用或修改参数后，请点击下方「启用并应用单播转换」使配置生效。'));
+			_('自动刷新间隔，单位秒；建议/预设 900 秒，0 表示仅手动刷新。小于 60 秒按 60 秒处理以避免频繁请求认证服务器。首次启用或修改参数后，请点击下方「启用并应用单播转换」使配置生效。'));
 		o.datatype = 'uinteger';
 		o.default = '900';
+		o.placeholder = '900';
 		o.rmempty = false;
 
 		o = s.taboption('playlist', form.DummyValue, '_playlist_actions', _('立即拉取 / M3U 地址'));

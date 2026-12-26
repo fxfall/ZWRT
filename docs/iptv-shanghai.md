@@ -212,11 +212,11 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 | 启用播放列表自动获取 | `playlist_enabled` | `1`（默认 `0`） |
 | 认证服务器 (Auth Host) | `playlist_auth_host` | `222.68.208.73:7001` |
 | 自动刷新间隔（秒） | `playlist_interval` | `900`；`0` 表示仅手动刷新，小于 60 秒按 60 秒处理 |
-| 机顶盒 UserID | `playlist_userid` | 本机机顶盒 IPTV 业务账号（如 `12345678@etv1` 形式，不是宽带账号） |
-| 机顶盒序列号 | `playlist_sn` | 本机机顶盒 STBID/SN |
-| 机顶盒 MAC | `playlist_mac` | 本机机顶盒 MAC（`AA:BB:CC:DD:EE:FF` 形式） |
+| 机顶盒 UserID | `playlist_userid` | **必须填写真实 IPTV 业务账号**，不能伪造，否则 ottauth 返回 `2001` 用户不存在；占位示例 `12345678@etv1`（不是宽带账号） |
+| 机顶盒序列号 | `playlist_sn` | **必须非空**；实测上海电信只要求 SN 非空，可填真实 SN/STBID，也可填随机非空值（建议真实）；占位示例 `12345678901234567890` |
+| 机顶盒 MAC | `playlist_mac` | **必须非空且符合 MAC 格式**；实测可填随机合法 MAC，建议填真实 MAC（可填背标 MAC）；占位示例 `AA:BB:CC:DD:EE:FF` |
 
-页面提供「**一键填入上海电信预设**」：只填入 `playlist_auth_host=222.68.208.73:7001`、`playlist_interval=900`，不会填入真实凭证。本插件仅内置上海电信 EPG 自动认证，不提供无意义的数据源选择或自定义 URL 字段。填写机顶盒 UserID / SN / MAC 后点击「**启用并应用单播转换**」持久化并启动后台刷新；之后可随时点击「**立即刷新播放列表**」——它会先保存当前 MSD 表单并立即拉取一次。
+页面提供「**一键填入上海电信预设**」：只填入 `playlist_auth_host=222.68.208.73:7001`、`playlist_interval=900`（占位值分别为 `222.68.208.73:7001` 与 `900`），不会填入真实凭证。本插件仅内置上海电信 EPG 自动认证，不提供无意义的数据源选择或自定义 URL 字段。填写机顶盒真实 UserID（必填）、SN 与 MAC（建议真实，非空即可）后点击「**启用并应用单播转换**」持久化并启动后台刷新；之后可随时点击「**立即刷新播放列表**」——它会先保存当前 MSD 表单并立即拉取一次。
 
 ### 9.2 后台拉取机制
 
@@ -232,8 +232,8 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 
 - **无会话直接访问 EPG**：不带 Cookie 请求 `218.83.165.39:8084/iptvepg/frame1413/portal.jsp`、`service/auth/AuthByAjax.jsp?action=auth`、`function/ajax/epg7getChannelByAjax.jsp`（GET 与 POST `action=getChannelList&cateID=000406`）均返回 `302` 到 `/iptvepg/function/rebuildsessionrequest.jsp?frameurl=...`；跟随跳转后页面为 `<title>rebuildsession</title>`，要求机顶盒端 `Authentication.CTCGetConfig("UserToken")` 重建会话；带随机 `JSESSIONID` 同样被重定向。`/iptvepg/frame1413/` 与 `/iptvepg/` 直接访问为 404；备用主机 `218.83.165.50:8084` 本次从 B 面超时不可达。
 - **只做 4kLogAuth 不 ottauth**：完成 `pre4kLogAuth` GET 与 `r4kLogAuth`（已取得 `encrytoken`）后，Cookie Jar 为空，没有 EPG `SessionID`/UserToken；用该 Cookie 请求 `portal.jsp`、`AuthByAjax.jsp` 与频道接口仍全部 `302` 到 `rebuildsessionrequest.jsp`。
-- **缺失/错误参数**（客户端绕过本地校验后实测）：缺 UserID（只带 SN/MAC 或全空）在 `pre4kLogAuth` 得到故障代码 `2023`「智能机顶盒参数不全错误」，无表单；缺 SN 在 `r4kLogAuth` 得到 `2901` 系统异常错误页，无 `encrytoken`；缺 MAC 时 `r4kLogAuth` 成功但 `ottauth` 得到 `2006` 机顶盒异常，无 `usertoken`；伪造 UserID 在 `ottauth` 得到 `2001` 用户不存在，无 `usertoken`（本次伪造 SN/MAC 配真实 UserID 可返回 217 频道，说明运营商对该两项值校验较宽松，但缺失会被拒，插件仍要求填写真实机顶盒 UserID / SN / MAC）。
-- **结论**：必须先经 `4kLogAuth → ottauth` 获取 `usertoken`/EPG `SessionID`（`funcportalauth` 的 `jsSetConfig`），再访问 `portal.jsp` → `AuthByAjax.jsp` → `epg7getChannelByAjax.jsp`；无法跳过认证直接拉取频道表。该流程只依赖本机机顶盒 UserID/SN/MAC 与临时 B 面网络，不依赖机顶盒在线或修改机顶盒配置。
+- **缺失/错误参数**（客户端绕过本地校验后实测）：缺 UserID（只带 SN/MAC 或全空）在 `pre4kLogAuth` 得到故障代码 `2023`「智能机顶盒参数不全错误」，无表单；缺 SN 在 `r4kLogAuth` 得到 `2901` 系统异常错误页，无 `encrytoken`；缺 MAC 时 `r4kLogAuth` 成功但 `ottauth` 得到 `2006` 机顶盒异常，无 `usertoken`；伪造 UserID 在 `ottauth` 得到 `2001` 用户不存在，无 `usertoken`。SN/MAC 缺失会被拒，但非空时本次用随机/错误值配真实 UserID 也可返回 217 频道（运营商当前校验较宽松）；插件仍建议填写真实机顶盒 SN/MAC，不依赖该宽松行为。
+- **结论**：必须先经 `4kLogAuth → ottauth` 获取 `usertoken`/EPG `SessionID`（`funcportalauth` 的 `jsSetConfig`），再访问 `portal.jsp` → `AuthByAjax.jsp` → `epg7getChannelByAjax.jsp`；无法跳过认证直接拉取频道表。UserID 必须真实（伪造返回 2001），SN/MAC 必须非空（实测可随机，建议真实）；该流程只依赖本机 UserID/SN/MAC 与临时 B 面网络，不依赖机顶盒在线或修改机顶盒配置。
 
 ### 9.4 4022 HTTP 入口与 M3U
 
@@ -261,6 +261,6 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 - 仅内置上海电信 EPG 自动认证，无数据源选择或自定义 URL 源。
 - 仅用于直播列表；FCC 快速切台与 RTSP 回看未启用，EPG 节目单、点播与回看仍由机顶盒或运营商应用完成。
 - 频道名称和数量以运营商 EPG 返回为准。
-- 认证请求会使用本机机顶盒的 MAC/SN/账号参数；请仅在自有设备上使用，不要把这些真实值提交到公开仓库、Issue 或 PR。
+- 认证请求的 UserID 必须为本机机顶盒真实业务账号；SN/MAC 必须非空（实测当前可随机，建议填真实值）。请仅在自有设备上使用，不要把这些值提交到公开仓库、Issue 或 PR。
 - 4022 的 `/playlist.m3u` 与播放/状态入口当前无独立鉴权，默认对局域网开放；不要在不可信网络中暴露 4022 端口。
 

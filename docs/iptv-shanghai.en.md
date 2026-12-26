@@ -211,11 +211,11 @@ Prerequisite: the A+B hybrid port (section 3) and live-only MSD (section 8) are 
 | Enable playlist fetching | `playlist_enabled` | `1` (default `0`) |
 | Auth host | `playlist_auth_host` | `222.68.208.73:7001` |
 | Refresh interval (seconds) | `playlist_interval` | `900`; `0` = manual only, values below 60 are treated as 60 |
-| STB UserID | `playlist_userid` | IPTV service account of your STB (e.g. `12345678@etv1` form, not the broadband account) |
-| STB serial number | `playlist_sn` | STBID/SN of your STB |
-| STB MAC | `playlist_mac` | STB MAC (`AA:BB:CC:DD:EE:FF` form) |
+| STB UserID | `playlist_userid` | **Must be the real IPTV service account**; a fake value makes ottauth return `2001` user does not exist. Placeholder `12345678@etv1` (not the broadband account) |
+| STB serial number | `playlist_sn` | **Must be non-empty**; tested Shanghai Telecom only requires SN to be non-empty, so a real SN/STBID or a random non-empty value works (real recommended). Placeholder `12345678901234567890` |
+| STB MAC | `playlist_mac` | **Must be non-empty and valid MAC format**; a random valid MAC worked in testing, but the real MAC (label on the STB) is recommended. Placeholder `AA:BB:CC:DD:EE:FF` |
 
-The **一键填入上海电信预设** button only fills `playlist_auth_host=222.68.208.73:7001` and `playlist_interval=900`; it never fills real credentials. The plugin only implements Shanghai Telecom EPG auto-auth and exposes no pointless data-source selector or custom URL field. After entering the STB UserID / SN / MAC, click **启用并应用单播转换** to persist and start the background refresh; **立即刷新播放列表** saves the current MSD form and fetches once immediately.
+The **一键填入上海电信预设** button only fills `playlist_auth_host=222.68.208.73:7001` and `playlist_interval=900` (placeholders `222.68.208.73:7001` and `900`); it never fills real credentials. The plugin only implements Shanghai Telecom EPG auto-auth and exposes no pointless data-source selector or custom URL field. After entering the real STB UserID (required), SN and MAC (real recommended; non-empty is enough), click **启用并应用单播转换** to persist and start the background refresh; **立即刷新播放列表** saves the current MSD form and fetches once immediately.
 
 ### 9.2 Fetcher internals
 
@@ -231,8 +231,8 @@ Verified on a temporary Shanghai Telecom B-plane interface (`bp85t`, without tou
 
 - **Direct EPG access without a session**: requests without cookies to `218.83.165.39:8084/iptvepg/frame1413/portal.jsp`, `service/auth/AuthByAjax.jsp?action=auth` and `function/ajax/epg7getChannelByAjax.jsp` (GET and POST `action=getChannelList&cateID=000406`) all return `302` to `/iptvepg/function/rebuildsessionrequest.jsp?frameurl=...`; following the redirect yields `<title>rebuildsession</title>`, which asks the STB side for `Authentication.CTCGetConfig("UserToken")` and redirects to `rebuildsessionresponse.jsp`. A random `JSESSIONID` is redirected the same way. `/iptvepg/frame1413/` and `/iptvepg/` return 404; the alternate host `218.83.165.50:8084` timed out from the B-plane in this test.
 - **4kLogAuth only, without ottauth**: completing `pre4kLogAuth` GET and `r4kLogAuth` (getting `encrytoken`) leaves the cookie jar empty, with no EPG `SessionID`/UserToken; `portal.jsp`, `AuthByAjax.jsp` and the channel API with that jar still return `302` to `rebuildsessionrequest.jsp`.
-- **Missing/wrong parameters** (with the client-side check bypassed for testing): missing UserID (SN/MAC only or all empty) returns error code `2023` ("智能机顶盒参数不全错误") at `pre4kLogAuth` with no form; missing SN returns error `2901` at `r4kLogAuth` with no `encrytoken`; missing MAC lets `r4kLogAuth` pass but `ottauth` returns `2006` (STB abnormal) with no `usertoken`; a fake UserID returns `2001` (user does not exist) at `ottauth`. In this test, a wrong non-empty SN/MAC with a real UserID still returned 217 channels (the operator appears lenient on those two values), but missing values are rejected, so the plugin still requires the real STB UserID / SN / MAC and does not rely on that leniency.
-- **Conclusion**: `4kLogAuth → ottauth` is required to obtain `usertoken` and the EPG `SessionID` (from `funcportalauth`'s `jsSetConfig`), after which `portal.jsp` → `AuthByAjax.jsp` → `epg7getChannelByAjax.jsp` works. The channel list cannot be pulled without authentication; the flow only uses the local STB UserID/SN/MAC and a temporary B-plane interface, without needing the STB online or changing its configuration.
+- **Missing/wrong parameters** (with the client-side check bypassed for testing): missing UserID (SN/MAC only or all empty) returns error code `2023` ("智能机顶盒参数不全错误") at `pre4kLogAuth` with no form; missing SN returns error `2901` at `r4kLogAuth` with no `encrytoken`; missing MAC lets `r4kLogAuth` pass but `ottauth` returns `2006` (STB abnormal) with no `usertoken`; a fake UserID returns `2001` (user does not exist) at `ottauth`. Missing SN/MAC are rejected, but in this test random/wrong non-empty SN/MAC values with a real UserID still returned 217 channels (the operator currently validates them loosely); the plugin still recommends real STB SN/MAC and does not rely on that leniency.
+- **Conclusion**: `4kLogAuth → ottauth` is required to obtain `usertoken` and the EPG `SessionID` (from `funcportalauth`'s `jsSetConfig`), after which `portal.jsp` → `AuthByAjax.jsp` → `epg7getChannelByAjax.jsp` works. The channel list cannot be pulled without authentication; UserID must be real (a fake one returns 2001), SN/MAC must be non-empty (random works in testing, real recommended). The flow only uses the local values and a temporary B-plane interface, without needing the STB online or changing its configuration.
 
 ### 9.4 4022 HTTP endpoints and M3U
 
@@ -260,6 +260,6 @@ Verified on the STB's F7005TV3 managed solely by `luci-app-zte-iptv` (legacy `ip
 - Only Shanghai Telecom EPG auto-auth is built in; there is no data-source selector or custom URL source.
 - Live channel list only; FCC fast channel change and RTSP catch-up remain off, and EPG/VOD/catch-up stay on the STB or ISP app.
 - Channel names and counts depend on the operator EPG response.
-- Auth requests use your own STB MAC/SN/account values; use this only on your own equipment and never commit real values to public repos, issues or PRs.
+- The UserID must be the real STB IPTV account; SN/MAC must be non-empty (random works in current testing, real values recommended). Use this only on your own equipment and never commit these values to public repos, issues or PRs.
 - The `/playlist.m3u` and playback/status endpoints on 4022 have no separate authentication and are open to the LAN by default; do not expose port 4022 to untrusted networks.
 
