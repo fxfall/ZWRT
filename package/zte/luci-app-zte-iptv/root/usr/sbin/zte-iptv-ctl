@@ -1018,6 +1018,23 @@ hybrid_runtime_apply() {
 		bridge vlan del dev "${tok}" vid 1 2>/dev/null || true
 	done
 
+	# The NPU L2 bridge offload only accepts a dual-PON-port VLAN when the
+	# secondary (multicast) PON port is non-learning: otherwise it rejects the
+	# slot with reason=multi_pon_ports and all VLAN85 traffic falls back to the
+	# CPU bridge (unicast VOD/回看 breaks, long-running multicast stalls).
+	# This is the same marker the dual-VLAN br-iptv bridge uses.
+	if [ -n "${mcast_subif}" ]; then
+		if command -v bridge >/dev/null 2>&1; then
+			bridge link set dev "${mcast_subif}" learning off flood off 2>/dev/null || true
+		fi
+		if [ -w "/sys/class/net/br-lan/brif/${mcast_subif}/unicast_flood" ]; then
+			echo 0 > "/sys/class/net/br-lan/brif/${mcast_subif}/unicast_flood" 2>/dev/null || true
+		fi
+		if [ -w "/sys/class/net/br-lan/brif/${mcast_subif}/learning" ]; then
+			echo 0 > "/sys/class/net/br-lan/brif/${mcast_subif}/learning" 2>/dev/null || true
+		fi
+	fi
+
 	[ -w /sys/class/net/br-lan/bridge/multicast_snooping ] && \
 		echo 0 > /sys/class/net/br-lan/bridge/multicast_snooping 2>/dev/null || true
 	[ -w /sys/class/net/br-lan/bridge/multicast_querier ] && \

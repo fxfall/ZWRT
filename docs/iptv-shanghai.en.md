@@ -59,6 +59,7 @@ On apply (`zte-iptv-ctl apply`) and on boot/reload (`zte-iptv-ctl boot` / hotplu
   - only `lan_ports` get an extra tagged `vlan_id`;
   - `pon.<vlan_id>` and `pon.<mcast_vlan>` join as `vlan_id` PVID untagged and drop VLAN 1.
 - Disables `multicast_snooping` and `multicast_querier` on `br-lan`.
+- Marks the multicast subinterface `pon.<mcast_vlan>` as non-learning (`bridge link set learning off flood off`, `unicast_flood=0`). The ZTE NPU L2 bridge offload only accepts a VLAN with two PON ports when the secondary (multicast) port is non-learning (`slot mode=pon ... pon=pon.85 mcast=pon.51`); otherwise it rejects the slot with `reason=multi_pon_ports` and falls back to the CPU bridge, which breaks VLAN 85 VOD/catch-up and long-running multicast.
 - Loads nftables bridge table `zte_iptv_hybrid_iso` (drops only `pon.<mcast_vlan>` ↔ `pon.<vlan_id>`).
 - Writes `hybrid_opt125` into the main LAN `dhcp.lan.dhcp_option_force`:
   - keeps other existing `dhcp_option_force` entries and avoids duplicates;
@@ -95,6 +96,10 @@ cat /sys/class/net/br-lan/bridge/multicast_querier  # 0
 
 nft list table bridge zte_iptv_hybrid_iso
 
+# NPU L2 bridge offload: should show the VLAN 85 PON slot (not reject multi_pon_ports)
+cat /sys/kernel/debug/zx279133-l2br
+# slot[0] mode=pon l3=0 br=br-lan pon=pon.85 mcast=pon.51 ports=lan2:t(85) vf=1 br_vid=85 uni=85 wire=85 mc_vid=51
+
 # Option 125 written by the plugin into main LAN DHCP
 uci show dhcp.lan | grep dhcp_option_force
 grep -n '125,' /var/etc/dnsmasq.conf.* | head
@@ -125,6 +130,7 @@ ubus call luci.zte-iptv status
 | **A-plane DHCP authentication fails**, no `192.168.1.x` | ① The mode is the old `ipoe_bridge` (pulls the LAN port into `br-iptv`, breaking A plane); ② `dhcp.lan.dhcp_option_force` lacks Option 125 or dnsmasq was not reloaded; ③ `lan2` is no longer in `br-lan`. Check `bridge link show`, `uci show zte_iptv` and `uci show dhcp.lan`. |
 | **No B-plane address / VLAN 85 traffic** | Check that `bridge vlan show` has `lan2 ... 85` and `pon.85 / pon.51 ... 85`; check `/sys/class/net/br-lan/bridge/vlan_filtering` is 1; run `zte-iptv-ctl apply` or `zte-iptv-ctl hybrid-sync` to rebuild runtime state. |
 | **Multicast stutters/duplicates** | Confirm `multicast_snooping=0` and `multicast_querier=0`. ZWRT's `40-zte-mcast` re-enables snooping when a PON VLAN joins; the plugin's net hotplug and init delayed sync turn it back off. Check `logread`. |
+| **VOD/catch-up fails, or live stops after a while** | Check `cat /sys/kernel/debug/zx279133-l2br`: if it shows `reject ... dev=br-lan ... br_vid=85 ... reason=multi_pon_ports`, the multicast subinterface was not marked non-learning and VLAN 85 fell back to the CPU bridge. Confirm `bridge link show dev pon.51` is `learning off flood off` and re-run `zte-iptv-ctl apply` (or `hybrid-sync`); the healthy state shows `slot mode=pon ... pon=pon.85 mcast=pon.51 ... br_vid=85`. |
 | **Management port (LAN1) unreachable** | Make sure `vlan_filtering=1` / `bridge-vlan` was not persisted into UCI network. The plugin only configures VLANs at runtime; `br-lan` self and `lan1` keep VLAN 1 PVID untagged. |
 | **Leftovers after disable/mode switch** | `zte-iptv-ctl disable` (or the UI stop button) removes the nft table, `pon.*` subifs and bridge VLANs, and restores the `dhcp.lan.dhcp_option_force` snapshot; `nft list tables` should no longer show `zte_iptv_hybrid_iso`. |
 | **Do not mix with old ipoe_bridge** | `ipoe_bridge` moves the LAN port into `br-iptv` and is for pure B-plane passthrough only; A+B dual plane requires `ipoe_bridge_hybrid` so the port stays in `br-lan`. |
