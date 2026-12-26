@@ -217,6 +217,8 @@ Prerequisite: the A+B hybrid port (section 3) and live-only MSD (section 8) are 
 
 The **一键填入上海电信预设** button only fills `playlist_auth_host=222.68.208.73:7001` and `playlist_interval=900` (placeholders `222.68.208.73:7001` and `900`); it never fills real credentials. The plugin only implements Shanghai Telecom EPG auto-auth and exposes no pointless data-source selector or custom URL field. After entering the real STB UserID (required), SN and MAC (real recommended; non-empty is enough), click **启用并应用单播转换** to persist and start the background refresh; **立即刷新播放列表** saves the current MSD form and fetches once immediately.
 
+> Don't know how to obtain UserID / SN / MAC? See section 10, "Capturing the IPTV UserID / SN / MAC".
+
 ### 9.2 Fetcher internals
 
 - When enabled, procd adds a `playlist` instance under `zte-iptv-msd`, running `/usr/libexec/zte-iptv-playlist daemon`; stopping the service or disabling the playlist ends and cleans it up.
@@ -262,4 +264,92 @@ Verified on the STB's F7005TV3 managed solely by `luci-app-zte-iptv` (legacy `ip
 - Channel names and counts depend on the operator EPG response.
 - The UserID must be the real STB IPTV account; SN/MAC must be non-empty (random works in current testing, real values recommended). Use this only on your own equipment and never commit these values to public repos, issues or PRs.
 - The `/playlist.m3u` and playback/status endpoints on 4022 have no separate authentication and are open to the LAN by default; do not expose port 4022 to untrusted networks.
+
+## 10. Capturing the IPTV UserID / SN / MAC
+
+With the Shanghai Telecom A+B hybrid port working, the STB connected to `lan2`, and SSH access to the router, the `UserID` and `SN` can be read from the STB's boot-time authentication request; the MAC is printed on the STB label or visible in its system information. Prerequisites:
+
+- The STB is on `lan2`, the plugin's A+B hybrid port (`ipoe_bridge_hybrid`) is running, and root SSH to the router works (commands below run on the router; adjust `lan2` / `br-lan.85` to your interface names if needed).
+- The STB's self-check page only shows the broadband account, **not the IPTV UserID**; the expert menu normally requires a password. The `UserID` looks like `12345678@etv1` and **must be the real IPTV service account of the STB** (a fake or unknown account makes `ottauth` return `2001` user does not exist); examples in these docs are format-only placeholders.
+- `SN` must be non-empty (in current testing a random non-empty value passes `r4kLogAuth`, but the real SN is recommended); `MAC` must be non-empty and a valid MAC (a random valid MAC passed `ottauth` in testing, but the real label MAC is recommended). A missing `SN` makes `r4kLogAuth` return `2901`; a missing `MAC` makes `ottauth` return `2006`.
+- Packet captures contain authentication parameters/session tokens and are sensitive: keep them in a temporary directory on the router, delete them after use, and **never commit them to public repos, issues or PRs**.
+
+### 10.1 Normal method (when B-plane unicast is not offloaded by the NPU)
+
+When B-plane unicast is visible on the CPU (for example no active PON slot in `zte-ponctl l2br --json`, or B-plane HTTP unicast is visible on `br-lan.85`), capture the STB boot authentication directly:
+
+```sh
+# Capture on the B-plane (adjust the interface; if tagged unicast is not seen on lan2, use br-lan.85 or add "vlan 85 and")
+tcpdump -i lan2 -A -nn -s0 'tcp port 7001 or tcp port 80'
+# If the bridge VLAN interface sees the traffic:
+tcpdump -i br-lan.85 -A -nn -s0 'tcp port 7001 or tcp port 80'
+```
+
+1. Keep tcpdump running, power-cycle (or reboot) the STB once, and wait until it reaches the normal TV screen;
+2. Look for this request in the capture output:
+
+   ```text
+   GET /iptv3a/4kLogAuth.do?Action=Login&UserID=<USERID>&SN=<SN>&Type=iptv4k&Mode=MENU.SMG-4K&FCCSupport=1
+   ```
+
+3. URL-decode `UserID` and `SN` (e.g. `%40` → `@`); the `UserID` looks like `12345678@etv1`;
+4. The MAC can be read from the label on the back of the STB, its system information, or the HTTP request parameters in the capture (if present);
+5. Stop tcpdump (`Ctrl+C`) and delete the temporary capture file.
+
+### 10.2 ZWRT A+B hybrid port (NPU L2 offload active, unicast capture sees nothing)
+
+When `zte-ponctl l2br --json` shows an active PON slot, VLAN 85 unicast bypasses the CPU via the NPU, so `br-lan.85` cannot see the B-plane HTTP traffic. Temporarily turn `pon.51` back into a learning/flood port so the NPU rejects the slot with `multi_pon_ports` and VLAN 85 falls back to the CPU bridge:
+
+1. Record the current state first and make sure the STB works: `zte-ponctl l2br --json` (expect `active_count>=1` and a slot with `pon=pon.85 mcast=pon.51`).
+2. Temporarily disable the non-learning flags on `pon.51` (forces NPU reject and CPU forwarding on VLAN 85):
+
+   ```sh
+   bridge link set dev pon.51 learning on flood on
+   [ -w /sys/class/net/br-lan/brif/pon.51/learning ] && echo 1 > /sys/class/net/br-lan/brif/pon.51/learning
+   [ -w /sys/class/net/br-lan/brif/pon.51/unicast_flood ] && echo 1 > /sys/class/net/br-lan/brif/pon.51/unicast_flood
+   zte-ponctl l2br --json   # the PON slot should no longer be active (or active_count=0)
+   ```
+
+3. Capture B-plane unicast only (avoid multicast filling the pcap):
+
+   ```sh
+   tcpdump -i br-lan.85 -n -s0 -U -w /tmp/stb-auth.pcap 'ip and not multicast'
+   # Optional: also capture VLAN 85 unicast on lan2
+   # tcpdump -i lan2 -n -s0 -U -w /tmp/stb-auth-lan2.pcap 'vlan 85 and ip and not multicast'
+   ```
+
+4. Power-cycle (or reboot) the STB once, wait until it boots and normal playback works, then stop tcpdump with `Ctrl+C`;
+5. **Restore hardware offload immediately**:
+
+   ```sh
+   /usr/sbin/zte-iptv-ctl hybrid-sync
+   zte-ponctl l2br --json
+   ```
+
+   Confirm the PON slot is active again (`active_count>=1`, slot contains `pon=pon.85 mcast=pon.51`) and STB live/VOD/catch-up work. If it does not recover, restore manually and sync again:
+
+   ```sh
+   bridge link set dev pon.51 learning off flood off
+   [ -w /sys/class/net/br-lan/brif/pon.51/learning ] && echo 0 > /sys/class/net/br-lan/brif/pon.51/learning
+   [ -w /sys/class/net/br-lan/brif/pon.51/unicast_flood ] && echo 0 > /sys/class/net/br-lan/brif/pon.51/unicast_flood
+   /usr/sbin/zte-iptv-ctl hybrid-sync
+   zte-ponctl l2br --json
+   ```
+
+   Also check `cat /sys/class/net/br-lan/bridge/multicast_snooping` is `0` (`hybrid-sync` restores the hybrid runtime state).
+
+6. Parse the capture:
+
+   ```sh
+   tcpdump -A -nn -s0 -r /tmp/stb-auth.pcap 'tcp port 7001' | grep -E '4kLogAuth|UserID=|SN='
+   ```
+
+   Find `GET /iptv3a/4kLogAuth.do?Action=Login&UserID=<USERID>&SN=<SN>&Type=iptv4k&Mode=MENU.SMG-4K&FCCSupport=1`, URL-decode it, and take `UserID` and `SN`. You can also copy the pcap to a PC and inspect it with Wireshark/string or regex parsing. The MAC can be read from the back label, STB system info, or capture request parameters (missing MAC causes `ottauth 2006`, missing SN causes `r4kLogAuth 2901`, a fake UserID causes `ottauth 2001`).
+7. Capturing with offload disabled may briefly interrupt STB live/VOD/catch-up; always verify hardware offload is restored afterwards, then remove temporary captures:
+
+   ```sh
+   rm -f /tmp/stb-auth.pcap /tmp/stb-auth-lan2.pcap
+   ```
+
+> If you only need the parameters, keep just the minimal output containing `4kLogAuth.do`; never upload a full pcap, UserID, SN or MAC to public repos, issues or PRs.
 

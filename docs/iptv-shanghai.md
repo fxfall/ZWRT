@@ -218,6 +218,8 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 
 页面提供「**一键填入上海电信预设**」：只填入 `playlist_auth_host=222.68.208.73:7001`、`playlist_interval=900`（占位值分别为 `222.68.208.73:7001` 与 `900`），不会填入真实凭证。本插件仅内置上海电信 EPG 自动认证，不提供无意义的数据源选择或自定义 URL 字段。填写机顶盒真实 UserID（必填）、SN 与 MAC（建议真实，非空即可）后点击「**启用并应用单播转换**」持久化并启动后台刷新；之后可随时点击「**立即刷新播放列表**」——它会先保存当前 MSD 表单并立即拉取一次。
 
+> 不知道 UserID / SN / MAC 怎么获取？见第 10 节「通过抓包获取 IPTV UserID / SN / MAC」。
+
 ### 9.2 后台拉取机制
 
 - 启用后由 procd 在 `zte-iptv-msd` 服务下增加 `playlist` 实例，运行 `/usr/libexec/zte-iptv-playlist daemon`；停止服务或关闭播放列表时自动结束并清理。
@@ -263,4 +265,92 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 - 频道名称和数量以运营商 EPG 返回为准。
 - 认证请求的 UserID 必须为本机机顶盒真实业务账号；SN/MAC 必须非空（实测当前可随机，建议填真实值）。请仅在自有设备上使用，不要把这些值提交到公开仓库、Issue 或 PR。
 - 4022 的 `/playlist.m3u` 与播放/状态入口当前无独立鉴权，默认对局域网开放；不要在不可信网络中暴露 4022 端口。
+
+## 10. 通过抓包获取 IPTV UserID / SN / MAC
+
+上海电信 A+B 混合口正常、机顶盒接 `lan2`、光猫可 SSH 时，可以从机顶盒开机认证请求中读到 `UserID` 与 `SN`；MAC 可直接看机顶盒背标或系统信息。先确认以下前提：
+
+- 机顶盒接在 `lan2`，插件 A+B 混合口（`ipoe_bridge_hybrid`）运行正常，SSH 可登录光猫（下文命令均以 root 在光猫执行，按实际接口名调整 `lan2` / `br-lan.85`）；
+- 机顶盒「终端管理/自检页」只显示宽带号，**不是 IPTV UserID**，专家入口通常需要密码；`UserID` 形如 `12345678@etv1`，**必须使用机顶盒真实 IPTV 业务账号**（伪造或不存在会在 `ottauth` 返回 `2001` 用户不存在）；文档中的示例值仅作格式参考；
+- `SN` 必须非空（实测随机非空值也可通过 `r4kLogAuth`，建议真实）；`MAC` 必须非空且为合法 MAC（实测随机合法 MAC 也可通过 `ottauth`，建议真实背标 MAC）；缺失 `SN` 会在 `r4kLogAuth` 返回 `2901`，缺失 `MAC` 会在 `ottauth` 返回 `2006`；
+- 抓包文件含认证参数/会话 token，属于敏感信息：仅保存到本机临时目录，取证后立即删除，**不要提交到公开仓库、Issue 或 PR**。
+
+### 10.1 常规方法（B 面单播未走 NPU offload 时）
+
+当 B 面单播在 CPU 上可见（例如 `zte-ponctl l2br --json` 没有 active 的 PON slot，或 `br-lan.85` 上能看到 B 面 HTTP 单播）时，直接抓机顶盒开机认证：
+
+```sh
+# 在路由器抓 B 面（按实际接口调整；若在 lan2 抓不到 tagged 单播，可用 br-lan.85 或在过滤器加 vlan 85 and）
+tcpdump -i lan2 -A -nn -s0 'tcp port 7001 or tcp port 80'
+# 若桥 VLAN 接口可见：
+tcpdump -i br-lan.85 -A -nn -s0 'tcp port 7001 or tcp port 80'
+```
+
+1. 保持 tcpdump 运行，给机顶盒断电再上电（或重启机顶盒），等待其启动进入正常画面；
+2. 在抓包输出中查找：
+
+   ```text
+   GET /iptv3a/4kLogAuth.do?Action=Login&UserID=<USERID>&SN=<SN>&Type=iptv4k&Mode=MENU.SMG-4K&FCCSupport=1
+   ```
+
+3. 对 `UserID` 与 `SN` 做 URL 解码（如 `%40` → `@`），取 `UserID`（形如 `12345678@etv1`）与 `SN`；
+4. MAC 可看机顶盒背面标签/系统信息，或从抓包中的 HTTP 请求参数读取（若 B 面请求中带 MAC）；
+5. 停止 tcpdump（`Ctrl+C`），删除临时抓包。
+
+### 10.2 ZWRT A+B 混合口（NPU L2 offload 已激活，单播抓包看不到时）
+
+`zte-ponctl l2br --json` 显示 PON slot active 时，VLAN 85 单播由 NPU 硬件直通，CPU 侧 `br-lan.85` 看不到 B 面 HTTP；需临时让 `pon.51` 变为 learning/flood 口，触发 NPU `multi_pon_ports` reject，使 VLAN 85 退回 CPU 软桥后抓包：
+
+1. 先记录当前状态并确保机顶盒业务正常：`zte-ponctl l2br --json`（应看到 `active_count>=1`，slot 含 `pon=pon.85 mcast=pon.51`）。
+2. 临时关闭 `pon.51` 的非学习标记（触发 NPU reject、VLAN 85 走 CPU）：
+
+   ```sh
+   bridge link set dev pon.51 learning on flood on
+   [ -w /sys/class/net/br-lan/brif/pon.51/learning ] && echo 1 > /sys/class/net/br-lan/brif/pon.51/learning
+   [ -w /sys/class/net/br-lan/brif/pon.51/unicast_flood ] && echo 1 > /sys/class/net/br-lan/brif/pon.51/unicast_flood
+   zte-ponctl l2br --json   # 应不再显示 active 的 PON slot（或 active_count=0）
+   ```
+
+3. 抓 B 面流量（只抓单播，避免组播把 pcap 撑大）：
+
+   ```sh
+   tcpdump -i br-lan.85 -n -s0 -U -w /tmp/stb-auth.pcap 'ip and not multicast'
+   # 可选：同时抓 lan2 上的 VLAN 85 单播
+   # tcpdump -i lan2 -n -s0 -U -w /tmp/stb-auth-lan2.pcap 'vlan 85 and ip and not multicast'
+   ```
+
+4. 给机顶盒断电再上电（或重启机顶盒）一次，等其启动完成并能正常播放后，按 `Ctrl+C` 停止抓包；
+5. **立即恢复硬件加速**：
+
+   ```sh
+   /usr/sbin/zte-iptv-ctl hybrid-sync
+   zte-ponctl l2br --json
+   ```
+
+   确认 PON slot 重新 active（`active_count>=1`、slot 含 `pon=pon.85 mcast=pon.51`），且机顶盒直播/点播/回看恢复正常。若 `hybrid-sync` 后未恢复，可手工还原并再次同步：
+
+   ```sh
+   bridge link set dev pon.51 learning off flood off
+   [ -w /sys/class/net/br-lan/brif/pon.51/learning ] && echo 0 > /sys/class/net/br-lan/brif/pon.51/learning
+   [ -w /sys/class/net/br-lan/brif/pon.51/unicast_flood ] && echo 0 > /sys/class/net/br-lan/brif/pon.51/unicast_flood
+   /usr/sbin/zte-iptv-ctl hybrid-sync
+   zte-ponctl l2br --json
+   ```
+
+   另可核对 `cat /sys/class/net/br-lan/bridge/multicast_snooping` 为 `0`（`hybrid-sync` 会恢复混合口运行时状态）。
+
+6. 解析抓包：
+
+   ```sh
+   tcpdump -A -nn -s0 -r /tmp/stb-auth.pcap 'tcp port 7001' | grep -E '4kLogAuth|UserID=|SN='
+   ```
+
+   找到 `GET /iptv3a/4kLogAuth.do?Action=Login&UserID=<USERID>&SN=<SN>&Type=iptv4k&Mode=MENU.SMG-4K&FCCSupport=1`，URL 解码后取 `UserID` 与 `SN`；也可把 pcap 复制到 PC 用 Wireshark/字符串/正则解析。MAC 可在机顶盒背面标签、系统信息或抓包中的请求参数中获取（缺失 MAC 会导致 `ottauth 2006`，缺失 SN 会导致 `r4kLogAuth 2901`，伪造 UserID 会导致 `ottauth 2001`）。
+7. 抓包/关闭 offload 期间可能短暂影响机顶盒直播、点播或回看，完成后必须确认硬件卸载已恢复；最后删除临时 pcap：
+
+   ```sh
+   rm -f /tmp/stb-auth.pcap /tmp/stb-auth-lan2.pcap
+   ```
+
+> 如果只需确认参数，可只保留包含 `4kLogAuth.do` 的最小抓包输出；不要将完整 pcap、UserID、SN、MAC 上传到公开仓库、Issue 或 PR。
 
