@@ -852,7 +852,6 @@ return view.extend({
 
 	applyPlaylistPreset: function() {
 		var self = this;
-		uci.set('zte_msd', 'main', 'playlist_source', 'shanghai_epg');
 		uci.set('zte_msd', 'main', 'playlist_auth_host', '222.68.208.73:7001');
 		uci.set('zte_msd', 'main', 'playlist_interval', '900');
 		if (!this.msdMap)
@@ -862,7 +861,7 @@ return view.extend({
 		}).then(function() {
 			syncUiChangesIndicator();
 			ui.addTimeLimitedNotification(null, E('p',
-				_('已填入上海电信 EPG 预设（数据源 shanghai_epg、Auth Host 222.68.208.73:7001、刷新间隔 900 秒）。请手动填写机顶盒 UserID / SN / MAC / B 面 IP 并启用播放列表获取后保存。')), 5000, 'notice');
+				_('已填入上海电信 EPG 预设（认证服务器 222.68.208.73:7001、刷新间隔 900 秒）。请填写本机机顶盒 UserID / SN / MAC 并启用播放列表获取后保存。')), 5000, 'notice');
 		}).catch(function(err) {
 			ui.addNotification(null, E('p',
 				_('填入播放列表预设失败：%s').format(err && err.message ? err.message : String(err))), 'warning');
@@ -2333,7 +2332,7 @@ return view.extend({
 						'class': 'btn cbi-button cbi-button-action',
 						'click': function() { self.applyPlaylistPreset(); }
 					}, _('一键填入上海电信预设')),
-					E('small', { 'style': 'opacity:0.8;' }, _('数据源 shanghai_epg · Auth Host 222.68.208.73:7001 · 刷新间隔 900 秒（0=仅手动）；凭证请填写本机机顶盒参数，预设不包含真实凭证'))
+					E('small', { 'style': 'opacity:0.8;' }, _('认证服务器 222.68.208.73:7001 · 刷新间隔 900 秒（0=仅手动）；请填写本机机顶盒 UserID / SN / MAC，预设不包含真实凭证'))
 				])
 			]);
 		};
@@ -2341,12 +2340,6 @@ return view.extend({
 		o = s.taboption('playlist', form.Flag, 'playlist_enabled', _('启用播放列表自动获取'),
 			_('启用后随 zte-iptv-msd 服务启动后台定时刷新；关闭后不再自动拉取并清理旧播放列表。若需刷新间隔为 0（仅手动），可保持启用并填 0。'));
 		o.default = '0';
-
-		o = s.taboption('playlist', form.ListValue, 'playlist_source', _('播放列表数据源'),
-			_('当前内置上海电信 EPG 自动认证；其它 URL 源接口已预留（playlist_url），后续扩展。'));
-		o.value('shanghai_epg', _('上海电信 EPG 自动认证（内置）'));
-		o.default = 'shanghai_epg';
-		o.rmempty = false;
 
 		o = s.taboption('playlist', form.Value, 'playlist_userid', _('机顶盒 UserID'),
 			_('上海电信 IPTV 业务账号（通常形如 12345678@etv1，不是宽带账号）。'));
@@ -2363,11 +2356,6 @@ return view.extend({
 				return true;
 			return /^[0-9A-Fa-f]{2}([:-]?[0-9A-Fa-f]{2}){5}$/.test(value) ? true : _('请输入 12 位十六进制 MAC 地址（如 AA:BB:CC:DD:EE:FF）');
 		};
-
-		o = s.taboption('playlist', form.Value, 'playlist_stb_ip', _('机顶盒 B 面 IP 地址'),
-			_('机顶盒在 B 面（VLAN 85）获取的 IP（如 30.150.x.x）。若机顶盒重新拨号后 IP 变化，需要同步更新；该 IP 会按三位补零格式写入认证信息。'));
-		o.datatype = 'ip4addr';
-		o.placeholder = '30.150.x.x';
 
 		o = s.taboption('playlist', form.Value, 'playlist_auth_host', _('认证服务器 (Auth Host)'),
 			_('上海电信 4kLogAuth / ottauth 入口地址，格式 IP:端口。默认 222.68.208.73:7001。'));

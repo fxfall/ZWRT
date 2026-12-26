@@ -200,7 +200,7 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<multicast-IP>:<po
 
 ## 9. Shanghai Telecom EPG Playlist and 4022 M3U Endpoint
 
-`zte-iptv-msd` includes a playlist fetcher: once the set-top box's IPTV authentication parameters are entered on the plugin page and enabled, a background daemon completes the Shanghai Telecom EPG auth chain, resolves channel names and multicast addresses, and produces an M3U usable directly in PotPlayer / VLC / TiviMate. Every option lives under `zte_msd.main` and the LuCI page; no Python or extra manual script is needed. The STB's UserID / SN / MAC / B-plane IP stay in local UCI only — **public presets and docs contain no real credentials**.
+`zte-iptv-msd` includes a playlist fetcher: once the set-top box's IPTV authentication parameters are entered on the plugin page and enabled, a background daemon completes the Shanghai Telecom EPG auth chain, resolves channel names and multicast addresses, and produces an M3U usable directly in PotPlayer / VLC / TiviMate. Every option lives under `zte_msd.main` and the LuCI page; no Python or extra manual script is needed. The STB's UserID / SN / MAC stay in local UCI only — **public presets and docs contain no real credentials**.
 
 ### 9.1 Page preset
 
@@ -209,22 +209,19 @@ Prerequisite: the A+B hybrid port (section 3) and live-only MSD (section 8) are 
 | Option | UCI key (`zte_msd.main`) | Preset / notes |
 | :--- | :--- | :--- |
 | Enable playlist fetching | `playlist_enabled` | `1` (default `0`) |
-| Data source | `playlist_source` | `shanghai_epg` (Shanghai Telecom EPG auto-auth) |
 | Auth host | `playlist_auth_host` | `222.68.208.73:7001` |
 | Refresh interval (seconds) | `playlist_interval` | `900`; `0` = manual only, values below 60 are treated as 60 |
 | STB UserID | `playlist_userid` | IPTV service account of your STB (e.g. `12345678@etv1` form, not the broadband account) |
 | STB serial number | `playlist_sn` | STBID/SN of your STB |
 | STB MAC | `playlist_mac` | STB MAC (`AA:BB:CC:DD:EE:FF` form) |
-| STB B-plane IP | `playlist_stb_ip` | STB address on VLAN 85 (`30.150.x.x`); update it if the STB re-DHCPs |
-| Reserved URL source | `playlist_url` | Reserved, currently unused |
 
-The **一键填入上海电信预设** button only fills `playlist_source=shanghai_epg`, `playlist_auth_host=222.68.208.73:7001` and `playlist_interval=900`; it never fills real credentials. After entering the STB values, click **启用并应用单播转换** to persist and start the background refresh; **立即刷新播放列表** saves the current MSD form and fetches once immediately.
+The **一键填入上海电信预设** button only fills `playlist_auth_host=222.68.208.73:7001` and `playlist_interval=900`; it never fills real credentials. The plugin only implements Shanghai Telecom EPG auto-auth and exposes no pointless data-source selector or custom URL field. After entering the STB UserID / SN / MAC, click **启用并应用单播转换** to persist and start the background refresh; **立即刷新播放列表** saves the current MSD form and fetches once immediately.
 
 ### 9.2 Fetcher internals
 
 - When enabled, procd adds a `playlist` instance under `zte-iptv-msd`, running `/usr/libexec/zte-iptv-playlist daemon`; stopping the service or disabling the playlist ends and cleans it up.
 - Each refresh creates a temporary `bp85` macvlan on the existing `br-lan.<vlan_id>` (e.g. `br-lan.85`) and runs a one-shot `udhcpc` to obtain a B-plane `30.150.x.x` address; only Shanghai Telecom auth/EPG subnet routes are installed — **no default route** — leaving `br-lan.85`, the main WAN and the STB untouched; `bp85` is deleted right after the fetch.
-- Auth chain: `4kLogAuth.do` (GET + POST for `encrytoken`) → `ottauth` (`authenticator` is AES-128-ECB with key `MD5("123456")` over a JSON containing `Randon`/`EncryToken`/`UserID`/`SN`/`IP`/`MAC`/`MagicCode`/`UpdateTime`; IP is zero-padded to 3 digits per octet) → EPG `index.jsp` / `funcportalauth.jsp` / `portal.jsp` → `AuthByAjax.jsp` → `epg7getChannelByAjax.jsp`.
+- Auth chain: `4kLogAuth.do` (GET + POST for `encrytoken`) → `ottauth` (`authenticator` is AES-128-ECB with key `MD5("123456")` over a JSON containing `Randon`/`EncryToken`/`UserID`/`SN`/`MAC`/`MagicCode`/`UpdateTime`, **without an IP field**) → EPG `index.jsp` / `funcportalauth.jsp` / `portal.jsp` → `AuthByAjax.jsp` → `epg7getChannelByAjax.jsp`.
 - Channel names come from the EPG channel JSON (`name`, `mixNo`, `ID`) and are matched to `ottauth`'s `channelArray` multicast URLs using the zero-padded PID rule; 4K channels have a built-in name map. Channels absent from EPG are shown as `频道 <number>`.
 - Outputs `/var/run/zte-iptv-msd/playlist.m3u` and `/var/run/zte-iptv-msd/playlist.status.json`; on failure the **previous valid M3U is kept**, with `last_error`, `last_success` and channel count recorded and a retry after about 60 s; each refresh re-authenticates rather than relying on a long-lived session. With `playlist_interval=0` the daemon never refreshes automatically, while an MSD restart keeps the last valid M3U available for manual refresh mode.
 
@@ -239,7 +236,8 @@ The **一键填入上海电信预设** button only fills `playlist_source=shangh
 
 Verified on the STB's F7005TV3 managed solely by `luci-app-zte-iptv` (legacy `iptv-hybrid-setup`, `99-iptv-hybrid` and the old nft include removed):
 
-- After saving the page preset (`shanghai_epg` / `222.68.208.73:7001` / 900 s) plus local STB parameters, `/usr/sbin/zte-iptv-ctl playlist-refresh` returned `{"ok":true}` and generated 217 channels (about 36 KB M3U);
+- After saving the page preset (`222.68.208.73:7001` / 900 s) plus local STB UserID / SN / MAC, `/usr/sbin/zte-iptv-ctl playlist-refresh` returned `{"ok":true}` and generated 217 channels (about 36 KB M3U);
+- IP field tests (2026-12-26): `ottauth`'s `authenticator` succeeded with the **IP field omitted, empty string, `0.0.0.0`, `000.000.000.000`, the bp85 temporary DHCP address (raw or zero-padded), the real STB IP (zero-padded or raw), and arbitrary wrong IPs** — all returned the full 217-channel list, showing the auth server does not validate this field; `playlist_stb_ip` and the IP field were therefore removed completely from the UI, UCI, default config and code;
 - `curl -D - http://192.168.1.1:4022/playlist.m3u` returned `200 OK` with `audio/x-mpegurl; charset=utf-8`; all entries use `http://192.168.1.1:4022/rtp/...`;
 - Picking an active channel from the M3U (Shanghai Telecom multicast example `233.18.204.79:5140`, CCTV-13HD), PC `curl --max-time 6` received about 6.7 MB / 35,847 188-byte TS packets with zero sync errors; PotPlayer played the same URL while MSD status showed `active_channels=1`, client `192.168.1.100`, about 9 Mbps, and `bytes` grew from about 16.9 MB to 20.3 MB in 3 s;
 - Pointing the auth host to an unreachable address made the refresh fail while the M3U MD5 stayed unchanged and the previous `last_success`/217-channel count were retained; restoring the host refreshed successfully;
@@ -248,8 +246,8 @@ Verified on the STB's F7005TV3 managed solely by `luci-app-zte-iptv` (legacy `ip
 
 ### 9.5 Known limitations
 
-- Only `shanghai_epg` is implemented; `playlist_url` is reserved for future custom URL sources.
+- Only Shanghai Telecom EPG auto-auth is built in; there is no data-source selector or custom URL source.
 - Live channel list only; FCC fast channel change and RTSP catch-up remain off, and EPG/VOD/catch-up stay on the STB or ISP app.
-- The STB B-plane IP may change after a re-dial; update `playlist_stb_ip` on the page when it does. Channel names and counts depend on the operator EPG response.
+- Channel names and counts depend on the operator EPG response.
 - Auth requests use your own STB MAC/SN/account values; use this only on your own equipment and never commit real values to public repos, issues or PRs.
 

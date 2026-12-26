@@ -201,7 +201,7 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 
 ## 9. 上海电信 EPG 自动获取播放列表与 4022 M3U 入口
 
-`zte-iptv-msd` 内置播放列表拉取器：在插件页面填写本机机顶盒的 IPTV 认证参数并启用后，后台守护进程自动完成上海电信 EPG 认证链，解析频道名与组播地址，生成可直接给 PotPlayer / VLC / TiviMate 等播放器使用的 M3U。全部配置项归属 `zte_msd.main` 与 LuCI 页面，不需要 Python 或额外手工脚本；机顶盒的 UserID / SN / MAC / B 面 IP 只保存在本机 UCI，**公开展示的预设与文档不包含真实凭证**。
+`zte-iptv-msd` 内置播放列表拉取器：在插件页面填写本机机顶盒的 IPTV 认证参数并启用后，后台守护进程自动完成上海电信 EPG 认证链，解析频道名与组播地址，生成可直接给 PotPlayer / VLC / TiviMate 等播放器使用的 M3U。全部配置项归属 `zte_msd.main` 与 LuCI 页面，不需要 Python 或额外手工脚本；机顶盒的 UserID / SN / MAC 只保存在本机 UCI，**公开展示的预设与文档不包含真实凭证**。
 
 ### 9.1 页面配置预设
 
@@ -210,22 +210,19 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 | 配置项 | UCI 键（`zte_msd.main`） | 预设 / 说明 |
 | :--- | :--- | :--- |
 | 启用播放列表自动获取 | `playlist_enabled` | `1`（默认 `0`） |
-| 数据源 | `playlist_source` | `shanghai_epg`（上海电信 EPG 自动认证） |
 | 认证服务器 (Auth Host) | `playlist_auth_host` | `222.68.208.73:7001` |
 | 自动刷新间隔（秒） | `playlist_interval` | `900`；`0` 表示仅手动刷新，小于 60 秒按 60 秒处理 |
 | 机顶盒 UserID | `playlist_userid` | 本机机顶盒 IPTV 业务账号（如 `12345678@etv1` 形式，不是宽带账号） |
 | 机顶盒序列号 | `playlist_sn` | 本机机顶盒 STBID/SN |
 | 机顶盒 MAC | `playlist_mac` | 本机机顶盒 MAC（`AA:BB:CC:DD:EE:FF` 形式） |
-| 机顶盒 B 面 IP | `playlist_stb_ip` | 机顶盒在 VLAN 85 获取的地址（`30.150.x.x`）；若重新拨号后变化需更新 |
-| 预留 URL 源 | `playlist_url` | 预留字段，当前未启用 |
 
-页面提供「**一键填入上海电信预设**」：只填入 `playlist_source=shanghai_epg`、`playlist_auth_host=222.68.208.73:7001`、`playlist_interval=900`，不会填入真实凭证。填写机顶盒参数后点击「**启用并应用单播转换**」持久化并启动后台刷新；之后可随时点击「**立即刷新播放列表**」——它会先保存当前 MSD 表单并立即拉取一次。
+页面提供「**一键填入上海电信预设**」：只填入 `playlist_auth_host=222.68.208.73:7001`、`playlist_interval=900`，不会填入真实凭证。本插件仅内置上海电信 EPG 自动认证，不提供无意义的数据源选择或自定义 URL 字段。填写机顶盒 UserID / SN / MAC 后点击「**启用并应用单播转换**」持久化并启动后台刷新；之后可随时点击「**立即刷新播放列表**」——它会先保存当前 MSD 表单并立即拉取一次。
 
 ### 9.2 后台拉取机制
 
 - 启用后由 procd 在 `zte-iptv-msd` 服务下增加 `playlist` 实例，运行 `/usr/libexec/zte-iptv-playlist daemon`；停止服务或关闭播放列表时自动结束并清理。
 - 每次刷新会在现有 `br-lan.<vlan_id>`（如 `br-lan.85`）上临时创建 `bp85` macvlan 接口，通过 `udhcpc` 一次性获取 B 面 `30.150.x.x` 地址；只添加上海电信认证/EPG 网段的策略路由，**不安装默认路由**，不改变 `br-lan.85` 静态地址、主 WAN 或机顶盒配置；拉取结束立即删除 `bp85`。
-- 认证链：`4kLogAuth.do`（GET + POST 取 `encrytoken`）→ `ottauth`（`authenticator` 为 AES-128-ECB，密钥 `MD5("123456")`，明文 JSON 含 `Randon`/`EncryToken`/`UserID`/`SN`/`IP`/`MAC`/`MagicCode`/`UpdateTime`，其中 IP 按三位补零）→ EPG `index.jsp` / `funcportalauth.jsp` / `portal.jsp` → `AuthByAjax.jsp` → `epg7getChannelByAjax.jsp`。
+- 认证链：`4kLogAuth.do`（GET + POST 取 `encrytoken`）→ `ottauth`（`authenticator` 为 AES-128-ECB，密钥 `MD5("123456")`，明文 JSON 含 `Randon`/`EncryToken`/`UserID`/`SN`/`MAC`/`MagicCode`/`UpdateTime`，**不包含 IP 字段**）→ EPG `index.jsp` / `funcportalauth.jsp` / `portal.jsp` → `AuthByAjax.jsp` → `epg7getChannelByAjax.jsp`。
 - 频道名来自 EPG 频道表 JSON（`name`、`mixNo`、`ID`），与 `ottauth` 的 `channelArray` 按 PID 零填充规则匹配组播地址；4K 频道带内置名称映射。EPG 未收录的频道显示为 `频道 <编号>`。
 - 生成 `/var/run/zte-iptv-msd/playlist.m3u` 与 `/var/run/zte-iptv-msd/playlist.status.json`；失败时**保留上一份有效 M3U**，记录 `last_error`、`last_success`、频道数，约 60 秒后重试；每次刷新都会重新认证，不依赖长期会话；`playlist_interval=0` 时守护进程不自动拉取，重启 MSD 会保留上一份有效 M3U 供手动刷新前继续使用。
 
@@ -240,7 +237,8 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 
 在仅由 `luci-app-zte-iptv` 插件管理的光猫（旧 `iptv-hybrid-setup`、`99-iptv-hybrid` 与旧 nft include 已移除）上验证：
 
-- 页面预设参数（`shanghai_epg` / `222.68.208.73:7001` / 900 秒）+ 本机机顶盒参数保存后，`/usr/sbin/zte-iptv-ctl playlist-refresh` 返回 `{"ok":true}`，生成 217 个频道（约 36 KB M3U）；
+- 页面预设参数（`222.68.208.73:7001` / 900 秒）+ 本机机顶盒 UserID / SN / MAC 保存后，`/usr/sbin/zte-iptv-ctl playlist-refresh` 返回 `{"ok":true}`，生成 217 个频道（约 36 KB M3U）；
+- IP 字段实测（2026-12-26）：`ottauth` 的 `authenticator` 中 **省略 IP 字段、空串、`0.0.0.0`、`000.000.000.000`、bp85 临时 DHCP 地址（原样或补零）、机顶盒真实 IP（补零或原样）以及任意错误 IP** 均成功返回完整 217 频道列表，说明认证服务器不校验该字段；因此 `playlist_stb_ip` 与 IP 字段已从插件 UI、UCI、默认配置和代码中彻底移除；
 - `curl -D - http://192.168.1.1:4022/playlist.m3u` 返回 `200 OK` 与 `audio/x-mpegurl; charset=utf-8`，内容条目的地址均为 `http://192.168.1.1:4022/rtp/...`；
 - 从 M3U 中选择当前频道（如上海电信组播示例 `233.18.204.79:5140`，CCTV-13HD），电脑 `curl --max-time 6` 收到约 6.7 MB、35,847 个 188B TS 包且 0 同步错误；用 PotPlayer 打开同一 URL 播放正常，MSD status 显示 `active_channels=1`、客户端 `192.168.1.100`、约 9 Mbps，`bytes` 从约 16.9 MB 增至 20.3 MB（3 秒）；
 - 故意将 Auth Host 改为不可达地址：刷新失败但 M3U 文件 MD5 不变，旧 `last_success` 与 217 频道计数保留；恢复后刷新成功；
@@ -249,8 +247,8 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 
 ### 9.5 已知限制
 
-- 当前只实现 `shanghai_epg` 数据源；`playlist_url` 预留给后续其它 URL 源。
+- 仅内置上海电信 EPG 自动认证，无数据源选择或自定义 URL 源。
 - 仅用于直播列表；FCC 快速切台与 RTSP 回看未启用，EPG 节目单、点播与回看仍由机顶盒或运营商应用完成。
-- 机顶盒 B 面 IP 可能在重新拨号后变化，变化后需在页面更新 `playlist_stb_ip`；频道名称和数量以运营商 EPG 返回为准。
+- 频道名称和数量以运营商 EPG 返回为准。
 - 认证请求会使用本机机顶盒的 MAC/SN/账号参数；请仅在自有设备上使用，不要把这些真实值提交到公开仓库、Issue 或 PR。
 

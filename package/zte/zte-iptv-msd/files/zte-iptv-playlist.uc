@@ -269,23 +269,6 @@ function normalize_mac(mac) {
 	return join(':', out);
 }
 
-function pad_ipv4(ip) {
-	let parts = split(trim(ip || ''), '.');
-	if (length(parts) != 4)
-		return ip;
-	let out = [];
-	for (let p in parts) {
-		while (match(p, /^[0-9]+$/) && length(p) > 1 && substr(p, 0, 1) == '0')
-			p = substr(p, 1);
-		if (!match(p, /^[0-9]+$/))
-			return ip;
-		while (length(p) < 3)
-			p = '0' + p;
-		push(out, p);
-	}
-	return join('.', out);
-}
-
 function rand8() {
 	let u = readfile('/proc/sys/kernel/random/uuid') || '';
 	let digits = replace(u, /[^0-9]/g, '');
@@ -301,7 +284,6 @@ function build_authenticator(cfg, encrytoken) {
 		'","EncryToken":"' + json_escape(encrytoken) +
 		'","UserID":"' + json_escape(cfg.userid) +
 		'","SN":"' + json_escape(cfg.sn) +
-		'","IP":"' + json_escape(pad_ipv4(cfg.stb_ip)) +
 		'","MAC":"' + json_escape(cfg.mac) +
 		'","MagicCode":"CTC","UpdateTime":"' + FIXED_UPDATE_TIME + '"}';
 	writefile(TMP_AES_IN, plain);
@@ -632,7 +614,6 @@ function set_error(msg) {
 	let now = time();
 	let st = {
 		ok: false,
-		source: old.source || 'shanghai_epg',
 		last_attempt: now,
 		last_success: old.last_success || 0,
 		last_error: '' + msg,
@@ -677,18 +658,14 @@ function cmd_fetch() {
 	let c = cursor();
 	let s = c.get_all('zte_msd', 'main') || {};
 	let cfg = {
-		source: '' + (s.playlist_source ?? 'shanghai_epg'),
 		userid: trim('' + (s.playlist_userid ?? '')),
 		sn: trim('' + (s.playlist_sn ?? '')),
 		mac: trim('' + (s.playlist_mac ?? '')),
-		stb_ip: trim('' + (s.playlist_stb_ip ?? '')),
 		auth_host: trim('' + (s.playlist_auth_host ?? '222.68.208.73:7001'))
 	};
 	try {
-		if (cfg.source != 'shanghai_epg')
-			die('当前仅实现上海电信 EPG 数据源');
-		if (!length(cfg.userid) || !length(cfg.sn) || !length(cfg.mac) || !length(cfg.stb_ip))
-			die('缺少 UserID / SN / MAC / STB IP 配置');
+		if (!length(cfg.userid) || !length(cfg.sn) || !length(cfg.mac))
+			die('缺少机顶盒 UserID / SN / MAC 配置');
 		cfg.mac = normalize_mac(cfg.mac);
 		let res = fetch_epg(cfg);
 		let router_ip = get_router_ip();
@@ -698,7 +675,6 @@ function cmd_fetch() {
 		let old = old_status();
 		let st = {
 			ok: true,
-			source: 'shanghai_epg',
 			last_attempt: now,
 			last_success: now,
 			last_error: '',

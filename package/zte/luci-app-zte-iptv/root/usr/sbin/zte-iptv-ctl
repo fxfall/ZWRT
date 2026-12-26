@@ -1921,9 +1921,14 @@ stop_omc_service() {
 }
 
 apply_msd_service() {
-	local en msd_port cur_fw_port
+	local en msd_port cur_fw_port dep_opt
 	[ -f /etc/config/zte_msd ] || touch /etc/config/zte_msd
 	uci -q get zte_msd.main >/dev/null 2>&1 || uci set zte_msd.main='msd'
+	# Drop legacy playlist options that no longer map to any real feature.
+	for dep_opt in playlist_source playlist_stb_ip playlist_url; do
+		uci -q get "zte_msd.main.${dep_opt}" >/dev/null 2>&1 || continue
+		uci -q delete "zte_msd.main.${dep_opt}" 2>/dev/null || true
+	done
 	uci -q commit zte_msd 2>/dev/null || true
 
 	msd_port="$(uci -q get zte_msd.main.port 2>/dev/null || echo 4022)"
