@@ -4769,7 +4769,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +}
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -0,0 +1,5489 @@
+@@ -0,0 +1,5485 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 Hardware Wi-Fi Offload Engine (WOE) Backend
@@ -6326,18 +6326,23 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +
 +	status = readl(w->base + ZX133_WOE_TX_INT_STATUS);
 +
-+	if (w->tkpla_initialized && (status & BIT(12))) {
++	if (status) {
++		u32 clear_bits = status;
 +		unsigned long hflags;
 +
 +		spin_lock_irqsave(&w->hw_reg_lock, hflags);
-+		writel(readl(w->base + ZX133_WOE_TX_INT_EN) & ~((u32)BIT(12)),
-+		       w->base + ZX133_WOE_TX_INT_EN);
-+		writel(~((u32)BIT(12)), w->base + ZX133_WOE_TX_INT_STATUS);
++		if (w->tkpla_initialized && (status & BIT(12)))
++			writel(readl(w->base + ZX133_WOE_TX_INT_EN) & ~((u32)BIT(12)),
++			       w->base + ZX133_WOE_TX_INT_EN);
++		writel(~clear_bits, w->base + ZX133_WOE_TX_INT_STATUS);
 +		(void)readl(w->base + ZX133_WOE_TX_INT_STATUS);
 +		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
-+		tasklet_hi_schedule(&w->tkpla_tasklet);
-+		handled_bits |= BIT(12);
-+		any_progressed = true;
++
++		if (w->tkpla_initialized && (status & BIT(12))) {
++			tasklet_schedule(&w->tkpla_tasklet);
++			handled_bits |= BIT(12);
++			any_progressed = true;
++		}
 +	}
 +
 +	for (i = 0; i < w->soc->num_ports; i++) {
@@ -6347,7 +6352,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		u32 pbits = BIT(6U + band) | BIT(ring);
 +		const struct zte_woe_wifi_ops *ops;
 +		void *priv;
-+		unsigned long flags, hflags;
++		unsigned long flags;
 +		u32 rd, cur_wr = 0;
 +		bool do_cpu_done = false;
 +		bool do_tx_wr = false;
@@ -6355,14 +6360,10 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		if (!READ_ONCE(p->initialized))
 +			continue;
 +
-+		if (status & pbits) {
-+			spin_lock_irqsave(&w->hw_reg_lock, hflags);
-+			writel(~(status & pbits),
-+			       w->base + ZX133_WOE_TX_INT_STATUS);
-+			(void)readl(w->base + ZX133_WOE_TX_INT_STATUS);
-+			spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
++		if (status & pbits)
 +			handled_bits |= (status & pbits);
-+		}
++		else if (p->hw_tx_doorbell)
++			continue;
 +
 +		spin_lock_irqsave(&p->tx_lock, flags);
 +		ops = p->wifi_ops;
@@ -6395,16 +6396,6 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +			ops->notify_tx_dmad_wr(priv, i, cur_wr);
 +		if (do_cpu_done)
 +			ops->notify_cpu_dmad_done(priv, i);
-+	}
-+
-+	if (unlikely(status & ~handled_bits)) {
-+		unsigned long hflags;
-+
-+		spin_lock_irqsave(&w->hw_reg_lock, hflags);
-+		writel(~(status & ~handled_bits),
-+		       w->base + ZX133_WOE_TX_INT_STATUS);
-+		(void)readl(w->base + ZX133_WOE_TX_INT_STATUS);
-+		spin_unlock_irqrestore(&w->hw_reg_lock, hflags);
 +	}
 +
 +	if (any_progressed) {
@@ -7546,7 +7537,12 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		writel(0U, w->base + ZX133_WOE_TX_CPU_DMAD_RD_UPD(band));
 +		writel(ZTE_WOE_CPU_RING_DEPTH,
 +		       w->base + ZX133_WOE_TX_CPU_DMAD_DEPTH(band));
-+		writel(1U, w->base + ZX133_WOE_TX_CPU_DMAD_INT_THD(band));
++		/*
++		 * ZX279133 CPU-DMAD does not have ZX279132's RD==WR lockstep;
++		 * coalesce completion IRQs (16 entries or INT_TO timeout) so
++		 * high-rate CPU->Wi-Fi TX (TCP ACKs / proxy) avoids 1-IRQ/pkt.
++		 */
++		writel(16U, w->base + ZX133_WOE_TX_CPU_DMAD_INT_THD(band));
 +		writel(0x00002710U, w->base + ZX133_WOE_TX_CPU_DMAD_INT_TO(band));
 +
 +		writel(base_pa + ZTE_WOE_TX_DMADRING_OFFSET,
