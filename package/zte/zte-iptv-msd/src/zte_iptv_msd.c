@@ -49,6 +49,9 @@
 #define TX_CHUNK_MAX		(128U * 1024U)
 #define HTTP_REQ_MAX		2048
 #define HTTP_HDR_OUT_MAX	1024
+#define PLAYLIST_PATH		"/var/run/zte-iptv-msd/playlist.m3u"
+#define PLAYER_HTML_PATH	"/usr/share/zte-iptv-msd/player.html"
+#define MPEGTS_JS_PATH		"/usr/share/zte-iptv-msd/mpegts.min.js"
 #define RTSP_BUF_MAX		8192
 #define RTSP_RING_SIZE		(512U * 1024U)
 
@@ -1639,6 +1642,37 @@ static void json_append_escaped(char *buf, size_t cap, size_t *pos, const char *
 	}
 }
 
+static char *read_file_alloc(const char *path, size_t *out_len, size_t max_len)
+{
+	FILE *fp = fopen(path, "rb");
+	if (!fp)
+		return NULL;
+	if (fseek(fp, 0, SEEK_END) != 0) {
+		fclose(fp);
+		return NULL;
+	}
+	long sz = ftell(fp);
+	if (sz <= 0 || (size_t)sz > max_len) {
+		fclose(fp);
+		return NULL;
+	}
+	rewind(fp);
+	char *buf = malloc((size_t)sz + 1U);
+	if (!buf) {
+		fclose(fp);
+		return NULL;
+	}
+	size_t n = fread(buf, 1U, (size_t)sz, fp);
+	fclose(fp);
+	if (n == 0) {
+		free(buf);
+		return NULL;
+	}
+	buf[n] = '\0';
+	*out_len = n;
+	return buf;
+}
+
 static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *out_len)
 {
 	size_t cap = 16384U;
@@ -1717,8 +1751,16 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 			"<title>zte-iptv-msd Status</title>"
 			"<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:24px auto;padding:0 16px}"
 			"table{width:100%%;border-collapse:collapse;margin-top:12px}"
-			"th,td{border:1px solid #ddd;padding:8px;text-align:left;font-size:14px}</style></head><body>"
+			"th,td{border:1px solid #ddd;padding:8px;text-align:left;font-size:14px}"
+			".m3u{margin:14px 0;padding:12px 14px;border:1px solid #b6d4fe;border-radius:8px;background:#eef5ff;line-height:1.7}"
+			".m3u a{font-weight:600}.chlist{margin-top:8px;font-size:13px;color:#444}"
+			".chlist a{display:inline-block;margin:2px 6px 2px 0;padding:2px 6px;border:1px solid #d0d7de;border-radius:4px;text-decoration:none}"
+			"</style></head><body>"
 			"<h2>zte-iptv-msd Stream Hub</h2>"
+			"<div class='m3u'><b>IPTV 播放列表 / M3U：</b> <a href='/playlist.m3u'>/playlist.m3u</a>"
+			" &nbsp;<small>备用：<a href='/iptv.m3u'>/iptv.m3u</a> · 可在 PotPlayer / VLC 中打开或下载</small>"
+			"<div id='chlist' class='chlist'>正在加载频道列表...</div>"
+			"<div style='font-size:12px;color:#555;margin-top:6px'>点击频道可在浏览器网页播放器打开（需支持 H.264/MSE；4K HEVC 可能无法解码，请用 PotPlayer / VLC）。</div></div>"
 			"<p>Uptime: %" PRIu64 "s &middot; Multicast IF: <b>%s</b> &middot; IGMP IF: <b>%s</b> &middot; Unicast/FCC IF: <b>%s</b> "
 			"&middot; Active Channels: <b>%d</b> &middot; Clients: <b>%d</b> &middot; Bitrate: <b>%.2f Mbps</b></p>"
 			"<table><tr><th>Channel / Target</th><th>State</th><th>Clients</th><th>Bitrate</th><th>Transferred</th></tr>",
@@ -1740,7 +1782,21 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 				h->client_count, (double)h->bitrate_kbps / 1000.0,
 				(double)h->total_bytes / 1048576.0);
 		}
-		buf_appendf(buf, cap, &pos, "</table></body></html>\n");
+		buf_appendf(buf, cap, &pos, "</table>");
+		buf_appendf(buf, cap, &pos, "%s",
+			"<script>"
+			"fetch('/playlist.m3u').then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.text();}).then(function(t){"
+			"var box=document.getElementById('chlist'); if(!box)return;"
+			"box.textContent='';"
+			"var lines=t.split(/\\r?\\n/), name='', n=0;"
+			"for(var i=0;i<lines.length;i++){var l=lines[i];"
+			"if(l.indexOf('#EXTINF')===0){var p=l.lastIndexOf(','); name=p>=0?l.substring(p+1):'';}"
+			"else if(l.indexOf('http://')===0||l.indexOf('https://')===0){n++; var x=l.indexOf('/rtp/'); if(x<0)x=l.indexOf('/udp/'); var stream=x>=0?l.substring(x):l;"
+			"var a=document.createElement('a'); a.href='/player?url='+encodeURIComponent(stream)+'&name='+encodeURIComponent(name||stream); a.target='_blank'; a.rel='noopener noreferrer'; a.title='在浏览器网页播放器中打开'; a.textContent=name||stream; box.appendChild(a); name='';}"
+			"}"
+			"if(!n) box.textContent='playlist.m3u 尚未生成，请在插件「单播转换 → 播放列表获取配置」中刷新。';"
+			"}).catch(function(){var b=document.getElementById('chlist'); if(b)b.textContent='playlist.m3u 尚未生成或加载失败';});"
+			"</script></body></html>\n");
 	}
 
 	*out_len = pos;
@@ -1965,6 +2021,31 @@ static bool parse_ip_port(const char *s, struct in_addr *ip_out, uint16_t *port_
 	return true;
 }
 
+static bool serve_static_file(struct http_client *c, const char *file_path,
+			      const char *content_type, const char *cache_control,
+			      size_t max_len, bool is_head)
+{
+	size_t len = 0;
+	char *body = read_file_alloc(file_path, &len, max_len);
+	if (!body)
+		return false;
+	c->static_body = body;
+	c->static_len = is_head ? 0 : len;
+	c->static_sent = 0;
+	c->mode = CLI_STATIC_RESP;
+	c->hdr_sent = 0;
+	c->hdr_len = (size_t)snprintf(c->hdr_buf, sizeof(c->hdr_buf),
+		"HTTP/1.1 200 OK\r\n"
+		"Server: zte-iptv-msd/1.0\r\n"
+		"Content-Type: %s\r\n"
+		"Cache-Control: %s\r\n"
+		"Connection: close\r\n"
+		"Content-Length: %zu\r\n\r\n",
+		content_type, cache_control, len);
+	flush_client_stream(c);
+	return true;
+}
+
 static void handle_http_request(struct http_client *c)
 {
 	char method[16] = "", url[1024] = "";
@@ -1995,8 +2076,9 @@ static void handle_http_request(struct http_client *c)
 		}
 	}
 
-	if (strcmp(path, "/status") == 0 || strcmp(path, "/status.json") == 0) {
-		bool html = (strcmp(path, "/status") == 0);
+	if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0 ||
+	    strcmp(path, "/status") == 0 || strcmp(path, "/status.json") == 0) {
+		bool html = (strcmp(path, "/status.json") != 0);
 		size_t blen = 0;
 		c->static_body = render_status_payload(c->ctx, html, &blen);
 		if (!c->static_body) {
@@ -2015,6 +2097,44 @@ static void handle_http_request(struct http_client *c)
 			"Connection: close\r\n\r\n",
 			html ? "text/html" : "application/json", blen);
 		flush_client_stream(c);
+		return;
+	}
+
+	if (strcmp(path, "/playlist.m3u") == 0 || strcmp(path, "/iptv.m3u") == 0) {
+		size_t plen = 0;
+		char *pbody = read_file_alloc(PLAYLIST_PATH, &plen, 4U * 1024U * 1024U);
+		if (!pbody) {
+			send_http_error(c, 404, "Playlist not ready. Configure it in luci-app-zte-iptv.\n");
+			return;
+		}
+		c->static_body = pbody;
+		c->static_len = is_head ? 0 : plen;
+		c->static_sent = 0;
+		c->mode = CLI_STATIC_RESP;
+		c->hdr_sent = 0;
+		c->hdr_len = (size_t)snprintf(c->hdr_buf, sizeof(c->hdr_buf),
+			"HTTP/1.1 200 OK\r\n"
+			"Server: zte-iptv-msd/1.0\r\n"
+			"Content-Type: audio/x-mpegurl; charset=utf-8\r\n"
+			"Content-Disposition: inline; filename=\"playlist.m3u\"\r\n"
+			"Cache-Control: no-store\r\n"
+			"Connection: close\r\n"
+			"Content-Length: %zu\r\n\r\n", plen);
+		flush_client_stream(c);
+		return;
+	}
+
+	if (strcmp(path, "/player") == 0 || strcmp(path, "/player.html") == 0) {
+		if (!serve_static_file(c, PLAYER_HTML_PATH, "text/html; charset=utf-8",
+				       "no-store", 4U * 1024U * 1024U, is_head))
+			send_http_error(c, 404, "Player page not installed. Update zte-iptv-msd.\n");
+		return;
+	}
+
+	if (strcmp(path, "/mpegts.min.js") == 0) {
+		if (!serve_static_file(c, MPEGTS_JS_PATH, "application/javascript; charset=utf-8",
+				       "public, max-age=86400", 4U * 1024U * 1024U, is_head))
+			send_http_error(c, 404, "mpegts.js not installed. Update zte-iptv-msd.\n");
 		return;
 	}
 
