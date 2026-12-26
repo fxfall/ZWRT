@@ -12,8 +12,8 @@
  *
  *  - SoC:      ZTE ZXIC ZX279133 (dual Cortex-A53), 512 MiB DDR @ 0x80000000
  *  - Flash:    256 MiB SPI-NAND Winbond (JEDEC ef aa 22, 128 KiB eraseblock)
- *              on &spifc (stock `spi-max-frequency = <0x632EA00>` = 104 MHz;
- *              this board runs the tree-wide conservative 50 MHz).
+ *              on &spifc (stock `spi-max-frequency = <0x632EA00>` = 104 MHz,
+ *              matching this board's stock configuration).
  *              Stock layout (from /proc/mtd):
  *                whole 256M @0x0, boot 2M @0x0, kernel0 6M @0x200000,
  *                kernel1 6M @0x800000, usercfg 10M @0xe00000,
@@ -302,17 +302,15 @@
 };
 
 &spifc {
-	/* Stock runs this Winbond die at <0x632EA00> (104 MHz). Keep the 50 MHz
-	 * used by every other board in this tree; bump both occurrences if a unit
-	 * is known-good at the stock rate. */
-	spi-max-frequency = <50000000>;
+	/* Stock runs this Winbond die at <0x632EA00> (104 MHz). */
+	spi-max-frequency = <104000000>;
 	status = "okay";
 
 	flash@0 {
 		compatible = "spi-nand";
 		reg = <0>;
 		partitions-only;
-		spi-max-frequency = <50000000>;
+		spi-max-frequency = <104000000>;
 		spi-tx-bus-width = <1>;
 		spi-rx-bus-width = <1>;
 
