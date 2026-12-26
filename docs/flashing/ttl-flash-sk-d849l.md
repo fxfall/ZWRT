@@ -96,7 +96,7 @@ sysupgrade -n /tmp/immortalwrt-zte-zx279133-skyworth_sk-d849l-squashfs-sysupgrad
 | 有线 | 4× 内部 GE PHY（`0xa..0xd`，ID `84b9:5032`）全部注册为 `lan1..lan4`；`lan4` 链路 up，SSH / LuCI（`http://192.168.1.1`）访问正常；`eth0`（`10gbase-r`）链路 up |
 | 无线 | MT7916 DBDC 双频 AP 均启动：`phy0` 2.4G（HE40）、`phy1` 5G（HE160）；4 KiB 校准数据从 `mtd7 wlan` 抽取并生效（PHY MAC 与 EEPROM 内容一致）。日志中 `eeprom load fail, use default bin` 属正常提示：即走固件文件 `/lib/firmware/mediatek/mt7916_eeprom.bin`（本机校准）路径 |
 | 光口 | PON 驱动初始化正常（`mode=7`，`GN28L97`，NPU 流表加速激活）；本次测试未接光纤，未验证注册/拨号 |
-| USB / 外设 | 双路 xHCI（`15008000` / `15010000`）注册；13 路 LED 与 3 个按键中断（gpio0.0 / 1.7 / 1.6）注册正常 |
+| USB / 外设 | 双路 xHCI 注册：USB1 口 = USB 3.1 SuperSpeed（`15010000`，实测 U 盘枚举在 `usb4/4-1`，5 Gbps）、USB2 口 = USB 2.0 High-Speed（`15008000`，实测 U 盘枚举在 `usb1/1-1`，480 Mbps），两口均识别为 `/dev/sda`；固件内置 `kmod-fs-ntfs3` / `kmod-fs-vfat` / `kmod-fs-exfat` 以支持 U 盘挂载；13 路 LED 与 3 个按键中断（gpio0.0 / 1.7 / 1.6）注册正常 |
 | 温度 | SoC 待机约 37 °C |
 
 > 备注：USB 指示灯按端口独立绑定（`green:usb1` = USB 3.1 口，`green:usb2` = USB 2.0 口），WLAN 灯使用 `phy0tpt` 触发器；Wi-Fi 吞吐、USB 挂载与 PON 拨号待后续补充测试。

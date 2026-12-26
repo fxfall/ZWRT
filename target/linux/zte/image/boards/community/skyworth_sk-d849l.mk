@@ -25,6 +25,10 @@
 #    0xa..0xd -> lan1..lan4 registered (lan4 carrier up), eth0 10gbase-r up;
 #    MT7916 DBDC 2.4G/5G APs up with the 4 KiB EEPROM from mtd7 (wlan);
 #    PON init mode=7; 13 LEDs, 3 keys and dual xHCI registered.
+#  - USB storage: both xHCI controllers enumerate USB 2.0/3.1 mass storage
+#    (USB1 = USB 3.1 SuperSpeed @ &usb3, USB2 = USB 2.0 High-Speed @ &usb2).
+#    Base image has no vfat/exfat/ntfs drivers, so pull them in here to let
+#    USB sticks mount out of the box.
 
 define Device/skyworth_sk-d849l
   $(Device/zte-xgpon-onu-zxboot-ubi)
@@ -37,6 +41,9 @@ define Device/skyworth_sk-d849l
 	kmod-mt7916-firmware \
 	wpad-openssl \
 	zte-wlan-caldata \
+	kmod-fs-ntfs3 \
+	kmod-fs-vfat \
+	kmod-fs-exfat \
 	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := skyworth,sk-d849l
 endef
