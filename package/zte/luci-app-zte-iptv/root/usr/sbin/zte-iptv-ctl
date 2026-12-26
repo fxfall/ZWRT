@@ -154,19 +154,67 @@ find_br_lan_section() {
 	target_br="$(uci -q get network.lan.device 2>/dev/null || true)"
 	[ -n "${target_br}" ] || target_br="br-lan"
 
-	sec="$(uci -q show network 2>/dev/null | awk -F'[.=]' -v target="${target_br}" '
-		$3 == "device" && NF == 3 { cur = $2 }
-		$3 == "name" {
-			val = $0
-			sub(/^[^=]*=/, "", val)
-			gsub(/^'\''|'\''$/, "", val)
-			gsub(/^"|"$/, "", val)
-			if (cur != "" && val == target) {
-				print cur
-				exit
+	sec="$(uci -q show network 2>/dev/null | awk -v target="${target_br}" '
+		{
+			line = $0
+			eq = index(line, "=")
+			if (eq == 0 || substr(line, 1, 8) != "network.")
+				next
+			lhs = substr(line, 1, eq - 1)
+			val = substr(line, eq + 1)
+			rest = substr(lhs, 9)
+			dot = index(rest, ".")
+			if (dot == 0) {
+				# New config section: keep cur only for device sections.
+				cur = (val == "device") ? rest : ""
+				next
+			}
+			opt_sec = substr(rest, 1, dot - 1)
+			opt = substr(rest, dot + 1)
+			if (cur != "" && opt_sec == cur && opt == "name") {
+				v = val
+				gsub(/^'\''|'\''$/, "", v)
+				gsub(/^"|"$/, "", v)
+				if (v == target) {
+					print cur
+					exit
+				}
 			}
 		}
 	')"
+	# Fallback for VLAN-on-bridge lan.device (e.g. br-lan.1 -> br-lan):
+	# match the parent bridge device only when the exact name was not found.
+	if [ -z "${sec}" ] && [ "${target_br#*.}" != "${target_br}" ]; then
+		local base_br="${target_br%%.*}"
+		sec="$(uci -q show network 2>/dev/null | awk -v target="${base_br}" '
+		{
+			line = $0
+			eq = index(line, "=")
+			if (eq == 0 || substr(line, 1, 8) != "network.")
+				next
+			lhs = substr(line, 1, eq - 1)
+			val = substr(line, eq + 1)
+			rest = substr(lhs, 9)
+			dot = index(rest, ".")
+			if (dot == 0) {
+				# New config section: keep cur only for device sections.
+				cur = (val == "device") ? rest : ""
+				next
+			}
+			opt_sec = substr(rest, 1, dot - 1)
+			opt = substr(rest, dot + 1)
+			if (cur != "" && opt_sec == cur && opt == "name") {
+				v = val
+				gsub(/^'\''|'\''$/, "", v)
+				gsub(/^"|"$/, "", v)
+				if (v == target) {
+					print cur
+					exit
+				}
+			}
+		}
+		')"
+	fi
 	if [ -n "${sec}" ]; then
 		printf '%s' "${sec}"
 		return 0
