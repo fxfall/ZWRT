@@ -39,7 +39,7 @@
  *  - Wi-Fi 6:  MediaTek MT7916 DBDC over dual 1-lane PCIe (&pcie0 Gen2 +
  *              &pcie1 Gen1) + 32 MiB WOE hardware offload (&woe); RF caldata
  *              stays read-only in `wlan` / `parameter tags`.
- *  - USB:      1x USB 3.1 (&usb3 @ 0x15010000) + 1x USB 2.0 (&usb2 @ 0x15008000) xHCI.
+ *  - USB:      1x USB 3.0 (&usb3 @ 0x15010000) + 1x USB 2.0 (&usb2 @ 0x15008000) xHCI.
  *  - Status:   [VERIFIED 2026-12-26] Writable ZWRT 25.12-SNAPSHOT (kernel
  *              7.3.10) flashed on hardware: 196 MiB ubi attached (1568 PEB,
  *              0 bad) + ubifs overlay 154.8 MiB; lan1..lan4 GE PHYs 0xa..0xd
@@ -206,7 +206,7 @@
 
 		/*
 		 * One LED per socket (verified by plugging a stick into each port:
-		 * USB1 enumerates SuperSpeed on the &usb3 / 15010000 controller,
+		 * USB1 (USB 3.0) enumerates SuperSpeed on the &usb3 / 15010000 controller,
 		 * USB2 enumerates high-speed on the &usb2 / 15008000 controller).
 		 */
 		led-usb1 {
@@ -272,7 +272,7 @@
 	};
 };
 
-/* Enable the USB 2.0 xHCI controller (&usb3 is the USB 3.1 port, already enabled in the template). */
+/* Enable the USB 2.0 xHCI controller (&usb3 is the USB 3.0 port, already enabled in the template). */
 &usb2 {
 	status = "okay";
 };

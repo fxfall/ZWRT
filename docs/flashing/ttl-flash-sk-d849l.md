@@ -2,7 +2,7 @@
 
 - **适用机型**：Skyworth SK-D849L（中国移动，`vid=0` / `TDY09`，HW V1.0，双频 MT7916 Wi-Fi 6）— **🟢 已验证（2026-12-26 实机刷入）**
 - **Target Profile**：`skyworth_sk-d849l`
-- **硬件规格**：`ZX279133`（双核 A53 @ 1.0 GHz）、512 MiB DDR（含 32 MiB NPU SE-DDR 与 32 MiB Wi-Fi WOE 预留）、256 MiB SPI-NAND（`W25N02KVZEIR`，2 KiB 页 / 128 KiB 块）、10G XG-PON/GPON/10G-EPON + **4× 1G（内部 GE PHY `0xa..0xd`，无外置 2.5G PHY）** + 1× USB 3.1 + 1× USB 2.0 + 双路 PCIe MT7916 Wi-Fi 6
+- **硬件规格**：`ZX279133`（双核 A53 @ 1.0 GHz）、512 MiB DDR（含 32 MiB NPU SE-DDR 与 32 MiB Wi-Fi WOE 预留）、256 MiB SPI-NAND（`W25N02KVZEIR`，2 KiB 页 / 128 KiB 块）、10G XG-PON/GPON/10G-EPON + **4× 1G（内部 GE PHY `0xa..0xd`，无外置 2.5G PHY）** + 1× USB 3.0 + 1× USB 2.0 + 双路 PCIe MT7916 Wi-Fi 6
 - **引导特点**：**`zxboot-ubi` 零环境变量修改方案**，原厂 `U-Boot 2.0.0 20240221113239`（`bootcmd=run ub_boot;zxboot`）自动跳过已格为 UBI 的 `kernel0` 并直启 `kernel1`（`#conf@133`）
 - **已知限制**：有电话口（POTS）硬件但不支持语音；4 个网口均为千兆（内部 PHY），没有 2.5G 口
 
@@ -80,7 +80,7 @@ sysupgrade -n /tmp/immortalwrt-zte-zx279133-skyworth_sk-d849l-squashfs-sysupgrad
 | 网口 | 4× 1G 内部 GE PHY `0xa..0xd`（MDIO0），无外置 2.5G PHY，`mdio1` 不启用 |
 | 无线 | MediaTek `MT7916` DBDC（双 PCIe，`pcie0` + `pcie1`，32 MiB WOE 卸载） |
 | 光口 | `&pon_i2c`（gpio0.7/0.8），`optical_info_vendor = "GN28L97"`，`opsd` = gpio2.1 高有效，无 `txp` |
-| USB | 1× USB 3.1（`15010000`）+ 1× USB 2.0（`15008000`），双路 xHCI |
+| USB | 1× USB 3.0（`15010000`，USB 3.1 Gen1，5 Gbps）+ 1× USB 2.0（`15008000`，480 Mbps），双路 xHCI |
 | 闪存 | `W25N02KVZEIR`（JEDEC `ef:aa:22`，256 MiB，128 KiB 擦除块，2 KiB 页） |
 
 ---
@@ -96,7 +96,7 @@ sysupgrade -n /tmp/immortalwrt-zte-zx279133-skyworth_sk-d849l-squashfs-sysupgrad
 | 有线 | 4× 内部 GE PHY（`0xa..0xd`，ID `84b9:5032`）全部注册为 `lan1..lan4`；`lan4` 链路 up，SSH / LuCI（`http://192.168.1.1`）访问正常；`eth0`（`10gbase-r`）链路 up |
 | 无线 | MT7916 DBDC 双频 AP 均启动：`phy0` 2.4G（HE40）、`phy1` 5G（HE160）；4 KiB 校准数据从 `mtd7 wlan` 抽取并生效（PHY MAC 与 EEPROM 内容一致）。日志中 `eeprom load fail, use default bin` 属正常提示：即走固件文件 `/lib/firmware/mediatek/mt7916_eeprom.bin`（本机校准）路径 |
 | 光口 | PON 驱动初始化正常（`mode=7`，`GN28L97`，NPU 流表加速激活）；本次测试未接光纤，未验证注册/拨号 |
-| USB / 外设 | 双路 xHCI 注册：USB1 口 = USB 3.1 SuperSpeed（`15010000`，实测 U 盘枚举在 `usb4/4-1`，5 Gbps）、USB2 口 = USB 2.0 High-Speed（`15008000`，实测 U 盘枚举在 `usb1/1-1`，480 Mbps），两口均识别为 `/dev/sda`；固件内置 `kmod-fs-ntfs3` / `kmod-fs-vfat` / `kmod-fs-exfat` 以支持 U 盘挂载；13 路 LED 与 3 个按键中断（gpio0.0 / 1.7 / 1.6）注册正常 |
+| USB / 外设 | 双路 xHCI 注册：USB1 口 = USB 3.0 SuperSpeed（`15010000`，实测 U 盘枚举在 `usb4/4-1`，5 Gbps）、USB2 口 = USB 2.0 High-Speed（`15008000`，实测 U 盘枚举在 `usb1/1-1`，480 Mbps），两口均识别为 `/dev/sda`；固件内置 `kmod-fs-ntfs3` / `kmod-fs-vfat` / `kmod-fs-exfat` 以支持 U 盘挂载；13 路 LED 与 3 个按键中断（gpio0.0 / 1.7 / 1.6）注册正常 |
 | 温度 | SoC 待机约 37 °C |
 
-> 备注：USB 指示灯按端口独立绑定（`green:usb1` = USB 3.1 口，`green:usb2` = USB 2.0 口），WLAN 灯使用 `phy0tpt` 触发器；Wi-Fi 吞吐、USB 挂载与 PON 拨号待后续补充测试。
+> 备注：USB 指示灯按端口独立绑定（`green:usb1` = USB 3.0 口，`green:usb2` = USB 2.0 口），WLAN 灯使用 `phy0tpt` 触发器；Wi-Fi 吞吐、USB 挂载与 PON 拨号待后续补充测试。
