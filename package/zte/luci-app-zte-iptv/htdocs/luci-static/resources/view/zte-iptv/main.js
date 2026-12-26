@@ -825,6 +825,31 @@ return view.extend({
 		});
 	},
 
+	applyMsdLivePreset: function() {
+		var self = this;
+		uci.set('zte_msd', 'main', 'port', '4022');
+		uci.set('zte_msd', 'main', 'bind_scope', 'all');
+		uci.set('zte_msd', 'main', 'mcast_iface', 'auto');
+		uci.set('zte_msd', 'main', 'igmp_iface', 'auto');
+		uci.set('zte_msd', 'main', 'igmp_version', '2');
+		uci.set('zte_msd', 'main', 'ucast_iface', 'auto');
+		uci.set('zte_msd', 'main', 'profile', '4k_stable');
+		uci.set('zte_msd', 'main', 'enable_fcc', '0');
+		uci.set('zte_msd', 'main', 'enable_rtsp', '0');
+		if (!this.msdMap)
+			return Promise.resolve();
+		return this.msdMap.load().then(function() {
+			return self.msdMap.renderContents();
+		}).then(function() {
+			syncUiChangesIndicator();
+			ui.addTimeLimitedNotification(null, E('p',
+				_('已填入「仅直播」预设（mcast/igmp=auto · IGMPv2 · FCC/RTSP 关闭 · 端口 4022）。请点击「启用并应用单播转换」生效；播放地址：http://<光猫IP>:4022/rtp/<组播IP>:<端口>。')), 5000, 'notice');
+		}).catch(function(err) {
+			ui.addNotification(null, E('p',
+				_('填入仅直播预设失败：%s').format(err && err.message ? err.message : String(err))), 'warning');
+		});
+	},
+
 	renderOltHintBar: function(st) {
 		var self = this;
 		var pon = (st && st.pon) || {};
@@ -2036,6 +2061,7 @@ return view.extend({
 	},
 
 	buildMsdMap: function() {
+		var self = this;
 		var m = new form.Map('zte_msd', null, null);
 		var s = m.section(form.NamedSection, 'main', 'msd', _('单播转换双擎参数配置 (zte-iptv-msd)'));
 		s.anonymous = true;
@@ -2045,6 +2071,21 @@ return view.extend({
 		s.tab('fcc_rtsp', _('FCC 秒切台与 RTSP 回看'));
 
 		var o;
+		o = s.taboption('hub', form.DummyValue, '_msd_live_preset', _('电脑观看 IPTV 直播（仅直播预设）'));
+		o.renderWidget = function() {
+			return E('div', { 'style': 'padding:10px 12px;border-radius:6px;background:rgba(37,99,235,0.08);font-size:13px;line-height:1.6;' }, [
+				E('div', {}, _('A+B 混合口下在电脑看直播：启用 MSD 后，插件会自动创建 br-lan.<业务 VLAN>（带 br-lan CPU 口 self tagged VLAN 与默认 10.254.254.2/30 地址），MSD 的组播/IGMP 上行接口自动解析到该接口，无需手工建 VLAN 接口。播放地址规则：http://<光猫主 LAN IP>:<端口>/rtp/<组播IP>:<端口>；M3U 可在「M3U 转换」中导出。仅直播不启用 FCC/RTSP。')),
+				E('div', { 'style': 'margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button cbi-button-action',
+						'click': function() { self.applyMsdLivePreset(); }
+					}, _('一键填入仅直播预设')),
+					E('small', { 'style': 'opacity:0.8;' }, _('mcast/igmp=auto · IGMPv2 · FCC/RTSP 关闭 · 端口 4022 · 4K 稳定预置'))
+				])
+			]);
+		};
+
 		o = s.taboption('hub', form.Value, 'port', _('HTTP 监听端口'));
 		o.datatype = 'port';
 		o.default = '4022';
@@ -2057,7 +2098,7 @@ return view.extend({
 		o.default = 'all';
 
 		o = s.taboption('hub', form.Value, 'mcast_iface', _('上游组播入站接口 (Multicast IF)'),
-			_('自动模式优先绑定独立组播 VLAN (zte_iptv_mcast)，其次绑定 zte_iptv_wan（专网未开启时安全待机，不回退公网 WAN）；也可手动填入 br-iptv 或 pon.85。'));
+			_('自动模式优先绑定独立组播 VLAN (zte_iptv_mcast)，其次绑定 zte_iptv_wan（专网未开启时安全待机，不回退公网 WAN）；A+B 混合口模式自动绑定 br-lan.<业务 VLAN>（仅启用 MSD 时由插件创建并加入 br-lan CPU 口 self tagged VLAN）；也可手动填入 br-iptv 或 pon.85。'));
 		o.value('auto', _('自动跟随（优先独立组播 VLAN）'));
 		o.value('zte_iptv_mcast', _('独立组播 VLAN 接口 (zte_iptv_mcast)'));
 		o.value('zte_iptv_wan', _('IPTV 专网 IPoE 接口 (zte_iptv_wan)'));

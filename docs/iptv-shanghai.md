@@ -60,6 +60,7 @@
   - `pon.<vlan_id>` 与 `pon.<mcast_vlan>` 以 `vlan_id` pvid untagged 加入，并移除 VLAN 1。
 - 关闭 `/sys/class/net/br-lan/bridge/multicast_snooping` 与 `multicast_querier`。
 - 将组播子接口 `pon.<mcast_vlan>` 标记为非学习（`bridge link set learning off flood off`、`unicast_flood=0`）：中兴 NPU 的 L2 桥接卸载只有在第二个 PON 口不学习时才接受同一 VLAN 的双 PON 口（`slot mode=pon ... pon=pon.85 mcast=pon.51`）；否则会以 `reject ... reason=multi_pon_ports` 退回 CPU 软桥，导致 VLAN 85 点播/回看与长时间直播不稳定。
+- 仅当 `zte_msd.main.enabled=1` 时，为电脑观看直播自动把 `br-lan` 的 CPU 口加入 `<vlan_id> tagged self` 并创建 `br-lan.<vlan_id>`（默认 `10.254.254.2/30`）；未启用 MSD 时不创建，避免 CPU 收到无谓的 IPTV 组播副本；禁用 MSD / IPTV / 切换模式时自动清理。
 - 加载 nftables bridge 表 `zte_iptv_hybrid_iso`（只丢弃 `pon.<mcast_vlan>` ↔ `pon.<vlan_id>` 的转发）。
 - 自动把 `hybrid_opt125` 写入主 LAN 的 `dhcp.lan.dhcp_option_force`：
   - 保留原有其它 `dhcp_option_force` 条目，不重复添加；
@@ -132,6 +133,7 @@ ubus call luci.zte-iptv status
 | **B 面没有地址 / 没有 VLAN 85 流量** | 检查 `bridge vlan show` 是否同时存在 `lan2 ... 85` 与 `pon.85 / pon.51 ... 85`；检查 `/sys/class/net/br-lan/bridge/vlan_filtering` 是否为 1；可执行 `zte-iptv-ctl apply` 或 `zte-iptv-ctl hybrid-sync` 重建运行时状态（不会写 UCI）。 |
 | **组播正常但电视卡顿/丢包/重复** | 检查 `multicast_snooping=0`、`multicast_querier=0`；ZWRT 的 `40-zte-mcast` 在 PON VLAN 加入桥时会重开 snooping，插件的 net hotplug 与 init 延迟同步会关回去，可查 `logread` 是否在运行后又被打开。 |
 | **无法点播/回看，或直播一段时间后停止** | 先看 `cat /sys/kernel/debug/zx279133-l2br`：若出现 `reject ... dev=br-lan ... br_vid=85 ... reason=multi_pon_ports`，说明组播子接口未被标记为非学习，VLAN 85 四元组退回了 CPU 软桥（该问题已在 ZTE F7005TV3 上定位并修复）。确认 `bridge link show dev pon.51` 为 `learning off flood off` 后重新 `zte-iptv-ctl apply`（或 `hybrid-sync`）；正常时应看到 `slot mode=pon ... pon=pon.85 mcast=pon.51 ... br_vid=85`，修复后机顶盒点播、回看与连续直播实测正常。 |
+| **电脑播放 `/rtp/...` 无流 / MSD 显示 mcast_iface 为空或 br-lan.85 不存在** | 确认已启用 MSD 且处于 A+B 混合口模式：`zte_msd.main.enabled=1` 时插件应创建 `br-lan.<vlan_id>` 并执行 `bridge vlan add dev br-lan vid <vlan_id> tagged self`（必须带 `self`，否则内核报 `RTNETLINK answers: Not supported`）。可执行 `zte-iptv-ctl apply-msd`（或 `hybrid-sync`）恢复；`/var/run/zte-iptv-msd/status.json` 应显示 `mcast_iface: "br-lan.85"`。 |
 | **开启后管理口（LAN1）失联** | 确认没有手工把 `vlan_filtering=1` 或 `bridge-vlan` 写入 UCI network。插件只在运行时配置 VLAN；`br-lan` 自身与 `lan1` 始终保留 VLAN 1 PVID untagged。 |
 | **切换模式/停用后残留** | 执行 `zte-iptv-ctl disable`（或页面「停用专网并归还端口」）会清理 {nft 表, pon.* 子接口, bridge VLAN} 并恢复 `dhcp.lan.dhcp_option_force` 快照；之后查看 `nft list tables` 应不再有 `zte_iptv_hybrid_iso`。 |
 | **不要与旧 ipoe_bridge 纯 B 面模式混用** | `ipoe_bridge` 会把所选 LAN 口抽到 `br-iptv`，只适合纯 B 面透传；A+B 双平面必须使用 `ipoe_bridge_hybrid`，所选口保留在 `br-lan`。 |
@@ -147,8 +149,52 @@ ubus call luci.zte-iptv status
 - **NPU L2 桥接卸载**：`/sys/kernel/debug/zx279133-l2br` 显示 `slot mode=pon l3=0 br=br-lan pon=pon.85 mcast=pon.51 ports=lan2:t(85) vf=1 br_vid=85 ...`（`active_count=2 / pon_active_count=1`）；修复前该槽位为 `reject ... br_vid=85 ... reason=multi_pon_ports`；
 - IGMP：OLT 查询后机顶盒的 IGMPv2 report 在 `lan2`（VLAN 85 tagged）、`pon.85`、`pon.51` 均可见；
 - **用户真机确认（2026-12-26）：修复 NPU L2 卸载后，机顶盒点播、回看与连续直播正常**；
+- **电脑观看直播（仅直播 MSD）**：启用 MSD 后自动出现 `br-lan.85`（`10.254.254.2/30`）与 `br-lan` VLAN 85 self tagged；MSD 状态显示 `mcast_iface/igmp_iface=br-lan.85`、`active_channels=1`。本机 `curl` 拉取 `/rtp/<组播IP>:<端口>` 持续输出 MPEG-TS（实测 6 秒约 6.7–7.2 MB，38530 个 188B 包全部以 0x47 同步）；PotPlayer 打开同一 URL 实际播放正常，MSD status 客户端字节数持续增长；
 - 禁用后 `pon.*`、`nft` 表、VLAN 85 与 Option 125 均按预期清理/回滚；重新应用可恢复；
 - `ubus call network reload` 后状态保持；模拟 `pon.51` 设备 hotplug 与 init 启动顺序后 `multicast_snooping` 会自动回到 0。
 
 > 注意：不同 OLT/地区的业务 VLAN、组播 VLAN 与 Option 125 可能不同，请以当地抓包或运营商参数为准；不要在公开 Issue/PR 中张贴 LOID、PPPoE 账号密码、SN、MAC 或设备备份。
+
+## 8. 在电脑上看直播：仅直播单播转换（MSD）
+
+A+B 混合口启用后，可以不依赖机顶盒，由 `zte-iptv-msd` 在光猫上加入直播组播并把 MPEG-TS 通过 HTTP 转给电脑播放（仅直播；FCC 秒切台与 RTSP 回看不启用）。
+
+### 8.1 页面配置预设（仅直播）
+
+进入 **IPTV 专网 → 单播转换**，点击「**一键填入仅直播预设**」，或手工设置：
+
+| 配置项 | UCI 键（`zte_msd.main`） | 值 |
+| :--- | :--- | :--- |
+| 启用单播转换 | `enabled` | `1` |
+| HTTP 端口 | `port` | `4022` |
+| 监听范围 | `bind_scope` | `all` |
+| 上游组播接口 | `mcast_iface` | `auto`（A+B 混合口下自动解析为 `br-lan.<vlan_id>`，即 `br-lan.85`） |
+| IGMP 上行接口 | `igmp_iface` | `auto`（跟随组播接口） |
+| IGMP 版本 | `igmp_version` | `2` |
+| 单播接口 | `ucast_iface` | `auto` |
+| 缓冲预设 | `profile` | `4k_stable` |
+| FCC 快速切台 | `enable_fcc` | `0`（关闭） |
+| RTSP 回看代理 | `enable_rtsp` | `0`（关闭） |
+
+保存时页面会先提交 `zte_msd` 并调用 `zte-iptv-ctl apply-msd`：插件在 A+B 混合口模式下自动执行 `bridge vlan add dev br-lan vid <vlan_id> tagged self`、创建 `br-lan.<vlan_id>`（`10.254.254.2/30`）并重启 MSD；不需要手工建 VLAN 接口。
+
+### 8.2 播放地址规则与 M3U
+
+- 单频道 URL：`http://<光猫主LAN IP>:<端口>/rtp/<组播IP>:<端口>`，例如 `http://192.168.1.1:4022/rtp/233.18.204.79:5140`。
+- 组播 `IP:端口` 可用 `tcpdump -i lan2 -nn vlan 85` 或从频道清单获取，插件代码中不写死任何频道地址。
+- M3U 播放列表：在「IPTV 专网 → 单播转换」页的「M3U 转换」区域粘贴频道列表生成对应 `/rtp/...` 链接，导出后用 PotPlayer / VLC 打开。
+- 仅直播预设已关闭 FCC 与 RTSP：点播/回看仍由机顶盒或运营商应用完成，本轮不通过 MSD 代理回看。
+
+### 8.3 验证与清理
+
+~~~sh
+ip -4 -o addr show dev br-lan.85        # inet 10.254.254.2/30
+bridge vlan show dev br-lan             # br-lan 有 1 PVID untagged 与 85 tagged(self)
+cat /var/run/zte-iptv-msd/status.json   # mcast_iface/igmp_iface = br-lan.85, active_channels >= 1
+curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口>
+~~~
+
+- `curl` 输出应为 188 字节对齐的 MPEG-TS（每包首字节 `0x47`），PotPlayer 打开同一 URL 应正常播放且 MSD status 的 `bytes` 持续增长。
+- 停止 MSD（页面「停用单播转换」或 `zte-iptv-ctl stop-msd`）会删除 `br-lan.85` 与 `br-lan` 的 VLAN 85 self 条目，但保留 A+B 混合口、`pon.85/pon.51`、VLAN 1 与机顶盒配置；再次启用或 `apply-msd` 会自动恢复。
+- `ubus call network reload` / lan hotplug 后由 `zte-iptv-ctl hybrid-sync` 重建 `br-lan.85` 并重启 MSD；已实测清理与恢复均不影响机顶盒 A+B 桥接。
 

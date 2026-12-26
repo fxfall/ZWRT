@@ -1035,6 +1035,10 @@ hybrid_runtime_apply() {
 		fi
 	fi
 
+	# Live-only PC playback via zte-iptv-msd: expose VLAN <vlan_id> to the
+	# bridge CPU port as br-lan.<vlan_id> (10.254.254.2/30 by default).
+	hybrid_msd_live_iface_sync || true
+
 	[ -w /sys/class/net/br-lan/bridge/multicast_snooping ] && \
 		echo 0 > /sys/class/net/br-lan/bridge/multicast_snooping 2>/dev/null || true
 	[ -w /sys/class/net/br-lan/bridge/multicast_querier ] && \
@@ -1096,10 +1100,11 @@ hybrid_cleanup_runtime() {
 	br_sec="$(find_br_lan_section || true)"
 	full_pool="$(get_full_lan_pool "${br_sec}")"
 	if [ -n "${vlan_id}" ]; then
+		hybrid_msd_live_iface_cleanup "${vlan_id}"
 		for p in ${full_pool}; do
 			bridge vlan del dev "${p}" vid "${vlan_id}" 2>/dev/null || true
 		done
-		bridge vlan del dev br-lan vid "${vlan_id}" 2>/dev/null || true
+		bridge vlan del dev br-lan vid "${vlan_id}" self 2>/dev/null || true
 	fi
 
 	if [ -d /sys/class/net/br-lan/bridge ]; then
@@ -1117,6 +1122,61 @@ hybrid_cleanup_runtime() {
 	uci -q delete zte_iptv.main._hybrid_prev_snoop 2>/dev/null || true
 	uci -q delete zte_iptv.main._hybrid_prev_querier 2>/dev/null || true
 	uci -q delete zte_iptv.main._hybrid_links 2>/dev/null || true
+}
+
+# Live-only PC playback helper for A+B hybrid: MSD joins VLAN <vlan_id> on the
+# bridge CPU port (br-lan.<vlan_id>), so the CPU port must be a tagged member
+# of that bridge VLAN. Created only while zte_msd is enabled; otherwise the
+# CPU gets no unnecessary IPTV multicast copy.
+hybrid_msd_live_iface_cleanup() {
+	local vlan_id="${1:-}" dev
+	case "${vlan_id}" in ''|*[!0-9]*) vlan_id="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)" ;; esac
+	case "${vlan_id}" in ''|*[!0-9]*) return 0 ;; esac
+	dev="br-lan.${vlan_id}"
+	if [ -d "/sys/class/net/${dev}" ]; then
+		ip link set dev "${dev}" down 2>/dev/null || true
+		ip link del dev "${dev}" 2>/dev/null || true
+	fi
+	if [ -d /sys/class/net/br-lan/bridge ]; then
+		bridge vlan del dev br-lan vid "${vlan_id}" self 2>/dev/null || true
+	fi
+	return 0
+}
+
+hybrid_msd_live_iface_sync() {
+	local vlan_id msd_en dev mcast_ip mcast_mask prefix NETWORK PREFIX
+	[ "$(uci -q get zte_iptv.main.enabled 2>/dev/null || echo 0)" = "1" ] || return 0
+	[ "$(uci -q get zte_iptv.main.mode 2>/dev/null || echo '')" = "ipoe_bridge_hybrid" ] || return 0
+	vlan_id="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
+	case "${vlan_id}" in ''|*[!0-9]*) return 0 ;; esac
+	msd_en="$(uci -q get zte_msd.main.enabled 2>/dev/null || echo 0)"
+	if [ "${msd_en}" != "1" ]; then
+		hybrid_msd_live_iface_cleanup "${vlan_id}"
+		return 0
+	fi
+	[ -d /sys/class/net/br-lan/bridge ] || return 0
+	dev="br-lan.${vlan_id}"
+	bridge vlan add dev br-lan vid "${vlan_id}" tagged self 2>/dev/null || true
+	if [ ! -d "/sys/class/net/${dev}" ]; then
+		ip link add link br-lan name "${dev}" type vlan id "${vlan_id}" 2>/dev/null || {
+			logger -t zte-iptv -p daemon.warn "A+B hybrid: failed to create live VLAN interface ${dev}"
+			return 1
+		}
+	fi
+	ip link set dev "${dev}" up 2>/dev/null || true
+	mcast_ip="$(uci -q get zte_iptv.main.mcast_ipaddr 2>/dev/null || echo 10.254.254.2)"
+	mcast_mask="$(uci -q get zte_iptv.main.mcast_netmask 2>/dev/null || echo 255.255.255.252)"
+	PREFIX=""
+	eval "$(ipcalc.sh "${mcast_ip}" "${mcast_mask}" 2>/dev/null || true)"
+	prefix="${PREFIX:-}"
+	if [ -n "${prefix}" ]; then
+		if [ "$(ip -4 -o addr show dev "${dev}" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="inet"){print $(i+1); exit}}')" != "${mcast_ip}/${prefix}" ]; then
+			ip -4 addr flush dev "${dev}" 2>/dev/null || true
+			ip -4 addr add "${mcast_ip}/${prefix}" dev "${dev}" 2>/dev/null || true
+		fi
+	fi
+	[ -w "/proc/sys/net/ipv4/conf/${dev}/rp_filter" ] && echo 0 > "/proc/sys/net/ipv4/conf/${dev}/rp_filter" 2>/dev/null || true
+	return 0
 }
 
 # Leave hybrid mode cleanly when switching to another topology (apply_config
@@ -1741,6 +1801,11 @@ apply_config() {
 
 	if [ "${mode}" = "ipoe_bridge_hybrid" ]; then
 		hybrid_runtime_apply || logger -t zte-iptv -p daemon.warn "A+B hybrid runtime setup incomplete (hotplug will retry)"
+		if [ "${boot_mode}" = "0" ] && \
+		   [ "$(uci -q get zte_msd.main.enabled 2>/dev/null || echo 0)" = "1" ] && \
+		   [ -x /etc/init.d/zte-iptv-msd ]; then
+			/etc/init.d/zte-iptv-msd restart >/dev/null 2>&1 9>&- || true
+		fi
 	fi
 
 	if [ "${mode}" = "ipoe_bridge" ]; then
@@ -1844,6 +1909,8 @@ apply_msd_service() {
 	en="$(uci -q get zte_msd.main.enabled 2>/dev/null || echo 0)"
 	if [ "${en}" = "1" ]; then
 		[ -x /etc/init.d/zte-iptv-msd ] || fail_json "未找到 /etc/init.d/zte-iptv-msd 服务脚本"
+		# A+B hybrid live-only: expose br-lan.<vid> + CPU self VLAN before MSD starts
+		hybrid_runtime_apply >/dev/null 2>&1 || true
 		/etc/init.d/zte-iptv-msd enable >/dev/null 2>&1 9>&- || true
 		/etc/init.d/zte-iptv-msd restart >/dev/null 2>&1 9>&- || true
 	else
@@ -1851,6 +1918,8 @@ apply_msd_service() {
 			/etc/init.d/zte-iptv-msd stop >/dev/null 2>&1 9>&- || true
 			/etc/init.d/zte-iptv-msd disable >/dev/null 2>&1 9>&- || true
 		fi
+		# Remove br-lan.<vid> + CPU self VLAN while keeping A+B bridge intact
+		hybrid_runtime_apply >/dev/null 2>&1 || true
 	fi
 }
 
@@ -1863,6 +1932,7 @@ stop_msd_service() {
 		/etc/init.d/zte-iptv-msd stop >/dev/null 2>&1 9>&- || true
 		/etc/init.d/zte-iptv-msd disable >/dev/null 2>&1 9>&- || true
 	fi
+	hybrid_runtime_apply >/dev/null 2>&1 || true
 }
 
 emit_json_str_array() {
@@ -2253,6 +2323,10 @@ case "${cmd}" in
 	hybrid-sync)
 		acquire_lock
 		hybrid_runtime_apply >/dev/null 2>&1 || true
+		if [ "$(uci -q get zte_msd.main.enabled 2>/dev/null || echo 0)" = "1" ] && \
+		   [ -x /etc/init.d/zte-iptv-msd ]; then
+			/etc/init.d/zte-iptv-msd restart >/dev/null 2>&1 9>&- || true
+		fi
 		printf '{"ok":true}\n'
 		;;
 	disable|stop)
