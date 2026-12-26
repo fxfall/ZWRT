@@ -17,6 +17,20 @@ dt_read_label() {
 board_config_update
 
 case "$(board_name)" in
+zte,f7615tv3)
+	# Front-panel "宽带" lamp = gpio4.3 / green:wan (active low). The DTS
+	# leaves it default-state="off" with no trigger, so it never followed
+	# the PPPoE WAN link. Drive it from the active WAN netdev instead.
+	wan_led_dev="pppoe-wan"
+	case "$(uci -q get network.wan.proto)" in
+	pppoe|pppoa|"") ;;
+	*)
+		alt_dev="$(uci -q get network.wan.device)"
+		[ -n "$alt_dev" ] && wan_led_dev="$alt_dev"
+		;;
+	esac
+	ucidef_set_led_netdev "wan" "WAN" "green:wan" "$wan_led_dev" "link"
+	;;
 zte,zx279133-sr1010|zte,zx279133-sr1010-max)
 	# The body light (sr1010:white / sr1010:red) is driven by sr1010-netled: white
 	# while the WAN has working internet, red otherwise.
