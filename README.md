@@ -29,9 +29,9 @@
 
 当前主线（`next` 分支）共收录 **33 款** 机型。刷机或选购前请先核对下表中的 **适配状态** 与 **刷机方式**：
 
-- <kbd>🟢 已验证</kbd> **（13 款）**：可刷入闪存长期使用，断电重启配置正常保存，核心有线、光口（或交换机）及 Wi-Fi 均已通过真机测试。
+- <kbd>🟢 已验证</kbd> **（14 款）**：可刷入闪存长期使用，断电重启配置正常保存，核心有线、光口（或交换机）及 Wi-Fi 均已通过真机测试。
 - <kbd>🟡 部分可用</kbd> **（6 款）**：系统可正常刷入闪存运行，但个别硬件模块尚在修复或有额外编译要求（详见表格说明）。
-- <kbd>🔵 测试中</kbd> **（8 款）**：已按原厂硬件参数和分区表生成正式刷机包（`sysupgrade.bin`），欢迎有真机的用户反馈测试结果。
+- <kbd>🔵 测试中</kbd> **（7 款）**：已按原厂硬件参数和分区表生成正式刷机包（`sysupgrade.bin`），欢迎有真机的用户反馈测试结果。
 - <kbd>🧪 仅内存版</kbd> **（6 款）**：安全起见暂不生成写闪存刷机包（`IMAGES :=`），默认仅编译出 `initramfs.itb` 内存测试包，供串口 + TFTP 临时引导进系统测试，断电重启即恢复原厂系统。
 
 > **重要提醒**：
@@ -71,7 +71,7 @@
 | **中兴 ZXHN F7615MV3**<br>*(移动版 `vid=29`)* | `zte_f7615mv3` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 多制式 10G PON + 1× 2.5G (`RTL8221B/8226B`) + 3× 1G + 双 USB + **Wi-Fi 6** (`MT7916`) | <kbd>🟢 已验证</kbd><br>兼容两款不同 OOB 规格闪存批次，光口 O5、2.5G、Wi-Fi 与双 USB 全部通过实测 | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-f7615mv3.md) |
 | **中兴 ZXHN F7615TV3**<br>*(电信版 `vid=142`)* | `zte_f7615tv3` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 多制式 10G PON + 1× 2.5G (`ZX279051`/`RTL8221B`) + 3× 1G + USB + **Wi-Fi 6** (`MT7916`) | <kbd>🔵 测试中</kbd><br>板级 DTS 已按真机逐路实测写入 5 个面板灯与 RESET 键；本机 `wlan` 校准分区被此前跨机型刷写擦除，Wi-Fi 需回填同型号备份后才可用 | `sysupgrade.bin` + `initramfs.itb`<br>[刷机方案总览](docs/flashing/README.md) |
 | **创维 Skyworth SK-D847N**<br>*(移动版 `vid=2`)* | `skyworth_sk-d847n` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 多制式 10G PON + 1× 2.5G (`RTL8221B`) + 3× 1G + 双 USB + **Wi-Fi 6** (`MT7916`) | <kbd>🟢 已验证</kbd><br>TTL 免改 U-Boot 环境变量（`zxboot-ubi`，196M UBI） | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-sk-d847n.md) |
-| **创维 Skyworth SK-D849L**<br>*(移动版 `vid=0 / TDY09`)* | `skyworth_sk-d849l` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 多制式 10G PON + 4× 1G（内部 GE PHY，无 2.5G 口） + 1× USB 3.1 + 1× USB 2.0 + **Wi-Fi 6** (`MT7916`) | <kbd>🔵 测试中</kbd><br>TTL 免改 U-Boot 环境变量（`zxboot-ubi`，196M UBI）；板级参数取自原机完整备份，待真机刷入反馈 | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-sk-d849l.md) |
+| **创维 Skyworth SK-D849L**<br>*(移动版 `vid=0 / TDY09`)* | `skyworth_sk-d849l` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 多制式 10G PON + 4× 1G（内部 GE PHY，无 2.5G 口） + 1× USB 3.1 + 1× USB 2.0 + **Wi-Fi 6** (`MT7916`) | <kbd>🟢 已验证</kbd><br>TTL 免改 U-Boot 环境变量（`zxboot-ubi`，196M UBI）；2026-12-26 实机刷入验证：4× 1G、双频 MT7916、196M UBI、PON 初始化正常 | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-sk-d849l.md) |
 | **中兴 ZXHN G7615A**<br>*(移动/联通 `vid=139`)* | `zte_g7615a` | **ZX279132 (四核)**<br>512M / 256M SPI-NAND | 双光芯片上行 (`GN28L95+GN25L95`) + 1× 2.5G + 3× 1G + 双 USB + **Wi-Fi 6** (`MT7916`) | <kbd>🟢 已验证</kbd><br>基于 Syzygy U-Boot 双 UBI 分区持久化、Wi-Fi 与 USB 均已实测（外置 FPGA 从光猫口暂不支持） | `sysupgrade.bin` + `initramfs.itb`<br>[Syzygy 刷机说明](docs/flashing/ttl-flash-g7615.md) |
 | **中兴 ZXHN F7615MV30**<br>*(移动版 `vid=83`)* | `zte_f7615mv30` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 10G XG-PON + 1× 2.5G (`RTL8221B`) + 3× 1G + 双 USB + **Wi-Fi 6** (`MT7916`) | <kbd>🟢 已验证</kbd><br>闪存冷启、XG-PON 带纤 O5 注册、2.5G/千兆网口、Wi-Fi 6 与双 USB 均已实测通过 | `sysupgrade.bin` + `initramfs.itb`<br>[刷机方案总览](docs/flashing/README.md) |
 | **中兴 ZXHN G7715V5**<br>*(移动 Wi-Fi 7 FTTR)* | `zte_g7715v5` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 10G PON + 1× 2.5G (`ZX279201`+`RTL8221B`) + 3× 1G + 双 USB + **Wi-Fi 7** (`QCN9224`) | <kbd>🟡 部分可用</kbd><br>闪存持久化、XG-PON 拨号与双 USB 已实测正常；**`QCN9224` Wi-Fi 7 无线与下行 FTTR 暂不可用，仍在修复** | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-g7715v5.md) |

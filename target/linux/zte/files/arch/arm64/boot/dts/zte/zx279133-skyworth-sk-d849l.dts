@@ -40,6 +40,12 @@
  *              &pcie1 Gen1) + 32 MiB WOE hardware offload (&woe); RF caldata
  *              stays read-only in `wlan` / `parameter tags`.
  *  - USB:      1x USB 3.1 (&usb3 @ 0x15010000) + 1x USB 2.0 (&usb2 @ 0x15008000) xHCI.
+ *  - Status:   [VERIFIED 2026-12-26] Writable ZWRT 25.12-SNAPSHOT (kernel
+ *              7.3.10) flashed on hardware: 196 MiB ubi attached (1568 PEB,
+ *              0 bad) + ubifs overlay 154.8 MiB; lan1..lan4 GE PHYs 0xa..0xd
+ *              up (lan4 carrier), eth0 10gbase-r up; MT7916 DBDC phy0 2.4G /
+ *              phy1 5G APs up with 4 KiB EEPROM from mtd7 (wlan); PON init
+ *              mode=7 (GN28L97); 13 LEDs, 3 keys and dual xHCI registered.
  */
 /dts-v1/;
 

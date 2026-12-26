@@ -28,7 +28,7 @@ This directory covers **UART-TTL safety precautions, the five bootloader/partiti
 
 ## 2. 33-Board Flashing Index
 
-> Status badges: <kbd>🟢 Verified</kbd> (13) · <kbd>🟡 Partial</kbd> (6) · <kbd>🔵 Testing</kbd> (8) · <kbd>🧪 RAM-only</kbd> (6)
+> Status badges: <kbd>🟢 Verified</kbd> (14) · <kbd>🟡 Partial</kbd> (6) · <kbd>🔵 Testing</kbd> (7) · <kbd>🧪 RAM-only</kbd> (6)
 
 ### 2.1 Ethernet & Wi-Fi 7 Routers (3 Boards, No Fiber Port)
 
@@ -62,7 +62,7 @@ This directory covers **UART-TTL safety precautions, the five bootloader/partiti
 | **ZTE ZXHN G7615AV5** *(FTTR `vid=104`)* | `zte_g7615av5` | <kbd>🟢 Verified</kbd> | `nand-ubi` env-switch (`16M @0x1700000 + 217M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-g7615av5.md](ttl-flash-g7615av5.md) |
 | **ZTE ZXHN F7615MV3** *(CMCC `vid=29`)* | `zte_f7615mv3` | <kbd>🟢 Verified</kbd> | `nand-ubi` env-switch (`16M @0x1700000 + 216M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7615mv3.md](ttl-flash-f7615mv3.md) |
 | **Skyworth SK-D847N** *(CMCC `vid=2`)* | `skyworth_sk-d847n` | <kbd>🟢 Verified</kbd> | `zxboot-ubi` zero-env (`32M + 196M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sk-d847n.md](ttl-flash-sk-d847n.md) |
-| **Skyworth SK-D849L** *(CMCC `vid=0 / TDY09`)* | `skyworth_sk-d849l` | <kbd>🔵 Testing</kbd> | `zxboot-ubi` zero-env (`32M + 196M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sk-d849l.md](ttl-flash-sk-d849l.md) |
+| **Skyworth SK-D849L** *(CMCC `vid=0 / TDY09`)* | `skyworth_sk-d849l` | <kbd>🟢 Verified</kbd> | `zxboot-ubi` zero-env (`32M + 196M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sk-d849l.md](ttl-flash-sk-d849l.md) |
 | **ZTE ZXHN G7615A** *(`ZX279132` dual-BoB `vid=139`)* | `zte_g7615a` | <kbd>🟢 Verified</kbd> | Syzygy `prod-single-104` (`12M + 104M + 125M`) | `sysupgrade.bin` + `initramfs.itb` | Syzygy flow: [ttl-flash-g7615.md](ttl-flash-g7615.md) |
 | **ZTE ZXHN F7615MV30** *(CMCC `vid=83`)* | `zte_f7615mv30` | <kbd>🟢 Verified</kbd> | `nand-ubi` env-switch (`16M @0x1700000 + 217M UBI`) | `sysupgrade.bin` + `initramfs.itb` | Sister flow: [ttl-flash-f7615mv3.md](ttl-flash-f7615mv3.md) (no trailing BBT partition) |
 | **ZTE ZXHN G7715V5** *(CMCC Wi-Fi 7 FTTR)* | `zte_g7715v5` | <kbd>🟡 Partial</kbd> | `nand-ubi` env-switch (`16M @0x1700000 + 217M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-g7715v5.md](ttl-flash-g7715v5.md) |

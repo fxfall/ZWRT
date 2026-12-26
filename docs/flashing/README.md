@@ -28,7 +28,7 @@
 
 ## 二、33 款机型刷机教程索引
 
-> 状态标识：<kbd>🟢 已验证</kbd>（13 款） · <kbd>🟡 部分可用</kbd>（6 款） · <kbd>🔵 测试中</kbd>（8 款） · <kbd>🧪 仅内存版</kbd>（6 款）
+> 状态标识：<kbd>🟢 已验证</kbd>（14 款） · <kbd>🟡 部分可用</kbd>（6 款） · <kbd>🔵 测试中</kbd>（7 款） · <kbd>🧪 仅内存版</kbd>（6 款）
 
 ### 1. 无线 / 有线路由器（3 款，无光纤口）
 
@@ -62,7 +62,7 @@
 | **中兴 ZXHN G7615AV5** *(FTTR 主网关 `vid=104`)* | `zte_g7615av5` | <kbd>🟢 已验证</kbd> | `nand-ubi` 需改 env (`16M @0x1700000 + 217M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-g7615av5.md](ttl-flash-g7615av5.md) |
 | **中兴 ZXHN F7615MV3** *(移动 `vid=29`)* | `zte_f7615mv3` | <kbd>🟢 已验证</kbd> | `nand-ubi` 需改 env (`16M @0x1700000 + 216M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7615mv3.md](ttl-flash-f7615mv3.md) |
 | **创维 Skyworth SK-D847N** *(移动 `vid=2`)* | `skyworth_sk-d847n` | <kbd>🟢 已验证</kbd> | `zxboot-ubi` 免改 env (`32M + 196M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sk-d847n.md](ttl-flash-sk-d847n.md) |
-| **创维 Skyworth SK-D849L** *(移动 `vid=0 / TDY09`)* | `skyworth_sk-d849l` | <kbd>🔵 测试中</kbd> | `zxboot-ubi` 免改 env (`32M + 196M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sk-d849l.md](ttl-flash-sk-d849l.md) |
+| **创维 Skyworth SK-D849L** *(移动 `vid=0 / TDY09`)* | `skyworth_sk-d849l` | <kbd>🟢 已验证</kbd> | `zxboot-ubi` 免改 env (`32M + 196M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sk-d849l.md](ttl-flash-sk-d849l.md) |
 | **中兴 ZXHN G7615A** *(`ZX279132` 双光口 `vid=139`)* | `zte_g7615a` | <kbd>🟢 已验证</kbd> | Syzygy `prod-single-104` (`12M + 104M + 125M`) | `sysupgrade.bin` + `initramfs.itb` | 同系 Syzygy 流程参考 [ttl-flash-g7615.md](ttl-flash-g7615.md) |
 | **中兴 ZXHN F7615MV30** *(移动 `vid=83`)* | `zte_f7615mv30` | <kbd>🟢 已验证</kbd> | `nand-ubi` 需改 env (`16M @0x1700000 + 217M UBI`) | `sysupgrade.bin` + `initramfs.itb` | 同系参考 [ttl-flash-f7615mv3.md](ttl-flash-f7615mv3.md)（无尾部 BBT 分区） |
 | **中兴 ZXHN G7715V5** *(移动 Wi-Fi 7 FTTR)* | `zte_g7715v5` | <kbd>🟡 部分可用</kbd> | `nand-ubi` 需改 env (`16M @0x1700000 + 217M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-g7715v5.md](ttl-flash-g7715v5.md) |

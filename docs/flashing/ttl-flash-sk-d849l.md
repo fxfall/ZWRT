@@ -1,6 +1,6 @@
 # Skyworth SK-D849L（中国移动 Wi-Fi 6 光猫）TTL / 免拆刷机教程
 
-- **适用机型**：Skyworth SK-D849L（中国移动，`vid=0` / `TDY09`，HW V1.0，双频 MT7916 Wi-Fi 6）— **🔵 测试中（待真机刷入反馈）**
+- **适用机型**：Skyworth SK-D849L（中国移动，`vid=0` / `TDY09`，HW V1.0，双频 MT7916 Wi-Fi 6）— **🟢 已验证（2026-12-26 实机刷入）**
 - **Target Profile**：`skyworth_sk-d849l`
 - **硬件规格**：`ZX279133`（双核 A53 @ 1.0 GHz）、512 MiB DDR（含 32 MiB NPU SE-DDR 与 32 MiB Wi-Fi WOE 预留）、256 MiB SPI-NAND（`W25N02KVZEIR`，2 KiB 页 / 128 KiB 块）、10G XG-PON/GPON/10G-EPON + **4× 1G（内部 GE PHY `0xa..0xd`，无外置 2.5G PHY）** + 1× USB 3.1 + 1× USB 2.0 + 双路 PCIe MT7916 Wi-Fi 6
 - **引导特点**：**`zxboot-ubi` 零环境变量修改方案**，原厂 `U-Boot 2.0.0 20240221113239`（`bootcmd=run ub_boot;zxboot`）自动跳过已格为 UBI 的 `kernel0` 并直启 `kernel1`（`#conf@133`）
@@ -82,3 +82,21 @@ sysupgrade -n /tmp/immortalwrt-zte-zx279133-skyworth_sk-d849l-squashfs-sysupgrad
 | 光口 | `&pon_i2c`（gpio0.7/0.8），`optical_info_vendor = "GN28L97"`，`opsd` = gpio2.1 高有效，无 `txp` |
 | USB | 1× USB 3.1（`15010000`）+ 1× USB 2.0（`15008000`），双路 xHCI |
 | 闪存 | `W25N02KVZEIR`（JEDEC `ef:aa:22`，256 MiB，128 KiB 擦除块，2 KiB 页） |
+
+---
+
+## 六、实机验证记录（2026-12-26）
+
+本机型已在真机写入 `sysupgrade.bin` 并从闪存启动 ZWRT（`25.12-SNAPSHOT`，内核 `7.3.10`）：
+
+| 项目 | 实测结果 |
+| :--- | :--- |
+| 启动 / 存储 | `ubiblock0_0` squashfs 根 + `ubi0_1` UBIFS overlay（约 `154.8M` 可用）；`ubi` 196 MiB，1568 PEB、0 坏块 |
+| 分区映射 | `mtd0 boot 2M`、`mtd1 ubiconcat0 32M`、`mtd2 kernel1 32M`、`mtd3 others`、`mtd4 parameter tags`、`mtd5 usercfg`、`mtd6 middleware`、`mtd7 wlan`、`mtd8 ubiconcat1 164M`、`mtd9 ubi 196M`，与原厂只读保护区一致 |
+| 有线 | 4× 内部 GE PHY（`0xa..0xd`，ID `84b9:5032`）全部注册为 `lan1..lan4`；`lan4` 链路 up，SSH / LuCI（`http://192.168.1.1`）访问正常；`eth0`（`10gbase-r`）链路 up |
+| 无线 | MT7916 DBDC 双频 AP 均启动：`phy0` 2.4G（HE40）、`phy1` 5G（HE160）；4 KiB 校准数据从 `mtd7 wlan` 抽取并生效（PHY MAC 与 EEPROM 内容一致）。日志中 `eeprom load fail, use default bin` 属正常提示：即走固件文件 `/lib/firmware/mediatek/mt7916_eeprom.bin`（本机校准）路径 |
+| 光口 | PON 驱动初始化正常（`mode=7`，`GN28L97`，NPU 流表加速激活）；本次测试未接光纤，未验证注册/拨号 |
+| USB / 外设 | 双路 xHCI（`15008000` / `15010000`）注册；13 路 LED 与 3 个按键中断（gpio0.0 / 1.7 / 1.6）注册正常 |
+| 温度 | SoC 待机约 37 °C |
+
+> 备注：日志中的 `Led green:usb renamed to green:usb_1` 为两路 USB 灯同名自动去重，不影响功能；Wi-Fi 吞吐、USB 挂载与 PON 拨号待后续补充测试。

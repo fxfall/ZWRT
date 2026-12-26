@@ -20,6 +20,11 @@
 #  - Adaptive XG-PON/GPON/10G-EPON optical interface on &pon_i2c (gpio0.7/0.8),
 #    opsd-gpios gpio2.1 ACTIVE HIGH (stock `opsd-gpio = <gpio2 1 0>`), no txp.
 #    POTS is not supported.
+#  - [VERIFIED 2026-12-26] Flashed on a real SK-D849L (CMCC vid=0/TDY09):
+#    196 MiB UBI attached (1568 PEB, 0 bad), overlay 154.8 MiB; 4x GE PHY
+#    0xa..0xd -> lan1..lan4 registered (lan4 carrier up), eth0 10gbase-r up;
+#    MT7916 DBDC 2.4G/5G APs up with the 4 KiB EEPROM from mtd7 (wlan);
+#    PON init mode=7; 13 LEDs, 3 keys and dual xHCI registered.
 
 define Device/skyworth_sk-d849l
   $(Device/zte-xgpon-onu-zxboot-ubi)
