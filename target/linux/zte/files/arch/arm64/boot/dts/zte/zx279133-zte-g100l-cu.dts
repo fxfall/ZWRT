@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /*
- * Device Tree for China Unicom ZTE ZXHN G100L (vid=77, non-Wi-Fi FTTR master).
+ * Device Tree for China Unicom ZTE ZXHN G100L (vid=77, Wi-Fi 6 FTTR master).
  *
  * Verified from a live stock G100L unit (read-only shell inspection,
  * Linux G100L 5.4.196 #6 SMP Fri Aug 30 09:07:13 CST 2024 aarch64):
@@ -8,14 +8,15 @@
  *  - SoC / ID:  ZTE ZX279133 (dual Cortex-A53), /proc/capability/boardtype:
  *               type=G100L, flag=1, vid=77 (0x4d), cpuname=ZX279133.
  *               (/usr/pre_plugin/pre_CuInform_G100S)
- *  - Memory:    512 MiB DDR @ 0x80000000 (EL3 patch=9ff70000 secmon_reserved).
- *               No Wi-Fi offload carveout (0-WOE board: pcie0/1 and woe off).
+ *  - Memory:    512 MiB DDR @ 0x80000000:
+ *                 * 0x93000000..0x95000000  woe_ddr_reserved 32 MiB (MT7916 WOE)
+ *                 * 0x9ff70000..0xa0000000  secmon_reserved 576 KiB (patch=9ff70000)
  *  - Flash:     256 MiB SPI-NAND HYF2GQ4UTACAE (flashid 01,25,01,25),
  *               128 KiB PEB, 2 KiB page, 128 B OOB. Stock /proc/mtd:
  *                 0x00000000..0x00300000  u-boot          3 MiB (RO)
  *                 0x00300000..0x00500000  others          2 MiB (RO)
  *                 0x00500000..0x00700000  parameter tags  2 MiB (RO)
- *                 0x00700000..0x00900000  wlan            2 MiB (RO, kept intact)
+ *                 0x00700000..0x00900000  wlan            2 MiB (RO, MT7916 caldata + paramtag)
  *                 0x00900000..0x01100000  usercfg         8 MiB (RO)
  *                 0x01100000..0x01700000  preplugin       6 MiB (RO)
  *                 0x01700000..0x04700000  kernel1        48 MiB (rootfs1=0x02ac0000)
@@ -38,10 +39,11 @@
  *  - FTTR:      i2c-1 (14f04000.i2c, p0-8/p0-9, 100 kHz): 0x24/0x54/0x60,
  *               UX3326 module, 1344 B bob_ux3326.bin (ZTE_GPON_OLT_A- /
  *               UX3326 1.0 / 20240831X).
- *  - Wi-Fi:     None (0-WOE). PCIe root bridges 1cf2:2205 exist with no
- *               endpoint cards attached; no mt7916/wlan interfaces loaded;
- *               woe0_tx/woe0_rx IRQ counts are 0. &pcie0/1, &msi0/1, and &woe
- *               are explicitly disabled so ZFP V4.0 scrubs WOE slots to IDLE.
+ *  - Wi-Fi 6:   MediaTek MT7916 DBDC (verified from /wlan/caldata 196608 B
+ *               header 0x7916 [16 79], /kmodule/mt7916.ko, /kmodule/wltbl.ko,
+ *               /etc/wireless/mt7916/, /etc/wireless/ated_ext_7916, and
+ *               /proc/capability/portinfo wifi=2). Dual PCIe0/1 + 32 MiB WOE
+ *               enabled.
  *  - USB/VoIP:  Dual xHCI (usb3@15008000 & usb3@15010000, portinfo usb=2,
  *               DT status="ok"); 1x POTS (slicinfo=3, tdm/dsp_dev/voip_codec).
  *
@@ -82,7 +84,7 @@
 		led-upgrade = &led_power;
 	};
 
-	/* Candidate: LED GPIOs carried over from vid=77 G7615V2 (no Wi-Fi LED). */
+	/* Candidate: LED GPIOs carried over from vid=77 G7615V2. */
 	leds {
 		compatible = "gpio-leds";
 
@@ -104,6 +106,14 @@
 			color = <LED_COLOR_ID_RED>;
 			function = "los";
 			gpios = <&gpio1 11 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-wlan {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "phy0tpt";
 			default-state = "off";
 		};
 
@@ -167,6 +177,15 @@
 	};
 
 	reserved-memory {
+		/*
+		 * Dedicated 32 MiB window at 0x93000000 for MT7916 Wi-Fi WOE
+		 * offload (woe@19200000), matching vid=77 G7615V2.
+		 */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+
 		/* EL3 Secure Monitor / PSCI resident region (OEM patch=9ff70000). */
 		secmon_reserved: buffer@9ff70000 {
 			reg = <0x0 0x9ff70000 0x0 0x00090000>;
@@ -413,23 +432,23 @@
 	};
 };
 
-/* Non-Wi-Fi (0-WOE) board: keep PCIe, MSI, and WOE disabled. */
 &msi0 {
-	status = "disabled";
+	status = "okay";
 };
 
 &pcie0 {
-	status = "disabled";
+	status = "okay";
 };
 
 &msi1 {
-	status = "disabled";
+	status = "okay";
 };
 
 &pcie1 {
-	status = "disabled";
+	status = "okay";
 };
 
 &woe {
-	status = "disabled";
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
 };
