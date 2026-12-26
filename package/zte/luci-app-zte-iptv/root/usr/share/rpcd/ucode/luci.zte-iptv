@@ -650,6 +650,8 @@ function emit_status() {
 	const msd_rtsp = ('' + (msd_s.enable_rtsp ?? '1')) == '1';
 	const msd_has_tok = length('' + (msd_s.token ?? '')) > 0;
 	const msd_daemon = msd_run ? read_json_file_or_null(MSD_STATUS_FILE) : null;
+	const pl_enabled = ('' + (msd_s.playlist_enabled ?? '0')) == '1';
+	const pl_status = read_json_file_or_null('/var/run/zte-iptv-msd/playlist.status.json');
 
 	let all_ports = [];
 	for (let p in full_pool)
@@ -737,6 +739,11 @@ function emit_status() {
 			url_lan: `http://${main_lan_ip}:${msd_port}`,
 			url_iptv: `http://${lan_ip}:${msd_port}`,
 			daemon: msd_daemon
+		},
+		playlist: {
+			enabled: pl_enabled,
+			m3u_url: `http://${main_lan_ip}:${msd_port}/playlist.m3u`,
+			status: pl_status
 		},
 		pon: get_pon_snapshot()
 	};

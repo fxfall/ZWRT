@@ -2014,7 +2014,7 @@ read_kv_val() {
 read_json_file_or_null() {
 	local f="$1" content=""
 	if [ -r "${f}" ]; then
-		content="$(tr '\r\n' '  ' < "${f}" 2>/dev/null || true)"
+		content="$(tr '\r\n' '  ' < "${f}" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
 		case "${content}" in
 			\{*\}) printf '%s' "${content}"; return 0 ;;
 		esac
@@ -2038,6 +2038,7 @@ emit_status_json() {
 	local hybrid_wan_subif="" hybrid_mcast_subif="" hybrid_opt125_cfg="" hybrid_sel_ports=""
 	local hybrid_vlan_filtering=0 hybrid_br_snoop=0 hybrid_br_querier=0 hybrid_links_present=""
 	local hybrid_nft_isolated="false" hybrid_opt125_active="false" hybrid_active="false"
+	local pl_enabled="false" pl_m3u_url="" pl_status_json="null"
 
 	enabled="$(uci -q get zte_iptv.main.enabled 2>/dev/null || echo 0)"
 	mode="$(uci -q get zte_iptv.main.mode 2>/dev/null || echo ipoe_wan_only)"
@@ -2233,6 +2234,9 @@ emit_status_json() {
 	pgrep -f '/usr/sbin/zte-iptv-msd' >/dev/null 2>&1 && msd_run="true"
 	msd_port="$(uci -q get zte_msd.main.port 2>/dev/null || echo 4022)"
 	case "${msd_port}" in ''|*[!0-9]*) msd_port=4022 ;; esac
+	[ "$(uci -q get zte_msd.main.playlist_enabled 2>/dev/null || echo 0)" = "1" ] && pl_enabled="true"
+	pl_m3u_url="http://${main_lan_ip}:${msd_port}/playlist.m3u"
+	pl_status_json="$(read_json_file_or_null "/var/run/zte-iptv-msd/playlist.status.json")"
 	msd_scope="$(uci -q get zte_msd.main.bind_scope 2>/dev/null || echo all)"
 	msd_prof="$(uci -q get zte_msd.main.profile 2>/dev/null || echo 4k_stable)"
 	msd_fcc="$(uci -q get zte_msd.main.enable_fcc 2>/dev/null || echo 1)"
@@ -2319,6 +2323,9 @@ emit_status_json() {
 	printf '"url_lan":"http://%s:%d","url_iptv":"http://%s:%d","daemon":%s},' \
 		"$(json_escape "${main_lan_ip}")" "${msd_port}" "$(json_escape "${lan_ip}")" "${msd_port}" "${msd_daemon_json}"
 
+	printf '"playlist":{"enabled":%s,"m3u_url":"%s","status":%s},' \
+		"${pl_enabled}" "$(json_escape "${pl_m3u_url}")" "${pl_status_json}"
+
 	printf '"pon":{"available":%s,"datapath":%s,"status":%s}' \
 		"${pon_avail}" "${dp_json}" "${pon_st_json}"
 	printf '}\n'
@@ -2363,6 +2370,18 @@ case "${cmd}" in
 			fi
 		fi
 		printf '{"ok":true}\n'
+		;;
+	playlist-refresh)
+		if [ -x /usr/libexec/zte-iptv-playlist ]; then
+			if /usr/libexec/zte-iptv-playlist refresh >/dev/null 2>&1; then
+				printf '{"ok":true}\n'
+			else
+				err="$(/usr/libexec/zte-iptv-playlist last-error 2>/dev/null || true)"
+				fail_json "播放列表拉取失败：${err:-未知错误}"
+			fi
+		else
+			fail_json "未找到 /usr/libexec/zte-iptv-playlist"
+		fi
 		;;
 	disable|stop)
 		acquire_lock
@@ -2425,7 +2444,7 @@ case "${cmd}" in
 		printf '}\n'
 		;;
 	*)
-		printf 'Usage: zte-iptv-ctl {status|apply|disable|renew|apply-omc|stop-omc|apply-msd|stop-msd|disable-all|boot|preview-opt60|hybrid-sync}\n' >&2
+		printf 'Usage: zte-iptv-ctl {status|apply|disable|renew|apply-omc|stop-omc|apply-msd|stop-msd|disable-all|boot|preview-opt60|hybrid-sync|playlist-refresh}\n' >&2
 		exit 1
 		;;
 esac

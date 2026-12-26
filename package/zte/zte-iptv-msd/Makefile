@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-iptv-msd
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 
 PKG_MAINTAINER:=OpenWrt ZTE Port <dev@openwrt.org>
 PKG_LICENSE:=GPL-2.0-only
@@ -46,6 +46,10 @@ define Package/zte-iptv-msd/install
 	$(INSTALL_CONF) ./files/zte-iptv-msd.config $(1)/etc/config/zte_msd
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/zte-iptv-msd.init $(1)/etc/init.d/zte-iptv-msd
+	$(INSTALL_DIR) $(1)/usr/libexec
+	$(INSTALL_BIN) ./files/zte-iptv-playlist $(1)/usr/libexec/zte-iptv-playlist
+	$(INSTALL_BIN) ./files/zte-iptv-bplane.sh $(1)/usr/libexec/zte-iptv-bplane.sh
+	$(INSTALL_DATA) ./files/zte-iptv-playlist.uc $(1)/usr/libexec/zte-iptv-playlist.uc
 endef
 
 $(eval $(call BuildPackage,zte-iptv-msd))
