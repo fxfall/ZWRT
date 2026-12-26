@@ -47,9 +47,49 @@ function check(v, pattern, message) {
 	return v;
 }
 
+const mainPort = c.get('zte_msd', 'main', 'port') || '4022';
+const enabled = c.get('zte_msd', 'main', 'enabled') == '1';
+const listeners = [ mainPort ];
+if (!match(mainPort, /^[1-9][0-9]{0,4}$/) || +mainPort > 65535)
+	fail('Invalid HTTP port.');
+ports[mainPort] = true;
+if (enabled)
+	c.foreach('zte_msd', 'extra', (s) => {
+		if (s.enabled != '1')
+			return;
+		const port = check(s.port, /^[1-9][0-9]{3,4}$/, 'Invalid HTTP port.');
+		if (+port < 1024 || +port > 65535 || ports[port])
+			fail('Port %s is already in use or out of range.', port);
+		ports[port] = true;
+		push(listeners, port);
+	});
+const httpPorts = join(' ', listeners);
+if (ARGV[0] == 'ports') {
+	print(httpPorts);
+	exit(0);
+}
+
 for (let pkg in [ 'network', 'firewall', 'zte_msd' ])
 	if (!c.load(pkg))
 		fail('Unable to load %s.', pkg);
+
+// Hybrid VLAN links are created at runtime, outside netifd.
+const hybrid = {};
+const main = c.get_all('zte_iptv', 'main');
+if (main && main.enabled == '1' && main.mode == 'ipoe_bridge_hybrid') {
+	const wan = ARGV[1] || main.wan_dev;
+	if (wan)
+		used[wan] = true;
+	for (let dev in list(main._hybrid_links))
+		hybrid[dev] = true;
+	for (let vid in [main.vlan_id, main.mcast_vlan])
+		if (int(vid) > 1) {
+			hybrid[wan + '.' + int(vid)] = true;
+			hybrid['br-lan.' + int(vid)] = true;
+		}
+	for (let dev in list(main.lan_ports))
+		bridged[dev] = true;
+}
 
 const pending = c.changes();
 c.foreach('network', null, (s) => {
@@ -86,11 +126,7 @@ c.foreach('firewall', null, (s) => {
 function add_line(s) {
 	if (s.enabled != '1' || !s.access || s.access == 'existing')
 		return;
-	const port = check(s.port, /^[1-9][0-9]{3,4}$/, 'Invalid HTTP port.');
-	if (+port < 1024 || +port > 65535 || ports[port])
-		fail('Port %s is already in use or out of range.', port);
-	ports[port] = true;
-
+	const port = s.port;
 	const id = 'msdx_' + port;
 	const parent = check(s.parent, /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,14}$/, 'Invalid parent interface.');
 	const path = '/sys/class/net/' + parent;
@@ -105,7 +141,7 @@ function add_line(s) {
 		if (+vid > 4094 || index(reserved, vid) >= 0)
 			fail('VLAN ID %s is out of range or reserved by the hardware.', vid);
 		dev += '.' + vid;
-		if (length(dev) > 15 || tags[dev] || (access('/sys/class/net/' + dev) &&
+		if (length(dev) > 15 || tags[dev] || hybrid[dev] || (access('/sys/class/net/' + dev) &&
 		    !some(values(owned.network), (d) => d.name == dev)))
 			fail('VLAN %s is already in use or its device name is too long.', dev);
 		const pcp = check(s.pcp ?? '0', /^[0-7]$/, 'Invalid VLAN priority.');
@@ -142,11 +178,17 @@ function add_line(s) {
 	push(networks, id);
 }
 
-if (c.get('zte_msd', 'main', 'enabled') == '1') {
-	ports[int(c.get('zte_msd', 'main', 'port') || '4022')] = true;
+if (enabled) {
 	c.foreach('zte_msd', 'extra', (s) => {
-		if (s.enabled == '1' && (!s.access || s.access == 'existing'))
-			ports[s.port] = true;
+		if (s.enabled != '1')
+			return;
+		for (let net in [s.igmp_iface, (!s.access || s.access == 'existing') ? s.mcast_iface : null]) {
+			if (!net)
+				continue;
+			let dev = c.get('network', net, 'device') || c.get('network', net, 'ifname');
+			if (hybrid[dev])
+				fail('Another interface or bridge already uses device %s.', dev);
+		}
 	});
 	c.foreach('zte_msd', 'extra', add_line);
 }
@@ -189,6 +231,13 @@ function same(old, next) {
 let dirty = [];
 for (let pkg, sections in plan) {
 	let changed = false;
+	const rule = 'zte_iptv_lan_msd';
+	if (pkg == 'firewall' && c.get(pkg, rule, 'src') == 'zte_iptv_lan' &&
+	    c.get(pkg, rule, 'dest_port') != httpPorts) {
+		if (!c.set(pkg, rule, 'dest_port', httpPorts))
+			fail('Unable to configure %s.', rule);
+		changed = true;
+	}
 	for (let id, old in owned[pkg]) {
 		if (sections[id] && same(old, sections[id]))
 			continue;
@@ -221,4 +270,4 @@ for (let pkg in dirty)
 	if (!c.commit(pkg))
 		fail('Unable to commit changes to %s.', pkg);
 if (length(dirty))
-	print('reload');
+	print(index(dirty, 'network') >= 0 ? 'reload' : 'firewall');

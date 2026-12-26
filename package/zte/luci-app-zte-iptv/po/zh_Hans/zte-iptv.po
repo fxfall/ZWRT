@@ -257,3 +257,12 @@ msgstr "命令执行失败：%s"
 
 msgid "zte-iptv-ctl exited with code %d."
 msgstr "zte-iptv-ctl 退出码为 %d。"
+
+msgid "Remove the interface from its bridge first."
+msgstr "请先将该接口移出网桥。"
+
+msgid "Failed to restore the hybrid bridge. Apply the changes again."
+msgstr "恢复混合口网桥失败，请重新应用配置。"
+
+msgid "The MSD service script is missing."
+msgstr "未找到 MSD 服务脚本。"

@@ -2250,7 +2250,21 @@ return view.extend({
 		parent.depends('access', 'vlan');
 		parent.rmempty = false;
 		parent.placeholder = 'lan4';
+		var bridged = Object.create(null);
+		function markPorts(ports) {
+			L.toArray(ports).forEach(function(port) {
+				bridged[port.split(':')[0]] = true;
+			});
+		}
+		markPorts(st && st.br_lan && st.br_lan.current_ports);
+		markPorts(st && st.br_iptv && st.br_iptv.ports);
+		uci.sections('network', 'device').forEach(function(dev) {
+			if (dev.type === 'bridge')
+				markPorts(dev.ports);
+		});
 		parent.validate = function(id, value) {
+			if (bridged[value])
+				return _('Remove the interface from its bridge first.');
 			return /^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,14}$/.test(value) || _('Enter a valid parent interface name.');
 		};
 		var devices = (st && st.wan_candidates || []).slice();
@@ -2262,7 +2276,7 @@ return view.extend({
 				devices.push(net.device.split('.')[0]);
 		});
 		devices.forEach(function(dev, i) {
-			if (dev && devices.indexOf(dev) === i && !/^(lo$|br-|@)/.test(dev))
+			if (dev && !bridged[dev] && devices.indexOf(dev) === i && !/^(lo$|br-|@)/.test(dev))
 				parent.value(dev, dev);
 		});
 
