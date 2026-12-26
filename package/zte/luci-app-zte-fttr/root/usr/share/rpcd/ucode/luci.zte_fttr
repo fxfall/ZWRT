@@ -635,6 +635,8 @@ const methods = {
 				hairpin: g.hairpin != '0',
 				hw_upstream: g.hw_upstream != '0',
 				rogue_detect: g.rogue_detect != '0',
+				/* Slaves with 2.488G upstream, experimental */
+				gpon_sym: int(g.gpon_sym || 0) > 0,
 				dba_mode: dba_mode_of(g.dba_mode),
 				guaranteed_mbps: dba_mbps(g.guaranteed_mbps) ?? 0,
 				max_mbps: dba_mbps(g.max_mbps) ?? 0,
@@ -774,6 +776,8 @@ const methods = {
 					/* null: zte-fttrd is not running, nothing is known */
 					hw_upstream_active: (daemon?.hw_upstream_active != null) ? !!daemon.hw_upstream_active : null,
 					hw_upstream_error: daemon?.hw_upstream_error ? clean_ascii(daemon.hw_upstream_error, 48) : null,
+					/* What runs; null: zte-fttrd is not running or its receiver not set up */
+					gpon_sym: (daemon?.hw_ready && daemon?.gpon_sym in [ 'on', 'off', 'unsupported' ]) ? daemon.gpon_sym : null,
 					online_count: daemon?.online_count || 0,
 					/* Upstream bandwidth allocation in effect */
 					dba_mode_active: (daemon?.dba_mode_active in [ 'hw', 'static', 'none' ]) ? daemon.dba_mode_active : null,
@@ -820,6 +824,9 @@ const methods = {
 			if (p.hw_upstream != null)
 				uci.set('zte_fttr', 'global', 'hw_upstream', p.hw_upstream ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'rogue_detect', p.rogue_detect ? '1' : '0');
+			/* Read at start only: the reload answers a change with a restart */
+			if (p.gpon_sym != null)
+				uci.set('zte_fttr', 'global', 'gpon_sym', p.gpon_sym ? '1' : '0');
 			if (p.onu_optical_fix != null)
 				uci.set('zte_fttr', 'global', 'onu_optical_fix', p.onu_optical_fix ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'dba_mode', new_dba);
