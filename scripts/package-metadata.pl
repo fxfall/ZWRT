@@ -225,6 +225,8 @@ sub mconf_depends {
 				next if $depend eq $condition;
 				$depend = "$depend if $condition";
 			} else {
+				# skip provider conditions that reference this package itself
+				next if $condition =~ /<PACKAGE_\Q$pkgname\E(?![\w])/;
 				next if $dep->{"$depend if $condition"};
 				$depend = "!($condition) || $depend" unless $dep->{$condition} eq 'select';
 			}
