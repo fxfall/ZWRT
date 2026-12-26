@@ -150,6 +150,7 @@ ubus call luci.zte-iptv status
 - IGMP：OLT 查询后机顶盒的 IGMPv2 report 在 `lan2`（VLAN 85 tagged）、`pon.85`、`pon.51` 均可见；
 - **用户真机确认（2026-12-26）：修复 NPU L2 卸载后，机顶盒点播、回看与连续直播正常**；
 - **电脑观看直播（仅直播 MSD）**：启用 MSD 后自动出现 `br-lan.85`（`10.254.254.2/30`）与 `br-lan` VLAN 85 self tagged；MSD 状态显示 `mcast_iface/igmp_iface=br-lan.85`、`active_channels=1`。本机 `curl` 拉取 `/rtp/<组播IP>:<端口>` 持续输出 MPEG-TS（实测 6 秒约 6.7–7.2 MB，38530 个 188B 包全部以 0x47 同步）；PotPlayer 打开同一 URL 实际播放正常，MSD status 客户端字节数持续增长；
+- **上海电信 EPG 自动播放列表**：仅通过插件页面/UCI 配置并启用后，`zte-iptv-msd` 内置拉取器自动走完 `4kLogAuth → ottauth → EPG` 认证链并生成 217 个频道的 M3U（含 EPG 频道名与 `/rtp/...` 单播地址）；`http://192.168.1.1:4022/playlist.m3u` 与 `/iptv.m3u` 返回 `audio/x-mpegurl`，根路径 `/` 显示 M3U 与频道入口；失败时保留上一份有效 M3U；MSD 重启、`apply-msd` 与模拟 `lan` hotplug 后均可自动恢复；
 - 禁用后 `pon.*`、`nft` 表、VLAN 85 与 Option 125 均按预期清理/回滚；重新应用可恢复；
 - `ubus call network reload` 后状态保持；模拟 `pon.51` 设备 hotplug 与 init 启动顺序后 `multicast_snooping` 会自动回到 0。
 
@@ -182,7 +183,7 @@ A+B 混合口启用后，可以不依赖机顶盒，由 `zte-iptv-msd` 在光猫
 
 - 单频道 URL：`http://<光猫主LAN IP>:<端口>/rtp/<组播IP>:<端口>`，例如 `http://192.168.1.1:4022/rtp/233.18.204.79:5140`。
 - 组播 `IP:端口` 可用 `tcpdump -i lan2 -nn vlan 85` 或从频道清单获取，插件代码中不写死任何频道地址。
-- M3U 播放列表：在「IPTV 专网 → 单播转换」页的「M3U 转换」区域粘贴频道列表生成对应 `/rtp/...` 链接，导出后用 PotPlayer / VLC 打开。
+- M3U 播放列表：可在「IPTV 专网 → 单播转换 → 播放列表获取」中启用上海电信 EPG 自动获取（见第 9 节），由插件直接提供 `http://<光猫主LAN IP>:4022/playlist.m3u`；也可在「M3U 转换」区域粘贴已有频道列表手工生成 `/rtp/...` 链接。
 - 仅直播预设已关闭 FCC 与 RTSP：点播/回看仍由机顶盒或运营商应用完成，本轮不通过 MSD 代理回看。
 
 ### 8.3 验证与清理
@@ -197,4 +198,59 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 - `curl` 输出应为 188 字节对齐的 MPEG-TS（每包首字节 `0x47`），PotPlayer 打开同一 URL 应正常播放且 MSD status 的 `bytes` 持续增长。
 - 停止 MSD（页面「停用单播转换」或 `zte-iptv-ctl stop-msd`）会删除 `br-lan.85` 与 `br-lan` 的 VLAN 85 self 条目，但保留 A+B 混合口、`pon.85/pon.51`、VLAN 1 与机顶盒配置；再次启用或 `apply-msd` 会自动恢复。
 - `ubus call network reload` / lan hotplug 后由 `zte-iptv-ctl hybrid-sync` 重建 `br-lan.85` 并重启 MSD；已实测清理与恢复均不影响机顶盒 A+B 桥接。
+
+## 9. 上海电信 EPG 自动获取播放列表与 4022 M3U 入口
+
+`zte-iptv-msd` 内置播放列表拉取器：在插件页面填写本机机顶盒的 IPTV 认证参数并启用后，后台守护进程自动完成上海电信 EPG 认证链，解析频道名与组播地址，生成可直接给 PotPlayer / VLC / TiviMate 等播放器使用的 M3U。全部配置项归属 `zte_msd.main` 与 LuCI 页面，不需要 Python 或额外手工脚本；机顶盒的 UserID / SN / MAC / B 面 IP 只保存在本机 UCI，**公开展示的预设与文档不包含真实凭证**。
+
+### 9.1 页面配置预设
+
+前置：已按第 3 节启用 A+B 混合口（`ipoe_bridge_hybrid`）并按第 8 节启用仅直播 MSD。进入 **IPTV 专网 → 单播转换 → 播放列表获取**：
+
+| 配置项 | UCI 键（`zte_msd.main`） | 预设 / 说明 |
+| :--- | :--- | :--- |
+| 启用播放列表自动获取 | `playlist_enabled` | `1`（默认 `0`） |
+| 数据源 | `playlist_source` | `shanghai_epg`（上海电信 EPG 自动认证） |
+| 认证服务器 (Auth Host) | `playlist_auth_host` | `222.68.208.73:7001` |
+| 自动刷新间隔（秒） | `playlist_interval` | `900`；`0` 表示仅手动刷新，小于 60 秒按 60 秒处理 |
+| 机顶盒 UserID | `playlist_userid` | 本机机顶盒 IPTV 业务账号（如 `12345678@etv1` 形式，不是宽带账号） |
+| 机顶盒序列号 | `playlist_sn` | 本机机顶盒 STBID/SN |
+| 机顶盒 MAC | `playlist_mac` | 本机机顶盒 MAC（`AA:BB:CC:DD:EE:FF` 形式） |
+| 机顶盒 B 面 IP | `playlist_stb_ip` | 机顶盒在 VLAN 85 获取的地址（`30.150.x.x`）；若重新拨号后变化需更新 |
+| 预留 URL 源 | `playlist_url` | 预留字段，当前未启用 |
+
+页面提供「**一键填入上海电信预设**」：只填入 `playlist_source=shanghai_epg`、`playlist_auth_host=222.68.208.73:7001`、`playlist_interval=900`，不会填入真实凭证。填写机顶盒参数后点击「**启用并应用单播转换**」持久化并启动后台刷新；之后可随时点击「**立即刷新播放列表**」——它会先保存当前 MSD 表单并立即拉取一次。
+
+### 9.2 后台拉取机制
+
+- 启用后由 procd 在 `zte-iptv-msd` 服务下增加 `playlist` 实例，运行 `/usr/libexec/zte-iptv-playlist daemon`；停止服务或关闭播放列表时自动结束并清理。
+- 每次刷新会在现有 `br-lan.<vlan_id>`（如 `br-lan.85`）上临时创建 `bp85` macvlan 接口，通过 `udhcpc` 一次性获取 B 面 `30.150.x.x` 地址；只添加上海电信认证/EPG 网段的策略路由，**不安装默认路由**，不改变 `br-lan.85` 静态地址、主 WAN 或机顶盒配置；拉取结束立即删除 `bp85`。
+- 认证链：`4kLogAuth.do`（GET + POST 取 `encrytoken`）→ `ottauth`（`authenticator` 为 AES-128-ECB，密钥 `MD5("123456")`，明文 JSON 含 `Randon`/`EncryToken`/`UserID`/`SN`/`IP`/`MAC`/`MagicCode`/`UpdateTime`，其中 IP 按三位补零）→ EPG `index.jsp` / `funcportalauth.jsp` / `portal.jsp` → `AuthByAjax.jsp` → `epg7getChannelByAjax.jsp`。
+- 频道名来自 EPG 频道表 JSON（`name`、`mixNo`、`ID`），与 `ottauth` 的 `channelArray` 按 PID 零填充规则匹配组播地址；4K 频道带内置名称映射。EPG 未收录的频道显示为 `频道 <编号>`。
+- 生成 `/var/run/zte-iptv-msd/playlist.m3u` 与 `/var/run/zte-iptv-msd/playlist.status.json`；失败时**保留上一份有效 M3U**，记录 `last_error`、`last_success`、频道数，约 60 秒后重试；每次刷新都会重新认证，不依赖长期会话；`playlist_interval=0` 时守护进程不自动拉取，重启 MSD 会保留上一份有效 M3U 供手动刷新前继续使用。
+
+### 9.3 4022 HTTP 入口与 M3U
+
+- `http://<光猫主 LAN IP>:4022/`（`/index.html` 与 `/status` 同页）：状态页，显眼位置提供 M3U 下载/打开链接，并在浏览器中异步加载频道按钮，点击即可打开对应 `/rtp/...` 流。
+- `http://<光猫主 LAN IP>:4022/playlist.m3u`（别名 `http://<光猫主 LAN IP>:4022/iptv.m3u`）：每次请求实时读取最新 M3U，返回 `Content-Type: audio/x-mpegurl; charset=utf-8` 与 `Content-Disposition: inline; filename="playlist.m3u"`。在 PotPlayer / VLC 中选择「打开 URL」填入该地址即可加载频道列表；也可直接下载。
+- M3U 为 `#EXTM3U` 标准格式，每条包含 `#EXTINF:-1 tvg-id="..." tvg-chno="..." tvg-name="..." group-title="IPTV",<频道名>` 与 `http://<光猫主 LAN IP>:4022/rtp/<组播IP>:<端口>`；不写死任何频道地址。
+- `http://192.168.1.1:4022/status.json` 提供 MSD 运行状态；`ubus call luci.zte-iptv status` 的 `playlist` 对象与 `zte-iptv-ctl status` 同步暴露 `enabled`、`m3u_url` 与 `status`（`ok`/`last_success`/`channel_count`/`last_error` 等）。
+
+### 9.4 验证（2026-12-26 实测）
+
+在仅由 `luci-app-zte-iptv` 插件管理的光猫（旧 `iptv-hybrid-setup`、`99-iptv-hybrid` 与旧 nft include 已移除）上验证：
+
+- 页面预设参数（`shanghai_epg` / `222.68.208.73:7001` / 900 秒）+ 本机机顶盒参数保存后，`/usr/sbin/zte-iptv-ctl playlist-refresh` 返回 `{"ok":true}`，生成 217 个频道（约 36 KB M3U）；
+- `curl -D - http://192.168.1.1:4022/playlist.m3u` 返回 `200 OK` 与 `audio/x-mpegurl; charset=utf-8`，内容条目的地址均为 `http://192.168.1.1:4022/rtp/...`；
+- 从 M3U 中选择当前频道（如上海电信组播示例 `233.18.204.79:5140`，CCTV-13HD），电脑 `curl --max-time 6` 收到约 6.7 MB、35,847 个 188B TS 包且 0 同步错误；用 PotPlayer 打开同一 URL 播放正常，MSD status 显示 `active_channels=1`、客户端 `192.168.1.100`、约 9 Mbps，`bytes` 从约 16.9 MB 增至 20.3 MB（3 秒）；
+- 故意将 Auth Host 改为不可达地址：刷新失败但 M3U 文件 MD5 不变，旧 `last_success` 与 217 频道计数保留；恢复后刷新成功；
+- `playlist_interval=0` 重启 MSD 后保留旧 M3U 且不会自动请求认证；恢复 `900` 并重启后自动重新拉取；
+- `zte-iptv-ctl apply-msd`、`stop-msd` 后重新启用、模拟 `lan` hotplug（删除 `br-lan.85` 后触发 `ACTION=ifupdate INTERFACE=lan`）均可自动重建 `br-lan.85` / 重启 MSD / 重新拉取播放列表；机顶盒 A 面租约 `192.168.1.210`、A+B 桥接与 NPU L2 slot 保持正常。
+
+### 9.5 已知限制
+
+- 当前只实现 `shanghai_epg` 数据源；`playlist_url` 预留给后续其它 URL 源。
+- 仅用于直播列表；FCC 快速切台与 RTSP 回看未启用，EPG 节目单、点播与回看仍由机顶盒或运营商应用完成。
+- 机顶盒 B 面 IP 可能在重新拨号后变化，变化后需在页面更新 `playlist_stb_ip`；频道名称和数量以运营商 EPG 返回为准。
+- 认证请求会使用本机机顶盒的 MAC/SN/账号参数；请仅在自有设备上使用，不要把这些真实值提交到公开仓库、Issue 或 PR。
 
