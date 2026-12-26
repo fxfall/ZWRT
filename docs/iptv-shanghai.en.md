@@ -225,14 +225,24 @@ The **一键填入上海电信预设** button only fills `playlist_auth_host=222
 - Channel names come from the EPG channel JSON (`name`, `mixNo`, `ID`) and are matched to `ottauth`'s `channelArray` multicast URLs using the zero-padded PID rule; 4K channels have a built-in name map. Channels absent from EPG are shown as `频道 <number>`.
 - Outputs `/var/run/zte-iptv-msd/playlist.m3u` and `/var/run/zte-iptv-msd/playlist.status.json`; on failure the **previous valid M3U is kept**, with `last_error`, `last_success` and channel count recorded and a retry after about 60 s; each refresh re-authenticates rather than relying on a long-lived session. With `playlist_interval=0` the daemon never refreshes automatically, while an MSD restart keeps the last valid M3U available for manual refresh mode.
 
-### 9.3 4022 HTTP endpoints and M3U
+### 9.3 Why authentication is required (tested 2026-12-26)
+
+Verified on a temporary Shanghai Telecom B-plane interface (`bp85t`, without touching the STB):
+
+- **Direct EPG access without a session**: requests without cookies to `218.83.165.39:8084/iptvepg/frame1413/portal.jsp`, `service/auth/AuthByAjax.jsp?action=auth` and `function/ajax/epg7getChannelByAjax.jsp` (GET and POST `action=getChannelList&cateID=000406`) all return `302` to `/iptvepg/function/rebuildsessionrequest.jsp?frameurl=...`; following the redirect yields `<title>rebuildsession</title>`, which asks the STB side for `Authentication.CTCGetConfig("UserToken")` and redirects to `rebuildsessionresponse.jsp`. A random `JSESSIONID` is redirected the same way. `/iptvepg/frame1413/` and `/iptvepg/` return 404; the alternate host `218.83.165.50:8084` timed out from the B-plane in this test.
+- **4kLogAuth only, without ottauth**: completing `pre4kLogAuth` GET and `r4kLogAuth` (getting `encrytoken`) leaves the cookie jar empty, with no EPG `SessionID`/UserToken; `portal.jsp`, `AuthByAjax.jsp` and the channel API with that jar still return `302` to `rebuildsessionrequest.jsp`.
+- **Missing/wrong parameters** (with the client-side check bypassed for testing): missing UserID (SN/MAC only or all empty) returns error code `2023` ("智能机顶盒参数不全错误") at `pre4kLogAuth` with no form; missing SN returns error `2901` at `r4kLogAuth` with no `encrytoken`; missing MAC lets `r4kLogAuth` pass but `ottauth` returns `2006` (STB abnormal) with no `usertoken`; a fake UserID returns `2001` (user does not exist) at `ottauth`. In this test, a wrong non-empty SN/MAC with a real UserID still returned 217 channels (the operator appears lenient on those two values), but missing values are rejected, so the plugin still requires the real STB UserID / SN / MAC and does not rely on that leniency.
+- **Conclusion**: `4kLogAuth → ottauth` is required to obtain `usertoken` and the EPG `SessionID` (from `funcportalauth`'s `jsSetConfig`), after which `portal.jsp` → `AuthByAjax.jsp` → `epg7getChannelByAjax.jsp` works. The channel list cannot be pulled without authentication; the flow only uses the local STB UserID/SN/MAC and a temporary B-plane interface, without needing the STB online or changing its configuration.
+
+### 9.4 4022 HTTP endpoints and M3U
 
 - `http://<main-LAN-IP>:4022/` (`/index.html` and `/status` serve the same page): status page with prominent M3U links and asynchronously loaded channel buttons that open the corresponding `/rtp/...` stream.
 - `http://<main-LAN-IP>:4022/playlist.m3u` (alias `http://<main-LAN-IP>:4022/iptv.m3u`): reads the newest M3U on every request and returns `Content-Type: audio/x-mpegurl; charset=utf-8` plus `Content-Disposition: inline; filename="playlist.m3u"`. Open this URL via “Open URL” in PotPlayer / VLC to load the channel list, or download it.
 - Standard `#EXTM3U`: each entry has `#EXTINF:-1 tvg-id="..." tvg-chno="..." tvg-name="..." group-title="IPTV",<name>` followed by `http://<main-LAN-IP>:4022/rtp/<multicast-IP>:<port>`; no channel address is hard-coded.
 - `http://192.168.1.1:4022/status.json` exposes MSD runtime state; `ubus call luci.zte-iptv status` and `zte-iptv-ctl status` expose a matching `playlist` object (`enabled`, `m3u_url`, `status` with `ok`/`last_success`/`channel_count`/`last_error`).
+- `zte_msd.main.token` is unset by default: `/playlist.m3u`, `/`, `/iptv.m3u` and `/rtp/...` have **no token/authentication** and return `200` to anonymous requests. The 4022 endpoint is therefore open to any device that can reach it on the LAN; use it only on a trusted LAN.
 
-### 9.4 Verification (tested 2026-12-26)
+### 9.5 Verification (tested 2026-12-26)
 
 Verified on the STB's F7005TV3 managed solely by `luci-app-zte-iptv` (legacy `iptv-hybrid-setup`, `99-iptv-hybrid` and the old nft include removed):
 
@@ -243,11 +253,13 @@ Verified on the STB's F7005TV3 managed solely by `luci-app-zte-iptv` (legacy `ip
 - Pointing the auth host to an unreachable address made the refresh fail while the M3U MD5 stayed unchanged and the previous `last_success`/217-channel count were retained; restoring the host refreshed successfully;
 - With `playlist_interval=0`, an MSD restart kept the old M3U and sent no automatic auth requests; switching back to `900` and restarting fetched automatically again;
 - `zte-iptv-ctl apply-msd`, `stop-msd` + re-enable, and a simulated `lan` hotplug (delete `br-lan.85`, then `ACTION=ifupdate INTERFACE=lan`) all rebuilt `br-lan.85`, restarted MSD and refetched the playlist; the A-plane lease `192.168.1.210`, the A+B bridge and the NPU L2 slot stayed healthy.
+- Authentication requirement: no cookie / 4kLogAuth only / missing parameters all failed to return the channel list, while the full `4kLogAuth → ottauth` chain returned 217 channels (see 9.3); anonymous `curl http://192.168.1.1:4022/playlist.m3u` returned 200, confirming there is no token auth on 4022 today.
 
-### 9.5 Known limitations
+### 9.6 Known limitations
 
 - Only Shanghai Telecom EPG auto-auth is built in; there is no data-source selector or custom URL source.
 - Live channel list only; FCC fast channel change and RTSP catch-up remain off, and EPG/VOD/catch-up stay on the STB or ISP app.
 - Channel names and counts depend on the operator EPG response.
 - Auth requests use your own STB MAC/SN/account values; use this only on your own equipment and never commit real values to public repos, issues or PRs.
+- The `/playlist.m3u` and playback/status endpoints on 4022 have no separate authentication and are open to the LAN by default; do not expose port 4022 to untrusted networks.
 

@@ -226,14 +226,24 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 - 频道名来自 EPG 频道表 JSON（`name`、`mixNo`、`ID`），与 `ottauth` 的 `channelArray` 按 PID 零填充规则匹配组播地址；4K 频道带内置名称映射。EPG 未收录的频道显示为 `频道 <编号>`。
 - 生成 `/var/run/zte-iptv-msd/playlist.m3u` 与 `/var/run/zte-iptv-msd/playlist.status.json`；失败时**保留上一份有效 M3U**，记录 `last_error`、`last_success`、频道数，约 60 秒后重试；每次刷新都会重新认证，不依赖长期会话；`playlist_interval=0` 时守护进程不自动拉取，重启 MSD 会保留上一份有效 M3U 供手动刷新前继续使用。
 
-### 9.3 4022 HTTP 入口与 M3U
+### 9.3 为什么必须认证（2026-12-26 实测）
+
+在上海电信 B 面临时接口（`bp85t`，不改动机顶盒）上验证 EPG 授权链的必要性：
+
+- **无会话直接访问 EPG**：不带 Cookie 请求 `218.83.165.39:8084/iptvepg/frame1413/portal.jsp`、`service/auth/AuthByAjax.jsp?action=auth`、`function/ajax/epg7getChannelByAjax.jsp`（GET 与 POST `action=getChannelList&cateID=000406`）均返回 `302` 到 `/iptvepg/function/rebuildsessionrequest.jsp?frameurl=...`；跟随跳转后页面为 `<title>rebuildsession</title>`，要求机顶盒端 `Authentication.CTCGetConfig("UserToken")` 重建会话；带随机 `JSESSIONID` 同样被重定向。`/iptvepg/frame1413/` 与 `/iptvepg/` 直接访问为 404；备用主机 `218.83.165.50:8084` 本次从 B 面超时不可达。
+- **只做 4kLogAuth 不 ottauth**：完成 `pre4kLogAuth` GET 与 `r4kLogAuth`（已取得 `encrytoken`）后，Cookie Jar 为空，没有 EPG `SessionID`/UserToken；用该 Cookie 请求 `portal.jsp`、`AuthByAjax.jsp` 与频道接口仍全部 `302` 到 `rebuildsessionrequest.jsp`。
+- **缺失/错误参数**（客户端绕过本地校验后实测）：缺 UserID（只带 SN/MAC 或全空）在 `pre4kLogAuth` 得到故障代码 `2023`「智能机顶盒参数不全错误」，无表单；缺 SN 在 `r4kLogAuth` 得到 `2901` 系统异常错误页，无 `encrytoken`；缺 MAC 时 `r4kLogAuth` 成功但 `ottauth` 得到 `2006` 机顶盒异常，无 `usertoken`；伪造 UserID 在 `ottauth` 得到 `2001` 用户不存在，无 `usertoken`（本次伪造 SN/MAC 配真实 UserID 可返回 217 频道，说明运营商对该两项值校验较宽松，但缺失会被拒，插件仍要求填写真实机顶盒 UserID / SN / MAC）。
+- **结论**：必须先经 `4kLogAuth → ottauth` 获取 `usertoken`/EPG `SessionID`（`funcportalauth` 的 `jsSetConfig`），再访问 `portal.jsp` → `AuthByAjax.jsp` → `epg7getChannelByAjax.jsp`；无法跳过认证直接拉取频道表。该流程只依赖本机机顶盒 UserID/SN/MAC 与临时 B 面网络，不依赖机顶盒在线或修改机顶盒配置。
+
+### 9.4 4022 HTTP 入口与 M3U
 
 - `http://<光猫主 LAN IP>:4022/`（`/index.html` 与 `/status` 同页）：状态页，显眼位置提供 M3U 下载/打开链接，并在浏览器中异步加载频道按钮，点击即可打开对应 `/rtp/...` 流。
 - `http://<光猫主 LAN IP>:4022/playlist.m3u`（别名 `http://<光猫主 LAN IP>:4022/iptv.m3u`）：每次请求实时读取最新 M3U，返回 `Content-Type: audio/x-mpegurl; charset=utf-8` 与 `Content-Disposition: inline; filename="playlist.m3u"`。在 PotPlayer / VLC 中选择「打开 URL」填入该地址即可加载频道列表；也可直接下载。
 - M3U 为 `#EXTM3U` 标准格式，每条包含 `#EXTINF:-1 tvg-id="..." tvg-chno="..." tvg-name="..." group-title="IPTV",<频道名>` 与 `http://<光猫主 LAN IP>:4022/rtp/<组播IP>:<端口>`；不写死任何频道地址。
 - `http://192.168.1.1:4022/status.json` 提供 MSD 运行状态；`ubus call luci.zte-iptv status` 的 `playlist` 对象与 `zte-iptv-ctl status` 同步暴露 `enabled`、`m3u_url` 与 `status`（`ok`/`last_success`/`channel_count`/`last_error` 等）。
+- 当前默认未配置 `zte_msd.main.token`，`/playlist.m3u`、`/`、`/iptv.m3u` 与 `/rtp/...` **没有 token/鉴权**，匿名请求即返回 `200`，对能访问 4022 端口的局域网设备开放；请仅在可信局域网使用。
 
-### 9.4 验证（2026-12-26 实测）
+### 9.5 验证（2026-12-26 实测）
 
 在仅由 `luci-app-zte-iptv` 插件管理的光猫（旧 `iptv-hybrid-setup`、`99-iptv-hybrid` 与旧 nft include 已移除）上验证：
 
@@ -244,11 +254,13 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 - 故意将 Auth Host 改为不可达地址：刷新失败但 M3U 文件 MD5 不变，旧 `last_success` 与 217 频道计数保留；恢复后刷新成功；
 - `playlist_interval=0` 重启 MSD 后保留旧 M3U 且不会自动请求认证；恢复 `900` 并重启后自动重新拉取；
 - `zte-iptv-ctl apply-msd`、`stop-msd` 后重新启用、模拟 `lan` hotplug（删除 `br-lan.85` 后触发 `ACTION=ifupdate INTERFACE=lan`）均可自动重建 `br-lan.85` / 重启 MSD / 重新拉取播放列表；机顶盒 A 面租约 `192.168.1.210`、A+B 桥接与 NPU L2 slot 保持正常。
+- 授权必要性：无 Cookie/仅 4kLogAuth/缺参数均无法取得频道表，完整 `4kLogAuth → ottauth` 才可拉取 217 频道（详见 9.3）；`curl http://192.168.1.1:4022/playlist.m3u` 匿名返回 200，确认 4022 入口当前无鉴权。
 
-### 9.5 已知限制
+### 9.6 已知限制
 
 - 仅内置上海电信 EPG 自动认证，无数据源选择或自定义 URL 源。
 - 仅用于直播列表；FCC 快速切台与 RTSP 回看未启用，EPG 节目单、点播与回看仍由机顶盒或运营商应用完成。
 - 频道名称和数量以运营商 EPG 返回为准。
 - 认证请求会使用本机机顶盒的 MAC/SN/账号参数；请仅在自有设备上使用，不要把这些真实值提交到公开仓库、Issue 或 PR。
+- 4022 的 `/playlist.m3u` 与播放/状态入口当前无独立鉴权，默认对局域网开放；不要在不可信网络中暴露 4022 端口。
 
