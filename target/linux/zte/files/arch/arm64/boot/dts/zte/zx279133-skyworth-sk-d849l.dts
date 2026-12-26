@@ -186,6 +186,7 @@
 			function = LED_FUNCTION_WLAN;
 			color = <LED_COLOR_ID_GREEN>;
 			gpios = <&gpio4 1 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "phy0tpt";
 			default-state = "off";
 		};
 
@@ -203,21 +204,26 @@
 			default-state = "off";
 		};
 
+		/*
+		 * One LED per socket (verified by plugging a stick into each port:
+		 * USB1 enumerates SuperSpeed on the &usb3 / 15010000 controller,
+		 * USB2 enumerates high-speed on the &usb2 / 15008000 controller).
+		 */
 		led-usb1 {
-			function = LED_FUNCTION_USB;
+			function = "usb1";
 			color = <LED_COLOR_ID_GREEN>;
 			gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
 			linux,default-trigger = "usbport";
-			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+			trigger-sources = <&usb3_port1>;
 			default-state = "off";
 		};
 
 		led-usb2 {
-			function = LED_FUNCTION_USB;
+			function = "usb2";
 			color = <LED_COLOR_ID_GREEN>;
 			gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;
 			linux,default-trigger = "usbport";
-			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+			trigger-sources = <&usb2_port1>;
 			default-state = "off";
 		};
 	};

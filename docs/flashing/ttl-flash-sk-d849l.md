@@ -99,4 +99,4 @@ sysupgrade -n /tmp/immortalwrt-zte-zx279133-skyworth_sk-d849l-squashfs-sysupgrad
 | USB / 外设 | 双路 xHCI（`15008000` / `15010000`）注册；13 路 LED 与 3 个按键中断（gpio0.0 / 1.7 / 1.6）注册正常 |
 | 温度 | SoC 待机约 37 °C |
 
-> 备注：日志中的 `Led green:usb renamed to green:usb_1` 为两路 USB 灯同名自动去重，不影响功能；Wi-Fi 吞吐、USB 挂载与 PON 拨号待后续补充测试。
+> 备注：USB 指示灯按端口独立绑定（`green:usb1` = USB 3.1 口，`green:usb2` = USB 2.0 口），WLAN 灯使用 `phy0tpt` 触发器；Wi-Fi 吞吐、USB 挂载与 PON 拨号待后续补充测试。
