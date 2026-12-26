@@ -445,11 +445,14 @@ function emit_status() {
 	}
 	const iptv_wan_if = c.get_all('network', 'zte_iptv_wan');
 	let active = !!(zte_iptv_br_obj || iptv_wan_if);
+	let hybrid_active = false;
 	if (enabled && mode == 'ipoe_bridge_hybrid' && hybrid_vlan_filtering == 1) {
 		const hbrif = lsdir('/sys/class/net/br-lan/brif') || [];
 		if (arr_contains(hybrid_links_present, hybrid_wan_subif) && arr_contains(hbrif, hybrid_wan_subif))
-			active = true;
+			hybrid_active = true;
 	}
+	if (hybrid_active)
+		active = true;
 
 	// br-iptv status
 	let briptv_present = false, briptv_up = false, briptv_snooping = 0, briptv_querier = 0;
@@ -669,6 +672,7 @@ function emit_status() {
 		main_lan_ip: main_lan_ip,
 		lan_ipaddr: lan_ip,
 		hybrid: {
+			active: hybrid_active,
 			vlan_filtering: hybrid_vlan_filtering,
 			wan_subif: hybrid_wan_subif,
 			mcast_subif: hybrid_mcast_subif,

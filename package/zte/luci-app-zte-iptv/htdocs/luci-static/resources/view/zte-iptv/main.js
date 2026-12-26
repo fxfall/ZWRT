@@ -120,6 +120,20 @@ function fmtDuration(sec) {
 	return s + '秒';
 }
 
+function isHybridActive(st) {
+	var hy = (st && st.hybrid) || {};
+	if (typeof hy.active === 'boolean')
+		return hy.active;
+	if (st && st.mode === 'ipoe_bridge_hybrid' && st.active === true)
+		return true;
+	var links = Array.isArray(hy.links_present) ? hy.links_present : [];
+	if (hy.vlan_filtering === 1 && hy.wan_subif && links.indexOf(hy.wan_subif) !== -1)
+		return true;
+	if (hy.nft_isolated === true && hy.opt125_active === true)
+		return true;
+	return false;
+}
+
 function fmtBytes(bytes) {
 	var b = Number(bytes) || 0;
 	if (b <= 0)
@@ -690,8 +704,9 @@ return view.extend({
 				var hy = (st && st.hybrid) || {};
 				var hyPorts = Array.isArray(hy.lan_ports) && hy.lan_ports.length ? hy.lan_ports.join(', ') : '-';
 				var pan = st.wan_dev || 'pon';
-				c1Tone = hy.active ? 'ok' : 'warn';
-				c1Badge = hy.active ? _('A+B 混合口中') : _('待生效');
+				var hyActive = isHybridActive(st);
+				c1Tone = hyActive ? 'ok' : 'warn';
+				c1Badge = hyActive ? _('A+B 混合口中') : _('待生效');
 				c1Metric = pan + '.' + (st.vlan_id || '-') + (st.mcast_vlan ? (' + ' + pan + '.' + st.mcast_vlan) : '') + ' → ' + hyPorts + ' (tagged)';
 				c1Desc = _('A 面 VLAN 1 未标记留在 br-lan（Option 125）· B 面 VLAN %s 标记透传').format(st.vlan_id || '-');
 			} else if (mode === 'ipoe_wan_only') {

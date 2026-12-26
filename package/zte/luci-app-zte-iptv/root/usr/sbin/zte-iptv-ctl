@@ -1936,7 +1936,7 @@ emit_status_json() {
 	local dp_out="" st_out=""
 	local hybrid_wan_subif="" hybrid_mcast_subif="" hybrid_opt125_cfg="" hybrid_sel_ports=""
 	local hybrid_vlan_filtering=0 hybrid_br_snoop=0 hybrid_br_querier=0 hybrid_links_present=""
-	local hybrid_nft_isolated="false" hybrid_opt125_active="false"
+	local hybrid_nft_isolated="false" hybrid_opt125_active="false" hybrid_active="false"
 
 	enabled="$(uci -q get zte_iptv.main.enabled 2>/dev/null || echo 0)"
 	mode="$(uci -q get zte_iptv.main.mode 2>/dev/null || echo ipoe_wan_only)"
@@ -1970,6 +1970,7 @@ emit_status_json() {
 		   [ -d "/sys/class/net/br-lan/brif/${hybrid_wan_subif}" ] && \
 		   [ "$(cat /sys/class/net/br-lan/bridge/vlan_filtering 2>/dev/null | tr -d '\r\n' || echo 0)" = "1" ]; then
 			active="true"
+			hybrid_active="true"
 		fi
 	fi
 	if [ "${mode}" = "ipoe_bridge_hybrid" ]; then
@@ -2168,8 +2169,8 @@ emit_status_json() {
 	printf ',"vlan_id":"%s","mcast_vlan":"%s","ip4table":%d,"main_lan_ip":"%s","lan_ipaddr":"%s",' \
 		"$(json_escape "${vlan_id}")" "$(json_escape "${mcast_vlan}")" "${table_id}" \
 		"$(json_escape "${main_lan_ip}")" "$(json_escape "${lan_ip}")"
-	printf '"hybrid":{"vlan_filtering":%d,"wan_subif":"%s","mcast_subif":"%s","links_present":' \
-		"${hybrid_vlan_filtering}" "$(json_escape "${hybrid_wan_subif}")" "$(json_escape "${hybrid_mcast_subif}")"
+	printf '"hybrid":{"active":%s,"vlan_filtering":%d,"wan_subif":"%s","mcast_subif":"%s","links_present":' \
+		"${hybrid_active}" "${hybrid_vlan_filtering}" "$(json_escape "${hybrid_wan_subif}")" "$(json_escape "${hybrid_mcast_subif}")"
 	emit_json_str_array "${hybrid_links_present}"
 	printf ',"lan_ports":'
 	emit_json_str_array "${hybrid_sel_ports}"
