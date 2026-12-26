@@ -131,19 +131,22 @@ ubus call luci.zte-iptv status
 | **A 平面认证 DHCP 不成功**、机顶盒拿不到 `192.168.1.x` | ① 当前不是 `ipoe_bridge_hybrid`，而是旧的 `ipoe_bridge`（会把 LAN 口抽到 `br-iptv`，A 面必断）；② `dhcp.lan.dhcp_option_force` 缺少 Option 125 或 dnsmasq 未重载；③ `lan2` 已不在 `br-lan`。检查 `bridge link show`、`uci show zte_iptv` 与 `uci show dhcp.lan`，重新应用即可。 |
 | **B 面没有地址 / 没有 VLAN 85 流量** | 检查 `bridge vlan show` 是否同时存在 `lan2 ... 85` 与 `pon.85 / pon.51 ... 85`；检查 `/sys/class/net/br-lan/bridge/vlan_filtering` 是否为 1；可执行 `zte-iptv-ctl apply` 或 `zte-iptv-ctl hybrid-sync` 重建运行时状态（不会写 UCI）。 |
 | **组播正常但电视卡顿/丢包/重复** | 检查 `multicast_snooping=0`、`multicast_querier=0`；ZWRT 的 `40-zte-mcast` 在 PON VLAN 加入桥时会重开 snooping，插件的 net hotplug 与 init 延迟同步会关回去，可查 `logread` 是否在运行后又被打开。 |
-| **无法点播/回看，或直播一段时间后停止** | 先看 `cat /sys/kernel/debug/zx279133-l2br`：若出现 `reject ... dev=br-lan ... br_vid=85 ... reason=multi_pon_ports`，说明组播子接口未被标记为非学习，VLAN 85 四元组退回了 CPU 软桥。确认 `bridge link show dev pon.51` 为 `learning off flood off` 后重新 `zte-iptv-ctl apply`（或 `hybrid-sync`）；正常时应看到 `slot mode=pon ... pon=pon.85 mcast=pon.51 ... br_vid=85`。 |
+| **无法点播/回看，或直播一段时间后停止** | 先看 `cat /sys/kernel/debug/zx279133-l2br`：若出现 `reject ... dev=br-lan ... br_vid=85 ... reason=multi_pon_ports`，说明组播子接口未被标记为非学习，VLAN 85 四元组退回了 CPU 软桥（该问题已在 ZTE F7005TV3 上定位并修复）。确认 `bridge link show dev pon.51` 为 `learning off flood off` 后重新 `zte-iptv-ctl apply`（或 `hybrid-sync`）；正常时应看到 `slot mode=pon ... pon=pon.85 mcast=pon.51 ... br_vid=85`，修复后机顶盒点播、回看与连续直播实测正常。 |
 | **开启后管理口（LAN1）失联** | 确认没有手工把 `vlan_filtering=1` 或 `bridge-vlan` 写入 UCI network。插件只在运行时配置 VLAN；`br-lan` 自身与 `lan1` 始终保留 VLAN 1 PVID untagged。 |
 | **切换模式/停用后残留** | 执行 `zte-iptv-ctl disable`（或页面「停用专网并归还端口」）会清理 {nft 表, pon.* 子接口, bridge VLAN} 并恢复 `dhcp.lan.dhcp_option_force` 快照；之后查看 `nft list tables` 应不再有 `zte_iptv_hybrid_iso`。 |
 | **不要与旧 ipoe_bridge 纯 B 面模式混用** | `ipoe_bridge` 会把所选 LAN 口抽到 `br-iptv`，只适合纯 B 面透传；A+B 双平面必须使用 `ipoe_bridge_hybrid`，所选口保留在 `br-lan`。 |
 | **不要保留旧的 `iptv-hybrid-setup` / `99-iptv-hybrid` / `iptv-hybrid-iso.nft`** | 旧脚本会与插件争抢同一个 LAN 口和 VLAN 配置；迁移到插件前请先停用并备份旧脚本、删除 `firewall.iptv_hybrid_iso` include 与旧 nft 表。 |
 
-## 7. 实测记录
+## 7. 真机实测记录
 
-在 **ZTE F7005TV3（ZWRT r0-d8a3519，上海电信 EPON）** 上按本文配置并在移除旧自定义脚本后重新应用插件验证：
+在 **ZTE F7005TV3（HW V3.1，ZWRT r0-d8a3519，上海电信 EPON + 上海电信 A+B 双平面机顶盒）** 上按本文配置，并在移除旧自定义脚本后仅由 `luci-app-zte-iptv` 插件（`mode=ipoe_bridge_hybrid`）应用验证：
 
-- 使用 `ipoe_bridge_hybrid` 预设（`pon` / VLAN 85 / 组播 VLAN 51 / `lan2` / `auth_type=none` / Option 125 预设）可一次应用成功；
-- A 面机顶盒获得 `192.168.1.x` 租约（dnsmasq 租约文件可见），`dhcp.lan.dhcp_option_force` 与 dnsmasq 生成配置均含 `125,...`；
+- 使用 `ipoe_bridge_hybrid` 预设（`pon` / VLAN 85 / 组播 VLAN 51 / `lan2` / `auth_type=none` / Option 125 预设）可一次应用成功，全部物理口保留在 `br-lan`；
+- A 面机顶盒获得 `192.168.1.x` 租约（dnsmasq 租约文件可见），`dhcp.lan.dhcp_option_force` 与 dnsmasq 生成配置均含 `125,...`，Option 125 生效；
 - `lan2` 上抓到 VLAN 85 tagged 的组播（`233.18.x.x`）与单播（`30.150.x.x`）流量，`pon.51` 计数持续增长；
+- **NPU L2 桥接卸载**：`/sys/kernel/debug/zx279133-l2br` 显示 `slot mode=pon l3=0 br=br-lan pon=pon.85 mcast=pon.51 ports=lan2:t(85) vf=1 br_vid=85 ...`（`active_count=2 / pon_active_count=1`）；修复前该槽位为 `reject ... br_vid=85 ... reason=multi_pon_ports`；
+- IGMP：OLT 查询后机顶盒的 IGMPv2 report 在 `lan2`（VLAN 85 tagged）、`pon.85`、`pon.51` 均可见；
+- **用户真机确认（2026-12-26）：修复 NPU L2 卸载后，机顶盒点播、回看与连续直播正常**；
 - 禁用后 `pon.*`、`nft` 表、VLAN 85 与 Option 125 均按预期清理/回滚；重新应用可恢复；
 - `ubus call network reload` 后状态保持；模拟 `pon.51` 设备 hotplug 与 init 启动顺序后 `multicast_snooping` 会自动回到 0。
 

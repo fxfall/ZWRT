@@ -130,19 +130,22 @@ ubus call luci.zte-iptv status
 | **A-plane DHCP authentication fails**, no `192.168.1.x` | ① The mode is the old `ipoe_bridge` (pulls the LAN port into `br-iptv`, breaking A plane); ② `dhcp.lan.dhcp_option_force` lacks Option 125 or dnsmasq was not reloaded; ③ `lan2` is no longer in `br-lan`. Check `bridge link show`, `uci show zte_iptv` and `uci show dhcp.lan`. |
 | **No B-plane address / VLAN 85 traffic** | Check that `bridge vlan show` has `lan2 ... 85` and `pon.85 / pon.51 ... 85`; check `/sys/class/net/br-lan/bridge/vlan_filtering` is 1; run `zte-iptv-ctl apply` or `zte-iptv-ctl hybrid-sync` to rebuild runtime state. |
 | **Multicast stutters/duplicates** | Confirm `multicast_snooping=0` and `multicast_querier=0`. ZWRT's `40-zte-mcast` re-enables snooping when a PON VLAN joins; the plugin's net hotplug and init delayed sync turn it back off. Check `logread`. |
-| **VOD/catch-up fails, or live stops after a while** | Check `cat /sys/kernel/debug/zx279133-l2br`: if it shows `reject ... dev=br-lan ... br_vid=85 ... reason=multi_pon_ports`, the multicast subinterface was not marked non-learning and VLAN 85 fell back to the CPU bridge. Confirm `bridge link show dev pon.51` is `learning off flood off` and re-run `zte-iptv-ctl apply` (or `hybrid-sync`); the healthy state shows `slot mode=pon ... pon=pon.85 mcast=pon.51 ... br_vid=85`. |
+| **VOD/catch-up fails, or live stops after a while** | Check `cat /sys/kernel/debug/zx279133-l2br`: if it shows `reject ... dev=br-lan ... br_vid=85 ... reason=multi_pon_ports`, the multicast subinterface was not marked non-learning and VLAN 85 fell back to the CPU bridge (this was diagnosed and fixed on ZTE F7005TV3). Confirm `bridge link show dev pon.51` is `learning off flood off` and re-run `zte-iptv-ctl apply` (or `hybrid-sync`); the healthy state shows `slot mode=pon ... pon=pon.85 mcast=pon.51 ... br_vid=85` and VOD, catch-up and continuous live playback were confirmed working after the fix. |
 | **Management port (LAN1) unreachable** | Make sure `vlan_filtering=1` / `bridge-vlan` was not persisted into UCI network. The plugin only configures VLANs at runtime; `br-lan` self and `lan1` keep VLAN 1 PVID untagged. |
 | **Leftovers after disable/mode switch** | `zte-iptv-ctl disable` (or the UI stop button) removes the nft table, `pon.*` subifs and bridge VLANs, and restores the `dhcp.lan.dhcp_option_force` snapshot; `nft list tables` should no longer show `zte_iptv_hybrid_iso`. |
 | **Do not mix with old ipoe_bridge** | `ipoe_bridge` moves the LAN port into `br-iptv` and is for pure B-plane passthrough only; A+B dual plane requires `ipoe_bridge_hybrid` so the port stays in `br-lan`. |
 | **Remove old custom scripts** | Old `iptv-hybrid-setup` / `99-iptv-hybrid` / `iptv-hybrid-iso.nft` fight the plugin over the same port/VLANs. Back them up, remove the `firewall.iptv_hybrid_iso` include and the old nft table before migrating. |
 
-## 7. Tested on
+## 7. Hardware test record
 
-Verified on **ZTE F7005TV3 (ZWRT r0-d8a3519, Shanghai Telecom EPON)** after removing the old custom scripts and applying the `ipoe_bridge_hybrid` preset (`pon` / VLAN 85 / multicast VLAN 51 / `lan2` / `auth_type=none` / Option 125 preset):
+Verified on **ZTE F7005TV3 (HW V3.1, ZWRT r0-d8a3519, Shanghai Telecom EPON + Shanghai Telecom A+B dual-plane STB)** after removing the old custom scripts and applying the configuration only through `luci-app-zte-iptv` (`mode=ipoe_bridge_hybrid`):
 
-- one-shot apply works;
-- A-plane STB gets a `192.168.1.x` lease; both `dhcp.lan.dhcp_option_force` and the generated dnsmasq config contain `125,...`;
+- the `ipoe_bridge_hybrid` preset (`pon` / VLAN 85 / multicast VLAN 51 / `lan2` / `auth_type=none` / Option 125 preset) applies on the first try, with all physical ports kept in `br-lan`;
+- the A-plane STB gets a `192.168.1.x` lease; both `dhcp.lan.dhcp_option_force` and the generated dnsmasq config contain `125,...` (Option 125 active);
 - `lan2` captures show VLAN 85 tagged multicast (`233.18.x.x`) and unicast (`30.150.x.x`) traffic; `pon.51` counters keep increasing;
+- **NPU L2 bridge offload**: `/sys/kernel/debug/zx279133-l2br` shows `slot mode=pon l3=0 br=br-lan pon=pon.85 mcast=pon.51 ports=lan2:t(85) vf=1 br_vid=85 ...` (`active_count=2 / pon_active_count=1`); before the fix this slot was `reject ... br_vid=85 ... reason=multi_pon_ports`;
+- IGMP: after an OLT query, the STB IGMPv2 report is visible on `lan2` (VLAN 85 tagged), `pon.85` and `pon.51`;
+- **User-confirmed on hardware (2026-12-26): after the NPU L2 offload fix, VOD, catch-up and continuous live TV work normally**;
 - disable removes `pon.*`, the nft table, VLAN 85 and restores Option 125; re-apply restores everything;
 - `ubus call network reload` keeps state; a simulated `pon.51` hotplug and init boot order both bring `multicast_snooping` back to 0.
 
