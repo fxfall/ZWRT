@@ -117,6 +117,7 @@ button.btn:disabled{opacity:.5;cursor:not-allowed}
   }
   urlEl.textContent = streamUrl;
   rawLink.href = streamUrl;
+  var playerUrl = window.location.origin + streamUrl;
 
   video.addEventListener('error', function () {
     setStatus('视频元素报错（可能浏览器不支持该编码或流中断）。若为 4K HEVC，请使用 PotPlayer / VLC 打开直链。', true);
@@ -137,7 +138,7 @@ button.btn:disabled{opacity:.5;cursor:not-allowed}
       player = window.mpegts.createPlayer({
         type: 'mpegts',
         isLive: true,
-        url: streamUrl
+        url: playerUrl
       }, {
         enableWorker: true,
         enableStashBuffer: false,
@@ -148,7 +149,7 @@ button.btn:disabled{opacity:.5;cursor:not-allowed}
         liveBufferLatencyMinRemain: 0.5
       });
       player.on(window.mpegts.Events.ERROR, function (type, detail, info) {
-        setStatus('播放失败：' + type + ' / ' + detail + (info ? ' (' + info + ')' : '') +
+        setStatus('播放失败：' + type + ' / ' + detail + (info ? ' (' + JSON.stringify(info) + ')' : '') +
           '。若为 4K HEVC 或浏览器不支持该编码，请使用 PotPlayer / VLC 打开下方直链或 M3U。', true);
       });
       player.on(window.mpegts.Events.LOADING_COMPLETE, function () {

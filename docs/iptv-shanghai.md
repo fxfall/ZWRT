@@ -240,7 +240,7 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 ### 9.4 4022 HTTP 入口与 M3U
 
 - `http://<光猫主 LAN IP>:4022/`（`/index.html` 与 `/status` 同页）：状态页，显眼位置提供 M3U 下载/打开链接，并在浏览器中异步加载频道按钮；加载成功后清空“正在加载频道列表...”占位文字，仅当 `playlist.m3u` 不存在或加载失败时显示提示。点击频道按钮打开 `http://<光猫主 LAN IP>:4022/player?url=<流路径>&name=<频道名>`。
-- `http://<光猫主 LAN IP>:4022/player`（`/player.html` 同页，`zte-iptv-msd 1.0.0-r10` 起）：HTML5 网页播放器，使用本机自托管 `/mpegts.min.js`（mpegts.js 1.8.0，Apache-2.0，位于 `/usr/share/zte-iptv-msd/`）＋ MSE 播放 `/rtp/<组播IP>:<端口>` 直播流；页面包含 `<video controls>`、返回频道列表链接、正在播放的频道名与流地址、加载/错误状态、重新连接按钮以及 PotPlayer/VLC 直链和 M3U 链接。仅允许同源 `/rtp/...` 或 `/udp/...` 地址，不依赖公网 CDN。
+- `http://<光猫主 LAN IP>:4022/player`（`/player.html` 同页，`zte-iptv-msd 1.0.0-r10` 起）：HTML5 网页播放器，使用本机自托管 `/mpegts.min.js`（mpegts.js 1.8.0，Apache-2.0，位于 `/usr/share/zte-iptv-msd/`）＋ MSE 播放 `/rtp/<组播IP>:<端口>` 直播流；页面包含 `<video controls>`、返回频道列表链接、正在播放的频道名与流地址、加载/错误状态、重新连接按钮以及 PotPlayer/VLC 直链和 M3U 链接。仅允许同源 `/rtp/...` 或 `/udp/...` 地址，不依赖公网 CDN。传给 mpegts.js 的流地址使用绝对地址（`window.location.origin + streamUrl`），避免 Worker 内 fetch 相对路径报 NetworkError；错误事件用 `JSON.stringify(info)` 展示详情而不是 `[object Object]`。
 - `http://<光猫主 LAN IP>:4022/mpegts.min.js`：自托管 mpegts.js 静态资源（`application/javascript; charset=utf-8`，可缓存 1 天）；`mpegts.LICENSE` 随包安装。
 - `http://<光猫主 LAN IP>:4022/playlist.m3u`（别名 `http://<光猫主 LAN IP>:4022/iptv.m3u`）：每次请求实时读取最新 M3U，返回 `Content-Type: audio/x-mpegurl; charset=utf-8` 与 `Content-Disposition: inline; filename="playlist.m3u"`。在 PotPlayer / VLC 中选择「打开 URL」填入该地址即可加载频道列表；也可直接下载。
 - M3U 为 `#EXTM3U` 标准格式，每条包含 `#EXTINF:-1 tvg-id="..." tvg-chno="..." tvg-name="..." group-title="IPTV",<频道名>` 与 `http://<光猫主 LAN IP>:4022/rtp/<组播IP>:<端口>`；不写死任何频道地址。
@@ -259,7 +259,7 @@ curl -o /tmp/live.ts --max-time 6 http://192.168.1.1:4022/rtp/<组播IP>:<端口
 - `playlist_interval=0` 重启 MSD 后保留旧 M3U 且不会自动请求认证；恢复 `900` 并重启后自动重新拉取；
 - `zte-iptv-ctl apply-msd`、`stop-msd` 后重新启用、模拟 `lan` hotplug（删除 `br-lan.85` 后触发 `ACTION=ifupdate INTERFACE=lan`）均可自动重建 `br-lan.85` / 重启 MSD / 重新拉取播放列表；机顶盒 A 面租约 `192.168.1.210`、A+B 桥接与 NPU L2 slot 保持正常。
 - 授权必要性：无 Cookie/仅 4kLogAuth/缺参数均无法取得频道表，完整 `4kLogAuth → ottauth` 才可拉取 217 频道（详见 9.3）；`curl http://192.168.1.1:4022/playlist.m3u` 匿名返回 200，确认 4022 入口当前无鉴权。
-- 网页播放器/占位修复（2026-12-26）：`GET /` 返回 200；无头 Edge 执行页面 JS 后 DOM 中不再含“正在加载频道列表...”占位文字，频道按钮指向 `/player?url=...&name=...`；`GET /player?url=%2Frtp%2F233.18.204.79%3A5140&name=CCTV-13HD` 与 `GET /mpegts.min.js`（273,227 字节，`application/javascript; charset=utf-8`）均返回 200；`/playlist.m3u` 仍返回 200 与 217 条目，`/rtp/...` 流保持正常。无头浏览器未完成实际画面解码，页面/JS 逻辑已通过本地 mock 与 DOM 验证；浏览器端实际解码能力取决于编码（H.264 通常可播，4K HEVC 可能不支持）。
+- 网页播放器/占位修复（2026-12-26）：`GET /` 返回 200；无头 Edge 执行页面 JS 后 DOM 中不再含“正在加载频道列表...”占位文字，频道按钮指向 `/player?url=...&name=...`；`GET /player?url=%2Frtp%2F233.18.204.79%3A5140&name=CCTV-13HD` 与 `GET /mpegts.min.js`（273,227 字节，`application/javascript; charset=utf-8`）均返回 200；`/playlist.m3u` 仍返回 200 与 217 条目，`/rtp/...` 流保持正常。浏览器复测 CCTV-13HD 页面状态显示“正在播放：CCTV-13HD”，无 NetworkError；无头浏览器未完成实际画面解码，页面/JS 逻辑已通过 DOM 与 mock 验证；浏览器端实际解码能力取决于编码（H.264 通常可播，4K HEVC 可能不支持）。
 
 ### 9.6 已知限制
 
