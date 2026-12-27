@@ -759,7 +759,7 @@ enum fttr_drift_mode {
 	FTTR_DRIFT_OFF = 0,
 	FTTR_DRIFT_ON,		/* stock behaviour */
 	FTTR_DRIFT_MONITOR,	/* read and log, never move an EqD */
-	FTTR_DRIFT_AUTO,	/* on with the 2x receiver, off with a native one */
+	FTTR_DRIFT_AUTO,	/* on where fttr_urx_watched() */
 };
 
 /* zte_fttr.global.dba_mode */
@@ -1012,12 +1012,21 @@ int64_t zx201_dba_confirm_left(const struct fttr_ctx *ctx, int64_t now);
 int zx201_dba_manual_static(struct fttr_ctx *ctx);
 int zx201_dba_test_block(struct fttr_ctx *ctx);
 
-/* Drift control in effect; it was never tried with a native 1.244G receiver */
+/* Receivers whose slaves get drift control, the BIP watch and the second try of
+ * a bad registration: 2x, and native with the setup of the G7615V2. With the
+ * other native setups none of it was ever tried.
+ */
+static inline bool fttr_urx_watched(const struct fttr_ctx *ctx)
+{
+	return ctx->urx_2x || ctx->native_set == FTTR_NATIVE_G7615V2;
+}
+
+/* Drift control in effect */
 static inline uint8_t fttr_drift_mode(const struct fttr_ctx *ctx)
 {
 	if (ctx->cfg.drift_mode != FTTR_DRIFT_AUTO)
 		return ctx->cfg.drift_mode;
-	return ctx->urx_2x ? FTTR_DRIFT_ON : FTTR_DRIFT_OFF;
+	return fttr_urx_watched(ctx) ? FTTR_DRIFT_ON : FTTR_DRIFT_OFF;
 }
 
 /* omci_olt.c */

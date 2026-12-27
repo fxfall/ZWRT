@@ -50,6 +50,8 @@ static struct slave {
 	unsigned int bad;	/* registrations from now on that come out bad */
 	bool quiet;		/* bad, but without BIP errors */
 	bool noisy;		/* BIP errors, but every answer gets through */
+	bool flood;		/* bad: an error in every burst, not every third */
+	bool idle;		/* hardware DBA: only the one OMCC burst per map */
 	bool cut;		/* its light does not arrive */
 	bool gasp;		/* sends a dying gasp */
 	bool hung;		/* sends bursts, but answers no OMCI */
@@ -107,10 +109,13 @@ static int sim_usleep(unsigned int us)
 		for (int i = 0; i < 2; i++) {
 			if (sl[i].st != 5U || sl[i].cut)
 				continue;
+			if (sl[i].idle && ctx.dba_hw &&
+			    regs[ZX201_REG_DTX_SUPERCNT] % FTTR_DBA_FRAMES_PER_MAP)
+				continue;
 			sop++;
 			sl[i].det += !sl[i].uncounted;
 			if (((is_bad(&sl[i]) && !sl[i].quiet) || sl[i].noisy) &&
-			    sop % 3U == 0U)
+			    (sl[i].flood || sop % 3U == 0U))
 				bip++;
 		}
 	}
@@ -1024,6 +1029,101 @@ static void test_hung(bool native, uint8_t dba_mode)
 	       native ? "native" : "2x", dba_mode == FTTR_DBA_HW ? "hardware" : "static", t);
 }
 
+/*
+ * Native receivers. The setup of the G7615V2 has drift control, the BIP watch
+ * and the second try of a bad registration; the others have none of them.
+ */
+static void test_native_recovery(uint8_t set, uint8_t dba_mode, bool idle)
+{
+	const bool v2 = set == FTTR_NATIVE_G7615V2;
+	unsigned int n;
+
+	board(0xffffffffU, set, FTTR_URX_AUTO);
+	hw_start(true, dba_mode);
+	sl[0].idle = idle;
+	assert(fttr_drift_mode(&ctx) == (v2 ? FTTR_DRIFT_ON : FTTR_DRIFT_OFF));
+	ctx.cfg.drift_mode = FTTR_DRIFT_OFF;
+	assert(fttr_drift_mode(&ctx) == FTTR_DRIFT_OFF);
+	ctx.cfg.drift_mode = FTTR_DRIFT_AUTO;
+
+	/* A lone slave in service with a few errors: left alone, not retuned */
+	sl[0].here = true;
+	run(120, false);
+	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED);
+	sl[0].noisy = true;
+	run(600, false);
+	assert(sl[0].regs == 1U && !laser_restarts && !ctx.tune_mono);
+	assert(!ctx.bip_watch_total == !v2);
+
+	/* An error in every burst, but its OMCI still gets through: the laser
+	 * restarts, not more often than the cap while that does not help
+	 */
+	sl[0].flood = true;
+	run(20, false);
+	assert(laser_restarts == v2);
+	run(7200, false);
+	assert(laser_restarts == (v2 ? FTTR_MAX_RELOCKS : 0U) && !ctx.tune_mono);
+	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED);
+
+	/* It helps: one restart */
+	hw_start(true, dba_mode);
+	sl[0].idle = idle;
+	sl[0].here = true;
+	run(120, false);
+	sl[0].bad = 1;
+	sl[0].flood = true;
+	run(20, false);
+	assert(laser_restarts == v2);
+	if (v2) {
+		run(600, false);
+		assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED);
+		assert(sl[0].regs == 2U && laser_restarts == 1U && !ctx.relocks);
+	}
+
+	/* It never gets well and its OMCI hardly gets through: it goes offline
+	 * as silent and comes back by itself, which renews the budget. Alone
+	 * the laser goes on restarting then, but a second slave gets into
+	 * service and ends that.
+	 */
+	hw_start(true, dba_mode);
+	sl[0].idle = idle;
+	sl[0].bad = ~0U;
+	sl[0].flood = true;
+	sl[0].here = true;
+	for (int i = 0; i < 12; i++) {
+		n = laser_restarts;
+		run(600, false);
+		assert(laser_restarts - n <= 2U * FTTR_MAX_RELOCKS_BRINGUP);
+	}
+	assert(v2 ? laser_restarts > FTTR_MAX_RELOCKS : laser_restarts <= FTTR_MAX_RELOCKS);
+	printf("never cured, native receiver, %s setup, %s DBA: %u laser restart(s) in 2 h\n",
+	       zx201_native_profile(&ctx), ctx.dba_hw ? "hardware" : "static", laser_restarts);
+	sl[1].here = true;
+	assert(run(60, true));
+	n = laser_restarts;
+	run(3600, false);
+	assert(laser_restarts == n && sl[1].regs == 1U);
+	assert(ctx.onus[1].state == ONU_STATE_OMCI_SYNCED);
+
+	/* Another slave is in service: the laser stays on, whatever the errors */
+	hw_start(true, dba_mode);
+	sl[0].idle = sl[1].idle = idle;
+	sl[0].here = true;
+	run(60, false);
+	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED);
+	sl[1].bad = 1;
+	sl[1].flood = true;
+	sl[1].here = true;
+	run(200, false);
+	assert(!ctx.rereg_mono == !v2 && !laser_restarts);
+	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED && sl[0].regs == 1U);
+	if (v2)
+		assert(ctx.onus[1].state == ONU_STATE_OMCI_SYNCED && sl[1].regs == 2U);
+	printf("recovery, native receiver, %s setup, %s DBA%s: %s\n", zx201_native_profile(&ctx),
+	       ctx.dba_hw ? "hardware" : "static", idle ? ", OMCC bursts only" : "",
+	       v2 ? "passed" : "off");
+}
+
 int main(void)
 {
 	test_due();
@@ -1051,6 +1151,11 @@ int main(void)
 	board(0xffffffffU, FTTR_NATIVE_G7615V2, FTTR_URX_AUTO);
 	test_no_light(true, FTTR_DBA_STATIC);
 	test_hung(true, FTTR_DBA_STATIC);
+	test_native_recovery(FTTR_NATIVE_G7615V2, FTTR_DBA_STATIC, false);
+	test_native_recovery(FTTR_NATIVE_G7615V2, FTTR_DBA_HW, false);
+	test_native_recovery(FTTR_NATIVE_G7615V2, FTTR_DBA_HW, true);
+	test_native_recovery(FTTR_NATIVE_STOCK, FTTR_DBA_STATIC, false);
+	test_native_recovery(FTTR_NATIVE_LEGACY, FTTR_DBA_STATIC, false);
 	unlink(ZX201_DBA_SAVE);
 	unlink(ZX201_DBA_GUARD);
 	printf("test_rereg: all passed\n");

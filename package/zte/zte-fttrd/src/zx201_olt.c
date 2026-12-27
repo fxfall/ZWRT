@@ -3068,7 +3068,7 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now,
 	bool any_healthy = false;
 	bool ok = true;
 
-	if (!ctx->urx_2x || !online || ctx->relight_pending) {
+	if (!fttr_urx_watched(ctx) || !online || ctx->relight_pending) {
 		ctx->bip_watch_valid = false;
 		ctx->bip_watch_online = 0;
 		ctx->us_bad_ticks = 0;
@@ -3167,6 +3167,26 @@ static void zx201_watch_upstream(struct fttr_ctx *ctx, int64_t mono_now,
 		}
 	}
 	const bool can_relock = relock_onu && (online == 1U || !any_healthy);
+
+	/* A native receiver has nothing to tune. A registration that came out
+	 * bad there has an error in most bursts until the slave registers
+	 * again; a few errors now and then are left alone. The hardware DBA
+	 * grants between one burst per map and one per frame: go by the bursts
+	 * that came in, unless their 16 bit count may have wrapped.
+	 */
+	if (!ctx->urx_2x) {
+		const uint32_t most = frm_delta * online;
+		const uint32_t bursts = ctx->dba_hw && most < 0x10000U ? got : most;
+
+		if (can_relock && frm_delta < 0x10000U && delta > bursts / 2U &&
+		    ctx->us_bad_ticks >= FTTR_TUNE_BAD_TICKS &&
+		    zx201_relock(ctx, relock_onu, mono_now, true)) {
+			*mask_changed = true;
+			ctx->bip_watch_valid = false;
+			ctx->us_bad_ticks = 0;
+		}
+		return;
+	}
 
 	/* Recurring errors soon after a runtime retune indicate a bad sub-bit
 	 * clock phase: relock (subject to exponential backoff) when no other
@@ -3809,7 +3829,7 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		}
 		active = true;
 		/* Not zx201_relock(): the other slave would lose its service */
-		if (ctx->urx_2x && fttr_rereg_due(o, mono_now) &&
+		if (fttr_urx_watched(ctx) && fttr_rereg_due(o, mono_now) &&
 		    zx201_other_onu_in_service(ctx, o)) {
 			o->reregs++;
 			o->rereg_mono = mono_now;
