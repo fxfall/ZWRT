@@ -2693,6 +2693,7 @@ write_runtime_singbox_json_to() {
 
 	local out="${dst_json}.next.$$"
 	if ! synth_err="$(
+		umask 077
 		PRISM_PID="$$" \
 		PRISM_SRC_PROFILE="$src_profile" \
 		PRISM_DST_JSON="$out" \

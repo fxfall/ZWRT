@@ -822,12 +822,23 @@ if (dp_mode == 'hybrid') {
 	});
 }
 
-push(inbounds, {
+let mixed_in = {
 	type: 'mixed',
 	tag: 'mixed-in',
 	listen: listen_addr,
 	listen_port: mixed_port
-});
+};
+
+if ('socks_auth' in src) {
+	let auth = src.socks_auth;
+	if (type(auth) != 'object' || type(auth.username) != 'string' ||
+	    type(auth.password) != 'string' || !length(auth.username) || !length(auth.password)) {
+		warn("Invalid socks_auth credentials\n");
+		exit(1);
+	}
+	mixed_in.users = [{ username: auth.username, password: auth.password }];
+}
+push(inbounds, mixed_in);
 
 push(inbounds, {
 	type: 'direct',
