@@ -3,7 +3,8 @@
  * Device Tree for ZTE ZXHN G301 (ZX279132 quad-core A53, vid=163,
  * 1 GiB DDR, 256 MiB SPI-NAND W25N02KVZEIR, 2K page / 128K erase).
  *
- * PROBE-ONLY profile for initramfs.itb RAM boot (IMAGES := in zte_g301.mk).
+ * Sysupgrade-capable profile: ZWRT partition layout after mtd5 `dbus`,
+ * first 23 MiB OEM region (u-boot..dbus) stays read-only.
  * Confirmed from OEM stock_fdt.dtb, /proc/cmdline, /proc/mtd, /proc/iomem:
  *   - mem=1024M patch=bef80000, vid=163, bootm 0x88000240#conf@132SG
  *   - part@256 layout, 0x00000000..0x01700000 (23 MiB) factory RO region
@@ -20,7 +21,10 @@
  *     by experiment (Linux gpio sweep + U-Boot zwrtkey/mw), cross-checked
  *     against the OEM zxic LED table shared with HX5-FM1Pro.
  *   - 2.5G PHY / PON BOSA GPIOs intentionally omitted (no guessed pins).
- * All partitions are declared read-only; no flash writes are permitted.
+ * The first 23 MiB OEM region is declared read-only; ZWRT kernel/rootfs/
+ * rootfs_data partitions are writable for sysupgrade (persistence verified
+ * on live hardware: ubinfo -a, /overlay writable, power-cycle and repeated
+ * sysupgrade with settings kept).
  *
  * Crash pins ("雷脚", GPIOs that freeze/reboot the SoC when poked raw):
  *   Determined experimentally on live hardware (Linux gpio sweep, raw GPIO
@@ -254,8 +258,10 @@
 
 			/*
 			 * Exact copy of OEM stock_fdt.dtb "part@256" layout
-			 * (verified byte-identical on both G301 units, incl. /proc/mtd).
-			 * 256 MiB flash. Probe profile keeps every partition read-only.
+			 * (verified byte-identical on both G301 units, incl. /proc/mtd)
+			 * up to `dbus`; 256 MiB flash. Partitions after `dbus` follow
+			 * the ZWRT layout (same shape as upstream G100/G7615) to enable
+			 * sysupgrade; the first 23 MiB OEM region stays read-only.
 			 */
 			partition@0 {
 				label = "u-boot";
@@ -294,37 +300,32 @@
 			};
 
 			/*
-			 * OEM A/B slots after `dbus` (OEM part@256 layout).
-			 * Probe profile: all read-only, no sysupgrade yet.
+			 * ZWRT layout (byte-identical to the ZWRT U-Boot DTS
+			 * partitions after `dbus`; replaces the OEM A/B slots
+			 * kernel1/kernel2/framework/framework1/plugin_data so
+			 * sysupgrade can flash kernel+rootfs+rootfs_data).
+			 * Upstream G100 (256 MiB) and G7615 use the same shape.
 			 */
 			partition@1700000 {
-				label = "kernel1";
-				reg = <0x01700000 0x03000000>;
+				label = "kernel";
+				reg = <0x01700000 0x00c00000>;
+			};
+
+			partition@2300000 {
+				label = "bootmeta";
+				reg = <0x02300000 0x00100000>;
 				read-only;
 			};
 
-			partition@4700000 {
-				label = "kernel2";
-				reg = <0x04700000 0x03000000>;
-				read-only;
+			partition@2400000 {
+				compatible = "linux,ubi";
+				label = "rootfs";
+				reg = <0x02400000 0x06800000>;
 			};
 
-			partition@7700000 {
-				label = "framework";
-				reg = <0x07700000 0x01000000>;
-				read-only;
-			};
-
-			partition@8700000 {
-				label = "framework1";
-				reg = <0x08700000 0x01000000>;
-				read-only;
-			};
-
-			partition@9700000 {
-				label = "plugin_data";
-				reg = <0x09700000 0x06800000>;
-				read-only;
+			partition@8c00000 {
+				label = "rootfs_data";
+				reg = <0x08c00000 0x07300000>;
 			};
 
 			partition@ff00000 {
