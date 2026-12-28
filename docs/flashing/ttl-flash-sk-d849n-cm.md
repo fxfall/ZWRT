@@ -1,21 +1,21 @@
-# Skyworth SK-D849N CM（中国移动 Wi-Fi 6 光猫）TTL 刷机教程【仅内存版】
+# Skyworth SK-D849N CM（中国移动 Wi-Fi 6 光猫）TTL / TFTP 刷机教程
 
-- **适用机型**：Skyworth SK-D849N CM（中国移动，`vid=2`，双频 MT7916AN Wi-Fi 6）— **🧪 仅内存版（首版 PR 仅提供内存引导包）**
+- **适用机型**：Skyworth SK-D849N CM（中国移动，`vid=2`，双频 MT7916AN Wi-Fi 6）— **🟢 已验证（闪存持久化与救砖回退均已在真机通过）**
 - **Target Profile**：`skyworth_sk-d849n-cm`
 - **硬件规格**：`ZX279133`（双核 A53 @ 1.0 GHz）、512 MiB DDR3（含 32 MiB Wi-Fi WOE 预留 @ `0x93000000` 与 576 KiB EL3 secmon @ `0x9ff70000`）、256 MiB SPI-NAND、GPON/XG-PON + 1× 2.5G (`RTL8226/RTL8221B` C45 @ MDIO1 PHY5) + 3× 1G（内部 GE PHY `0xb..0xd`）+ 双 USB + 双路 PCIe MT7916AN Wi-Fi 6
 - **引导特点**：原厂 `zxboot` 纯 FIT `kernel1` 槽（`32 MiB @ 0x02200000`）+ 196 MiB 跨段拼接动态 UBI（`ubiconcat0` `32M @ 0x00200000` 回收原 `kernel0` + `ubiconcat1` `164M @ 0x05c00000` 合并 `phoneapp0/1`、`osgi0/1`、`plugin_data`、`awifi`），分区偏移与 SK-D847N 完全一致；`kernel0` 被格式化为 UBI 后原厂 `zxboot` 自动跳过并直启 `kernel1`，**无需修改 U-Boot 环境变量**
-- **当前阶段说明**：按上游新机型准入规范，首版 PR 将 `IMAGES :=` 清空，**只产出 `initramfs.itb` 内存引导包**；闪存持久化包（`squashfs-sysupgrade.bin`）待真机完成写入与救砖回退验证后再放开
+- **当前阶段说明**：真机已完成 U-Boot TFTP 写入、系统内 `sysupgrade` 升级与系统还原/救砖回退验证，`zwrt-ppu-selftest --all --json` 为 9 PASS / 0 FAIL / 1 SKIP；现已开放 `initramfs.itb` 与 `squashfs-sysupgrade.bin`
 
 ---
 
-## 一、所需固件文件（首版仅内存版）
+## 一、所需固件文件
 
 | 用途 | 文件名 |
 | :--- | :--- |
 | **1. 内存引导包**（放进 TFTP 目录） | `immortalwrt-zte-zx279133-skyworth_sk-d849n-cm-initramfs.itb` |
 
 > [!NOTE]
-> 当前 PR 阶段不生成 `squashfs-sysupgrade.bin`（`IMAGES :=`），上表仅需内存引导包；请勿使用其他机型的 `sysupgrade.bin` 写入本机。
+> 首次刷写请先用 `initramfs.itb` 内存引导确认硬件正常，再在系统内通过 `squashfs-sysupgrade.bin` 写入 NAND；请勿使用其他机型的 `sysupgrade.bin` 写入本机。
 
 ---
 
@@ -100,5 +100,5 @@ done
 
 ## 六、当前状态与后续验证
 
-- 本机型为**新增社区适配**：DTS 的分区表、LED/按键映射与光口极性依据本机原厂 DTB（`leds_2` / `keys` / `pon_plat`）整理；当前 PR 阶段**尚未完成真机闪存持久化与救砖回退验证**，因此按规范仅开放 `initramfs.itb` 内存引导。
-- 欢迎有真机的用户反馈 `cat /proc/mtd`、串口启动日志与 `zwrt-ppu-selftest --all` 结果；完成写入与回退验证后将另行提交放开 `sysupgrade.bin` 的 PR。
+- 本机型为**新增社区适配**：DTS 的分区表、LED/按键映射与光口极性依据本机原厂 DTB（`leds_2` / `keys` / `pon_plat`）整理；真机已完成 U-Boot TFTP 写入、系统内升级与系统还原/救砖回退验证，`/proc/mtd` 与 DTS 分区偏移逐项一致，6 个原厂只读分区未被改写。
+- 欢迎继续反馈 PON 注册、Wi-Fi 校准与各 LED/按键在实机上的表现（提交日志请先脱敏 SN / LOID / MAC / 宽带密码）。
