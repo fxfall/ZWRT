@@ -4,7 +4,7 @@
 
     python3 target/linux/zte/tests/test_sqm_wan_telemetry.py <patched kernel tree>
 
-Compile the driver's sampler, PON port mapping and telemetry ABI with the
+Compile the driver's sampler, port shaper check, PON mapping and telemetry ABI with the
 host compiler ($CC, default cc). Synthetic RED registers record every read.
 Only an active WAN can contribute to upstream queue depth. Moving a port
 into a bridge must stop those reads at the next fresh sample.
@@ -34,11 +34,14 @@ def pick(text, pattern):
 
 qos, hdr = read(D, "zx279133-qos.c"), read(D, "zx279133.h")
 uapi = read(T, "include/uapi/linux/zte_npu_ctl.h")
-defines = pick(read(D, "zx279133-qos.h"), r"^#define ZX279133_QOS_SSCH_PORTS\b[^\n]*\n")
+defines = pick(read(T, "include/linux/zte_nppt_native.h"), r"^#define ZTE_NPPT_SHAPER_PORT\b[^\n]*\n")
+for name in ("ZX279133_QOS_SSCH_PORTS", "ZX279133_QOS_PORT_PON", "ZX279133_QOS_PORTS"):
+    defines += pick(read(D, "zx279133-qos.h"), r"^#define %s\b[^\n]*\n" % name)
 for name in ("ZTE_NPU_CTL_VERSION", "ZTE_NPU_QOS_TELEM_F_HW_READY", "ZTE_NPU_QOS_TELEM_F_RED_VALID"):
     defines += pick(uapi, r"^#define %s\b[^\n]*\n" % name)
 abi = pick(uapi, r"^struct zte_npu_qos_telemetry \{.*?^\};\n")
 port = pick(hdr, r"^static inline u8 zx279133_pon_hw_port\([^;{}]*\)\n\{.*?^\}\n")
+shaped = pick(qos, r"^bool zx279133_qos_port_shaped\([^;{}]*\)\n\{.*?^\}\n")
 sample = pick(qos, r"^int zx279133_qos_sample_telemetry\([^;{}]*\)\n\{.*?^\}\n")
 
 PRE = r"""
@@ -84,7 +87,6 @@ typedef u16 __u16; typedef u32 __u32; typedef u64 __u64;
 #define netif_is_bridge_port(d) ((d)->bridged)
 #define zx279133_qos_dev_tx_bytes(d) ((d)->tx_bytes)
 #define zx279133_qos_enabled() (enabled)
-#define zx279133_qos_port_shaped(e, i) ((e)->usb.shaped && (i) == 0)
 #define ktime_get_ns() (now_ns_fake)
 
 struct net_device {
@@ -99,9 +101,11 @@ struct zx279133_eth {
 	u8 primary_xmac_index, primary_hw_port, pon_mode;
 	bool has_pon_port, primary_link_up, hardware_prepared, multi_port_mode;
 	bool red_prepared, ppu_sqm_ext_active, zx201_tagging, ssch_prepared, usch_prepared;
-	struct { struct net_device *usb_ndev; bool smac0_active, shaped; } usb;
+	struct { struct net_device *usb_ndev; bool smac0_active; } usb;
 	struct { struct net_device *ndev; u8 hw_port, mac_index; bool opened, link_up; } phys_ports[4];
 	struct {
+		struct { struct { bool applied, configured; } status; }
+			policy[ZX279133_QOS_PORTS][ZTE_NPPT_SHAPER_PORT + 1];
 		int telem_lock, telem_readers, telem_wq;
 		bool telem_cached, telem_hw_open;
 		u32 telem_cached_epoch, telem_epoch;
@@ -135,6 +139,12 @@ POST = r"""
 static struct net_device pon, xmac, lan, ge, usb, companion;
 static struct zx279133_eth e;
 static struct zte_npu_qos_telemetry s;
+
+static void shape(u8 slot, bool applied)
+{
+	e.qos.policy[slot][ZTE_NPPT_SHAPER_PORT].status.configured = true;
+	e.qos.policy[slot][ZTE_NPPT_SHAPER_PORT].status.applied = applied;
+}
 
 static void reset(void)
 {
@@ -241,7 +251,8 @@ int main(void)
 	puts("-- USB keeps byte counters while SMAC0 is active but unavailable");
 	reset();
 	e.multi_wan_ports = 0;
-	e.usb.smac0_active = e.usb.shaped = true;
+	e.usb.smac0_active = true;
+	shape(0, true);
 	e.usb.usb_ndev = &usb;
 	usb.carrier = false;
 	expect(0, 0, 0);
@@ -267,6 +278,11 @@ int main(void)
 	next_sample();
 	expect(55, 66, 16);
 	CHECK(!readq[11]);
+	e.multi_wan_ports |= BIT(0);
+	shape(ZX279133_QOS_PORT_PON, true);
+	next_sample();
+	expect(22, 66, 128);
+	CHECK(s.ul_tx_bytes == 100 && !readq[363]);
 
 	puts("-- ZX279133 uses PON port 6, XMAC0 and direct Ethernet");
 	reset();
@@ -294,11 +310,72 @@ int main(void)
 	next_sample();
 	expect(22, 66, 136);
 
+	puts("-- LAN download shaper, queue caps and staged uplink do not select a WAN");
+	reset();
+	e.multi_wan_ports |= BIT(3);
+	shape(4, true);
+	e.qos.policy[2][3].status.applied = true;
+	shape(ZX279133_QOS_PORT_PON, false);
+	expect(66, 44, 136);
+	CHECK(s.ul_tx_bytes == 500 && s.dl_tx_bytes == 200);
+
+	puts("-- the shaped PON ignores a busy backup, even while offline");
+	shape(ZX279133_QOS_PORT_PON, true);
+	ge.tx_bytes = 1250000000ULL;
+	next_sample();
+	expect(22, 44, 128);
+	CHECK(!readq[339] && s.ul_tx_bytes == 100 && s.dl_tx_bytes == 200);
+	pon.carrier = false;
+	next_sample();
+	expect(0, 0, 0);
+	CHECK(s.ul_tx_bytes == 100 && s.dl_tx_bytes == 200);
+
+	puts("-- move the shaper to GE, keep counters stable over role and bridge changes");
+	pon.carrier = true;
+	shape(ZX279133_QOS_PORT_PON, false);
+	shape(2, true);
+	next_sample();
+	expect(66, 44, 16);
+	CHECK(!readq[11] && s.ul_tx_bytes == ge.tx_bytes);
+	e.multi_wan_ports = BIT(3);
+	ge.bridged = true;
+	next_sample();
+	expect(0, 0, 0);
+	CHECK(s.ul_tx_bytes == ge.tx_bytes);
+	e.multi_wan_ports |= BIT(6);
+	pon.tx_bytes = 2500000000ULL;
+	ge.bridged = false;
+	next_sample();
+	expect(66, 44, 16);
+	CHECK(s.ul_tx_bytes == ge.tx_bytes && s.dl_tx_bytes == 200);
+
+	puts("-- an XMAC shaper excludes both unshaped PON and GE, including on link loss");
+	reset();
+	e.multi_wan_ports |= BIT(3) | BIT(5);
+	shape(4, true);
+	expect(44, 0, 8);
+	CHECK(s.ul_tx_bytes == 200 && !s.dl_tx_bytes && !readq[11] && !readq[339]);
+	xmac.carrier = e.primary_link_up = false;
+	next_sample();
+	expect(0, 0, 0);
+	CHECK(s.ul_tx_bytes == 200 && !s.dl_tx_bytes);
+	shape(4, false);
+	next_sample();
+	expect(66, 0, 128);
+	CHECK(s.ul_tx_bytes == 700 && !s.dl_tx_bytes);
+
 	puts("-- mixed PON, XMAC, SMAC and USB, no duplicate reads");
 	reset();
 	e.multi_wan_ports = BIT(6) | BIT(3) | BIT(5);
-	e.usb.smac0_active = e.usb.shaped = true;
+	e.usb.smac0_active = true;
 	e.usb.usb_ndev = &usb;
+	shape(0, true);
+	expect(11, 0, 8);
+	CHECK(s.ul_tx_bytes == 500 && !s.dl_tx_bytes);
+	shape(2, true);
+	shape(4, true);
+	shape(ZX279133_QOS_PORT_PON, true);
+	next_sample();
 	expect(66, 0, 144);
 	CHECK(s.usch_red_qlen_sum == 143 && s.ul_tx_bytes == 1200);
 	pon.running = false;
@@ -306,6 +383,20 @@ int main(void)
 	next_sample();
 	expect(44, 0, 16);
 	CHECK(!readq[11] && !readq[339]);
+
+	puts("-- ambiguous USB / GE slot is never charged to either direction");
+	reset();
+	e.multi_wan_ports = BIT(3);
+	e.phys_ports[0].mac_index = 0;
+	e.usb.smac0_active = true;
+	e.usb.usb_ndev = &usb;
+	shape(0, true);
+	expect(0, 0, 0);
+	CHECK(!s.ul_tx_bytes && s.dl_tx_bytes == 200);
+	e.multi_wan_ports = 0;
+	next_sample();
+	expect(0, 0, 0);
+	CHECK(!s.ul_tx_bytes && s.dl_tx_bytes == 200);
 
 	puts("-- unavailable WAN, invalid slots and bridge membership");
 	reset(); e.multi_wan_ports = 0; expect(0, 0, 0);
@@ -388,7 +479,7 @@ with tempfile.TemporaryDirectory() as tmp:
     c = os.path.join(tmp, "test.c")
     exe = os.path.join(tmp, "test.exe" if os.name == "nt" else "test")
     with open(c, "w", encoding="utf-8") as f:
-        f.write(PRE + defines + abi + port + sample + POST)
+        f.write(defines + PRE + abi + port + shaped + sample + POST)
     flags = ["-std=gnu11", "-Wall", "-Wextra", "-Werror"]
     if os.name != "nt":
         flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
