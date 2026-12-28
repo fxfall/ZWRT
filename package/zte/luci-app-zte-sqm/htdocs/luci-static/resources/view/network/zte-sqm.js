@@ -5138,8 +5138,22 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 				? _('Requires active queue splitting in smart mode. Unclassified UDP flows with both ports above 1023 move to Q2 after two consecutive samples of low-rate, small packets in both directions. Priority is withdrawn if traffic grows or hardware counters become unavailable.')
 				: _('The kernel did not report support for UDP small-packet priority.'));
 		o.default = '0';
-		if (!sparseSupported)
+		if (!sparseSupported || self.isReadOnly())
 			o.readonly = true;
+		/* Match zc_uci_get_bool() before Flag compares the value with '1'. */
+		o.load = function(section_id) {
+			var value = uci.get('sqm-npu', section_id, 'sparse_udp');
+			return /^(1|true|yes|on|enabled)$/i.test(value || '') ? '1' : '0';
+		};
+		/* Flag.parse() also writes disabled widgets. Preserve saved preferences
+		 * across older kernels and unrelated edits, including nonnumeric values. */
+		var parseSparse = o.parse;
+		o.parse = function(section_id) {
+			if (this.readonly || this.map.readonly || self.isReadOnly() ||
+			    !this.getUIElement(section_id) || this.formvalue(section_id) === this.cfgvalue(section_id))
+				return Promise.resolve();
+			return parseSparse.call(this, section_id);
+		};
 
 		o = s.taboption('advanced', form.ListValue, 'trust_dscp', _('LAN DSCP trust policy'),
 			'开启后仅在队列划分生效且未命中 OAF 规则时参考内网终端 DSCP（EF/CS6→Q0、CS5/AF4→Q1、CS4/AF3→Q2、AF1→Q6、CS1/LE→Q7）。');
