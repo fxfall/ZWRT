@@ -65,7 +65,7 @@
 	model = "ZTE ZXHN G100L (China Unicom)";
 	compatible = "zte,g100l-cu", "zte,zxhn-g100l-cu", "zte,zx279133";
 
-	/* Candidate: reset button GPIO carried over from vid=77 G7615V2. */
+	/* button-reset carried over from vid=77 G7615V2; wps/wlan probed on G100L OEM GPIO input registers. */
 	keys {
 		compatible = "gpio-keys";
 
@@ -73,6 +73,20 @@
 			label = "reset";
 			gpios = <&gpio1 9 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+
+		button-wlan {
+			label = "wlan";
+			gpios = <&gpio1 14 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RFKILL>;
 			debounce-interval = <60>;
 		};
 	};
@@ -84,14 +98,14 @@
 		led-upgrade = &led_power;
 	};
 
-	/* Candidate: LED GPIOs carried over from vid=77 G7615V2. */
+	/* Power/WLAN LEDs swapped vs G7615V2: verified on real G100L hardware (gpio1.13 = WLAN). */
 	leds {
 		compatible = "gpio-leds";
 
 		led_power: led-power {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_POWER;
-			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
 			default-state = "on";
 		};
 
@@ -112,7 +126,7 @@
 		led-wlan {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WLAN;
-			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
+			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
 			linux,default-trigger = "phy0tpt";
 			default-state = "off";
 		};
@@ -415,16 +429,12 @@
 			partition@1700000 {
 				label = "kernel";
 				reg = <0x01700000 0x01000000>;
-				/* Keep read-only until U-Boot bootcmd & flash rollback are verified */
-				read-only;
 			};
 
 			partition@2700000 {
 				compatible = "linux,ubi";
 				label = "ubi";
 				reg = <0x02700000 0x0d800000>;
-				/* Keep read-only until U-Boot bootcmd & flash rollback are verified */
-				read-only;
 			};
 
 			partition@ff00000 {
