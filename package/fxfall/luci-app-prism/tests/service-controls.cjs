@@ -39,7 +39,10 @@ async function fixture(running = false, settings = {}) {
 			Object.assign(values, state.remote);
 		},
 		callLoad: async () => { await rpcCall('get'); return { config: state.remote }; },
-		callApply: () => rpcCall('apply'),
+		callApply: async () => {
+			if (state.lostReply === 'apply') state.pending = {};
+			await rpcCall('apply');
+		},
 		callConfirm: async () => { await rpcCall('confirm'); state.pending = {}; },
 		callSet: async (p, s, options) => {
 			await rpcCall('set');
@@ -217,24 +220,43 @@ async function main() {
 	busy.fields.enabled = '0';
 	await busy.click('重载防火墙');
 	assert(!busy.calls.includes('fw_reload'));
-	const retry = await fixture();
-	retry.fault = 'apply';
-	await retry.click('硬件加速与遥测');
-	retry.hw.npu_offload = '0';
-	await retry.click('保存并应用');
-	retry.fault = '';
-	await retry.click('保存并应用');
-	assert(retry.notified && retry.calls.includes('confirm'));
-	const rollback = await fixture(true);
-	rollback.fault = 'confirm';
-	await rollback.click('硬件加速与遥测');
-	rollback.hw.sec_offload = '0';
-	await rollback.click('保存并应用');
-	rollback.fault = '';
-	rollback.calls.length = 0;
-	await rollback.click('停止服务');
-	assert.deepEqual(rollback.calls.slice(0, 3), ['stop', 'wait', 'stop']);
-	assert(rollback.ok && rollback.fields.enabled === '0');
+	for (const stop of ['none', 'failed', 'stopped', 'other-edit']) {
+		const retry = await fixture();
+		retry.fault = 'apply';
+		await retry.click('硬件加速与遥测');
+		retry.hw.npu_offload = '0';
+		await retry.click('保存并应用');
+		retry.fault = stop === 'failed' ? 'stop' : '';
+		if (stop !== 'none') {
+			await retry.click('停止服务');
+			assert.equal(retry.ok, stop !== 'failed');
+			await retry.click('硬件加速与遥测');
+		}
+		if (stop === 'other-edit')
+			retry.pending.prism.push(['set', 'config', 'sec_offload', '0']);
+		retry.fault = '';
+		retry.calls.length = 0;
+		await retry.click('保存并应用');
+		if (stop === 'other-edit')
+			assert(!retry.notified && !retry.calls.includes('apply'));
+		else
+			assert(retry.notified && retry.calls.includes('confirm'), stop);
+	}
+	for (const phase of ['apply', 'confirm']) {
+		const rollback = await fixture(true);
+		rollback.lostReply = rollback.fault = phase;
+		await rollback.click('硬件加速与遥测');
+		rollback.hw.sec_offload = '0';
+		await rollback.click('保存并应用');
+		rollback.fault = '';
+		rollback.calls.length = 0;
+		await rollback.click('保存并应用');
+		assert(!rollback.notified && !rollback.calls.includes('save'));
+		rollback.calls.length = 0;
+		await rollback.click('停止服务');
+		assert.deepEqual(rollback.calls.slice(0, 3), ['stop', 'wait', 'stop']);
+		assert(rollback.ok && rollback.fields.enabled === '0');
+	}
 	console.log('Prism LuCI: 128 flag combinations, stale tabs, pending changes, RPC errors and controls passed');
 }
 main().catch(err => { console.error(err); process.exitCode = 1; });

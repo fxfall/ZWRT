@@ -87,8 +87,6 @@ return view.extend({
 		// Flag.parse() writes even unchanged values. Check the view's snapshot
 		// before writing so an older tab cannot overwrite a more recent edit.
 		var checkForm = async function(section, quick) {
-			if (retry && Date.now() < retry.until)
-				throw new Error(_('上次提交尚未确认，请等待 10 秒回滚后再试。'));
 			var current = await uci.callLoad('prism');
 			if (!current.config || section.children.some(function(o) {
 				return JSON.stringify(current.config[o.option]) !== JSON.stringify(loaded[o.option]);
@@ -96,11 +94,15 @@ return view.extend({
 				throw new Error(_('配置已在其他页面更改，请刷新后重试。'));
 
 			var edited = new Set();
-			if (!quick)
-				return edited;
-			var pending = (await callChanges()).prism || [];
+			var pending = quick ? (await callChanges()).prism || [] : [];
+			var sameRetry = retry && retry.main === (section === s) &&
+				retry.changes === JSON.stringify(pending);
+			// A refused apply leaves the exact delta staged. A lost reply can
+			// mean rpcd consumed it and started its rollback timer.
+			if (retry && Date.now() < retry.until && (retry.applied || !sameRetry))
+				throw new Error(_('上次提交尚未确认，请等待 10 秒回滚后再试。'));
 			if (pending.some(function(c) { return ownsOption(section, c); })) {
-				if (!retry || retry.main !== (section === s) || retry.changes !== JSON.stringify(pending))
+				if (!sameRetry)
 					throw new Error(_('此表单已有待应用的更改，请先在 LuCI 中核对并应用或撤销。'));
 				pending.forEach(function(c) { edited.add(c[2]); });
 			}
@@ -135,12 +137,14 @@ return view.extend({
 
 				// uci.apply() resolves before its delayed confirm request. Wait for
 				// both RPCs before reporting success or clearing the indicator.
-				retry = { main: section === s, changes: JSON.stringify(changes.prism), until: 0 };
+				retry = { main: section === s, changes: JSON.stringify(changes.prism), applied: false, until: 0 };
 				return uci.callApply(10, true).then(function() {
-					return uci.callConfirm().catch(function() {
-						retry.until = Date.now() + 10000;
-						throw new Error(_('无法确认配置，系统可能在 10 秒后回滚。请稍后刷新页面核对。'));
-					});
+					retry.applied = true;
+					return uci.callConfirm();
+				}).catch(function(err) {
+					retry.until = Date.now() + 10000;
+					throw new Error(_('无法确认配置，系统可能在 10 秒后回滚。请稍后刷新页面核对。') +
+						(err && err.message ? ' ' + err.message : ''));
 				}).then(function() {
 					retry = null;
 					if (ui.changes)
@@ -211,11 +215,12 @@ return view.extend({
 						return api.showResultModal(_('配置已提交'), true, _('请稍后查看服务状态。'));
 				}
 
+				var rollback = act === 'stop' ? retry : null;
 				var res = await api.action(act, '', '');
-				if (act === 'stop' && retry && retry.until) {
+				if (rollback && rollback.until) {
 					// A pending rpcd rollback can restore enabled=1 after a
 					// successful stop. Stop immediately, then verify past expiry.
-					var delay = retry.until + 1000 - Date.now();
+					var delay = rollback.until + 1000 - Date.now();
 					if (delay > 0) {
 						api.showBusyModal(_('服务控制'), _('正在等待配置回滚结束，随后核对停止状态…'));
 						await new Promise(function(resolve) { setTimeout(resolve, delay); });
@@ -223,7 +228,9 @@ return view.extend({
 					var live = await api.status().catch(function() { return null; });
 					if (!live || live.enabled !== false || live.running)
 						res = await api.action('stop', '', '');
-					retry = null;
+					// Stop ends the rollback wait. A refused apply may still
+					// have our exact form changes staged for a retry.
+					rollback.until = 0;
 				}
 				if (!res || res.ok !== true)
 					return api.showResultModal(_('服务操作失败'), false, (res && res.error) || _('请前往“运行诊断”查看详细日志。'));
