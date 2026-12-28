@@ -14,9 +14,12 @@ const start = source.indexOf('var sparseSupported = ');
 const end = source.indexOf("o = s.taboption('advanced', form.ListValue, 'trust_dscp'", start);
 assert.ok(start >= 0 && end > start, 'Missing sparse UDP option block');
 const setup = new vm.Script('var o;\n' + source.slice(start, end) + '\no;', { filename: file });
+const auditFile = path.join(__dirname, '../htdocs/luci-static/resources/zte-sqm/audit.js');
+const audit = new vm.Script('(function() {\n' + fs.readFileSync(auditFile, 'utf8') +
+	'\n})().methods', { filename: auditFile });
 
 async function check(saved, expected) {
-	const box = {}, help = {}, writes = [];
+	const box = { setValue(v) { this.checked = v === '1'; } }, help = {}, writes = [];
 	const field = { querySelector: s => s === 'input[type="checkbox"]' ? box : help };
 	const self = {
 		lastStatus: {},
@@ -26,7 +29,10 @@ async function check(saved, expected) {
 	const flag = {
 		map: {},
 		getUIElement: () => box,
-		cfgvalue: () => initial,
+		cfgvalue(sid, value) {
+			if (value != null) cached = value;
+			return cached;
+		},
 		formvalue: () => box.checked ? '1' : '0',
 		// Flag.parse calls UCI write/remove even for disabled widgets.
 		parse() { writes.push(this.formvalue()); }
@@ -34,9 +40,9 @@ async function check(saved, expected) {
 	const s = { taboption(tab, type, key) { assert.equal(key, 'sparse_udp'); return flag; } };
 	const uci = { get: () => saved };
 	const option = setup.runInNewContext({ self, s, uci, form: { Flag: flag }, _: t => t });
-	const initial = await option.load('wan');
-	assert.equal(initial, expected);
-	box.checked = initial === '1';
+	let cached = await option.load('wan');
+	assert.equal(cached, expected);
+	box.setValue(cached);
 	assert.equal(box.disabled, true);
 	const unavailable = help.textContent;
 
@@ -69,6 +75,45 @@ async function check(saved, expected) {
 	assert.equal(box.disabled, false);
 	await option.parse('wan');
 	assert.deepEqual(writes, [expected === '1' ? '0' : '1']);
+
+	// Rollback replaces both the draft and the comparison value, even for old snapshots.
+	const calls = [];
+	let confirm;
+	const methods = audit.runInNewContext({
+		uci, baseclass: { extend: obj => obj }, _: t => t,
+		ui: { showModal() {}, hideModal() {}, addTimeLimitedNotification() {}, addNotification() { calls.push('warn'); } },
+		fs: { async exec(path, args) { calls.push(args[0]); return { code: 0 }; } },
+		E(tag, attrs) {
+			if (tag === 'button' && attrs.class.includes('cbi-button-action')) confirm = attrs.click;
+			return { style: {} };
+		}
+	});
+	uci.unload = config => calls.push(config);
+	self.withSession = args => args;
+	self.fetchPanelData = () => calls.push('status');
+	self.wanSection = { map: { async render() {
+		if (saved === null) throw new Error('UCI reload failed');
+		box.setValue(option.cfgvalue('wan', await option.load('wan')));
+		calls.push('render');
+	} } };
+	writes.length = 0;
+	for (const [value, enabled] of [['on', true], [undefined, false], ['1', true], ['0', false]]) {
+		saved = value;
+		box.checked = !enabled;
+		methods.confirmRollback.call(self, { id: 1, snapshot: true });
+		await confirm();
+		assert.deepEqual(calls.splice(0), ['history-rollback', 'sqm-npu', 'render', 'status']);
+		assert.equal(box.checked, enabled);
+		assert.equal(cached, enabled ? '1' : '0');
+		await option.parse('wan');
+		assert.deepEqual(writes, []);
+	}
+	saved = null; // A failed reload must not clear a draft.
+	box.checked = true;
+	methods.confirmRollback.call(self, { id: 2, snapshot: true });
+	await confirm();
+	assert.deepEqual(calls, ['history-rollback', 'sqm-npu', 'warn', 'status']);
+	assert.equal(box.checked, true);
 }
 
 Promise.all([

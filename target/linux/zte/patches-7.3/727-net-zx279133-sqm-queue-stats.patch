@@ -384,7 +384,7 @@
  	if (had_probe)
  		atomic_dec(&sqm->active_probes);
  }
-@@ -4568,6 +4657,223 @@
+@@ -4568,6 +4657,230 @@
  }
  EXPORT_SYMBOL_GPL(nf_flow_sqm_stamp_skb);
  
@@ -395,6 +395,7 @@
 + * doing arithmetic, including on a bad hardware read.
 + */
 +#define NF_SQM_SPARSE_POLLS	2U
++#define NF_SQM_SPARSE_REBASE	0xffU
 +/* Non-aggregate tables run a three-second sweep, plus GC jitter. */
 +#define NF_SQM_SPARSE_MAX_SEC	4UL
 +#define NF_SQM_SPARSE_MAX_AGE	(NF_SQM_SPARSE_MAX_SEC * HZ)
@@ -456,12 +457,18 @@
 +	rcu_read_lock();
 +	sqm = rcu_dereference(nf_ct_net(flow->ct)->ft.sqm);
 +	polls = READ_ONCE(flow->sqm_probe_polls);
-+	/* Keep the clock aligned with counter reads even on a rejected poll. */
 +	last = READ_ONCE(flow->sqm_probe_ts);
-+	/* A removed rule can still return valid final deltas. */
-+	if (sqm && READ_ONCE(flow->hw_mask) ==
-+	    (BIT(FLOW_OFFLOAD_DIR_ORIGINAL) | BIT(FLOW_OFFLOAD_DIR_REPLY)) &&
-+	    nf_sqm_sparse_candidate(sqm, flow, READ_ONCE(flow->ct->mark))) {
++	/* A failed read leaves the driver's previous counter baseline in
++	 * place. A removed rule can also supply a final delta. Use the first
++	 * complete pair after either event only to realign both directions.
++	 */
++	if (READ_ONCE(flow->hw_mask) !=
++	    (BIT(FLOW_OFFLOAD_DIR_ORIGINAL) | BIT(FLOW_OFFLOAD_DIR_REPLY)) ||
++	    !stats[FLOW_OFFLOAD_DIR_ORIGINAL].used_hw_stats_valid ||
++	    !stats[FLOW_OFFLOAD_DIR_REPLY].used_hw_stats_valid) {
++		next = NF_SQM_SPARSE_REBASE;
++	} else if (sqm && polls != NF_SQM_SPARSE_REBASE &&
++		   nf_sqm_sparse_candidate(sqm, flow, READ_ONCE(flow->ct->mark))) {
 +		unsigned long reset = READ_ONCE(sqm->sparse_reset);
 +
 +		/* Drop a window spanning a policy change. At the exact tick
@@ -608,7 +615,7 @@
  void nf_flow_sqm_account(struct flow_offload *flow, int dir,
  			 u64 pkts, u64 bytes, bool hw)
  {
-@@ -4585,7 +4891,9 @@
+@@ -4585,7 +4898,9 @@
  	if (!sqm)
  		return;
  
@@ -619,7 +626,7 @@
  	atomic64_add(pkts, &sqm->qstats[q].pkts);
  	atomic64_add(bytes, &sqm->qstats[q].bytes);
  	if (nf_sqm_split_active(sqm))
-@@ -4609,6 +4917,8 @@
+@@ -4609,6 +4924,8 @@
  					  READ_ONCE(flow->sqm_mac_flush_ts) + HZ / 4))
  				nf_sqm_flush_flow_mac_pend(net, sqm, flow, q);
  		}
@@ -628,7 +635,7 @@
  	}
  }
  
-@@ -4729,6 +5039,25 @@
+@@ -4729,6 +5046,25 @@
  		  ((u32)scope_app << 16);
  }
  
@@ -654,7 +661,7 @@
  void nf_flow_sqm_account_scope(struct net *net, const u32 path[4],
  			       u64 pkts, u64 bytes)
  {
-@@ -4832,14 +5161,20 @@
+@@ -4832,14 +5168,20 @@
  		if (raw_mark != NF_SQM_MARK_L7_DROP &&
  		    nf_sqm_decode_mark(raw_mark, &q, &flags, &pkts, &meta)) {
  			mark_ok = true;
@@ -677,7 +684,7 @@
  
  	if (split_en) {
  		wash_bits |= BIT(22);
-@@ -4865,10 +5200,10 @@
+@@ -4865,10 +5207,10 @@
  					ds_act = 2U;
  			}
  		} else {
@@ -690,7 +697,7 @@
  	}
  	gen = READ_ONCE(sqm->policy_gen) & 0x3fU;
  
-@@ -5215,97 +5550,132 @@
+@@ -5215,97 +5557,132 @@
  	egress_wan = nf_sqm_tuple_egress_is_wan(net, sqm, flow, dir);
  	want_wash = sq_en && (egress_wan ? READ_ONCE(sqm->wash_dscp_up) :
  					   READ_ONCE(sqm->wash_dscp_down));
@@ -909,7 +916,7 @@
  		}
  	}
  
-@@ -5688,6 +6058,8 @@
+@@ -5688,6 +6065,8 @@
  	hash_init(sqm->domains_ht);
  	INIT_HLIST_HEAD(&sqm->substr_domains[0]);
  	INIT_HLIST_HEAD(&sqm->substr_domains[1]);
@@ -918,7 +925,7 @@
  	sqm->domains_count = 0;
  	sqm->substr_domains_count = 0;
  	sqm->custom_domains_count = 0;
-@@ -5751,6 +6123,8 @@
+@@ -5751,6 +6130,8 @@
  
  	hash_init(sqm->sigs_dport_ht);
  	nf_sqm_init_wild_lists(sqm);
@@ -927,7 +934,7 @@
  	sqm->sigs_count = 0;
  	sqm->custom_sigs_count = 0;
  	WRITE_ONCE(sqm->udp_sig_bytes, NF_SQM_DPI_BYTES);
-@@ -6054,7 +6428,9 @@
+@@ -6054,7 +6435,9 @@
  		   "sig_rules=%u custom_rules=%u mac_clients=%u mac_rules=%u "
  		   "wan_dev=%s active_probes=%d whitelist_count=%u "
  		   "learned_ports=%u active_p2p_clients=%u policy_gen=%u "
@@ -938,7 +945,7 @@
  		   sqm->enabled, sqm->sensitivity, sqm->obs_pkts,
  		   sqm->fanout_thresh, sqm->ds_bt_mode,
  		   READ_ONCE(sqm->hi_prio_busy) ? 1U : 0U,
-@@ -6073,7 +6449,12 @@
+@@ -6073,7 +6456,12 @@
  		   sqm->whitelist_count, sqm->ports_used,
  		   active_p2p, sqm->policy_gen,
  		   sqm->cap_active_count, sqm->cap_hw_dirs_used,
@@ -952,7 +959,7 @@
  
  	seq_printf(seq,
  		   "counters dpi_bt_handshake=%llu dpi_bt_dht=%llu "
-@@ -6081,7 +6462,8 @@
+@@ -6081,7 +6469,8 @@
  		   "dpi_sni=%llu dpi_sig=%llu fanout_triggers=%llu "
  		   "demotions_elephant=%llu demotions_retroactive=%llu "
  		   "demotions_bulk=%llu demotions_pps=%llu demotions_ack=%llu "
@@ -962,7 +969,7 @@
  		   (u64)atomic64_read(&sqm->dpi_bt_handshake),
  		   (u64)atomic64_read(&sqm->dpi_bt_dht),
  		   (u64)atomic64_read(&sqm->dpi_bt_tracker),
-@@ -6097,7 +6479,9 @@
+@@ -6097,7 +6486,9 @@
  		   (u64)atomic64_read(&sqm->demotions_pps),
  		   (u64)atomic64_read(&sqm->demotions_ack),
  		   (u64)atomic64_read(&sqm->whitelist_hits),
@@ -973,7 +980,7 @@
  
  	for (i = 0; i < NF_SQM_QUEUES; i++) {
  		seq_printf(seq, "queue id=%u flows=%d pkts=%llu bytes=%llu\n",
-@@ -6131,6 +6515,11 @@
+@@ -6131,6 +6522,11 @@
  	NF_SQM_CFG_WASH_DOWN,
  	NF_SQM_CFG_UDP_GAME_PPS,
  	NF_SQM_CFG_ACK_RATIO,
@@ -985,7 +992,7 @@
  };
  
  struct nf_sqm_cfg_stage {
-@@ -6143,6 +6532,7 @@
+@@ -6143,6 +6539,7 @@
  	u8 trust_dscp;
  	u8 wash_dscp_up;
  	u8 wash_dscp_down;
@@ -993,7 +1000,7 @@
  	u32 obs_pkts;
  	u32 fanout_thresh;
  	u32 port_ttl_sec;
-@@ -6153,6 +6543,10 @@
+@@ -6153,6 +6550,10 @@
  	u64 bw_down_bytes_ps;
  	u64 ds_bt_rate_bytes_ps;
  	u64 ds_bulk_rate_bytes_ps;
@@ -1004,7 +1011,7 @@
  	u64 elephant_bytes;
  };
  
-@@ -6262,12 +6656,37 @@
+@@ -6262,12 +6663,37 @@
  		} else if (!strcmp(tok, "wash_dscp_down")) {
  			st.wash_dscp_down = v ? 1 : 0;
  			st.mask |= BIT(NF_SQM_CFG_WASH_DOWN);
@@ -1042,7 +1049,7 @@
  		} else {
  			return -EINVAL;
  		}
-@@ -6293,6 +6712,7 @@
+@@ -6293,6 +6719,7 @@
  	}
  	if (st.mask & BIT(NF_SQM_CFG_ENABLED)) {
  		if (sqm->enabled != st.enabled) {
@@ -1050,7 +1057,7 @@
  			sqm->enabled = st.enabled;
  			if (!st.enabled) {
  				WRITE_ONCE(sqm->hi_prio_busy, 0);
-@@ -6357,10 +6777,53 @@
+@@ -6357,10 +6784,53 @@
  			bump_policy = true;
  		}
  	}
@@ -1106,7 +1113,7 @@
  
  	if (bump_plcr) {
  		if (++sqm->plcr_gen == 0)
-@@ -6397,6 +6860,7 @@
+@@ -6397,6 +6867,7 @@
  			nf_ct_set_acct(net, true);
  		spin_lock_bh(&sqm->lock);
  		if (sqm->enabled != (u8)val) {
@@ -1114,7 +1121,7 @@
  			sqm->enabled = (u8)val;
  			if (!val) {
  				WRITE_ONCE(sqm->hi_prio_busy, 0);
-@@ -7340,6 +7804,7 @@
+@@ -7340,6 +7811,7 @@
  		atomic64_set(&sqm->demotions_elephant, 0);
  		atomic64_set(&sqm->demotions_retroactive, 0);
  		atomic64_set(&sqm->demotions_bulk, 0);

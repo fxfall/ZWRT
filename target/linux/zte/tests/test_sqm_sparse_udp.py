@@ -197,14 +197,32 @@ int main(void)
     sample(-1); sample(2);
     for (int mask = 0; mask < 3; mask++) {
         flow.hw_mask = mask;
-        sample(-1);
+        sample(-1); /* Even valid final deltas cannot seed a replacement. */
         flow.hw_mask = 3;
+        sample(-1); sample(-1); sample(2);
+    }
+    for (int d = 0; d < 2; d++) {
+        struct flow_stats saved = stats[d];
+        u64 promotions = sqm.sparse_udp_promotions;
+
+        stats[d].used_hw_stats_valid = false;
+        sample(-1); sample(-1);
+        /* A failed read retained 30 x 100 B. The next poll only had
+         * 2 x 1500 B, but its combined mean still passes the size test. */
+        stats[d] = (struct flow_stats){32, 6000, true};
+        sample(-1);
+        stats[d] = saved;
+        sample(-1);
+        assert(sqm.sparse_udp_promotions == promotions);
+        sample(2);
+        assert(sqm.sparse_udp_promotions == promotions + 1);
+
+        /* A valid idle read advances the baseline, so no extra wait. */
+        stats[d] = (struct flow_stats){0, 0, true};
+        sample(-1);
+        stats[d] = saved;
         sample(-1); sample(2);
     }
-    stats[0].used_hw_stats_valid = false;
-    sample(-1);
-    stats[0].used_hw_stats_valid = true;
-    sample(-1); sample(2);
     jiffies += 4 * HZ + 1;
     assert(queue() == -1);
     sample(-1); sample(-1); sample(2);

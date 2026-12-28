@@ -252,7 +252,7 @@ for key in ("DL_SHIFT", "SOURCES_MASK"):
     if pick(uapi, pattern).split() != pick(autorate, pattern).split():
         sys.exit("The autorate fallback must match the UAPI for " + key)
 POST += r"""
-struct port_set { u64 bytes; };
+struct port_set { u64 bytes; u32 tx_valid; };
 static bool legacy, offline;
 #define ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY 1
 static int autorate_ctl_ioctl(int fd, int op, struct zte_npu_qos_telemetry *snap)
@@ -277,7 +277,7 @@ POST += autorate[autorate.index("static bool\nread_qos_telemetry"):
 POST += r"""
 static void test_change(bool restart)
 {
-	struct port_set wan = {100}, lan = {200};
+	struct port_set wan = {.bytes = 100}, lan = {.bytes = 200};
 	struct net_device second;
 	bool have = false;
 	u32 prev_sources = 0, ulq, dlq;
@@ -432,6 +432,33 @@ int main(void)
 	usb.bridged = usb.running = false;
 	next_sample();
 	expect(0, 0, 0);
+
+	puts("-- stopping SMAC0 keeps a bound USB shaper isolated from backups");
+	reset();
+	e.usb.usb_ndev = &usb;
+	e.usb.smac0_active = true;
+	e.usb.bind_seq = 7;
+	shape(0, true);
+	expect(11, 66, 24);
+	u32 usb_sources = s.flags & ZTE_NPU_QOS_TELEM_SOURCES_MASK;
+	usb.running = e.usb.smac0_active = false;
+	pon.tx_bytes += 1250000000ULL;
+	next_sample();
+	expect(0, 0, 0);
+	CHECK(s.ul_tx_bytes == usb.tx_bytes);
+	CHECK((s.flags & ZTE_NPU_QOS_TELEM_SOURCES_MASK) == usb_sources);
+	usb.running = true;
+	next_sample();
+	expect(0, 0, 0);
+	e.usb.smac0_active = true;
+	next_sample();
+	expect(11, 66, 24);
+	CHECK((s.flags & ZTE_NPU_QOS_TELEM_SOURCES_MASK) == usb_sources);
+	e.usb.smac0_active = false;
+	shape(0, false);
+	next_sample();
+	expect(22, 66, 136);
+	expect_sources(BIT(6), BIT(4) | BIT(2));
 
 	puts("-- download-only USB WAN samples LAN queues without SMAC0 reads");
 	reset();
