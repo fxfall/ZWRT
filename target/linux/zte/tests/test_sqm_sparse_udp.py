@@ -47,6 +47,7 @@ typedef uint8_t u8;
 #define rcu_dereference(x) (x)
 #define nf_ct_net(ct) (&net)
 #define atomic64_inc(p) (++*(p))
+#define time_before(a, b) time_after(b, a)
 #define time_after(a, b) ((long)((b) - (a)) < 0)
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define ntohs(x) (x)
@@ -76,8 +77,9 @@ struct nf_sqm_net {
     bool enabled, sparse_udp;
     u32 sigs_count, domains_count, udp_game_max_pps;
     u64 sparse_udp_promotions;
+    unsigned long sparse_reset;
 };
-static struct nf_sqm_net sqm = {true, true, 1, 0, 450, 0};
+static struct nf_sqm_net sqm = {true, true, 1, 0, 450, 0, 0};
 static struct { struct { struct nf_sqm_net *sqm; } ft; } net = {{&sqm}};
 static struct nf_conn ct;
 static struct flow_offload flow = {.ct = &ct, .sqm_hw_probe = true, .hw_mask = 3};
@@ -112,6 +114,23 @@ static void sample(int expected)
     field = value; assert(queue() == -1); field = saved; \
 } while (0)
 
+"""
+# Exercise the live config commit path, including omission on legacy uploads.
+cfg = function("nf_sqm_cmd_config")
+start = cfg.index("if (((st.mask & BIT(NF_SQM_CFG_SPARSE_UDP))")
+end = cfg.index("if (st.mask & BIT(NF_SQM_CFG_ACK_RATIO))", start)
+model += "#define IFNAMSIZ 16\ntypedef int32_t s32;\n"
+model += src[src.index("enum nf_sqm_cfg_bit {"):src.index("static noinline int nf_sqm_cmd_config")]
+model += r"""
+static bool apply(struct nf_sqm_net *sqm, struct nf_sqm_cfg_stage st)
+{
+    bool bump_policy = false;
+"""
+model += cfg[start:end]
+model += r"""
+    return bump_policy;
+}
+
 int main(void)
 {
     struct nf_conntrack_tuple *t = &ct.tuplehash[0].tuple;
@@ -122,9 +141,36 @@ int main(void)
     t->dst.u.udp.port = 32000;
     ct.mark = def;
     /* A wrap between the two samples must not reset the window. */
-    jiffies = flow.sqm_probe_ts = 0UL - HZ - 1;
+    sqm.sparse_reset = jiffies = flow.sqm_probe_ts = 0UL - HZ - 1;
     sample(-1); sample(2); sample(2);
     assert(sqm.sparse_udp_promotions == 1);
+    /* Off and on between polls, in the same tick as the last good sample. */
+    struct nf_sqm_cfg_stage on = {.mask = BIT(NF_SQM_CFG_SPARSE_UDP), .sparse_udp = 1};
+    struct nf_sqm_cfg_stage off = {.mask = BIT(NF_SQM_CFG_SPARSE_UDP)};
+    struct nf_sqm_cfg_stage pps = {.mask = BIT(NF_SQM_CFG_UDP_GAME_PPS),
+                                   .udp_game_max_pps = 450};
+    assert(!apply(&sqm, on) && !apply(&sqm, pps) && queue() == 2);
+    assert(apply(&sqm, off) && queue() == -1);
+    assert(apply(&sqm, on) && queue() == -1);
+    sample(-1); sample(2);
+    assert(sqm.sparse_udp_promotions == 2);
+    /* Tighten the rate between samples: the straddling window is unusable. */
+    jiffies += HZ / 4;
+    pps.udp_game_max_pps = 49;
+    assert(apply(&sqm, pps) && queue() == -1);
+    sample(-1); sample(-1);
+    jiffies += HZ / 4;
+    pps.udp_game_max_pps = 450;
+    assert(apply(&sqm, pps));
+    sample(-1); sample(-1); sample(2);
+    assert(sqm.sparse_udp_promotions == 3);
+    /* Invalidate a single qualifying sample too. */
+    assert(apply(&sqm, (struct nf_sqm_cfg_stage){.mask = BIT(NF_SQM_CFG_ENABLED)}));
+    assert(!sqm.sparse_udp && apply(&sqm, on));
+    sample(-1);
+    assert(apply(&sqm, off) && apply(&sqm, on));
+    sample(-1); sample(2);
+    assert(sqm.sparse_udp_promotions == 4);
     veto(sqm.enabled, false);
     veto(sqm.sparse_udp, false);
     veto(sqm.sigs_count, 0);

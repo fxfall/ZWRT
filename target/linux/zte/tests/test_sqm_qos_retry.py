@@ -6,6 +6,7 @@
 
 The classifier supplies a temporary Q2 token. Fail the second direction and
 let Q2 expire before retry. The first direction must also return to default.
+Then exhaust either direction through repeated GC ticks and check backoff.
 """
 import os
 from pathlib import Path
@@ -78,6 +79,7 @@ struct nf_flow_rule { u32 token; };
 #define TEMP_Q2 (BIT(31) | BIT(23) | BIT(22) | 2U)
 static u32 now, installed[2];
 static bool fail_reply;
+static u32 exhausted;
 #define nf_flow_sqm_qos_token(n,f) (now < (n)->expires ? TEMP_Q2 : (n)->baseline)
 #define nf_flow_sqm_sync_needed(n,f) (nf_flow_sqm_qos_token(n,f) != (f)->sqm_qos_token)
 #define nf_flow_offload_rule_alloc(n,w,d,r) \
@@ -85,7 +87,10 @@ static bool fail_reply;
 #define flow_offload_tuple_add(w,r,d,res,s) install((r)->token, d, res)
 static void install(u32 token, int dir, struct nf_flow_hw_result *result)
 {
-    if (dir == FLOW_OFFLOAD_DIR_REPLY && fail_reply) {
+    if (exhausted & BIT(dir)) {
+        installed[dir] = UINT32_MAX;
+        result->error = -ENOSPC;
+    } else if (dir == FLOW_OFFLOAD_DIR_REPLY && fail_reply) {
         installed[dir] = UINT32_MAX;
         result->error = -EIO;
         fail_reply = false;
@@ -124,11 +129,110 @@ static void test_retry(u32 baseline, bool expire)
     assert(installed[0] == flow.sqm_qos_token && installed[1] == flow.sqm_qos_token);
 }
 
+static void test_backoff(int dir)
+{
+    struct net net = {.baseline = BIT(31) | BIT(22) | 4U};
+    struct nf_flowtable table = {&net};
+    struct flow_offload flow = {.flags = BIT(NF_FLOW_HW_BIDIRECTIONAL)};
+    struct flow_offload_work work = {&table, &flow};
+    struct nf_flow_hw_dir *hw = &flow.hw[dir];
+    int tick;
+
+    now = 0;
+    flow_offload_work_add(&work);
+    assert(flow.hw_mask == 3);
+    net.expires = 4 * HZ;
+    exhausted = BIT(dir);
+    flow_offload_work_add(&work);
+    assert(flow.hw_mask == BIT(!dir) && installed[!dir] == TEMP_Q2);
+    for (tick = 1; tick <= 40; tick++) {
+        u32 attempts = hw->attempts, retry_at = hw->retry_at;
+
+        now = tick * HZ;
+        if (nf_flow_hw_add_needed(&table, &flow))
+            flow_offload_work_add(&work);
+        assert(hw->state == NF_FLOW_HW_RETRY);
+        if (now < retry_at)
+            assert(hw->attempts == attempts && hw->retry_at == retry_at);
+        else
+            assert(hw->attempts > attempts);
+        assert(installed[!dir] == (now < net.expires ? TEMP_Q2 : net.baseline));
+    }
+    exhausted = 0;
+    now = hw->retry_at;
+    assert(nf_flow_hw_add_needed(&table, &flow));
+    flow_offload_work_add(&work);
+    assert(flow.hw_mask == 3 && flow.sqm_qos_token == net.baseline);
+    assert(installed[0] == net.baseline && installed[1] == net.baseline);
+    assert(!nf_flow_hw_add_needed(&table, &flow));
+}
+
+static void test_no_qos_peer_install(void)
+{
+    struct net net = {};
+    struct nf_flowtable table = {&net};
+    struct flow_offload flow = {.flags = BIT(NF_FLOW_HW_BIDIRECTIONAL)};
+    struct flow_offload_work work = {&table, &flow};
+
+    /* Preserve the existing immediate peer-assisted install without SQM. */
+    now = 0;
+    flow.hw[0].state = NF_FLOW_HW_RETRY;
+    flow.hw[0].retry_at = HZ;
+    assert(nf_flow_hw_add_needed(&table, &flow));
+    flow_offload_work_add(&work);
+    assert(flow.hw_mask == 3 && !flow.sqm_qos_token);
+}
+
+/* At each of five ticks, flip temporary Q2 and independently fail either
+ * direction. Then leave the default in place for a full backoff interval. */
+static void test_transitions(void)
+{
+    for (u32 pattern = 0; pattern < BIT(15); pattern++) {
+        struct net net = {.baseline = BIT(31) | BIT(22) | 4U};
+        struct nf_flowtable table = {&net};
+        struct flow_offload flow = {.flags = BIT(NF_FLOW_HW_BIDIRECTIONAL)};
+        struct flow_offload_work work = {&table, &flow};
+
+        now = exhausted = 0;
+        flow_offload_work_add(&work);
+        for (int tick = 0; tick <= 5 + (1 << NF_FLOW_HW_RETRY_MAX_SHIFT); tick++) {
+            struct flow_offload prev = flow;
+            u32 inputs = tick < 5 ? (pattern >> (3 * tick)) & 7U : 0;
+            u32 want;
+
+            now = tick * HZ;
+            exhausted = inputs & 3U;
+            net.expires = (inputs & 4U) ? now + HZ : 0;
+            want = nf_flow_sqm_qos_token(&net, &flow);
+            if (nf_flow_hw_add_needed(&table, &flow))
+                flow_offload_work_add(&work);
+            for (int d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
+                /* Without a token change, a newly installed reply can
+                 * trigger the existing immediate peer-assisted retry. */
+                bool peer = d == 0 && !(prev.hw_mask & BIT(1)) &&
+                            (flow.hw_mask & BIT(1)) && prev.sqm_qos_token == want;
+
+                if (prev.hw[d].state == NF_FLOW_HW_RETRY &&
+                    now < prev.hw[d].retry_at && !peer)
+                    assert(flow.hw[d].attempts == prev.hw[d].attempts);
+                if (flow.hw_mask & BIT(d))
+                    assert(installed[d] == want);
+            }
+        }
+        assert(flow.hw_mask == 3 && flow.sqm_qos_token == net.baseline);
+        assert(!nf_flow_hw_add_needed(&table, &flow));
+    }
+}
+
 int main(void)
 {
     test_retry(BIT(31) | BIT(22) | 4U, false);
     test_retry(BIT(31) | BIT(22) | 4U, true);
     test_retry(0, true);
+    test_backoff(FLOW_OFFLOAD_DIR_ORIGINAL);
+    test_backoff(FLOW_OFFLOAD_DIR_REPLY);
+    test_no_qos_peer_install();
+    test_transitions();
     puts("SQM partial REPLACE and retry OK");
 }
 """
