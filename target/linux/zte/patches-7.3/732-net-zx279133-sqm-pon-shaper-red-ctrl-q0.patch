@@ -586,7 +586,7 @@
  
  	if (port == ZX279133_QOS_PORT_PON)
  		ret = zx279133_native_usch_global_get(eth, &global);
-@@ -1235,10 +1367,13 @@
+@@ -1235,10 +1367,14 @@
  {
  	struct zte_npu_qos_telemetry snap = {};
  	const struct zte_npu_qos_telemetry *cached;
@@ -597,13 +597,14 @@
 -	bool has_pon, multi_port, usb_ul_active;
 -	u8 pon_mode, primary_xmac;
 +	unsigned long wan_ports;
-+	bool pon_ul = false;
++	bool pon_ul = false, usb_active;
++	u32 sources = 0;
 +	u8 wan_slots = 0, shaped = 0, active = 0, shared = 0;
 +	u8 pon_mode, wan_ssch_mask, lan_ssch_mask;
  	unsigned int p, q;
  	u32 epoch;
  
-@@ -1265,79 +1400,128 @@
+@@ -1265,79 +1401,135 @@
  	 * eth->datapath_lock, registering an active reader token so
  	 * zx279133_hardware_unprepare() drains in-flight RED MMIO readers
  	 * before gating tm-aclk/pclk without holding datapath_lock across
@@ -625,7 +626,9 @@
 +		pon_ul = pon && eth->usch_prepared && netif_running(pon) &&
 +			 netif_carrier_ok(pon);
  	}
- 	if (READ_ONCE(eth->usb.smac0_active)) {
+-	if (READ_ONCE(eth->usb.smac0_active)) {
++	usb_active = READ_ONCE(eth->usb.smac0_active);
++	if (usb_active) {
 -		struct net_device *usb_dev;
 +		struct net_device *usb = rcu_dereference(eth->usb.usb_ndev);
  
@@ -714,13 +717,19 @@
 +	wan_ssch_mask = active & shaped;
 +	pon_ul = pon_ul && (shaped & BIT(ZX279133_QOS_PORT_PON));
 +	for (p = 0; p < ARRAY_SIZE(slots); p++) {
++		/* USB uses SMAC0 but has its own cumulative counter. */
++		unsigned int source = !p && usb_active ? 7U : p;
++
 +		if (!slots[p] || (shared & BIT(p)))
 +			continue;
 +		/* Keep cumulative counters stable across carrier/bridge changes. */
-+		if (shaped & BIT(p))
++		if (shaped & BIT(p)) {
 +			ul_bytes += zx279133_qos_dev_tx_bytes(slots[p]);
-+		else if (!(wan_slots & BIT(p)))
++			sources |= BIT(ZTE_NPU_QOS_TELEM_UL_SHIFT + source);
++		} else if (!(wan_slots & BIT(p))) {
 +			dl_bytes += zx279133_qos_dev_tx_bytes(slots[p]);
++			sources |= BIT(ZTE_NPU_QOS_TELEM_DL_SHIFT + source);
++		}
 +	}
 +	rcu_read_unlock();
 +	sample_ns = ktime_get_ns();
@@ -775,7 +784,7 @@
  					snap.usch_red_qlen_sum += cur;
  					if (cur > snap.usch_red_qlen_max)
  						snap.usch_red_qlen_max = cur;
-@@ -1347,41 +1531,21 @@
+@@ -1347,41 +1539,21 @@
  				}
  				cond_resched();
  			}
@@ -825,7 +834,7 @@
  				snap.usch_red_qlen_sum += cur;
  				if (cur > snap.usch_red_qlen_max)
  					snap.usch_red_qlen_max = cur;
-@@ -1391,23 +1555,18 @@
+@@ -1391,23 +1563,18 @@
  			}
  		}
  
@@ -858,7 +867,7 @@
  				snap.ssch_red_qlen_sum += cur;
  				if (cur > snap.ssch_red_qlen_max)
  					snap.ssch_red_qlen_max = cur;
-@@ -1418,15 +1577,24 @@
+@@ -1418,15 +1585,24 @@
  			cond_resched();
  		}
  
@@ -877,7 +886,7 @@
 +		memset(&snap, 0, sizeof(snap));
  	snap.version = ZTE_NPU_CTL_VERSION;
 -	snap.flags = (hw_ready && !red_aborted) ? ZTE_NPU_QOS_TELEM_F_HW_READY : 0U;
-+	snap.flags = hw_ready ? ZTE_NPU_QOS_TELEM_F_HW_READY : 0U;
++	snap.flags = hw_ready ? (ZTE_NPU_QOS_TELEM_F_HW_READY | sources) : 0U;
  	if (sample_red && !red_aborted)
  		snap.flags |= ZTE_NPU_QOS_TELEM_F_RED_VALID;
 -	snap.mono_ns = ktime_get_ns();

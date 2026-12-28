@@ -7,9 +7,12 @@
 Compile the driver's sampler, port shaper check, PON mapping and telemetry ABI with the
 host compiler ($CC, default cc). Synthetic RED registers record every read.
 Only an active WAN can contribute to upstream queue depth. Moving a port
-into a bridge must stop those reads at the next fresh sample.
+into a bridge must stop those reads at the next fresh sample. Feed the
+snapshot to the real autorate sampler to verify the baseline across a switch. Source bits
+identify the cumulative byte counters, independent of traffic or RED reads.
 """
 import os
+from pathlib import Path
 import re
 import shlex
 import subprocess
@@ -39,6 +42,14 @@ for name in ("ZX279133_QOS_SSCH_PORTS", "ZX279133_QOS_PORT_PON", "ZX279133_QOS_P
     defines += pick(read(D, "zx279133-qos.h"), r"^#define %s\b[^\n]*\n" % name)
 for name in ("ZTE_NPU_CTL_VERSION", "ZTE_NPU_QOS_TELEM_F_HW_READY", "ZTE_NPU_QOS_TELEM_F_RED_VALID"):
     defines += pick(uapi, r"^#define %s\b[^\n]*\n" % name)
+# Older samplers can still run as a negative control with the new reader ABI.
+legacy = "ZTE_NPU_QOS_TELEM_UL_SHIFT" not in uapi
+for key, value in (("UL_SHIFT", "8U"), ("DL_SHIFT", "16U"), ("SOURCES_MASK", "(0xffffU << 8)")):
+    name = "ZTE_NPU_QOS_TELEM_" + key
+    if legacy:
+        defines += "#define %s %s\n" % (name, value)
+    else:
+        defines += pick(uapi, r"^#define %s\b[^\n]*\n" % name)
 abi = pick(uapi, r"^struct zte_npu_qos_telemetry \{.*?^\};\n")
 port = pick(hdr, r"^static inline u8 zx279133_pon_hw_port\([^;{}]*\)\n\{.*?^\}\n")
 shaped = pick(qos, r"^bool zx279133_qos_port_shaped\([^;{}]*\)\n\{.*?^\}\n")
@@ -140,6 +151,21 @@ static struct net_device pon, xmac, lan, ge, usb, companion;
 static struct zx279133_eth e;
 static struct zte_npu_qos_telemetry s;
 
+static_assert(ZTE_NPU_QOS_TELEM_UL_SHIFT == 8U);
+static_assert(ZTE_NPU_QOS_TELEM_DL_SHIFT == 16U);
+static_assert(ZTE_NPU_QOS_TELEM_SOURCES_MASK == (0xffffU << 8));
+
+static u32 sources(u32 ul, u32 dl)
+{
+	return (ul << ZTE_NPU_QOS_TELEM_UL_SHIFT) | (dl << ZTE_NPU_QOS_TELEM_DL_SHIFT);
+}
+
+static void expect_sources(u32 ul, u32 dl)
+{
+	CHECK(s.flags & ZTE_NPU_QOS_TELEM_F_HW_READY);
+	CHECK((s.flags & ZTE_NPU_QOS_TELEM_SOURCES_MASK) == sources(ul, dl));
+}
+
 static void shape(u8 slot, bool applied)
 {
 	e.qos.policy[slot][ZTE_NPPT_SHAPER_PORT].status.configured = true;
@@ -218,11 +244,109 @@ static void expect_incomplete(int reads, u32 flags)
 	CHECK(!s.usch_q_blocks[3] && !s.ssch_q_blocks[3]);
 }
 
+"""
+
+# Feed actual driver samples through the userspace counter reader. Stub only
+# the ioctl transport and the fallback sysfs reads.
+autorate = (Path(__file__).resolve().parents[4] /
+            "package/zte/sqm-npu-policy/src/sqm-npu-autorate.c").read_text(encoding="utf-8")
+POST += r"""
+struct port_set { u64 bytes; };
+static bool legacy, offline;
+#define ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY 1
+static int autorate_ctl_ioctl(int fd, int op, struct zte_npu_qos_telemetry *snap)
+{
+	CHECK(fd == 7 && op == ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY);
+	if (offline)
+		return -ENODEV;
+	run_sample();
+	*snap = s;
+	if (legacy)
+		snap->flags &= ~ZTE_NPU_QOS_TELEM_SOURCES_MASK;
+	return 0;
+}
+
+static u64 read_port_set_tx_bytes(const struct port_set *ps)
+{
+	return ps->bytes;
+}
+"""
+POST += autorate[autorate.index("static bool\nread_qos_telemetry"):
+                 autorate.index("static void autorate_idle_recover_step")]
+POST += r"""
+static void test_change(bool restart)
+{
+	struct port_set wan = {100}, lan = {200};
+	bool have = false;
+	u32 prev_sources = 0, ulq, dlq;
+	u64 last = 0, ul = 0, dl = 0, prev_ns = 0, dt, up, down;
+
+#define poll_counters() autorate_sample_counters(7, &wan, &lan, &have, &prev_sources, \
+		&last, &ul, &dl, &prev_ns, now_ns_fake, &dt, &up, &down, &ulq, &dlq)
+	reset();
+	e.multi_wan_ports = BIT(6) | BIT(3);
+	shape(6, true);
+	ge.tx_bytes = pon.tx_bytes + 1250000000ULL;
+	CHECK(!poll_counters() && ul == pon.tx_bytes);
+	shape(6, false);
+	shape(2, true);
+	/* A freshly started process can still see the pre-switch cache. */
+	if (restart) {
+		have = false;
+		prev_sources = 0;
+	}
+	now_ns_fake += 20 * NSEC_PER_MSEC;
+	CHECK(!poll_counters() && ul == pon.tx_bytes);
+	next_sample();
+	CHECK(!poll_counters() && ul == ge.tx_bytes && !ulq && !dlq);
+	next_sample();
+	CHECK(poll_counters() && !up && !down);
+	ge.tx_bytes += 321;
+	xmac.tx_bytes += 765;
+	next_sample();
+	CHECK(poll_counters() && up == 321 && down == 765 && ulq == 66 && dlq == 44);
+
+	/* Only the downstream set changes. Do not mistake LAN history for load. */
+	e.multi_wan_ports |= BIT(5);
+	next_sample();
+	CHECK(!poll_counters() && dl == 0);
+	e.multi_wan_ports &= ~BIT(5);
+	next_sample();
+	CHECK(!poll_counters() && dl == xmac.tx_bytes);
+	next_sample();
+	CHECK(poll_counters() && !up && !down);
+
+	/* RED validity is not part of source identity. */
+	ge.tx_bytes += 99;
+	next_sample();
+	fail_at = 1;
+	CHECK(poll_counters() && up == 99 && !ulq && !dlq);
+	fail_at = 0;
+	offline = true;
+	CHECK(!poll_counters() && !have && ul == wan.bytes && dl == lan.bytes);
+	wan.bytes += 17;
+	next_sample();
+	CHECK(poll_counters() && up == 17 && !down);
+	offline = false;
+	legacy = true;
+	next_sample();
+	CHECK(!poll_counters() && have && !prev_sources);
+	ge.tx_bytes += 77;
+	next_sample();
+	CHECK(poll_counters() && up == 77 && !down);
+	legacy = false;
+#undef poll_counters
+}
+
 int main(void)
 {
+	puts("-- autorate rebaselines across port changes, cached restart and sysfs fallback");
+	test_change(false);
+	test_change(true);
 	puts("-- GPON protects T-CONT 0, EPON includes it");
 	reset();
 	expect(22, 66, 136);
+	expect_sources(BIT(6), BIT(4) | BIT(2));
 	CHECK(!readq[3] && s.ul_tx_bytes == 100 && s.dl_tx_bytes == 600);
 	e.pon_mode = 4;
 	next_sample();
@@ -232,6 +356,7 @@ int main(void)
 	reset();
 	pon.carrier = false;
 	expect(0, 0, 0);
+	expect_sources(BIT(6), BIT(4) | BIT(2));
 	CHECK(s.ul_tx_bytes == 100 && s.dl_tx_bytes == 600);
 	e.multi_wan_ports |= BIT(5);
 	values[11] = 900;
@@ -256,10 +381,12 @@ int main(void)
 	e.usb.usb_ndev = &usb;
 	usb.carrier = false;
 	expect(0, 0, 0);
+	expect_sources(BIT(7), BIT(4) | BIT(2));
 	CHECK(s.ul_tx_bytes == 500);
 	usb.carrier = true;
 	next_sample();
 	expect(11, 66, 24);
+	expect_sources(BIT(7), BIT(4) | BIT(2));
 	usb.bridged = true;
 	next_sample();
 	expect(0, 0, 0);
@@ -274,9 +401,11 @@ int main(void)
 	e.multi_wan_ports = BIT(zx279133_pon_hw_port(&e));
 	CHECK(e.multi_wan_ports == BIT(0));
 	expect(22, 66, 136);
+	expect_sources(BIT(6), BIT(5) | BIT(2));
 	e.multi_wan_ports = BIT(6);
 	next_sample();
 	expect(55, 66, 16);
+	expect_sources(BIT(5), BIT(2));
 	CHECK(!readq[11]);
 	e.multi_wan_ports |= BIT(0);
 	shape(ZX279133_QOS_PORT_PON, true);
@@ -288,13 +417,16 @@ int main(void)
 	reset();
 	e.multi_wan_ports = BIT(5);
 	expect(44, 66, 16);
+	expect_sources(BIT(4), BIT(2));
 	CHECK(!readq[11] && s.ul_tx_bytes == 200 && s.dl_tx_bytes == 400);
 	e.multi_wan_ports = BIT(3);
 	now_ns_fake += NSEC_PER_MSEC;
 	expect(44, 66, 16);
+	expect_sources(BIT(4), BIT(2));
 	CHECK(s.mono_ns == 1000 * NSEC_PER_MSEC);
 	next_sample();
 	expect(66, 44, 16);
+	expect_sources(BIT(2), BIT(4));
 	CHECK(s.ul_tx_bytes == 400 && s.dl_tx_bytes == 200);
 	ge.bridged = true;
 	next_sample();
@@ -317,6 +449,7 @@ int main(void)
 	e.qos.policy[2][3].status.applied = true;
 	shape(ZX279133_QOS_PORT_PON, false);
 	expect(66, 44, 136);
+	expect_sources(BIT(6) | BIT(2), BIT(4));
 	CHECK(s.ul_tx_bytes == 500 && s.dl_tx_bytes == 200);
 
 	puts("-- the shaped PON ignores a busy backup, even while offline");
@@ -324,10 +457,12 @@ int main(void)
 	ge.tx_bytes = 1250000000ULL;
 	next_sample();
 	expect(22, 44, 128);
+	expect_sources(BIT(6), BIT(4));
 	CHECK(!readq[339] && s.ul_tx_bytes == 100 && s.dl_tx_bytes == 200);
 	pon.carrier = false;
 	next_sample();
 	expect(0, 0, 0);
+	expect_sources(BIT(6), BIT(4));
 	CHECK(s.ul_tx_bytes == 100 && s.dl_tx_bytes == 200);
 
 	puts("-- move the shaper to GE, keep counters stable over role and bridge changes");
@@ -336,11 +471,13 @@ int main(void)
 	shape(2, true);
 	next_sample();
 	expect(66, 44, 16);
+	expect_sources(BIT(2), BIT(4));
 	CHECK(!readq[11] && s.ul_tx_bytes == ge.tx_bytes);
 	e.multi_wan_ports = BIT(3);
 	ge.bridged = true;
 	next_sample();
 	expect(0, 0, 0);
+	expect_sources(BIT(2), BIT(4));
 	CHECK(s.ul_tx_bytes == ge.tx_bytes);
 	e.multi_wan_ports |= BIT(6);
 	pon.tx_bytes = 2500000000ULL;
@@ -348,6 +485,19 @@ int main(void)
 	next_sample();
 	expect(66, 44, 16);
 	CHECK(s.ul_tx_bytes == ge.tx_bytes && s.dl_tx_bytes == 200);
+
+	puts("-- a backup becoming LAN changes only the downstream source set");
+	shape(4, false);
+	e.multi_wan_ports |= BIT(5);
+	next_sample();
+	expect(66, 0, 8);
+	expect_sources(BIT(2), 0);
+	CHECK(s.ul_tx_bytes == ge.tx_bytes && !s.dl_tx_bytes);
+	e.multi_wan_ports &= ~BIT(5);
+	next_sample();
+	expect(66, 44, 16);
+	expect_sources(BIT(2), BIT(4));
+	CHECK(s.ul_tx_bytes == ge.tx_bytes && s.dl_tx_bytes == xmac.tx_bytes);
 
 	puts("-- an XMAC shaper excludes both unshaped PON and GE, including on link loss");
 	reset();
@@ -377,6 +527,7 @@ int main(void)
 	shape(ZX279133_QOS_PORT_PON, true);
 	next_sample();
 	expect(66, 0, 144);
+	expect_sources(BIT(7) | BIT(6) | BIT(4) | BIT(2), 0);
 	CHECK(s.usch_red_qlen_sum == 143 && s.ul_tx_bytes == 1200);
 	pon.running = false;
 	e.phys_ports[0].link_up = false;
@@ -388,15 +539,37 @@ int main(void)
 	reset();
 	e.multi_wan_ports = BIT(3);
 	e.phys_ports[0].mac_index = 0;
+	shape(0, true);
+	expect(11, 44, 16);
+	expect_sources(BIT(0), BIT(4));
+	CHECK(s.ul_tx_bytes == ge.tx_bytes);
 	e.usb.smac0_active = true;
 	e.usb.usb_ndev = &usb;
-	shape(0, true);
+	next_sample();
 	expect(0, 0, 0);
+	expect_sources(0, BIT(4));
 	CHECK(!s.ul_tx_bytes && s.dl_tx_bytes == 200);
 	e.multi_wan_ports = 0;
 	next_sample();
 	expect(0, 0, 0);
 	CHECK(!s.ul_tx_bytes && s.dl_tx_bytes == 200);
+	e.phys_ports[0].ndev = NULL;
+	next_sample();
+	expect(11, 44, 16);
+	expect_sources(BIT(7), BIT(4));
+	CHECK(s.ul_tx_bytes == usb.tx_bytes);
+
+	puts("-- zero counters still identify sources, unprepared hardware has none");
+	reset();
+	pon.tx_bytes = xmac.tx_bytes = ge.tx_bytes = 0;
+	enabled = false;
+	expect(0, 0, 0);
+	expect_sources(BIT(6), BIT(4) | BIT(2));
+	CHECK(!s.ul_tx_bytes && !s.dl_tx_bytes);
+	e.hardware_prepared = false;
+	next_sample();
+	expect(0, 0, 0);
+	CHECK(!s.flags);
 
 	puts("-- unavailable WAN, invalid slots and bridge membership");
 	reset(); e.multi_wan_ports = 0; expect(0, 0, 0);
@@ -407,10 +580,10 @@ int main(void)
 	reset(); e.multi_wan_ports = BIT(5); xmac.bridged = true; expect(0, 0, 0);
 	reset(); e.multi_wan_ports = BIT(5); e.ssch_prepared = false; expect(0, 0, 0);
 	reset(); e.pon_ndev = NULL; expect(0, 0, 0);
+	expect_sources(0, BIT(4) | BIT(2));
 	reset(); e.usch_prepared = false; expect(0, 0, 0);
 	reset(); e.qos.telem_hw_open = false; expect(0, 0, 0);
 	reset(); e.red_prepared = false; expect(0, 0, 0);
-	reset(); enabled = false; expect(0, 0, 0);
 
 	puts("-- FTTR companion and standalone router");
 	reset();
@@ -437,7 +610,7 @@ int main(void)
 	puts("-- a RED timeout discards partial queues but keeps byte counters");
 	reset();
 	fail_at = 5;
-	expect_incomplete(5, ZTE_NPU_QOS_TELEM_F_HW_READY);
+	expect_incomplete(5, ZTE_NPU_QOS_TELEM_F_HW_READY | sources(BIT(6), BIT(4) | BIT(2)));
 	CHECK(s.ul_tx_bytes == 100 && s.dl_tx_bytes == 600);
 	fail_at = 0;
 	next_sample();
@@ -445,11 +618,11 @@ int main(void)
 	reset();
 	e.multi_wan_ports = BIT(5);
 	fail_at = 1;
-	expect_incomplete(1, ZTE_NPU_QOS_TELEM_F_HW_READY);
+	expect_incomplete(1, ZTE_NPU_QOS_TELEM_F_HW_READY | sources(BIT(4), BIT(2)));
 	CHECK(s.ul_tx_bytes == 200 && s.dl_tx_bytes == 400);
 	fail_at = 16;
 	next_sample();
-	expect_incomplete(16, ZTE_NPU_QOS_TELEM_F_HW_READY);
+	expect_incomplete(16, ZTE_NPU_QOS_TELEM_F_HW_READY | sources(BIT(4), BIT(2)));
 
 	puts("-- stop mid-poll or during final read, invalidate cache on restart");
 	reset();

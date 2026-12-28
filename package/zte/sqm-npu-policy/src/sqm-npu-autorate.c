@@ -118,6 +118,11 @@ struct zte_npu_qos_telemetry {
 	_IOR(ZTE_NPU_CTL_IOC_MAGIC, 0x0d, struct zte_npu_qos_telemetry)
 #endif
 
+/* Older kernels leave the source masks clear. */
+#ifndef ZTE_NPU_QOS_TELEM_SOURCES_MASK
+#define ZTE_NPU_QOS_TELEM_SOURCES_MASK	(0xffffU << 8)
+#endif
+
 _Static_assert(sizeof(struct zte_npu_qos_telemetry) == 96,
 	       "zte_npu_qos_telemetry ABI size mismatch");
 
@@ -570,7 +575,7 @@ static bool
 autorate_sample_counters(int ctl_fd,
 			 const struct port_set *wan_ports,
 			 const struct port_set *lan_ports,
-			 bool *have_telem,
+			 bool *have_telem, uint32_t *prev_sources,
 			 uint64_t *prev_telem_ns,
 			 uint64_t *prev_ul_b, uint64_t *prev_dl_b,
 			 uint64_t *prev_ns, uint64_t now_ns,
@@ -585,8 +590,14 @@ autorate_sample_counters(int ctl_fd,
 	*dl_qlen_out = 0U;
 
 	if (read_qos_telemetry(ctl_fd, &snap)) {
-		if (!*have_telem) {
+		uint32_t sources = snap.flags & ZTE_NPU_QOS_TELEM_SOURCES_MASK;
+
+		/* A cached sample can predate a WAN switch, even on daemon
+		 * startup. Never subtract totals belonging to different ports.
+		 */
+		if (!*have_telem || sources != *prev_sources) {
 			*have_telem = true;
+			*prev_sources = sources;
 			*prev_telem_ns = snap.mono_ns;
 			*prev_ul_b = snap.ul_tx_bytes;
 			*prev_dl_b = snap.dl_tx_bytes;
@@ -927,7 +938,7 @@ static void write_state_file(const char *zone, uint32_t load_pct,
 
 #ifdef ZTE_CORE_UNIT_TEST
 bool zte_autorate_test_sample(int ctl_fd,
-			      bool *have_telem,
+			      bool *have_telem, uint32_t *prev_sources,
 			      uint64_t *prev_telem_ns,
 			      uint64_t *prev_ul_b, uint64_t *prev_dl_b,
 			      uint64_t *prev_ns, uint64_t now_ns,
@@ -939,7 +950,7 @@ bool zte_autorate_test_sample(int ctl_fd,
 
 	init_port_set(&empty_ps, "none");
 	return autorate_sample_counters(ctl_fd, &empty_ps, &empty_ps,
-					have_telem, prev_telem_ns,
+					have_telem, prev_sources, prev_telem_ns,
 					prev_ul_b, prev_dl_b,
 					prev_ns, now_ns, dt_ns_out,
 					d_ul_out, d_dl_out,
@@ -1154,6 +1165,7 @@ int main(int argc, char **argv)
 
 	struct zte_npu_qos_telemetry snap;
 	bool have_telem = read_qos_telemetry(ctl_fd, &snap);
+	uint32_t prev_sources = have_telem ? (snap.flags & ZTE_NPU_QOS_TELEM_SOURCES_MASK) : 0U;
 	uint64_t prev_telem_ns = have_telem ? snap.mono_ns : 0ULL;
 	uint64_t prev_ns = monotonic_ns();
 	uint64_t prev_ul_b = have_telem ? snap.ul_tx_bytes : read_port_set_tx_bytes(&wan_ports);
@@ -1187,12 +1199,17 @@ int main(int argc, char **argv)
 		uint32_t ul_load_pct = 0, dl_load_pct = 0, load_pct = 0;
 		uint32_t ul_qlen = 0, dl_qlen = 0;
 
+		uint32_t sources = prev_sources;
 		if (!autorate_sample_counters(ctl_fd, &wan_ports, &lan_ports,
-					      &have_telem, &prev_telem_ns,
+					      &have_telem, &prev_sources, &prev_telem_ns,
 					      &prev_ul_b, &prev_dl_b,
 					      &prev_ns, now_ns, &dt_ns,
 					      &d_ul, &d_dl,
 					      &ul_qlen, &dl_qlen)) {
+			if (sources != prev_sources) {
+				consec_timeouts = 0;
+				alarm_score = 0;
+			}
 			sleep_ms_interruptible(150);
 			continue;
 		}
