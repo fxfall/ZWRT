@@ -1722,7 +1722,9 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 									: '未加载 OAF 规则：保持均匀八队列，仅总带宽/主机限速生效')))
 				]),
 				E('div', { 'class': 'zsqm-card' }, [
-					E('div', { 'class': 'zsqm-kpi-lbl' }, '零内置规则 · 外部 OAF 引擎'),
+					E('div', { 'class': 'zsqm-kpi-lbl' }, cfg.sparse_udp
+						? 'OAF · ' + _('UDP small-packet priority')
+						: '零内置规则 · 外部 OAF 引擎'),
 					E('div', { 'class': 'zsqm-kpi-val' }, totalOaf + ' 条活动规则'),
 					E('div', { 'class': 'zsqm-kpi-foot' }, [
 						E('span', {
@@ -5025,7 +5027,7 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 		o.default = 'smart';
 
 		o = s.taboption('basic', form.ListValue, 'ds_bt_mode', _('Downstream BT suppression mode'),
-			'纯 OAF 规则驱动（零内置启发式）：仅在队列划分生效时针对 OAF 匹配为 @bt/Q7 与 @bulk/Q6 的下行流量生效；硬件限速模式需填写上方「下载限速 > 0」。');
+			'仅在队列划分生效时对 Q7（BT）与 Q6（大流量）下行流量生效。使用硬件限速时，请将下载限速设为大于 0 的值。');
 		o.value('auto',     '三阶智能硬件限速（推荐：闲时 BT 满速，高优活跃时自动压制 Q7/Q6）');
 		o.value('police',   '恒定硬件令牌桶限速（始终按比例限制下行 Q7 BT / Q6 Bulk 共享上限）');
 		o.value('off',      '关闭下行共享压制（仅靠硬件 Q0–Q7 DWRR 权重调度）');
@@ -5130,9 +5132,17 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 		o.validate = makePairValidator(_('Downstream Q6 Bulk CDN shared cap (%)'), 'ds_bt_percent', 'gt',
 			_('Downstream Q7 BT shared cap (%)'), 'ds_bt_mode', ['auto', 'police']);
 
+		var sparseSupported = !!(self.lastStatus && self.lastStatus.config && self.lastStatus.config.sparse_udp_supported);
+		o = s.taboption('advanced', form.Flag, 'sparse_udp', _('UDP small-packet priority'),
+			sparseSupported
+				? _('Requires active queue splitting in smart mode. Unclassified UDP flows with both ports above 1023 move to Q2 after two consecutive samples of low-rate, small packets in both directions. Priority is withdrawn if traffic grows or hardware counters become unavailable.')
+				: _('The kernel did not report support for UDP small-packet priority.'));
+		o.default = '0';
+		o.readonly = !sparseSupported;
+
 		o = s.taboption('advanced', form.ListValue, 'trust_dscp', _('LAN DSCP trust policy'),
-			'默认关闭以保持严格零内置规则；开启后仅在队列划分生效且未命中 OAF 规则时参考内网终端 DSCP（EF/CS6→Q0、CS5/AF4→Q1、CS4/AF3→Q2、AF1→Q6、CS1/LE→Q7）。');
-		o.value('0', '关闭（默认：严格仅按 OAF 规则分类）');
+			'开启后仅在队列划分生效且未命中 OAF 规则时参考内网终端 DSCP（EF/CS6→Q0、CS5/AF4→Q1、CS4/AF3→Q2、AF1→Q6、CS1/LE→Q7）。');
+		o.value('0', '关闭（默认忽略终端 DSCP）');
 		o.value('1', '仅信任白名单设备 DSCP（需在下方添加白名单 IP/CIDR）');
 		o.value('2', '信任全部内网设备 DSCP（OAF 规则始终优先）');
 		o.default = '0';

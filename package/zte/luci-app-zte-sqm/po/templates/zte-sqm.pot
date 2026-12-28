@@ -354,6 +354,15 @@ msgstr ""
 msgid "LAN DSCP trust policy"
 msgstr ""
 
+msgid "UDP small-packet priority"
+msgstr ""
+
+msgid "Requires active queue splitting in smart mode. Unclassified UDP flows with both ports above 1023 move to Q2 after two consecutive samples of low-rate, small packets in both directions. Priority is withdrawn if traffic grows or hardware counters become unavailable."
+msgstr ""
+
+msgid "The kernel did not report support for UDP small-packet priority."
+msgstr ""
+
 msgid "LAN Endpoint: %s:%d"
 msgstr ""
 

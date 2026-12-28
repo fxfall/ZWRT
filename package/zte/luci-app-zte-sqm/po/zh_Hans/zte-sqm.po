@@ -355,6 +355,15 @@ msgstr "交互会话 / SSH"
 msgid "LAN DSCP trust policy"
 msgstr "内网 DSCP 信任策略"
 
+msgid "UDP small-packet priority"
+msgstr "UDP 小包优先"
+
+msgid "Requires active queue splitting in smart mode. Unclassified UDP flows with both ports above 1023 move to Q2 after two consecutive samples of low-rate, small packets in both directions. Priority is withdrawn if traffic grows or hardware counters become unavailable."
+msgstr "仅在智能模式已划分队列时生效。对两端端口均大于 1023 的未分类 UDP 流，连续两次采样都显示双向低速、小包时，临时调至 Q2。流量变大或硬件计数失效时自动取消优先。"
+
+msgid "The kernel did not report support for UDP small-packet priority."
+msgstr "当前内核未报告支持 UDP 小包优先。"
+
 msgid "LAN Endpoint: %s:%d"
 msgstr "内网端点：%s:%d"
 

@@ -53,6 +53,18 @@ zwrt-ppu-selftest --toggle-test   # Lossless runtime NPU-SQM (zfp-sqm) hook arm/
 | **USB Offload & BTTL SEC Crypto** | `zx-sec-ctl` | `/sys/kernel/debug/zx279133_usb`<br>`grep zx279133 /proc/crypto` |
 | **Dual-Slot Status & Switching (SR1010 / SR7420)** | `zte-fwslot status` / `zte-fwslot info -j` | `/proc/mtd` |
 
+### Checking UDP small-packet priority
+
+Enable **UDP small-packet priority** in the advanced NPU SQM settings (`sqm-npu.wan.sparse_udp`, off by default). This applies to routed PON and Ethernet WAN traffic in smart mode with OAF rules loaded and queue splitting active. Pure L2 bridging bypasses this flow table. Check the following fields in `sqm-npu-ctl status`.
+
+- `config.sparse_udp_supported` reports kernel support. The controller omits the option on older kernels.
+- `config.sparse_udp` indicates that the option and queue splitting are active. The existing pool tracks up to 256 flows with private probes. Only unclassified UDP flows with both ports above 1023 and valid hardware counters in both directions qualify.
+- `counters.sparse_udp_promotions` counts transitions into the temporary priority state. Check Q2 counters separately to verify hardware behavior. TCP ACKs can also use Q2.
+
+Q2 requires two consecutive windows of 0.5 to 4 seconds each. Each direction must carry at least two packets with a mean IP size of at most 256 bytes. Combined traffic must stay within 32 KiB/s and `udp_game_max_pps` (450 packets/s by default). The next rule sync withdraws priority after excess traffic, missing bidirectional counters or stale samples. Rate limits, explicit policies and cumulative elephant demotion retain precedence. Long low-rate flows can still reach the cumulative threshold.
+
+Compare loaded latency, loss and throughput with the option off and on, keeping the WAN, shaping rates and load fixed. Test upload and download separately, then switch the test flow to one-way traffic or larger packets to verify fallback. After changing WAN roles, allow the 100 ms telemetry cache to expire before checking the new queue sample. Turn off the option to disable temporary UDP priority.
+
 ---
 
 ## 3. LuCI / rpcd Runtime Failure: `RPCError ... luci/getFeatures ... -32000: Object not found`
