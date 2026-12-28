@@ -5138,7 +5138,8 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 				? _('Requires active queue splitting in smart mode. Unclassified UDP flows with both ports above 1023 move to Q2 after two consecutive samples of low-rate, small packets in both directions. Priority is withdrawn if traffic grows or hardware counters become unavailable.')
 				: _('The kernel did not report support for UDP small-packet priority.'));
 		o.default = '0';
-		o.readonly = !sparseSupported;
+		if (!sparseSupported)
+			o.readonly = true;
 
 		o = s.taboption('advanced', form.ListValue, 'trust_dscp', _('LAN DSCP trust policy'),
 			'开启后仅在队列划分生效且未命中 OAF 规则时参考内网终端 DSCP（EF/CS6→Q0、CS5/AF4→Q1、CS4/AF3→Q2、AF1→Q6、CS1/LE→Q7）。');

@@ -1012,11 +1012,16 @@
  		} else {
  			return -EINVAL;
  		}
-@@ -6357,10 +6760,42 @@
+@@ -6357,10 +6760,47 @@
  			bump_policy = true;
  		}
  	}
-+	if ((st.mask & BIT(NF_SQM_CFG_SPARSE_UDP)) && sqm->sparse_udp != st.sparse_udp) {
++	/* A controller without the new key must not inherit a previous opt-in.
++	 * Full policy uploads start with enabled=0. Partial updates preserve it.
++	 */
++	if (((st.mask & BIT(NF_SQM_CFG_SPARSE_UDP)) ||
++	     ((st.mask & BIT(NF_SQM_CFG_ENABLED)) && !st.enabled)) &&
++	    sqm->sparse_udp != st.sparse_udp) {
 +		WRITE_ONCE(sqm->sparse_udp, st.sparse_udp);
 +		bump_policy = true;
 +	}
@@ -1055,7 +1060,7 @@
  
  	if (bump_plcr) {
  		if (++sqm->plcr_gen == 0)
-@@ -7340,6 +7775,7 @@
+@@ -7340,6 +7780,7 @@
  		atomic64_set(&sqm->demotions_elephant, 0);
  		atomic64_set(&sqm->demotions_retroactive, 0);
  		atomic64_set(&sqm->demotions_bulk, 0);
@@ -1090,7 +1095,20 @@
  {
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
-@@ -1643,6 +1643,10 @@
+@@ -1567,6 +1567,12 @@
+ #ifdef CONFIG_NF_FLOW_TABLE_SQM
+ 	if (all_settled)
+ 		WRITE_ONCE(flow->sqm_qos_token, want_tok);
++	else if (qos_sync && READ_ONCE(flow->hw_mask))
++		/* A partial REPLACE can outlive a temporary priority. Force
++		 * resync even if the target reverts to the previous token.
++		 * Valid tokens are zero or have BIT(31) set.
++		 */
++		WRITE_ONCE(flow->sqm_qos_token, BIT(30));
+ #endif
+ 	nf_flow_hw_sync(flow);
+ }
+@@ -1643,6 +1649,10 @@
  
  	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++)
  		flow_offload_stats_account(offload, dir, &stats[dir]);
