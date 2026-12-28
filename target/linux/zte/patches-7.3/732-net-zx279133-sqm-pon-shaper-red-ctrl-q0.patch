@@ -601,7 +601,7 @@
  	unsigned int p, q;
  	u32 epoch;
  
-@@ -1265,62 +1398,106 @@
+@@ -1265,79 +1398,123 @@
  	 * eth->datapath_lock, registering an active reader token so
  	 * zx279133_hardware_unprepare() drains in-flight RED MMIO readers
  	 * before gating tm-aclk/pclk without holding datapath_lock across
@@ -618,7 +618,8 @@
 +		if (eth->has_pon_port && pon &&
 +		    (wan_ports & BIT(zx279133_pon_hw_port(eth)))) {
  			ul_bytes += zx279133_qos_dev_tx_bytes(pon);
-+			pon_ul = eth->usch_prepared && netif_running(pon);
++			pon_ul = eth->usch_prepared && netif_running(pon) &&
++				 netif_carrier_ok(pon);
 +		}
  	}
  	if (READ_ONCE(eth->usb.smac0_active)) {
@@ -629,7 +630,9 @@
 -		if (usb_dev)
 +		if (usb_dev) {
  			ul_bytes += zx279133_qos_dev_tx_bytes(usb_dev);
-+			if (zx279133_qos_port_shaped(eth, 0))
++			if (netif_running(usb_dev) && netif_carrier_ok(usb_dev) &&
++			    !netif_is_bridge_port(usb_dev) &&
++			    zx279133_qos_port_shaped(eth, 0))
 +				wan_ssch_mask |= BIT(0);
 +		}
  		rcu_read_unlock();
@@ -726,9 +729,13 @@
  			unsigned int first_t =
  				(pon_mode == 0U || pon_mode == 1U || pon_mode == 4U) ? 0U : 1U;
  			unsigned int t;
-@@ -1331,13 +1508,11 @@
- 					break;
- 				}
+ 
+-			for (t = first_t; t <= 15; t++) {
+-				if (!READ_ONCE(eth->qos.telem_hw_open)) {
+-					red_aborted = true;
+-					break;
+-				}
++			for (t = first_t; !red_aborted && t <= 15; t++) {
  				for (q = 0; q < 8; q++) {
 -					struct zte_nppt_red_usage_full u;
 -					u32 cur;
@@ -736,14 +743,18 @@
  
 -					if (zx279133_native_red_usage_full_get(
 -						    eth, t * 8U + q, &u))
-+					if (zx279133_native_red_output_qlen_get(
-+						    eth, t * 8U + q, &cur))
- 						continue;
+-						continue;
 -					cur = u.output_self_raw;
++					if (!READ_ONCE(eth->qos.telem_hw_open) ||
++					    zx279133_native_red_output_qlen_get(
++						    eth, t * 8U + q, &cur)) {
++						red_aborted = true;
++						break;
++					}
  					snap.usch_red_qlen_sum += cur;
  					if (cur > snap.usch_red_qlen_max)
  						snap.usch_red_qlen_max = cur;
-@@ -1347,41 +1522,22 @@
+@@ -1347,41 +1524,21 @@
  				}
  				cond_resched();
  			}
@@ -779,20 +790,21 @@
 -				u32 cur;
 +				u32 cur = 0;
  
- 				if (!READ_ONCE(eth->qos.telem_hw_open)) {
+-				if (!READ_ONCE(eth->qos.telem_hw_open)) {
++				if (!READ_ONCE(eth->qos.telem_hw_open) ||
++				    zx279133_native_red_output_qlen_get(
++					    eth, 320U + p * 8U + q, &cur)) {
  					red_aborted = true;
  					break;
  				}
 -				if (zx279133_native_red_usage_full_get(
 -					    eth, 320U + q, &u))
-+				if (zx279133_native_red_output_qlen_get(
-+					    eth, 320U + p * 8U + q, &cur))
- 					continue;
+-					continue;
 -				cur = u.output_self_raw;
  				snap.usch_red_qlen_sum += cur;
  				if (cur > snap.usch_red_qlen_max)
  					snap.usch_red_qlen_max = cur;
-@@ -1391,23 +1547,19 @@
+@@ -1391,23 +1548,18 @@
  			}
  		}
  
@@ -803,10 +815,10 @@
 +		for (p = 0; !red_aborted && p < ZX279133_QOS_SSCH_PORTS; p++) {
 +			if (!(lan_ssch_mask & BIT(p)))
  				continue;
- 			if (!READ_ONCE(eth->qos.telem_hw_open)) {
- 				red_aborted = true;
- 				break;
- 			}
+-			if (!READ_ONCE(eth->qos.telem_hw_open)) {
+-				red_aborted = true;
+-				break;
+-			}
  			for (q = 0; q < 8; q++) {
 -				struct zte_nppt_red_usage_full u;
 -				u32 cur;
@@ -814,15 +826,37 @@
  
 -				if (zx279133_native_red_usage_full_get(
 -					    eth, 320U + p * 8U + q, &u))
-+				if (zx279133_native_red_output_qlen_get(
-+					    eth, 320U + p * 8U + q, &cur))
- 					continue;
+-					continue;
 -				cur = u.output_self_raw;
++				if (!READ_ONCE(eth->qos.telem_hw_open) ||
++				    zx279133_native_red_output_qlen_get(
++					    eth, 320U + p * 8U + q, &cur)) {
++					red_aborted = true;
++					break;
++				}
  				snap.ssch_red_qlen_sum += cur;
  				if (cur > snap.ssch_red_qlen_max)
  					snap.ssch_red_qlen_max = cur;
-@@ -1426,7 +1578,7 @@
- 	snap.flags = (hw_ready && !red_aborted) ? ZTE_NPU_QOS_TELEM_F_HW_READY : 0U;
+@@ -1418,15 +1570,24 @@
+ 			cond_resched();
+ 		}
+ 
++		/* Teardown can start during the final indirect read. */
++		if (!READ_ONCE(eth->qos.telem_hw_open) ||
++		    epoch != READ_ONCE(eth->qos.telem_epoch)) {
++			hw_ready = false;
++			red_aborted = true;
++		}
+ 		if (atomic_dec_and_test(&eth->qos.telem_readers))
+ 			wake_up(&eth->qos.telem_wq);
+ 	}
+ 
++	/* Keep byte counters on read errors, never publish partial queues. */
++	if (red_aborted)
++		memset(&snap, 0, sizeof(snap));
+ 	snap.version = ZTE_NPU_CTL_VERSION;
+-	snap.flags = (hw_ready && !red_aborted) ? ZTE_NPU_QOS_TELEM_F_HW_READY : 0U;
++	snap.flags = hw_ready ? ZTE_NPU_QOS_TELEM_F_HW_READY : 0U;
  	if (sample_red && !red_aborted)
  		snap.flags |= ZTE_NPU_QOS_TELEM_F_RED_VALID;
 -	snap.mono_ns = ktime_get_ns();

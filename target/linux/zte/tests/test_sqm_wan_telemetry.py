@@ -110,7 +110,7 @@ struct zx279133_eth {
 };
 static u64 now_ns_fake;
 static bool enabled = true;
-static int rcu_depth, close_after, nreads;
+static int rcu_depth, close_after, fail_at, nreads;
 static u32 values[368];
 static bool readq[368];
 
@@ -120,9 +120,13 @@ static int zx279133_native_red_output_qlen_get(struct zx279133_eth *eth, u16 ind
 	CHECK(index < 128 || (index >= 320 && index < ARRAY_SIZE(values)));
 	CHECK(!readq[index]);
 	readq[index] = true;
+	if (++nreads == fail_at)
+		return -ETIMEDOUT;
 	*value = values[index];
-	if (++nreads == close_after)
+	if (nreads == close_after) {
 		eth->qos.telem_hw_open = false;
+		eth->qos.telem_epoch++;
+	}
 	return 0;
 }
 
@@ -138,7 +142,7 @@ static void reset(void)
 	memset(&s, 0, sizeof(s));
 	memset(values, 0, sizeof(values));
 	memset(readq, 0, sizeof(readq));
-	nreads = close_after = 0;
+	nreads = close_after = fail_at = 0;
 	now_ns_fake = 1000 * NSEC_PER_MSEC;
 	enabled = true;
 	pon = (struct net_device){100, true, true, false};
@@ -195,6 +199,15 @@ static void next_sample(void)
 	nreads = 0;
 }
 
+static void expect_incomplete(int reads, u32 flags)
+{
+	run_sample();
+	CHECK(nreads == reads && s.flags == flags && !e.qos.telem_cached);
+	CHECK(!s.usch_red_qlen_sum && !s.ssch_red_qlen_sum);
+	CHECK(!s.usch_red_qlen_max && !s.ssch_red_qlen_max);
+	CHECK(!s.usch_q_blocks[3] && !s.ssch_q_blocks[3]);
+}
+
 int main(void)
 {
 	puts("-- GPON protects T-CONT 0, EPON includes it");
@@ -204,6 +217,44 @@ int main(void)
 	e.pon_mode = 4;
 	next_sample();
 	expect(999, 66, 144);
+
+	puts("-- PON carrier follows data service, independent of admin state");
+	reset();
+	pon.carrier = false;
+	expect(0, 0, 0);
+	CHECK(s.ul_tx_bytes == 100 && s.dl_tx_bytes == 600);
+	e.multi_wan_ports |= BIT(5);
+	values[11] = 900;
+	next_sample();
+	expect(44, 66, 16);
+	CHECK(!readq[11] && s.ul_tx_bytes == 300);
+	pon.carrier = true;
+	next_sample();
+	expect(900, 66, 136);
+	CHECK(s.ul_tx_bytes == 300);
+	e.pon_mode = 4;
+	pon.carrier = false;
+	next_sample();
+	expect(44, 66, 16);
+	CHECK(!readq[3] && !readq[11]);
+
+	puts("-- USB keeps byte counters while SMAC0 is active but unavailable");
+	reset();
+	e.multi_wan_ports = 0;
+	e.usb.smac0_active = e.usb.shaped = true;
+	e.usb.usb_ndev = &usb;
+	usb.carrier = false;
+	expect(0, 0, 0);
+	CHECK(s.ul_tx_bytes == 500);
+	usb.carrier = true;
+	next_sample();
+	expect(11, 66, 24);
+	usb.bridged = true;
+	next_sample();
+	expect(0, 0, 0);
+	usb.bridged = usb.running = false;
+	next_sample();
+	expect(0, 0, 0);
 
 	puts("-- ZX279132 uses PON port 0 and XMAC1 on hardware port 6");
 	reset();
@@ -292,12 +343,36 @@ int main(void)
 	e.multi_wan_ports = 0;
 	expect(55, 44, 16);
 
-	puts("-- stop mid-poll and invalidate the cache on hardware restart");
+	puts("-- a RED timeout discards partial queues but keeps byte counters");
+	reset();
+	fail_at = 5;
+	expect_incomplete(5, ZTE_NPU_QOS_TELEM_F_HW_READY);
+	CHECK(s.ul_tx_bytes == 100 && s.dl_tx_bytes == 600);
+	fail_at = 0;
+	next_sample();
+	expect(22, 66, 136);
+	reset();
+	e.multi_wan_ports = BIT(5);
+	fail_at = 1;
+	expect_incomplete(1, ZTE_NPU_QOS_TELEM_F_HW_READY);
+	CHECK(s.ul_tx_bytes == 200 && s.dl_tx_bytes == 400);
+	fail_at = 16;
+	next_sample();
+	expect_incomplete(16, ZTE_NPU_QOS_TELEM_F_HW_READY);
+
+	puts("-- stop mid-poll or during final read, invalidate cache on restart");
 	reset();
 	e.multi_wan_ports = BIT(5);
 	close_after = 1;
-	run_sample();
-	CHECK(!(s.flags & ZTE_NPU_QOS_TELEM_F_RED_VALID) && !e.qos.telem_cached);
+	expect_incomplete(1, 0);
+	reset();
+	e.multi_wan_ports = BIT(5);
+	close_after = 9;
+	expect_incomplete(9, 0);
+	reset();
+	e.multi_wan_ports = BIT(5);
+	close_after = 16;
+	expect_incomplete(16, 0);
 	reset();
 	expect(22, 66, 136);
 	e.qos.telem_epoch++;
