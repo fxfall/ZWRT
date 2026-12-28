@@ -41,9 +41,10 @@ return view.extend({
 		var m = null;
 
 		var syncEnabledDom = function(valStr) {
-			var cb = document.getElementById('widget.cbid.prism.config.enabled');
-			if (cb && cb.type === 'checkbox')
-				cb.checked = (valStr === '1');
+			var widget = enabledOption.getUIElement('config');
+			enabledOption.cfgvalue('config', valStr);
+			if (widget)
+				widget.setValue(valStr);
 			uci.set('prism', 'config', 'enabled', valStr);
 		};
 
@@ -75,6 +76,12 @@ return view.extend({
 			});
 		};
 
+		// Match config_get_bool with the default-on hardware settings.
+		var hwFlag = function(key) {
+			var value = uci.get('prism', 'config', key);
+			return ['0', 'off', 'false', 'no', 'disabled'].includes(value) ? '0' : '1';
+		};
+
 		var openHwAccelModal = function(st) {
 			st = st || latestSt || {};
 			var hw = st.hw || {};
@@ -83,12 +90,12 @@ return view.extend({
 			var npuWidget = npuOption.getUIElement('config');
 			var hwData = {
 				hw: {
-					npu_offload: npuWidget ? npuWidget.getValue() : (uci.get('prism', 'config', 'npu_offload') || '1'),
-					sec_offload: uci.get('prism', 'config', 'sec_offload') || '1',
-					ppu_dport: uci.get('prism', 'config', 'ppu_dport') || '1',
-					dl_direct: uci.get('prism', 'config', 'dl_direct') || '1',
-					sqm_tunnel_qos: uci.get('prism', 'config', 'sqm_tunnel_qos') || '1',
-					ktls_tx: uci.get('prism', 'config', 'ktls_tx') || '1',
+					npu_offload: npuWidget ? npuWidget.getValue() : hwFlag('npu_offload'),
+					sec_offload: hwFlag('sec_offload'),
+					ppu_dport: hwFlag('ppu_dport'),
+					dl_direct: hwFlag('dl_direct'),
+					sqm_tunnel_qos: hwFlag('sqm_tunnel_qos'),
+					ktls_tx: hwFlag('ktls_tx'),
 					xfrmi_dev: uci.get('prism', 'config', 'xfrmi_dev') || '',
 					xfrmi_if_id: uci.get('prism', 'config', 'xfrmi_if_id') || ''
 				}
@@ -211,6 +218,7 @@ return view.extend({
 					'type': 'button',
 					'class': 'btn cbi-button cbi-button-positive',
 					'click': function() {
+						var message = _('硬件加速配置没有变化。');
 						errEl.style.display = 'none';
 						cancelBtn.disabled = true;
 						saveBtn.disabled = true;
@@ -231,16 +239,31 @@ return view.extend({
 								uci.unset('prism', 'config', 'xfrmi_if_id');
 							return uci.save();
 						}).then(function() {
-							return uci.apply();
+							return uci.changes();
+						}).then(function(changes) {
+							// rpcd rejects empty applies. Applying also commits every
+							// other package staged in this LuCI session.
+							if (ui.changes)
+								ui.changes.renderChangeIndicator(changes);
+							if (!changes.prism || !changes.prism.length)
+								return;
+							if (Object.keys(changes).some(function(key) {
+								return key !== 'prism' && changes[key].length;
+							})) {
+								message = _('硬件加速配置已暂存。其他配置也有待应用的更改，请在 LuCI 中核对后统一应用。');
+								return;
+							}
+							// procd reloads Prism on config.change without a second restart.
+							return uci.apply().then(function() {
+								if (ui.changes)
+									ui.changes.renderChangeIndicator({});
+								message = _('硬件加速配置已提交。请稍后查看服务状态。');
+							});
 						}).then(function() {
 							// A later save of the main form must not undo the dialog.
 							npuOption.cfgvalue('config', hwData.hw.npu_offload);
 							if (npuWidget)
 								npuWidget.setValue(hwData.hw.npu_offload);
-							if (ui.changes && typeof ui.changes.setIndicator === 'function')
-								ui.changes.setIndicator(0);
-							// UCI apply emits config.change. Prism's procd reload
-							// trigger already stops and starts the core.
 							return api.status().catch(function() { return latestSt; });
 						}).then(function(nextSt) {
 							if (nextSt) {
@@ -248,7 +271,7 @@ return view.extend({
 								dom.content(statusTableWrap, renderStatusSection(nextSt));
 							}
 							ui.hideModal();
-							ui.addTimeLimitedNotification(null, E('p', _('硬件加速配置已提交。请稍后查看服务状态。')), 3000, 'notice');
+							ui.addTimeLimitedNotification(null, E('p', message), 5000, 'notice');
 						}).catch(function(err) {
 							saveBtn.classList.remove('spinning');
 							cancelBtn.disabled = false;
@@ -426,9 +449,9 @@ return view.extend({
 
 		var o;
 
-		o = s.taboption('general', form.Flag, 'enabled', _('启用服务'),
+		var enabledOption = s.taboption('general', form.Flag, 'enabled', _('启用服务'),
 			_('开启后由系统进程守护托管运行，并按路由策略接管指定网络流量。'));
-		o.rmempty = false;
+		enabledOption.rmempty = false;
 
 		o = s.taboption('general', form.ListValue, 'core_type', _('转发引擎内核'),
 			_('支持在 Mihomo 与轻量化定制 sing-box 引擎间无缝热切换，共享同一套 nftables 防火墙、黑白名单 ACL 与 NPU / SEC 硬件加速链路。'));
@@ -456,6 +479,7 @@ return view.extend({
 			_('启用 NPU 分流与 TUN 快速路径。可在硬件加速调优中单独关闭 SEC。'));
 		npuOption.default = '1';
 		npuOption.rmempty = false;
+		npuOption.load = function() { return hwFlag('npu_offload'); };
 
 		o = s.taboption('general', form.Value, 'ctrl_port', _('外部控制端口'));
 		o.datatype = 'port';
