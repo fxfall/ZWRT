@@ -34,6 +34,7 @@ model = r"""
 typedef uint32_t u32;
 typedef uint8_t u8;
 #define CONFIG_NF_FLOW_TABLE_SQM 1
+#define __maybe_unused __attribute__((unused))
 #define BIT(n) (1U << (n))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, y) ((x) = (y))
