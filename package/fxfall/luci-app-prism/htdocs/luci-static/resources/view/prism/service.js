@@ -2,10 +2,19 @@
 'require view';
 'require dom';
 'require poll';
+'require rpc';
 'require uci';
 'require ui';
 'require form';
 'require prism.api as api';
+
+// uci.changes() also returns an empty object on a failed ubus request.
+var callChanges = rpc.declare({
+	object: 'uci',
+	method: 'changes',
+	reject: true,
+	expect: { changes: {} }
+});
 
 function modeLabel(mode) {
 	if (mode === 'global')
@@ -40,6 +49,44 @@ return view.extend({
 		var statusTableWrap = E('div', {});
 		var m = null;
 
+		// Parsing can populate the local UCI cache before validation or saving
+		// fails. Do not let the other form submit those abandoned edits.
+		var reloadAfterSaveError = function(err) {
+			uci.unload('prism');
+			return uci.load('prism').then(function() { throw err; });
+		};
+
+		// rpcd applies the entire session. Only apply changes belonging to the
+		// form the user just submitted, including when other Prism pages are open.
+		var applyPrismChanges = function(section) {
+			return callChanges().then(function(changes) {
+				if (ui.changes)
+					ui.changes.renderChangeIndicator(changes);
+				if (!changes.prism || !changes.prism.length)
+					return false;
+				if (Object.keys(changes).some(function(key) {
+					return key !== 'prism' && changes[key].length;
+				}) || changes.prism.some(function(change) {
+					return change[1] !== 'config' || !section.children.some(function(o) {
+						return o.option === change[2];
+					});
+				}))
+					throw new Error(_('配置已暂存。还有其他待应用的更改，请在 LuCI 中核对后统一应用。'));
+
+				// uci.apply() resolves before its delayed confirm request. Wait for
+				// both RPCs before reporting success or clearing the indicator.
+				return uci.callApply(10, true).then(function() {
+					return uci.callConfirm().catch(function() {
+						throw new Error(_('无法确认配置，系统可能在 10 秒后回滚。请稍后刷新页面核对。'));
+					});
+				}).then(function() {
+					if (ui.changes)
+						ui.changes.renderChangeIndicator({});
+					return true;
+				});
+			});
+		};
+
 		var syncEnabledDom = function(valStr) {
 			var widget = enabledOption.getUIElement('config');
 			enabledOption.cfgvalue('config', valStr);
@@ -48,32 +95,50 @@ return view.extend({
 			uci.set('prism', 'config', 'enabled', valStr);
 		};
 
-		var runServiceAction = function(act, busyText, doneTitle, doneMsg) {
+		var runServiceAction = async function(act, busyText, doneTitle, doneMsg) {
 			api.showBusyModal(_('服务控制'), busyText);
-			var preSave = (act === 'start' || act === 'restart' || act === 'fw_reload')
-				? api.savePendingFormToUci(m)
-				: Promise.resolve();
-			return preSave.then(function() {
-				return api.action(act, '', '');
-			}).then(function(res) {
-				return api.status().catch(function() { return latestSt; }).then(function(nextSt) {
-					if (nextSt) {
-						latestSt = nextSt;
-						dom.content(statusTableWrap, renderStatusSection(nextSt));
+			try {
+				if (act !== 'stop') {
+					await m.save(function() {
+						if (act === 'start' || act === 'restart')
+							uci.set('prism', 'config', 'enabled', '1');
+					}, true).catch(reloadAfterSaveError);
+
+					// procd already reloads Prism on config.change.
+					if (await applyPrismChanges(s))
+						return api.showResultModal(_('配置已提交'), true, _('请稍后查看服务状态。'));
+				}
+
+				var res = await api.action(act, '', '');
+				if (!res || res.ok !== true)
+					return api.showResultModal(_('服务操作失败'), false, (res && res.error) || _('请前往“运行诊断”查看详细日志。'));
+
+				if (act === 'start' || act === 'restart')
+					syncEnabledDom('1');
+				else if (act === 'stop') {
+					syncEnabledDom('0');
+					// The service RPC changes live UCI, not this browser's pending
+					// start. Override just that option without saving the form.
+					var changes = await callChanges();
+					if ((changes.prism || []).some(function(c) {
+						return c[1] === 'config' && c[2] === 'enabled';
+					})) {
+						await uci.callSet('prism', 'config', { enabled: '0' });
+						if (ui.changes)
+							ui.changes.renderChangeIndicator(await callChanges());
 					}
-					if (res && res.ok === false) {
-						api.showResultModal(_('服务操作失败'), false, res.error || _('请前往“运行诊断”查看详细日志。'));
-						return;
-					}
-					if (act === 'start' || act === 'restart')
-						syncEnabledDom('1');
-					else if (act === 'stop')
-						syncEnabledDom('0');
-					api.showResultModal(doneTitle, true, doneMsg + (nextSt && nextSt.last_error ? (_('\n提示：') + nextSt.last_error) : ''));
-				});
-			}).catch(function(err) {
+				}
+
+				var nextSt = await api.status().catch(function() { return latestSt; });
+				if (nextSt) {
+					latestSt = nextSt;
+					dom.content(statusTableWrap, renderStatusSection(nextSt));
+				}
+				api.showResultModal(doneTitle, true, doneMsg + (nextSt && nextSt.last_error ? (_('\n提示：') + nextSt.last_error) : ''));
+			}
+			catch (err) {
 				api.showResultModal(_('请求异常'), false, String(err && err.message || err));
-			});
+			}
 		};
 
 		// Match config_get_bool with the default-on hardware settings.
@@ -112,8 +177,8 @@ return view.extend({
 					api.action('direct_flush', '', '').then(function(r) {
 						flushBtn.classList.remove('spinning');
 						flushBtn.disabled = false;
-						if (r && r.ok === false) {
-							errEl.textContent = r.error || _('清空动态直连缓存失败。');
+						if (!r || r.ok !== true) {
+							errEl.textContent = (r && r.error) || _('清空动态直连缓存失败。');
 							errEl.style.display = '';
 							return;
 						}
@@ -237,33 +302,16 @@ return view.extend({
 								uci.set('prism', 'config', 'xfrmi_if_id', String(d.xfrmi_if_id).trim());
 							else
 								uci.unset('prism', 'config', 'xfrmi_if_id');
-							return uci.save();
+							return uci.save().catch(reloadAfterSaveError);
 						}).then(function() {
-							return uci.changes();
-						}).then(function(changes) {
-							// rpcd rejects empty applies. Applying also commits every
-							// other package staged in this LuCI session.
-							if (ui.changes)
-								ui.changes.renderChangeIndicator(changes);
-							if (!changes.prism || !changes.prism.length)
-								return;
-							if (Object.keys(changes).some(function(key) {
-								return key !== 'prism' && changes[key].length;
-							})) {
-								message = _('硬件加速配置已暂存。其他配置也有待应用的更改，请在 LuCI 中核对后统一应用。');
-								return;
-							}
-							// procd reloads Prism on config.change without a second restart.
-							return uci.apply().then(function() {
-								if (ui.changes)
-									ui.changes.renderChangeIndicator({});
-								message = _('硬件加速配置已提交。请稍后查看服务状态。');
-							});
-						}).then(function() {
-							// A later save of the main form must not undo the dialog.
+							// Reflect staged values even if apply or confirmation fails.
 							npuOption.cfgvalue('config', hwData.hw.npu_offload);
 							if (npuWidget)
 								npuWidget.setValue(hwData.hw.npu_offload);
+							return applyPrismChanges(hs);
+						}).then(function(applied) {
+							if (applied)
+								message = _('硬件加速配置已提交。请稍后查看服务状态。');
 							return api.status().catch(function() { return latestSt; });
 						}).then(function(nextSt) {
 							if (nextSt) {
@@ -373,7 +421,7 @@ return view.extend({
 							'class': 'btn cbi-button cbi-button-apply',
 							'click': function(ev) {
 								ev.preventDefault();
-								runServiceAction('restart', _('正在启动或重启服务并同步防火墙规则…'), _('服务已启动'), _('Prism 核心与数据面规则已完成同步。'));
+								runServiceAction('restart', _('正在启动或重启服务并同步防火墙规则…'), _('启动请求已提交'), _('请稍后查看服务状态。'));
 							}
 						}, st.running ? _('重启服务') : _('启动服务')),
 						E('button', {
@@ -468,6 +516,7 @@ return view.extend({
 		o = s.taboption('general', form.Flag, 'ipv6', _('启用 IPv6 流量支持'),
 			_('同时处理 IPv6 路由规则与区域 IPv6 地址直连集合。'));
 		o.default = '1';
+		o.rmempty = false;
 
 		o = s.taboption('general', form.ListValue, 'dataplane_mode', _('数据面转发模式'),
 			_('混合零拷贝模式将 TCP 交由内核 TPROXY 零拷贝处理，UDP 继续走虚拟接口硬件直通，大带宽流媒体场景下 CPU 占用更低。'));
@@ -494,6 +543,7 @@ return view.extend({
 		o.datatype = 'port';
 		o.default = '7893';
 		o.depends('dataplane_mode', 'hybrid');
+		o.retain = true;
 
 		o = s.taboption('advanced', form.Value, 'mixed_port', _('本地混合入站端口 (HTTP / SOCKS5)'));
 		o.datatype = 'port';
