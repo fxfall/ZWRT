@@ -1,6 +1,6 @@
-# Skyworth SK-D849N CM（中国移动 Wi-Fi 6 光猫）TTL 刷机教程【测试 / 仅内存版】
+# Skyworth SK-D849N CM（中国移动 Wi-Fi 6 光猫）TTL 刷机教程【仅内存版】
 
-- **适用机型**：Skyworth SK-D849N CM（中国移动，`vid=2`，双频 MT7916AN Wi-Fi 6）— **🔵 测试 / 当前仅提供内存引导包**
+- **适用机型**：Skyworth SK-D849N CM（中国移动，`vid=2`，双频 MT7916AN Wi-Fi 6）— **🧪 仅内存版（首版 PR 仅提供内存引导包）**
 - **Target Profile**：`skyworth_sk-d849n-cm`
 - **硬件规格**：`ZX279133`（双核 A53 @ 1.0 GHz）、512 MiB DDR3（含 32 MiB Wi-Fi WOE 预留 @ `0x93000000` 与 576 KiB EL3 secmon @ `0x9ff70000`）、256 MiB SPI-NAND、GPON/XG-PON + 1× 2.5G (`RTL8226/RTL8221B` C45 @ MDIO1 PHY5) + 3× 1G（内部 GE PHY `0xb..0xd`）+ 双 USB + 双路 PCIe MT7916AN Wi-Fi 6
 - **引导特点**：原厂 `zxboot` 纯 FIT `kernel1` 槽（`32 MiB @ 0x02200000`）+ 196 MiB 跨段拼接动态 UBI（`ubiconcat0` `32M @ 0x00200000` 回收原 `kernel0` + `ubiconcat1` `164M @ 0x05c00000` 合并 `phoneapp0/1`、`osgi0/1`、`plugin_data`、`awifi`），分区偏移与 SK-D847N 完全一致；`kernel0` 被格式化为 UBI 后原厂 `zxboot` 自动跳过并直启 `kernel1`，**无需修改 U-Boot 环境变量**
