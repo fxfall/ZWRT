@@ -65,6 +65,10 @@ Q2 requires two consecutive windows of 0.5 to 4 seconds each. Each direction mus
 
 On multi-WAN systems, check which WAN has an active port shaper. When present, these shapers select the uplinks used for upstream telemetry. An unshaped backup cannot contribute congestion even when the primary link goes down. Without an upstream port shaper the sampler retains aggregate counters. With both the driver and autorate updated, a change in either set of counter sources causes autorate to discard the interval and take a new baseline. Older kernels cannot identify the sources, so the first interval after a switch can be inaccurate.
 
+If you set a rate limit in only one direction, the status page still reports both queue depths. Autorate uses only the shaped direction to detect a backlog. For download-only shaping with USB as the sole WAN, check the LAN download queue. A zero upload queue is expected.
+
+When the upstream counter set changes or a USB adapter contributing bytes rebinds, autorate relearns the baseline delay to each probe target. Changing only the LAN counter set preserves the delay baseline.
+
 Compare loaded latency, loss and throughput with the option off and on, keeping the WAN, shaping rates and load fixed. Test upload and download separately, then switch the test flow to one-way traffic or larger packets to verify fallback. After changing WAN roles, allow the 100 ms telemetry cache to expire before checking the new queue sample. Turn off the option to disable temporary UDP priority.
 
 ---

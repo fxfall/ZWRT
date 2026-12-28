@@ -597,14 +597,14 @@
 -	bool has_pon, multi_port, usb_ul_active;
 -	u8 pon_mode, primary_xmac;
 +	unsigned long wan_ports;
-+	bool pon_ul = false, usb_active;
++	bool pon_ul = false, usb_active, usb_dl_only;
 +	u32 sources = 0;
 +	u8 wan_slots = 0, shaped = 0, active = 0, shared = 0;
 +	u8 pon_mode, wan_ssch_mask, lan_ssch_mask;
  	unsigned int p, q;
  	u32 epoch;
  
-@@ -1265,79 +1401,135 @@
+@@ -1265,79 +1401,142 @@
  	 * eth->datapath_lock, registering an active reader token so
  	 * zx279133_hardware_unprepare() drains in-flight RED MMIO readers
  	 * before gating tm-aclk/pclk without holding datapath_lock across
@@ -640,7 +640,7 @@
 +		slots[0] = usb;
 +		wan_slots |= BIT(0);
 +		if (usb && netif_running(usb) && netif_carrier_ok(usb) &&
-+		    !netif_is_bridge_port(usb) && zx279133_qos_port_shaped(eth, 0))
++		    !netif_is_bridge_port(usb))
 +			active |= BIT(0);
  	}
 -	if (eth->ndev) {
@@ -713,6 +713,10 @@
 +	/* Shared slots cannot identify the source of queue pressure. */
 +	active &= ~shared;
 +	lan_ssch_mask = active & ~wan_slots;
++	/* USB can carry downloads even without an upstream SMAC0 shaper. */
++	usb_dl_only = usb_active && (active & BIT(0)) && !shaped;
++	if (usb_dl_only)
++		active &= ~BIT(0);
 +	shaped = shaped ?: wan_slots;
 +	wan_ssch_mask = active & shaped;
 +	pon_ul = pon_ul && (shaped & BIT(ZX279133_QOS_PORT_PON));
@@ -726,6 +730,8 @@
 +		if (shaped & BIT(p)) {
 +			ul_bytes += zx279133_qos_dev_tx_bytes(slots[p]);
 +			sources |= BIT(ZTE_NPU_QOS_TELEM_UL_SHIFT + source);
++			if (!p && usb_active)
++				sources |= (u32)eth->usb.bind_seq << ZTE_NPU_QOS_TELEM_USB_SEQ_SHIFT;
 +		} else if (!(wan_slots & BIT(p))) {
 +			dl_bytes += zx279133_qos_dev_tx_bytes(slots[p]);
 +			sources |= BIT(ZTE_NPU_QOS_TELEM_DL_SHIFT + source);
@@ -745,7 +751,8 @@
  	pon_mode = READ_ONCE(eth->pon_mode);
  	epoch = READ_ONCE(eth->qos.telem_epoch);
 -	sample_red = hw_ready && eth->red_prepared &&
-+	sample_red = (pon_ul || wan_ssch_mask) && hw_ready && eth->red_prepared &&
++	sample_red = (pon_ul || wan_ssch_mask || (usb_dl_only && lan_ssch_mask)) &&
++		     hw_ready && eth->red_prepared &&
  		     READ_ONCE(eth->qos.telem_hw_open) && zx279133_qos_enabled();
  	if (sample_red)
  		atomic_inc(&eth->qos.telem_readers);
@@ -784,7 +791,7 @@
  					snap.usch_red_qlen_sum += cur;
  					if (cur > snap.usch_red_qlen_max)
  						snap.usch_red_qlen_max = cur;
-@@ -1347,41 +1539,21 @@
+@@ -1347,41 +1546,21 @@
  				}
  				cond_resched();
  			}
@@ -834,7 +841,7 @@
  				snap.usch_red_qlen_sum += cur;
  				if (cur > snap.usch_red_qlen_max)
  					snap.usch_red_qlen_max = cur;
-@@ -1391,23 +1563,18 @@
+@@ -1391,23 +1570,18 @@
  			}
  		}
  
@@ -867,7 +874,7 @@
  				snap.ssch_red_qlen_sum += cur;
  				if (cur > snap.ssch_red_qlen_max)
  					snap.ssch_red_qlen_max = cur;
-@@ -1418,15 +1585,24 @@
+@@ -1418,15 +1592,24 @@
  			cond_resched();
  		}
  

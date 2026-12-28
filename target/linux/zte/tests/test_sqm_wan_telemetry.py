@@ -42,14 +42,10 @@ for name in ("ZX279133_QOS_SSCH_PORTS", "ZX279133_QOS_PORT_PON", "ZX279133_QOS_P
     defines += pick(read(D, "zx279133-qos.h"), r"^#define %s\b[^\n]*\n" % name)
 for name in ("ZTE_NPU_CTL_VERSION", "ZTE_NPU_QOS_TELEM_F_HW_READY", "ZTE_NPU_QOS_TELEM_F_RED_VALID"):
     defines += pick(uapi, r"^#define %s\b[^\n]*\n" % name)
-# Older samplers can still run as a negative control with the new reader ABI.
-legacy = "ZTE_NPU_QOS_TELEM_UL_SHIFT" not in uapi
-for key, value in (("UL_SHIFT", "8U"), ("DL_SHIFT", "16U"), ("SOURCES_MASK", "(0xffffU << 8)")):
-    name = "ZTE_NPU_QOS_TELEM_" + key
-    if legacy:
-        defines += "#define %s %s\n" % (name, value)
-    else:
-        defines += pick(uapi, r"^#define %s\b[^\n]*\n" % name)
+for key in ("UL_SHIFT", "DL_SHIFT", "USB_SEQ_SHIFT", "SOURCES_MASK"):
+    defines += pick(uapi, r"^#define ZTE_NPU_QOS_TELEM_%s\b[^\n]*\n" % key)
+usb_driver = read(D, "zx279133-usb.c")
+pick(usb_driver, r"usb->bind_seq\+\+;\s*rcu_assign_pointer\(usb->usb_ndev, cand\);")
 abi = pick(uapi, r"^struct zte_npu_qos_telemetry \{.*?^\};\n")
 port = pick(hdr, r"^static inline u8 zx279133_pon_hw_port\([^;{}]*\)\n\{.*?^\}\n")
 shaped = pick(qos, r"^bool zx279133_qos_port_shaped\([^;{}]*\)\n\{.*?^\}\n")
@@ -112,7 +108,7 @@ struct zx279133_eth {
 	u8 primary_xmac_index, primary_hw_port, pon_mode;
 	bool has_pon_port, primary_link_up, hardware_prepared, multi_port_mode;
 	bool red_prepared, ppu_sqm_ext_active, zx201_tagging, ssch_prepared, usch_prepared;
-	struct { struct net_device *usb_ndev; bool smac0_active; } usb;
+	struct { struct net_device *usb_ndev; bool smac0_active; u8 bind_seq; } usb;
 	struct { struct net_device *ndev; u8 hw_port, mac_index; bool opened, link_up; } phys_ports[4];
 	struct {
 		struct { struct { bool applied, configured; } status; }
@@ -153,7 +149,8 @@ static struct zte_npu_qos_telemetry s;
 
 static_assert(ZTE_NPU_QOS_TELEM_UL_SHIFT == 8U);
 static_assert(ZTE_NPU_QOS_TELEM_DL_SHIFT == 16U);
-static_assert(ZTE_NPU_QOS_TELEM_SOURCES_MASK == (0xffffU << 8));
+static_assert(ZTE_NPU_QOS_TELEM_USB_SEQ_SHIFT == 24U);
+static_assert(ZTE_NPU_QOS_TELEM_SOURCES_MASK == (0xffffffU << 8));
 
 static u32 sources(u32 ul, u32 dl)
 {
@@ -250,6 +247,10 @@ static void expect_incomplete(int reads, u32 flags)
 # the ioctl transport and the fallback sysfs reads.
 autorate = (Path(__file__).resolve().parents[4] /
             "package/zte/sqm-npu-policy/src/sqm-npu-autorate.c").read_text(encoding="utf-8")
+for key in ("DL_SHIFT", "SOURCES_MASK"):
+    pattern = r"^#define ZTE_NPU_QOS_TELEM_%s\b[^\n]*" % key
+    if pick(uapi, pattern).split() != pick(autorate, pattern).split():
+        sys.exit("The autorate fallback must match the UAPI for " + key)
 POST += r"""
 struct port_set { u64 bytes; };
 static bool legacy, offline;
@@ -277,6 +278,7 @@ POST += r"""
 static void test_change(bool restart)
 {
 	struct port_set wan = {100}, lan = {200};
+	struct net_device second;
 	bool have = false;
 	u32 prev_sources = 0, ulq, dlq;
 	u64 last = 0, ul = 0, dl = 0, prev_ns = 0, dt, up, down;
@@ -335,6 +337,43 @@ static void test_change(bool restart)
 	next_sample();
 	CHECK(poll_counters() && up == 77 && !down);
 	legacy = false;
+
+	/* A replacement NIC can inherit SMAC0 before the cached sample expires. */
+	reset();
+	have = false;
+	e.multi_wan_ports = 0;
+	e.usb.smac0_active = true;
+	e.usb.usb_ndev = &usb;
+	e.usb.bind_seq = restart ? 255U : 3U;
+	shape(0, true);
+	CHECK(!poll_counters());
+	next_sample();
+	CHECK(poll_counters() && !up);
+	second = usb;
+	second.tx_bytes += 1250000000ULL;
+	e.usb.bind_seq++;
+	e.usb.usb_ndev = &second;
+	if (restart)
+		have = false;
+	now_ns_fake += 15 * NSEC_PER_MSEC;
+	CHECK(!poll_counters());
+	next_sample();
+	CHECK(!poll_counters() && ul == second.tx_bytes);
+	next_sample();
+	second.tx_bytes += 331;
+	CHECK(poll_counters() && up == 331);
+
+	/* Replacing an unused USB backup must not reset the PON baseline. */
+	e.multi_wan_ports = BIT(6);
+	shape(0, false);
+	shape(ZX279133_QOS_PORT_PON, true);
+	next_sample();
+	CHECK(!poll_counters() && ul == pon.tx_bytes);
+	e.usb.bind_seq++;
+	e.usb.usb_ndev = &usb;
+	pon.tx_bytes += 133;
+	next_sample();
+	CHECK(poll_counters() && up == 133);
 #undef poll_counters
 }
 
@@ -391,6 +430,27 @@ int main(void)
 	next_sample();
 	expect(0, 0, 0);
 	usb.bridged = usb.running = false;
+	next_sample();
+	expect(0, 0, 0);
+
+	puts("-- download-only USB WAN samples LAN queues without SMAC0 reads");
+	reset();
+	e.multi_wan_ports = 0;
+	e.usb.smac0_active = true;
+	e.usb.usb_ndev = &usb;
+	expect(0, 66, 16);
+	CHECK(!readq[323] && s.ul_tx_bytes == usb.tx_bytes);
+	usb.bridged = true;
+	next_sample();
+	expect(0, 0, 0);
+	usb.bridged = false;
+	usb.carrier = false;
+	next_sample();
+	expect(0, 0, 0);
+	usb.carrier = true;
+	e.multi_wan_ports = BIT(6);
+	shape(ZX279133_QOS_PORT_PON, true);
+	pon.carrier = false;
 	next_sample();
 	expect(0, 0, 0);
 

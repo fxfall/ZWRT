@@ -119,8 +119,11 @@ struct zte_npu_qos_telemetry {
 #endif
 
 /* Older kernels leave the source masks clear. */
+#ifndef ZTE_NPU_QOS_TELEM_DL_SHIFT
+#define ZTE_NPU_QOS_TELEM_DL_SHIFT	16U
+#endif
 #ifndef ZTE_NPU_QOS_TELEM_SOURCES_MASK
-#define ZTE_NPU_QOS_TELEM_SOURCES_MASK	(0xffffU << 8)
+#define ZTE_NPU_QOS_TELEM_SOURCES_MASK	(0xffffffU << 8)
 #endif
 
 _Static_assert(sizeof(struct zte_npu_qos_telemetry) == 96,
@@ -1199,6 +1202,7 @@ int main(int argc, char **argv)
 		uint32_t ul_load_pct = 0, dl_load_pct = 0, load_pct = 0;
 		uint32_t ul_qlen = 0, dl_qlen = 0;
 
+		bool was_telem = have_telem;
 		uint32_t sources = prev_sources;
 		if (!autorate_sample_counters(ctl_fd, &wan_ports, &lan_ports,
 					      &have_telem, &prev_sources, &prev_telem_ns,
@@ -1206,7 +1210,15 @@ int main(int argc, char **argv)
 					      &prev_ns, now_ns, &dt_ns,
 					      &d_ul, &d_dl,
 					      &ul_qlen, &dl_qlen)) {
-			if (sources != prev_sources) {
+			/* Keep the WAN RTT history for a LAN-only counter change.
+			 * A new uplink can have a different unloaded path delay.
+			 */
+			if ((sources ^ prev_sources) & ~(0xffU << ZTE_NPU_QOS_TELEM_DL_SHIFT)) {
+				memset(refl_base_rtt_us, 0, sizeof(refl_base_rtt_us));
+				last_idle_probe_ns = 0;
+				last_cut_ns = 0;
+			}
+			if (was_telem != have_telem || sources != prev_sources) {
 				consec_timeouts = 0;
 				alarm_score = 0;
 			}
@@ -1224,7 +1236,9 @@ int main(int argc, char **argv)
 			dl_load_pct = (uint32_t)(((uint64_t)dl_kbps_ach * 100ULL) / applied_down);
 		load_pct = (ul_load_pct > dl_load_pct) ? ul_load_pct : dl_load_pct;
 
-		if (load_pct < 25U && ul_qlen == 0 && dl_qlen == 0) {
+		/* Keep both queue depths in status, but act only on shaped directions. */
+		if (load_pct < 25U && (!base_up || ul_qlen == 0) &&
+		    (!base_down || dl_qlen == 0)) {
 			consec_timeouts = 0;
 			alarm_score = 0;
 			autorate_idle_recover_step(ctl_fd, &wan_ports, &lan_ports,
@@ -1338,7 +1352,8 @@ int main(int argc, char **argv)
 
 			consec_timeouts++;
 			if (consec_timeouts >= loss_thresh &&
-			    (load_pct >= 55U || ul_qlen >= 4U || dl_qlen >= 4U)) {
+			    (load_pct >= 55U || (base_up && ul_qlen >= 4U) ||
+			     (base_down && dl_qlen >= 4U))) {
 				trigger_alarm = true;
 				alarm_from_loss = true;
 				delta_us = dec_ms * 1000U + 1000U;
