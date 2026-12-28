@@ -369,7 +369,7 @@ int cmd_status_json(void)
 		      "\"pcq_down_cir_kbps\":%llu,\"pcq_down_pir_kbps\":%llu,"
 		      "\"uci_weights\":[%u,%u,%u,%u,%u,%u,%u,%u]},",
 		      (int)snap->active_probes,
-		      (unsigned int)(snap->probes_max ? snap->probes_max : 512U),
+		      (unsigned int)snap->probes_max,
 		      (unsigned int)snap->whitelist_count,
 		      (unsigned int)snap->learned_ports,
 		      (unsigned int)snap->active_p2p_clients,

@@ -4690,8 +4690,10 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 		 * where they actually apply.
 		 */
 		var showMap = (this.activePanel === 'config');
-		if (this.mapWrap)
+		if (this.mapWrap) {
 			this.mapWrap.style.display = showMap ? '' : 'none';
+			this.wanSection.getOption('sparse_udp').syncSupport();
+		}
 		if (typeof document !== 'undefined') {
 			var actions = document.querySelector('.cbi-page-actions');
 			if (actions)
@@ -5132,14 +5134,30 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 		o.validate = makePairValidator(_('Downstream Q6 Bulk CDN shared cap (%)'), 'ds_bt_percent', 'gt',
 			_('Downstream Q7 BT shared cap (%)'), 'ds_bt_mode', ['auto', 'police']);
 
-		var sparseSupported = !!(self.lastStatus && self.lastStatus.config && self.lastStatus.config.sparse_udp_supported);
-		o = s.taboption('advanced', form.Flag, 'sparse_udp', _('UDP small-packet priority'),
-			sparseSupported
-				? _('Requires active queue splitting in smart mode. Unclassified UDP flows with both ports above 1023 move to Q2 after two consecutive samples of low-rate, small packets in both directions. Priority is withdrawn if traffic grows or hardware counters become unavailable.')
-				: _('The kernel did not report support for UDP small-packet priority.'));
+		var sparseSupported = function() {
+			var cfg = self.lastStatus && self.lastStatus.config;
+			return !!(cfg && cfg.sparse_udp_supported === true);
+		};
+		o = s.taboption('advanced', form.Flag, 'sparse_udp', _('UDP small-packet priority'));
 		o.default = '0';
-		if (!sparseSupported || self.isReadOnly())
-			o.readonly = true;
+		/* Status may recover after the form loads. Leave all draft values intact. */
+		o.syncSupport = function() {
+			var supported = sparseSupported();
+			this.readonly = (!supported || self.isReadOnly()) ? true : null;
+			this.description = supported
+				? _('Requires active queue splitting in smart mode. Unclassified UDP flows with both ports above 1023 move to Q2 after two consecutive samples of low-rate, small packets in both directions. Priority is withdrawn if traffic grows or hardware counters become unavailable.')
+				: _('The kernel did not report support for UDP small-packet priority.');
+			var field = self.mapWrap && self.mapWrap.querySelector('[data-name="sparse_udp"]');
+			if (!field)
+				return;
+			var box = field.querySelector('input[type="checkbox"]');
+			var help = field.querySelector('.cbi-value-description');
+			if (box)
+				box.disabled = !!(this.readonly || this.map.readonly);
+			if (help && help.textContent !== this.description)
+				help.textContent = this.description;
+		};
+		o.syncSupport();
 		/* Match zc_uci_get_bool() before Flag compares the value with '1'. */
 		o.load = function(section_id) {
 			var value = uci.get('sqm-npu', section_id, 'sparse_udp');
@@ -5149,7 +5167,7 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 		 * across older kernels and unrelated edits, including nonnumeric values. */
 		var parseSparse = o.parse;
 		o.parse = function(section_id) {
-			if (this.readonly || this.map.readonly || self.isReadOnly() ||
+			if (!sparseSupported() || this.readonly || this.map.readonly || self.isReadOnly() ||
 			    !this.getUIElement(section_id) || this.formvalue(section_id) === this.cfgvalue(section_id))
 				return Promise.resolve();
 			return parseSparse.call(this, section_id);
