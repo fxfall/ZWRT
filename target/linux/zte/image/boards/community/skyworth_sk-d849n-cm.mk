@@ -53,8 +53,5 @@ define Device/skyworth_sk-d849n-cm
 	kmod-usb-net-cdc-ncm \
 	kmod-usb-net-cdc-ether
   SUPPORTED_DEVICES := skyworth,sk-d849n-cm
-  # Hold back persistent flash images until on-device sysupgrade + rollback
-  # verification is reported (initramfs still builds).
-  IMAGES :=
 endef
 TARGET_DEVICES += skyworth_sk-d849n-cm
