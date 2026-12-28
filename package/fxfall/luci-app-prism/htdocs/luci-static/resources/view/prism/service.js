@@ -80,9 +80,11 @@ return view.extend({
 			var hw = st.hw || {};
 			var sec = hw.sec || {};
 			var tv2 = hw.tun_v2 || {};
+			var npuWidget = npuOption.getUIElement('config');
 			var hwData = {
 				hw: {
-					npu_offload: uci.get('prism', 'config', 'npu_offload') || '1',
+					npu_offload: npuWidget ? npuWidget.getValue() : (uci.get('prism', 'config', 'npu_offload') || '1'),
+					sec_offload: uci.get('prism', 'config', 'sec_offload') || '1',
 					ppu_dport: uci.get('prism', 'config', 'ppu_dport') || '1',
 					dl_direct: uci.get('prism', 'config', 'dl_direct') || '1',
 					sqm_tunnel_qos: uci.get('prism', 'config', 'sqm_tunnel_qos') || '1',
@@ -162,6 +164,11 @@ return view.extend({
 			ho.rmempty = false;
 			ho.default = '1';
 
+			ho = hs.option(form.Flag, 'sec_offload', _('允许代理核心使用 BTTL SEC 加密'),
+				_('总开关开启时，可单独关闭 SEC 和 kTLS 发送加速，保留 NPU 分流与 TUN 快速路径。需要支持此选项的核心。'));
+			ho.rmempty = false;
+			ho.default = '1';
+
 			ho = hs.option(form.Flag, 'ppu_dport', _('启用 PPU SDT 0x4e 双协议端口位图预筛 (16 KiB ERAM)'));
 			ho.rmempty = false;
 			ho.default = '1';
@@ -210,11 +217,10 @@ return view.extend({
 						saveBtn.classList.add('spinning');
 						hwMap.save(null, true).then(function() {
 							var d = hwData.hw;
-							uci.set('prism', 'config', 'npu_offload', d.npu_offload ? '1' : '0');
-							uci.set('prism', 'config', 'ppu_dport', d.ppu_dport ? '1' : '0');
-							uci.set('prism', 'config', 'dl_direct', d.dl_direct ? '1' : '0');
-							uci.set('prism', 'config', 'sqm_tunnel_qos', d.sqm_tunnel_qos ? '1' : '0');
-							uci.set('prism', 'config', 'ktls_tx', d.ktls_tx ? '1' : '0');
+							// JSONMap stores Flag values as strings, including '0'.
+							['npu_offload', 'sec_offload', 'ppu_dport', 'dl_direct', 'sqm_tunnel_qos', 'ktls_tx'].forEach(function(key) {
+								uci.set('prism', 'config', key, d[key]);
+							});
 							if (d.xfrmi_dev && String(d.xfrmi_dev).trim() !== '')
 								uci.set('prism', 'config', 'xfrmi_dev', String(d.xfrmi_dev).trim());
 							else
@@ -225,12 +231,16 @@ return view.extend({
 								uci.unset('prism', 'config', 'xfrmi_if_id');
 							return uci.save();
 						}).then(function() {
-							return L.resolveDefault(uci.apply(), null);
+							return uci.apply();
 						}).then(function() {
+							// A later save of the main form must not undo the dialog.
+							npuOption.cfgvalue('config', hwData.hw.npu_offload);
+							if (npuWidget)
+								npuWidget.setValue(hwData.hw.npu_offload);
 							if (ui.changes && typeof ui.changes.setIndicator === 'function')
 								ui.changes.setIndicator(0);
-							return api.action(st.running ? 'restart' : 'fw_reload', '', '');
-						}).then(function() {
+							// UCI apply emits config.change. Prism's procd reload
+							// trigger already stops and starts the core.
 							return api.status().catch(function() { return latestSt; });
 						}).then(function(nextSt) {
 							if (nextSt) {
@@ -238,16 +248,16 @@ return view.extend({
 								dom.content(statusTableWrap, renderStatusSection(nextSt));
 							}
 							ui.hideModal();
-							ui.addTimeLimitedNotification(null, E('p', _('ZFP4 硬件加速配置已保存并应用。')), 3000, 'notice');
+							ui.addTimeLimitedNotification(null, E('p', _('硬件加速配置已提交。请稍后查看服务状态。')), 3000, 'notice');
 						}).catch(function(err) {
 							saveBtn.classList.remove('spinning');
 							cancelBtn.disabled = false;
 							saveBtn.disabled = false;
-							errEl.textContent = (err && err.message) ? err.message : _('请检查输入参数格式。');
+							errEl.textContent = (err && err.message) ? err.message : _('保存或应用硬件加速配置失败。');
 							errEl.style.display = '';
 						});
 					}
-				}, _('保存并同步硬件'));
+				}, _('保存并应用'));
 
 				ui.showModal(_('ZFP4 硬件加速调优与实时遥测'), [
 					errEl,
@@ -442,9 +452,10 @@ return view.extend({
 		o.value('hybrid', _('混合零拷贝模式 (TCP TPROXY + UDP TUN)'));
 		o.default = 'tun';
 
-		o = s.taboption('general', form.Flag, 'npu_offload', _('启用 NPU 与硬件密码加速'),
-			_('开启虚拟接口零拷贝收发直通及硬件加密队列协同。'));
-		o.default = '1';
+		var npuOption = s.taboption('general', form.Flag, 'npu_offload', _('NPU 与硬件加密总开关'),
+			_('启用 NPU 分流与 TUN 快速路径。可在硬件加速调优中单独关闭 SEC。'));
+		npuOption.default = '1';
+		npuOption.rmempty = false;
 
 		o = s.taboption('general', form.Value, 'ctrl_port', _('外部控制端口'));
 		o.datatype = 'port';
