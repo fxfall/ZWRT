@@ -66,4 +66,22 @@ check sec/spin_us 25
 check sec/coal_ticks 9
 check net/rmem_max 1024
 [ ! -e "$TUNABLES_FILE" ]
+
+# A failed snapshot must not leave an untracked kernel setting behind.
+TUNABLES_FILE=missing/tunables.saved
+set_tunable sec/spin_us 150 2>/dev/null || :
+check sec/spin_us 25
+
+# A temporarily unreadable parameter can still be restored on the next stop.
+TUNABLES_FILE=tunables.saved
+set_tunable sec/spin_us 150
+mv sec/spin_us sec/value
+mkdir sec/spin_us
+restore_tunables
+rmdir sec/spin_us
+mv sec/value sec/spin_us
+check "$TUNABLES_FILE" 'sec/spin_us 25 150'
+restore_tunables
+check sec/spin_us 25
+[ ! -e "$TUNABLES_FILE" ]
 echo "Prism SEC tunables: PASS"

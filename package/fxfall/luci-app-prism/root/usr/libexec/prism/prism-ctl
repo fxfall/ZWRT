@@ -1066,31 +1066,36 @@ set_tunable() {
 	# Repeated firewall reloads must not overwrite an administrator's change.
 	grep -qsF "$path " "$TUNABLES_FILE" && return 0
 	old="$(cat "$path" 2>/dev/null)" || return 0
-	echo "$value" > "$path" 2>/dev/null || return 0
-	new="$(cat "$path" 2>/dev/null)" || return 0
-	# Record unchanged values too so subsequent reloads skip them.
-	printf '%s %s %s\n' "$path" "$old" "$new" >> "$TUNABLES_FILE"
+	# Open the snapshot before changing the kernel. Read back its canonical
+	# value (e.g. Y for 1), and undo the write if we cannot record it.
+	{
+		echo "$value" > "$path" || return 0
+		if ! new="$(cat "$path")" || ! printf '%s %s %s\n' "$path" "$old" "$new"; then
+			echo "$old" > "$path" || true
+		fi
+	} 2>/dev/null >> "$TUNABLES_FILE" || return 0
 }
 
 # A value that somebody else changed after Prism set it is left alone.
 # During fw-reload, restore just one directory and retain the other saved values.
 restore_tunables() {
-	local path old new dir="${1:-}" keep="$TUNABLES_FILE.keep"
+	local path old new current dir="${1:-}" keep="$TUNABLES_FILE.keep"
 	[ -f "$TUNABLES_FILE" ] || return 0
 	if [ -n "$dir" ]; then
 		grep -qsF "$dir/" "$TUNABLES_FILE" || return 0
-		: > "$keep" || return 1
 	fi
 	while read -r path old new; do
-		if [ -n "$dir" ] && [ "${path%/*}" != "$dir" ]; then
-			printf '%s %s %s\n' "$path" "$old" "$new" >> "$keep" || return 1
-			continue
+		if [ -z "$dir" ] || [ "${path%/*}" = "$dir" ]; then
+			[ "$old" != "$new" ] && [ -e "$path" ] || continue
+			if current="$(cat "$path" 2>/dev/null)"; then
+				[ "$current" = "$new" ] || continue
+				echo "$old" 2>/dev/null > "$path" && continue
+			fi
 		fi
-		[ "$old" != "$new" ] || continue
-		[ -w "$path" ] && [ "$(cat "$path" 2>/dev/null)" = "$new" ] || continue
-		echo "$old" > "$path" 2>/dev/null || true
-	done < "$TUNABLES_FILE"
-	if [ -n "$dir" ] && [ -s "$keep" ]; then
+		# Retain unrelated settings and retry transient failures next time.
+		printf '%s %s %s\n' "$path" "$old" "$new" || return 1
+	done < "$TUNABLES_FILE" > "$keep" || return 1
+	if [ -s "$keep" ]; then
 		mv -f "$keep" "$TUNABLES_FILE"
 	else
 		rm -f "$TUNABLES_FILE" "$keep"
