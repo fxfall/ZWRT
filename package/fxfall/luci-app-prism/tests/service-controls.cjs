@@ -78,6 +78,7 @@ async function fixture(running = false, settings = {}) {
 			const widget = { getValue: () => fields[key], setValue: v => { fields[key] = v; } };
 			const opt = { option: key, depends() {}, value() {}, cfgvalue() {}, getUIElement: () => widget };
 			this.children.push(opt);
+			if (this.json) (state.options ??= {})[key] = opt;
 			if (!this.json) fields[key] = values[key];
 			return opt;
 		}
@@ -107,6 +108,18 @@ async function fixture(running = false, settings = {}) {
 }
 
 async function main() {
+	const xfrm = await fixture();
+	await xfrm.click('硬件加速与遥测');
+	const validId = value => xfrm.options.xfrmi_if_id.validate('hw', value) === true;
+	for (const value of ['', '  ', '1', ' 42 ', '4294967295', '0x2a', '0XFF', '0xffffffff'])
+		assert(validId(value), value);
+	for (const value of [0, '0', '0x0', '0x000', '010', '08', '-1', '1.2', '0x', '4294967296', '0x100000000'])
+		assert(!validId(value), String(value));
+	const validName = value => xfrm.options.xfrmi_dev.validate('hw', value) === true;
+	for (const value of ['', 'xfrm0', 'xfrm.42', 'a'.repeat(15)])
+		assert(validName(value), value);
+	for (const value of ['.', '..', 'a b', 'a/b', 'a'.repeat(16)])
+		assert(!validName(value), value);
 	for (const running of [true, false]) {
 		for (let bits = 0; bits < 64; bits++) {
 			const t = await fixture(running);

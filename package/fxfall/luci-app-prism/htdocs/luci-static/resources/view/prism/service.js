@@ -384,20 +384,21 @@ return view.extend({
 			ho.placeholder = 'xfrm0';
 			ho.optional = true;
 			ho.validate = function(section_id, value) {
-				if (!value || String(value).trim() === '')
-					return true;
-				return /^[A-Za-z0-9._-]{1,15}$/.test(String(value).trim())
+				var dev = String(value ?? '').trim();
+				return !dev || (dev !== '.' && dev !== '..' && /^[A-Za-z0-9._-]{1,15}$/.test(dev))
 					? true
-					: _('请输入有效的 Linux 网络接口名（1-15 个字母、数字或 ._-）');
+					: _('请输入有效的接口名（1-15 个字母、数字或 ._-，不能为 . 或 ..）');
 			};
 
 			ho = hs.option(form.Value, 'xfrmi_if_id', _('XFRMI 接口 if_id (可选，供自动创建接口)'));
 			ho.placeholder = '42';
 			ho.optional = true;
 			ho.validate = function(section_id, value) {
-				var id = String(value || '').trim();
-				return !id || (/^(?:[0-9]+|0x[0-9a-f]+)$/i.test(id) && Number(id) <= 0xffffffff)
-					? true : _('请输入 32 位无符号整数，支持十进制和 0x 前缀的十六进制。');
+				// ip link rejects zero and treats a leading zero as octal.
+				var id = String(value ?? '').trim();
+				return !id || (/^(?:[1-9][0-9]*|0x[0-9a-f]+)$/i.test(id) &&
+					Number(id) > 0 && Number(id) <= 0xffffffff)
+					? true : _('请输入 1 至 4294967295 的整数，使用无前导零的十进制或 0x 前缀的十六进制。');
 			};
 
 			return hwMap.render().then(function(mapEl) {
