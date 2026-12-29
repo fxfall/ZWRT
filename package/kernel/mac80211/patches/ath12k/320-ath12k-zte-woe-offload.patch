@@ -1178,9 +1178,9 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +static_assert(sizeof(struct hal_reo_dest_ring) == ZTE_NPPT_WOE_DESCRIPTOR_BYTES);
 +static_assert(ZTE_NPPT_WOE_API_VERSION == 27);
 +
-+static bool woe_enable = true;
++static bool woe_enable = false;
 +module_param(woe_enable, bool, 0444);
-+MODULE_PARM_DESC(woe_enable, "Enable ZTE NPPT WOE hardware offload on DT-marked endpoints (default: true)");
++MODULE_PARM_DESC(woe_enable, "Enable ZTE NPPT WOE hardware offload on DT-marked endpoints (default: false)");
 +
 +enum ath12k_woe_tid_state {
 +	ATH12K_WOE_TID_FREE,
