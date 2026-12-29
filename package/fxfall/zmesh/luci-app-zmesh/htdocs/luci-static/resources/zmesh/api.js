@@ -894,9 +894,7 @@ function setFpClientsExpanded(planId, nodeOrKey, expanded) {
 var FP_BAND_RGB = {
 	'2g': [ 56, 189, 248 ],
 	'5g': [ 192, 132, 252 ],
-	'6g': [ 232, 121, 249 ],
 	'wired': [ 52, 211, 153 ],
-	'lan': [ 148, 163, 184 ],
 	'other': [ 148, 163, 184 ]
 };
 
@@ -904,20 +902,14 @@ function fpClassifyClientBand(cli) {
 	if (!cli || typeof cli !== 'object')
 		return 'other';
 	var ct = String(cli.conn_type || '').toLowerCase();
-	if (ct === 'wired')
+	if (ct === 'wired' || ct === 'lan')
 		return 'wired';
-	if (ct === 'lan')
-		return 'lan';
 	var b = String(cli.band || cli.subband || '').toLowerCase();
-	if (b.indexOf('mlo') !== -1 || b.indexOf('6g') !== -1 || b === '6')
-		return '6g';
 	if (b.indexOf('5g') !== -1 || b === '5')
 		return '5g';
 	if (b.indexOf('2.4') !== -1 || b.indexOf('2g') !== -1 || b === '2')
 		return '2g';
 	var fq = Number(cli.freq || 0);
-	if (fq >= 5925)
-		return '6g';
 	if (fq >= 4900)
 		return '5g';
 	if (fq >= 2400 && fq < 2500)
@@ -939,17 +931,13 @@ function fpClientDotLabel(cli) {
 		return '2.4G';
 	if (k === '5g')
 		return '5G';
-	if (k === '6g')
-		return '6G/MLO';
 	if (k === 'wired')
 		return fpText('Wired', '有线');
-	if (k === 'lan')
-		return 'LAN';
 	return fpText('Wi-Fi', '无线');
 }
 
 function fpGroupDotInfo(onlineEntries, offlineCount) {
-	var cnt = { '2g': 0, '5g': 0, '6g': 0, 'wired': 0, 'lan': 0, 'other': 0 };
+	var cnt = { '2g': 0, '5g': 0, 'wired': 0, 'other': 0 };
 	var sr = 0, sg = 0, sb = 0, total = 0;
 	(Array.isArray(onlineEntries) ? onlineEntries : []).forEach(function(oe) {
 		var k = fpClassifyClientBand(oe && oe.client);
@@ -965,14 +953,9 @@ function fpGroupDotInfo(onlineEntries, offlineCount) {
 		fpRgbStr(FP_BAND_RGB.other);
 	var parts = [
 		fpText('2.4G: %d', '2.4G: %d 台').format(cnt['2g']),
-		fpText('5G: %d', '5G: %d 台').format(cnt['5g'])
+		fpText('5G: %d', '5G: %d 台').format(cnt['5g']),
+		fpText('Wired: %d', '有线: %d 台').format(cnt.wired)
 	];
-	if (cnt['6g'] > 0)
-		parts.push(fpText('6G/MLO: %d', '6G/MLO: %d 台').format(cnt['6g']));
-	if (cnt.wired > 0)
-		parts.push(fpText('Wired: %d', '有线: %d 台').format(cnt.wired));
-	if (cnt.lan > 0)
-		parts.push(fpText('LAN: %d', 'LAN: %d 台').format(cnt.lan));
 	if (cnt.other > 0)
 		parts.push(fpText('Other: %d', '其他: %d 台').format(cnt.other));
 	if (offlineCount > 0)
@@ -2055,7 +2038,7 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 		clearDotTip();
 		if (!text)
 			return;
-		var pw = Math.max(96, Math.round(approxTextPx(text, 10.2) + 18));
+		var pw = Math.max(120, Math.round(approxTextPx(text, 10.2) + 20));
 		var ph = 21;
 		var anchorX = cand.x + cand.w - 9;
 		var px = Math.round(clampNum(anchorX - pw / 2, MARGIN, W - MARGIN - pw));
