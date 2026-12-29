@@ -1004,6 +1004,25 @@ if (length(local_fip_domains) > 0 || length(local_fip_suffixes) > 0 || length(lo
 	});
 }
 
+// The DNS servers of the profile are not taken over, so a rule that names one needs
+// one of ours that asks the same way: through the proxy, or else directly (also for
+// a 'local' server).
+function remap_dns_tag(tag) {
+	if (exists(valid_dns_tags, tag))
+		return tag;
+	let servers = (type(src.dns) == 'object' && type(src.dns.servers) == 'array') ? src.dns.servers : [];
+	for (let srv in servers) {
+		if (type(srv) != 'object' || srv.tag != tag)
+			continue;
+		if (srv.detour != null)
+			return resolve_non_direct_detour(srv.detour) != '' ? remote_dns_tag : direct_dns_tag;
+		// Without a detour the format before 1.12 ("address") used the default outbound
+		if (type(srv.address) == 'string' && !match(srv.address, /^(local$|fakeip$|dhcp:|rcode:)/))
+			return remote_dns_tag;
+	}
+	return direct_dns_tag;
+}
+
 function is_domain_proxy_dialer(obj) {
 	if (type(obj) != 'object')
 		return false;
@@ -1051,6 +1070,18 @@ function sanitize_dialer_fields(obj, use_node_dns) {
 	} else if (apply_node) {
 		obj.domain_resolver = node_dns_tag;
 	}
+}
+
+// Sections that are taken over as they are can hold dialers at any depth, for
+// example an http_client
+function sanitize_nested_dialers(node, depth) {
+	if (depth > 8 || (type(node) != 'object' && type(node) != 'array'))
+		return node;
+	if (type(node) == 'object')
+		sanitize_dialer_fields(node, false);
+	for (let k, v in node)
+		sanitize_nested_dialers(v, depth + 1);
+	return node;
 }
 
 for (let ob in outbounds)
@@ -1206,6 +1237,7 @@ function sanitize_rule_node(r, is_subrule, depth) {
 			return null;
 	}
 
+	let action_keys = [ 'action', 'outbound', 'method', 'no_drop', 'sniffer', 'timeout', 'strategy', 'server' ];
 	let clean = {};
 	let has_match = false;
 	let add_rs = [];
@@ -1227,7 +1259,7 @@ function sanitize_rule_node(r, is_subrule, depth) {
 		if (r.invert === true)
 			clean.invert = true;
 		if (!is_subrule) {
-			for (let ak in [ 'action', 'outbound', 'method', 'no_drop', 'sniffer', 'timeout', 'strategy', 'server' ]) {
+			for (let ak in action_keys) {
 				if (exists(r, ak))
 					clean[ak] = r[ak];
 			}
@@ -1237,7 +1269,7 @@ function sanitize_rule_node(r, is_subrule, depth) {
 		for (let k, v in r) {
 			if (k == 'inbound')
 				continue;
-			if (is_subrule && (k == 'action' || k == 'outbound' || k == 'method' || k == 'no_drop'))
+			if (is_subrule && (k in action_keys))
 				continue;
 			if (k == 'geosite') {
 				let arr = (type(v) == 'array') ? v : [ v ];
@@ -1289,6 +1321,10 @@ function sanitize_rule_node(r, is_subrule, depth) {
 		return null;
 	if (is_subrule)
 		return clean;
+
+	// Never drop a resolve step: without it the IP rules below do not match a domain
+	if (clean.action == 'resolve' && type(clean.server) == 'string' && clean.server != '')
+		clean.server = remap_dns_tag(clean.server);
 
 	if (type(clean.outbound) == 'string') {
 		let ob_tag = clean.outbound;
@@ -1692,17 +1728,17 @@ let final_cfg = {
 };
 
 if (type(src.ntp) == 'object')
-	final_cfg.ntp = src.ntp;
+	final_cfg.ntp = sanitize_nested_dialers(src.ntp, 0);
 if (type(src.certificate) == 'object')
 	final_cfg.certificate = src.certificate;
 if (type(src.certificate_providers) == 'array' && length(src.certificate_providers) > 0)
-	final_cfg.certificate_providers = src.certificate_providers;
+	final_cfg.certificate_providers = sanitize_nested_dialers(src.certificate_providers, 0);
 if (length(http_clients) > 0)
 	final_cfg.http_clients = http_clients;
 if (length(endpoints) > 0)
 	final_cfg.endpoints = endpoints;
 if (type(src.services) == 'array' && length(src.services) > 0)
-	final_cfg.services = src.services;
+	final_cfg.services = sanitize_nested_dialers(src.services, 0);
 
 let rendered = sprintf('%.2J\n', final_cfg);
 let tmp_dst = dst_path + '.uc.' + (getenv('PRISM_PID') || '0');
