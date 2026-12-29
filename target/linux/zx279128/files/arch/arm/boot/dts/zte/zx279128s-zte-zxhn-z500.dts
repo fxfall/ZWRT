@@ -260,6 +260,7 @@
 };
 
 &eth0 {
+	zte,three-port-only;
 	status = "okay";
 
 	ethernet-ports {

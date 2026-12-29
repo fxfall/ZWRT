@@ -302,13 +302,13 @@ Subject: [PATCH] zte: add ZX279128S devicetree bindings
 +  - Navid Ghahremani <ghahramani.navid@gmail.com>
 +
 +description: |
-+  MDIO bus of the LSP1 block, used by the integrated 3-port GE switch to reach
-+  its external PHYs.  Besides the MDIO register window the block needs a second
-+  window ("gate") holding the clock gate and the divider, and it generates the
-+  MDC clock from the 100 MHz LSP1 source.
++  MDIO bus of the LSP1 block, used by the integrated GE switch to reach its
++  PHYs. Besides the MDIO register window the block needs a second window
++  ("gate") holding the clock gate and the divider. It generates the MDC clock
++  from the 100 MHz LSP1 source.
 +
-+  Exactly three PHY children are expected: the switch has three ports and the
-+  driver sizes its port tables from the number of children it finds.
++  Board descriptions list their connected Clause 22 PHYs as enabled child
++  nodes with explicit reg addresses.
 +
 +properties:
 +  $nodename:
@@ -405,7 +405,7 @@ Subject: [PATCH] zte: add ZX279128S devicetree bindings
 
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/net/zte,zx279128s-ppe.yaml
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,138 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -418,10 +418,9 @@ Subject: [PATCH] zte: add ZX279128S devicetree bindings
 +  - Navid Ghahremani <ghahramani.navid@gmail.com>
 +
 +description: |
-+  The ZX279128S integrates a packet processing engine (PPE) with a three port
-+  Gigabit switch.  Port 0 is the CPU port; ports 1 and 2 are the external
-+  RJ45 ports driven by the internal GE PHYs, optionally through an external
-+  PHY reached over the MDIO bus.
++  The ZX279128S integrates a packet processing engine (PPE) with a five-port
++  Gigabit switch. Board descriptions select the wired Ethernet ports and
++  describe each port's label and PHY connection.
 +
 +  One interrupt line aggregates the per-port and per-queue events; the driver
 +  demultiplexes them from the PPE status registers.
@@ -440,16 +439,19 @@ Subject: [PATCH] zte: add ZX279128S devicetree bindings
 +  interrupts:
 +    maxItems: 1
 +
++  memory-region:
++    maxItems: 1
++    description: Optional reserved DMA pool for the PPE buffer arena.
++
 +  zte,three-port-only:
 +    type: boolean
-+    description: |
-+      The switch fabric has exactly three ports.  Present so that a future
-+      five port variant can be distinguished without changing the compatible.
++    deprecated: true
++    description: Legacy marker used by the original three-port Z500 binding.
 +
 +  ethernet-ports:
 +    type: object
 +    additionalProperties: false
-+    description: CPU port 0 plus the two front panel ports.
++    description: Ethernet ports wired on this board.
 +
 +    properties:
 +      '#address-cells':
@@ -459,10 +461,20 @@ Subject: [PATCH] zte: add ZX279128S devicetree bindings
 +        const: 0
 +
 +    patternProperties:
-+      '^port@[0-2]$':
++      '^port@[0-4]$':
 +        type: object
 +        $ref: /schemas/net/ethernet-switch-port.yaml#
 +        unevaluatedProperties: false
++
++        properties:
++          phy-mode:
++            const: internal
++
++        required:
++          - reg
++          - label
++          - phy-mode
++          - phy-handle
 +
 +    required:
 +      - '#address-cells'
@@ -484,15 +496,32 @@ Subject: [PATCH] zte: add ZX279128S devicetree bindings
 +        #address-cells = <1>;
 +        #size-cells = <1>;
 +
-+        mdio0: mdio@9a101000 {
++        osc: clock-oscillator {
++            compatible = "fixed-clock";
++            #clock-cells = <0>;
++            clock-frequency = <25000000>;
++        };
++
++        topcrm: clock-controller@94000000 {
++            compatible = "zte,zx279128s-topcrm", "syscon", "simple-mfd";
++            reg = <0x94000000 0x1000>;
++            clocks = <&osc>;
++            clock-names = "osc";
++            #clock-cells = <1>;
++            #reset-cells = <1>;
++        };
++
++        mdio@9a101000 {
 +            compatible = "zte,zx279128s-mdio";
 +            reg = <0x9a101000 0x18>, <0x9a100004 0x04>;
 +            reg-names = "mdio", "gate";
++            clocks = <&topcrm 11>, <&topcrm 12>, <&topcrm 15>;
++            clock-names = "pclk", "aclk", "source100m";
 +            #address-cells = <1>;
 +            #size-cells = <0>;
 +
-+            phy1: ethernet-phy@1 {
-+                reg = <1>;
++            phy1: ethernet-phy@b {
++                reg = <11>;
 +            };
 +        };
 +
@@ -500,30 +529,15 @@ Subject: [PATCH] zte: add ZX279128S devicetree bindings
 +            compatible = "zte,zx279128s-ppe";
 +            reg = <0x92000000 0x400000>;
 +            interrupts = <GIC_SPI 36 IRQ_TYPE_LEVEL_HIGH>;
-+            zte,three-port-only;
-+            #address-cells = <1>;
-+            #size-cells = <0>;
 +
 +            ethernet-ports {
 +                #address-cells = <1>;
 +                #size-cells = <0>;
 +
-+                port@0 {
-+                    reg = <0>;
-+                    label = "cpu";
-+                    phy-mode = "internal";
-+                };
-+
 +                port@1 {
 +                    reg = <1>;
 +                    label = "lan1";
 +                    phy-handle = <&phy1>;
-+                    phy-mode = "rgmii-id";
-+                };
-+
-+                port@2 {
-+                    reg = <2>;
-+                    label = "lan2";
 +                    phy-mode = "internal";
 +                };
 +            };

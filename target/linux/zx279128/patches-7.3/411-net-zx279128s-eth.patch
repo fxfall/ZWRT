@@ -395,10 +395,10 @@ index 000000000..7e95c7f30
 +#endif
 diff --git a/drivers/net/ethernet/zte/zx279128s-main.c b/drivers/net/ethernet/zte/zx279128s-main.c
 new file mode 100644
-index 000000000..f993ab2dd
+index 000000000..43051e25c
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279128s-main.c
-@@ -0,0 +1,1576 @@
+@@ -0,0 +1,1607 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE zx279128s Ethernet switch and DMA driver
@@ -431,7 +431,9 @@ index 000000000..f993ab2dd
 +#include <linux/kernel.h>
 +#include <linux/module.h>
 +#include <linux/of.h>
++#include <linux/of_mdio.h>
 +#include <linux/of_net.h>
++#include <linux/of_reserved_mem.h>
 +#include <linux/phy.h>
 +#include <linux/platform_device.h>
 +#include <linux/rtnetlink.h>
@@ -1639,55 +1641,67 @@ index 000000000..f993ab2dd
 +	struct device *dev = &pdev->dev;
 +	struct zx_eth_adapter *adapter;
 +	struct device_node *np;
++	struct resource dma_window = { .start = 0x40000000, .end = 0x47ffffff };
 +	u8 addrs[ZX_NUM_PORTS][ETH_ALEN];
-+	unsigned long have_addr = 0, seen_ports = 0;
++	const char *labels[ZX_NUM_PORTS] = {};
++	unsigned long have_addr = 0, seen_ports = 0, seen_phys = 0;
 +	int i, ret;
 +
 +	struct device_node *ports_np __free(device_node) = NULL;
 +
 +	if (!allow_run)
 +		return -ENODEV;
-+	if (atomic_cmpxchg(&probe_attempted, 0, 1))
-+		return -EALREADY;
-+	if (!of_device_is_compatible(dev->of_node, "zte,zx279128s-ppe") ||
-+	    !of_property_read_bool(dev->of_node, "zte,three-port-only") ||
-+	    of_get_available_child_count(dev->of_node) != 1)
++	if (!of_device_is_compatible(dev->of_node, "zte,zx279128s-ppe"))
 +		return -EINVAL;
 +	ports_np = of_get_child_by_name(dev->of_node, "ethernet-ports");
-+	if (!ports_np || of_get_available_child_count(ports_np) != 3)
-+		return dev_err_probe(dev, -ENODEV, "no ethernet-ports node\n");
++	if (!ports_np || !of_device_is_available(ports_np))
++		return dev_err_probe(dev, -ENODEV, "no enabled ethernet-ports node\n");
 +
 +	/*
 +	 * The MAC addresses can come from nvmem cells on a flash partition
 +	 * that is not registered yet.  Get them before the hardware is set
 +	 * up, so that deferring the probe leaves no DMA running.
 +	 */
-+	/* Validate the complete three-port topology before DMA allocation or MMIO. */
++	/* Validate the enabled ports before DMA allocation or MMIO. */
 +	for_each_available_child_of_node_scoped(ports_np, port_np) {
 +		struct device_node *phy_np __free(device_node) = NULL;
 +		struct device_node *mdio_np __free(device_node) = NULL;
++		struct mii_bus *bus;
 +		phy_interface_t interface;
 +		const char *label;
 +		u32 port, phy_address;
 +
 +		if (of_property_read_u32(port_np, "reg", &port) ||
-+		    (port != 0 && port != 1 && port != 3) ||
-+		    test_and_set_bit(port, &seen_ports))
-+			return -EINVAL;
++		    port >= ZX_NUM_PORTS || test_and_set_bit(port, &seen_ports))
++			return dev_err_probe(dev, -EINVAL, "%pOF: invalid port index\n",
++					     port_np);
 +		if (of_property_read_string(port_np, "label", &label) ||
-+		    strcmp(label, port == 0 ? "wan" : port == 1 ? "lan1" : "lan2") ||
-+		    of_get_phy_mode(port_np, &interface) ||
++		    !dev_valid_name(label) || of_get_phy_mode(port_np, &interface) ||
 +		    interface != PHY_INTERFACE_MODE_INTERNAL)
-+			return -EINVAL;
++			return dev_err_probe(dev, -EINVAL, "%pOF: invalid label or PHY mode\n",
++					     port_np);
++		for (i = 0; i < ZX_NUM_PORTS; i++)
++			if (labels[i] && !strcmp(labels[i], label))
++				return dev_err_probe(dev, -EINVAL, "%pOF: duplicate port label\n",
++						     port_np);
++		labels[port] = label;
 +		phy_np = of_parse_phandle(port_np, "phy-handle", 0);
 +		if (!phy_np || !of_device_is_available(phy_np) ||
 +		    of_property_read_u32(phy_np, "reg", &phy_address) ||
-+		    phy_address != 10 + port)
-+			return -EINVAL;
++		    phy_address >= PHY_MAX_ADDR ||
++		    test_and_set_bit(phy_address, &seen_phys))
++			return dev_err_probe(dev, -EINVAL, "%pOF: invalid or shared PHY\n",
++					     port_np);
 +		mdio_np = of_get_parent(phy_np);
-+		if (!mdio_np || !of_device_is_compatible(mdio_np,
-+					       "zte,zx279128s-mdio"))
-+			return -EINVAL;
++		if (!mdio_np || !of_device_is_available(mdio_np) ||
++		    !of_device_is_compatible(mdio_np, "zte,zx279128s-mdio"))
++			return dev_err_probe(dev, -EINVAL, "%pOF: invalid PHY bus\n",
++					     port_np);
++		bus = of_mdio_find_bus(mdio_np);
++		if (!bus)
++			return dev_err_probe(dev, -EPROBE_DEFER, "%pOF: PHY bus not ready\n",
++					     port_np);
++		put_device(&bus->dev);
 +		ret = of_get_mac_address(port_np, addrs[port]);
 +		if (ret == -EPROBE_DEFER)
 +			return ret;
@@ -1705,12 +1719,24 @@ index 000000000..f993ab2dd
 +				return -EINVAL;
 +		__set_bit(port, &have_addr);
 +	}
-+	if (seen_ports != (BIT(0) | BIT(1) | BIT(3)))
-+		return -EINVAL;
++	if (!seen_ports)
++		return dev_err_probe(dev, -ENODEV, "no enabled Ethernet ports\n");
 +
 +	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 +	if (ret)
 +		return dev_err_probe(dev, ret, "failed to set the DMA mask\n");
++
++	/* The PPE uses untranslated DDR addresses on ZX279128S. */
++	if (of_property_present(dev->of_node, "memory-region")) {
++		ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &dma_window);
++		if (ret)
++			return dev_err_probe(dev, ret, "invalid PPE DMA region\n");
++		if (resource_size(&dma_window) < ZX_DMA_ARENA_SIZE)
++			return dev_err_probe(dev, -EINVAL, "PPE DMA region is too small\n");
++		ret = devm_of_reserved_mem_device_init(dev);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to attach PPE DMA region\n");
++	}
 +
 +	adapter = devm_kzalloc(dev, sizeof(*adapter), GFP_KERNEL);
 +	if (!adapter)
@@ -1744,11 +1770,11 @@ index 000000000..f993ab2dd
 +		ret = -ENOMEM;
 +		goto err_hashtable;
 +	}
-+	if (adapter->buf_pool_dma < 0x40000000ULL ||
-+	    adapter->buf_pool_dma + ZX_DMA_ARENA_SIZE > 0x48000000ULL ||
++	if (adapter->buf_pool_dma < dma_window.start ||
++	    adapter->buf_pool_dma > dma_window.end - (ZX_DMA_ARENA_SIZE - 1) ||
 +	    !IS_ALIGNED(adapter->buf_pool_dma, PAGE_SIZE)) {
 +		ret = -ERANGE;
-+		goto err_dma;
++		goto err_free_dma;
 +	}
 +	dev_dbg(dev, "DMA arena %pad size %u\n", &adapter->buf_pool_dma, ZX_DMA_ARENA_SIZE);
 +	adapter->tab0 = adapter->buffer_pool + ZX_TAB0_OFFSET;
@@ -1760,6 +1786,10 @@ index 000000000..f993ab2dd
 +	adapter->tx_ring = adapter->buffer_pool + ZX_TX_OFFSET;
 +	adapter->tx_ring_dma = adapter->buf_pool_dma + ZX_TX_OFFSET;
 +
++	if (atomic_cmpxchg(&probe_attempted, 0, 1)) {
++		ret = -EALREADY;
++		goto err_free_dma;
++	}
 +	ret = zx_hw_init(adapter);
 +	if (ret)
 +		goto err_dma;
@@ -1876,7 +1906,7 @@ index 000000000..f993ab2dd
 +	if (ret)
 +		goto err_napi;
 +
-+	/* DMA stays stopped until the first admitted WAN/LAN1 interface opens. */
++	/* DMA stays stopped until the first registered interface opens. */
 +
 +	for (i = 0; i < ZX_NUM_PORTS; i++) {
 +		if (!adapter->ports[i])
@@ -1919,6 +1949,7 @@ index 000000000..f993ab2dd
 +err_dma:
 +	/* A failed or deferred probe must leave no DMA targeting this arena. */
 +	zx_hw_reset(adapter);
++err_free_dma:
 +	dma_free_coherent(dev, ZX_DMA_ARENA_SIZE, adapter->buffer_pool,
 +			  adapter->buf_pool_dma);
 +err_hashtable:

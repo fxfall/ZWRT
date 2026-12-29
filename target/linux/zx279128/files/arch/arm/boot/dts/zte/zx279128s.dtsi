@@ -406,7 +406,6 @@
 			compatible = "zte,zx279128s-ppe";
 			reg = <0x92000000 0x400000>;
 			interrupts = <GIC_SPI 36 IRQ_TYPE_LEVEL_HIGH>;
-			zte,three-port-only;
 			status = "disabled";
 		};
 
@@ -414,7 +413,7 @@
 		 * 0x9a100000 is the lsp1crpm clock/reset block, not a switch;
 		 * the MDIO register window is the 24-byte region at +0x1000.
 		 * The extra "gate" region is the lsp1crpm clock gate used by
-		 * this board's mdio driver.  Z500 PHYs are at 0xa/0xb/0xd.
+		 * the MDIO controller. Board DTS files describe the PHYs.
 		 */
 		mdio0: mdio@9a101000 {
 			compatible = "zte,zx279128s-mdio";
