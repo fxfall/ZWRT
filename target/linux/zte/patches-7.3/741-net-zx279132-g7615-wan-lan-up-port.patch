@@ -7015,7 +7015,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +								dev,
 +								info->addr);
 +			vlan_mux = br_vlan_enabled(master) ||
-+				   is_vlan_dev(dev) || vlan_uses_dev(dev) ||
++				   is_vlan_dev(dev) || rcu_access_pointer(dev->vlan_info) ||
 +				   info->vid != 0;
  			/*
  			 * zfp-l2b / zfp-l2b-wifi forward unicast L2 frames entirely in PPU
