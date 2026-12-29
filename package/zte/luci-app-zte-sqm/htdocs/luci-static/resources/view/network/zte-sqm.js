@@ -1722,7 +1722,9 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 									: '未加载 OAF 规则：保持均匀八队列，仅总带宽/主机限速生效')))
 				]),
 				E('div', { 'class': 'zsqm-card' }, [
-					E('div', { 'class': 'zsqm-kpi-lbl' }, '零内置规则 · 外部 OAF 引擎'),
+					E('div', { 'class': 'zsqm-kpi-lbl' }, cfg.sparse_udp
+						? 'OAF · ' + _('UDP small-packet priority')
+						: '零内置规则 · 外部 OAF 引擎'),
 					E('div', { 'class': 'zsqm-kpi-val' }, totalOaf + ' 条活动规则'),
 					E('div', { 'class': 'zsqm-kpi-foot' }, [
 						E('span', {
@@ -4712,8 +4714,10 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 		 * where they actually apply.
 		 */
 		var showMap = (this.activePanel === 'config');
-		if (this.mapWrap)
+		if (this.mapWrap) {
 			this.mapWrap.style.display = showMap ? '' : 'none';
+			this.wanSection.getOption('sparse_udp').syncSupport();
+		}
 		if (typeof document !== 'undefined') {
 			var actions = document.querySelector('.cbi-page-actions');
 			if (actions)
@@ -5049,14 +5053,20 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 		o.default = 'smart';
 
 		o = s.taboption('basic', form.ListValue, 'ds_bt_mode', _('Downstream BT suppression mode'),
-			'纯 OAF 规则驱动（零内置启发式）：仅在队列划分生效时针对 OAF 匹配为 @bt/Q7 与 @bulk/Q6 的下行流量生效；硬件限速模式需填写上方「下载限速 > 0」。');
-		o.value('auto',     '三阶智能硬件限速（推荐：闲时 BT 满速，高优活跃时自动压制 Q7/Q6）');
-		o.value('police',   '恒定硬件令牌桶限速（始终按比例限制下行 Q7 BT / Q6 Bulk 共享上限）');
-		o.value('off',      '关闭下行共享压制（仅靠硬件 Q0–Q7 DWRR 权重调度）');
-		/* "software" takes the downstream BT rules out of the NPU: it is no
-		 * longer offered, only shown (as non-hardware) for configs that have it. */
-		if (isDsBtSoftware(uci.get('sqm-npu', 'wan', 'ds_bt_mode')))
-			o.value(uci.get('sqm-npu', 'wan', 'ds_bt_mode'), _('[Not hardware] Downstream BT in a CPU software queue (legacy setting, not recommended)'));
+			'仅在队列划分生效时对 Q7（BT）与 Q6（大流量）下行流量生效。使用硬件限速时，请将下载限速设为大于 0 的值。');
+		/* A rollback can restore or remove the legacy CPU queue. Offer it
+		 * only while it is present in the currently loaded configuration. */
+		o.load = function(section_id) {
+			var mode = uci.get('sqm-npu', section_id, 'ds_bt_mode');
+			this.keylist = [];
+			this.vallist = [];
+			this.value('auto',     '三阶智能硬件限速（推荐：闲时 BT 满速，高优活跃时自动压制 Q7/Q6）');
+			this.value('police',   '恒定硬件令牌桶限速（始终按比例限制下行 Q7 BT / Q6 Bulk 共享上限）');
+			this.value('off',      '关闭下行共享压制（仅靠硬件 Q0–Q7 DWRR 权重调度）');
+			if (isDsBtSoftware(mode))
+				this.value(mode, _('[Not hardware] Downstream BT in a CPU software queue (legacy setting, not recommended)'));
+			return mode;
+		};
 		o.default = 'auto';
 		self.dsBtOption = o;
 
@@ -5088,7 +5098,9 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 			return true;
 		};
 
+		/* Keep saved thresholds when autorate is off, including after rollback. */
 		o = s.taboption('autorate', form.Value, 'autorate_inc_ms', _('Safe latency delta ceiling (ms)'));
+		o.retain = true;
 		o.datatype = 'range(1,100)';
 		o.default = '5';
 		o.depends('autorate', '1');
@@ -5099,6 +5111,7 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 			_('Congestion latency delta floor (ms)'), 'autorate');
 
 		o = s.taboption('autorate', form.Value, 'autorate_dec_ms', _('Congestion latency delta floor (ms)'));
+		o.retain = true;
 		o.datatype = 'range(3,250)';
 		o.default = '12';
 		o.depends('autorate', '1');
@@ -5106,6 +5119,7 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 			_('Safe latency delta ceiling (ms)'), 'autorate');
 
 		o = s.taboption('autorate', form.Value, 'autorate_min_pct', _('Minimum shaper bound (% of base rate)'));
+		o.retain = true;
 		o.datatype = 'range(15,95)';
 		o.default = '35';
 		o.depends('autorate', '1');
@@ -5113,6 +5127,7 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 			_('Maximum shaper bound (%)'), 'autorate');
 
 		o = s.taboption('autorate', form.Value, 'autorate_max_pct', _('Maximum shaper bound (% of base rate)'));
+		o.retain = true;
 		o.datatype = 'range(80,120)';
 		o.default = '105';
 		o.depends('autorate', '1');
@@ -5154,9 +5169,48 @@ return view.extend(Object.assign({}, sqmWizard.methods, sqmAudit.methods, sqmDri
 		o.validate = makePairValidator(_('Downstream Q6 Bulk CDN shared cap (%)'), 'ds_bt_percent', 'gt',
 			_('Downstream Q7 BT shared cap (%)'), 'ds_bt_mode', ['auto', 'police']);
 
+		var sparseSupported = function() {
+			var cfg = self.lastStatus && self.lastStatus.config;
+			return !!(cfg && cfg.sparse_udp_supported === true);
+		};
+		o = s.taboption('advanced', form.Flag, 'sparse_udp', _('UDP small-packet priority'));
+		o.default = '0';
+		/* Status may recover after the form loads. Leave all draft values intact. */
+		o.syncSupport = function() {
+			var supported = sparseSupported();
+			this.readonly = (!supported || self.isReadOnly()) ? true : null;
+			this.description = supported
+				? _('Requires active queue splitting in smart mode. Unclassified UDP flows with both ports above 1023 move to Q2 after two consecutive samples of low-rate, small packets in both directions. Priority is withdrawn if traffic grows or hardware counters become unavailable.')
+				: _('The kernel did not report support for UDP small-packet priority.');
+			var field = self.mapWrap && self.mapWrap.querySelector('[data-name="sparse_udp"]');
+			if (!field)
+				return;
+			var box = field.querySelector('input[type="checkbox"]');
+			var help = field.querySelector('.cbi-value-description');
+			if (box)
+				box.disabled = !!(this.readonly || this.map.readonly);
+			if (help && help.textContent !== this.description)
+				help.textContent = this.description;
+		};
+		o.syncSupport();
+		/* Match zc_uci_get_bool() before Flag compares the value with '1'. */
+		o.load = function(section_id) {
+			var value = uci.get('sqm-npu', section_id, 'sparse_udp');
+			return /^(1|true|yes|on|enabled)$/i.test(value || '') ? '1' : '0';
+		};
+		/* Flag.parse() also writes disabled widgets. Preserve saved preferences
+		 * across older kernels and unrelated edits, including nonnumeric values. */
+		var parseSparse = o.parse;
+		o.parse = function(section_id) {
+			if (!sparseSupported() || this.readonly || this.map.readonly || self.isReadOnly() ||
+			    !this.getUIElement(section_id) || this.formvalue(section_id) === this.cfgvalue(section_id))
+				return Promise.resolve();
+			return parseSparse.call(this, section_id);
+		};
+
 		o = s.taboption('advanced', form.ListValue, 'trust_dscp', _('LAN DSCP trust policy'),
-			'默认关闭以保持严格零内置规则；开启后仅在队列划分生效且未命中 OAF 规则时参考内网终端 DSCP（EF/CS6→Q0、CS5/AF4→Q1、CS4/AF3→Q2、AF1→Q6、CS1/LE→Q7）。');
-		o.value('0', '关闭（默认：严格仅按 OAF 规则分类）');
+			'开启后仅在队列划分生效且未命中 OAF 规则时参考内网终端 DSCP（EF/CS6→Q0、CS5/AF4→Q1、CS4/AF3→Q2、AF1→Q6、CS1/LE→Q7）。');
+		o.value('0', '关闭（默认忽略终端 DSCP）');
 		o.value('1', '仅信任白名单设备 DSCP（需在下方添加白名单 IP/CIDR）');
 		o.value('2', '信任全部内网设备 DSCP（OAF 规则始终优先）');
 		o.default = '0';

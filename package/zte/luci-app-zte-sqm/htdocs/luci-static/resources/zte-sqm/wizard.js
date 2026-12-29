@@ -298,38 +298,6 @@ var methods = {
 		], 'cbi-modal', 'zsqm-modal', 'zsqm-modal-wide');
 	},
 
-	syncAllFormFieldsFromUci: function() {
-		if (typeof document === 'undefined')
-			return;
-		var nodes = document.querySelectorAll('[name^="cbid.sqm-npu.wan."], [id^="widget.cbid.sqm-npu.wan."]');
-		for (var i = 0; i < nodes.length; i++) {
-			var el = nodes[i];
-			var tag = el.tagName;
-			if (tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA')
-				continue;
-			if (el.type === 'hidden' || el.type === 'file')
-				continue;
-			var key = '';
-			var nm = el.getAttribute('name');
-			if (nm && nm.indexOf('cbid.sqm-npu.wan.') === 0)
-				key = nm.slice('cbid.sqm-npu.wan.'.length);
-			else {
-				var id = el.getAttribute('id') || '';
-				if (id.indexOf('widget.cbid.sqm-npu.wan.') === 0)
-					key = id.slice('widget.cbid.sqm-npu.wan.'.length);
-			}
-			if (!key || key.indexOf('.') >= 0)
-				continue;
-			var val = uci.get('sqm-npu', 'wan', key);
-			if (val == null)
-				continue;
-			if (el.type === 'checkbox')
-				el.checked = (String(val) === '1' || val === true);
-			else
-				el.value = String(val);
-		}
-	},
-
 	/*
 	 * Persistent action feedback: survives the 3 s poll redraw so an
 	 * operator can still read what the last mutation reported.

@@ -136,16 +136,20 @@ var methods = {
 				return fs.exec('/usr/sbin/sqm-npu-ctl', self.withSession(['history-rollback', String(entry.id)])).then(function(res) {
 					if (res && res.code !== 0)
 						throw new Error((res.stderr || res.stdout || '').trim() || ('exit ' + res.code));
-					ui.hideModal();
-					ui.addTimeLimitedNotification(null, E('p', {},
-						['已回滚到该操作之前的配置，并重新下发 NPU 硬件流控。']), 4000, 'notice');
-					self.weightDraft = null;
-					self.activePanel = 'audit';
 					uci.unload('sqm-npu');
-					return L.resolveDefault(uci.load('sqm-npu'), null).then(function() {
-						self.syncAllFormFieldsFromUci();
+					/* Reload the WAN map in place so widgets, dependencies and
+					 * cached values all reflect the restored snapshot. */
+					return self.wanSection.map.render().then(function() {
+						self.weightDraft = null;
+						ui.addTimeLimitedNotification(null, E('p', {},
+							['已回滚到该操作之前的配置，并重新下发 NPU 硬件流控。']), 4000, 'notice');
+					}, function() {
+						ui.addNotification(null, E('p', {},
+							['已回滚，但无法重新加载参数配置。请刷新页面后再编辑。']), 'warning');
 					});
 				}).then(function() {
+					ui.hideModal();
+					self.activePanel = 'audit';
 					return self.fetchPanelData();
 				}).catch(function(err) {
 					okBtn.disabled = false;

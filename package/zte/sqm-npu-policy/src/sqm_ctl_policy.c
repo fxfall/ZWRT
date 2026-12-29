@@ -1613,17 +1613,26 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	if (err == 0) {
 		const char *safe_wan_l3 = (wan_l3[0] && (strcmp(wan_l3, "auto") == 0 ||
 					   zc_valid_ifname(wan_l3))) ? wan_l3 : "auto";
+		bool sparse_udp = is_smart && zc_uci_get_bool(wan, "sparse_udp", false);
+		struct sqm_proc_ext ext;
+
+		/* Older kernels reject the entire config line on an unknown key. */
+		sqm_read_proc_ext(&ext);
+		if (sparse_udp && !ext.sparse_udp_supported)
+			fprintf(stderr, "sqm-npu-ctl: sparse_udp unavailable, skipping\n");
 		zc_buf_printf(&kcmd,
 			      "config wan_dev=%s enabled=0 bw_up_kbps=%u bw_down_kbps=%u tz_offset_min=%d "
 			      "ds_bt_mode=%u ds_bt_rate_kbps=%u ds_bulk_rate_kbps=%u "
 			      "trust_dscp=%u wash_dscp_up=%u wash_dscp_down=%u "
 			      "pcq_up_cir_kbps=%u pcq_up_pir_kbps=%u "
-			      "pcq_down_cir_kbps=%u pcq_down_pir_kbps=%u\n"
+			      "pcq_down_cir_kbps=%u pcq_down_pir_kbps=%u%s\n"
 			      "whitelist clear\nmac-policy clear\n",
 			      safe_wan_l3, upload, download, tz_min,
 			      ds_bt_mode, ds_bt_kbps, ds_bulk_kbps,
 			      trust_dscp, wash_dscp_up, wash_dscp_down,
-			      pcq_up_cir, pcq_up_pir, pcq_dn_cir, pcq_dn_pir);
+			      pcq_up_cir, pcq_up_pir, pcq_dn_cir, pcq_dn_pir,
+			      !ext.sparse_udp_supported ? "" :
+			      (sparse_udp ? " sparse_udp=1" : " sparse_udp=0"));
 
 		for (const struct zc_uci_opt *o = wan->opts; o; o = o->next) {
 			if (!strcmp(o->key, "whitelist_ip") && o->val && *o->val) {

@@ -928,7 +928,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  	struct nf_flow_rule *rule;
  	struct flow_stats stats;
 +	u32 want_tok, cur_tok = 0;
-+	bool qos_sync, all_settled = true;
++	bool qos_sync, all_settled __maybe_unused = true;
  	int dir;
  
 -	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||

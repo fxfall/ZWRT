@@ -30,14 +30,12 @@ static bool parse_mask_str_strict(const char *s, uint8_t *out)
 	return true;
 }
 
-static void read_proc_sqm_v6_ext(uint64_t *quic_sni_out,
-				 uint64_t pcq_kbps_out[4])
+void sqm_read_proc_ext(struct sqm_proc_ext *ext)
 {
 	char rel[384], line[2048];
 	FILE *fp;
 
-	*quic_sni_out = 0ULL;
-	memset(pcq_kbps_out, 0, sizeof(uint64_t) * 4U);
+	memset(ext, 0, sizeof(*ext));
 	fp = fopen(zc_rel_path("/proc/net/nf_sqm_learn", rel, sizeof(rel)), "r");
 	if (!fp)
 		return;
@@ -50,16 +48,22 @@ static void read_proc_sqm_v6_ext(uint64_t *quic_sni_out,
 			if (!eq)
 				continue;
 			*eq++ = '\0';
-			if (!strcmp(tok, "dpi_quic_sni"))
-				*quic_sni_out = strtoull(eq, NULL, 10);
+			if (ln == 0 && !strcmp(tok, "sparse_udp") &&
+			    (!strcmp(eq, "0") || !strcmp(eq, "1"))) {
+				ext->sparse_udp_supported = true;
+				ext->sparse_udp = eq[0] == '1';
+			} else if (!strcmp(tok, "dpi_quic_sni"))
+				ext->quic_sni = strtoull(eq, NULL, 10);
+			else if (!strcmp(tok, "sparse_udp_promotions"))
+				ext->sparse_udp_promotions = strtoull(eq, NULL, 10);
 			else if (!strcmp(tok, "pcq_up_cir_kbps"))
-				pcq_kbps_out[0] = strtoull(eq, NULL, 10);
+				ext->pcq_kbps[0] = strtoull(eq, NULL, 10);
 			else if (!strcmp(tok, "pcq_up_pir_kbps"))
-				pcq_kbps_out[1] = strtoull(eq, NULL, 10);
+				ext->pcq_kbps[1] = strtoull(eq, NULL, 10);
 			else if (!strcmp(tok, "pcq_down_cir_kbps"))
-				pcq_kbps_out[2] = strtoull(eq, NULL, 10);
+				ext->pcq_kbps[2] = strtoull(eq, NULL, 10);
 			else if (!strcmp(tok, "pcq_down_pir_kbps"))
-				pcq_kbps_out[3] = strtoull(eq, NULL, 10);
+				ext->pcq_kbps[3] = strtoull(eq, NULL, 10);
 		}
 	}
 	fclose(fp);
@@ -121,14 +125,14 @@ int cmd_status_json(void)
 	uint16_t hw_secsch_sp = 0U;
 	uint32_t ecn_cir_pct = 85U;
 	char dl_pipe_mode[16] = "plcr";
-	uint64_t quic_sni_cnt = 0ULL, pcq_kbps[4] = { 0 };
+	struct sqm_proc_ext ext;
 	bool queue_split = (qst->flags & ZTE_NPU_QOS_F_QUEUE_SPLIT) != 0U;
 	bool en_oaf_db = true, en_custom_oaf = true;
 	bool profile_balanced = false;
 	uint32_t uci_ds_bt_pct = 65U, uci_ds_bulk_pct = 85U;
 	struct zc_oaf_db_info dbi;
 	(void)zc_oaf_inspect_db(ZTE_OAF_DB_DEFAULT_PATH, &dbi);
-	read_proc_sqm_v6_ext(&quic_sni_cnt, pcq_kbps);
+	sqm_read_proc_ext(&ext);
 	memcpy(weights, g_default_weights, sizeof(weights));
 	bool have_uci = (zc_uci_load(SQM_UCI_PATH, &uci_doc) == 0);
 	if (have_uci) {
@@ -312,6 +316,7 @@ int cmd_status_json(void)
 		      "\"ds_bt_rate_kbps\":%llu,\"ds_bulk_rate_kbps\":%llu,"
 		      "\"elephant_mb\":%llu,\"port_ttl\":%u,\"p2p_ttl\":%u,"
 		      "\"trust_dscp\":%u,\"wash_dscp_up\":%u,\"wash_dscp_down\":%u,"
+		      "\"sparse_udp_supported\":%s,\"sparse_udp\":%s,"
 		      "\"udp_game_max_pps\":%u,\"ack_demote_ratio\":%u,"
 		      "\"domain_rules\":%u,\"sig_rules\":%u,\"custom_oaf_lines\":%u,"
 		      "\"wan_dev\":",
@@ -331,6 +336,8 @@ int cmd_status_json(void)
 		      (unsigned int)snap->trust_dscp,
 		      (unsigned int)snap->wash_dscp_up,
 		      (unsigned int)snap->wash_dscp_down,
+		      ext.sparse_udp_supported ? "true" : "false",
+		      ext.sparse_udp && snap->enabled && queue_split ? "true" : "false",
 		      (unsigned int)snap->udp_game_max_pps,
 		      (unsigned int)snap->ack_demote_ratio,
 		      (unsigned int)snap->domain_rules,
@@ -362,7 +369,7 @@ int cmd_status_json(void)
 		      "\"pcq_down_cir_kbps\":%llu,\"pcq_down_pir_kbps\":%llu,"
 		      "\"uci_weights\":[%u,%u,%u,%u,%u,%u,%u,%u]},",
 		      (int)snap->active_probes,
-		      (unsigned int)(snap->probes_max ? snap->probes_max : 512U),
+		      (unsigned int)snap->probes_max,
 		      (unsigned int)snap->whitelist_count,
 		      (unsigned int)snap->learned_ports,
 		      (unsigned int)snap->active_p2p_clients,
@@ -396,10 +403,10 @@ int cmd_status_json(void)
 		      pon_secsch_en ? "true" : "false",
 		      hw_secsch_en ? "true" : "false",
 		      (unsigned int)hw_secsch_sp,
-		      (unsigned long long)pcq_kbps[0],
-		      (unsigned long long)pcq_kbps[1],
-		      (unsigned long long)pcq_kbps[2],
-		      (unsigned long long)pcq_kbps[3],
+		      (unsigned long long)ext.pcq_kbps[0],
+		      (unsigned long long)ext.pcq_kbps[1],
+		      (unsigned long long)ext.pcq_kbps[2],
+		      (unsigned long long)ext.pcq_kbps[3],
 		      (unsigned int)uci_weights[0], (unsigned int)uci_weights[1],
 		      (unsigned int)uci_weights[2], (unsigned int)uci_weights[3],
 		      (unsigned int)uci_weights[4], (unsigned int)uci_weights[5],
@@ -413,7 +420,9 @@ int cmd_status_json(void)
 			      g_counter_keys[i],
 			      (unsigned long long)snap->counters[i]);
 	}
-	zc_buf_printf(&jb, ",\"dpi_quic_sni\":%llu", (unsigned long long)quic_sni_cnt);
+	zc_buf_printf(&jb, ",\"dpi_quic_sni\":%llu", (unsigned long long)ext.quic_sni);
+	zc_buf_printf(&jb, ",\"sparse_udp_promotions\":%llu",
+		      (unsigned long long)ext.sparse_udp_promotions);
 	zc_buf_puts(&jb, "},\"autorate\":{\"running\":");
 	zc_buf_puts(&jb, ar_run ? "true" : "false");
 	zc_buf_puts(&jb, ",\"state\":");

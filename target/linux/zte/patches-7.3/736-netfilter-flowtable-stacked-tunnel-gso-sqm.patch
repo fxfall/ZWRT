@@ -656,7 +656,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				strscpy(failure.reason,
  					extack._msg ?: nf_flow_hw_error_message(err),
  					sizeof(failure.reason));
-@@ -1908,6 +1924,8 @@
+@@ -1928,6 +1944,8 @@
  #ifdef CONFIG_NF_FLOW_TABLE_SQM
  		if (READ_ONCE(flow->sqm_hw_probe))
  			interval = min_t(u64, interval, HZ);

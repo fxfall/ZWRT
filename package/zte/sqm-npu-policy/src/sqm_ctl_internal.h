@@ -311,6 +311,14 @@ void append_flow_caps_json(struct zc_buf *jb, const struct zc_oaf_catalog *app_c
 void append_app_limits_json(struct zc_buf *jb, const struct zc_oaf_catalog *app_cat, const struct zc_uci_doc *opt_doc, const struct zte_npu_sqm_flow_cap_entry *fcaps, uint32_t fcap_cnt);
 void sqm_sync_oaf_icons(bool en_oaf);
 void sqm_ensure_oaf_icons_ready(bool en_oaf, const struct zc_oaf_db_info *dbi);
+struct sqm_proc_ext {
+	uint64_t quic_sni;
+	uint64_t pcq_kbps[4];
+	uint64_t sparse_udp_promotions;
+	bool sparse_udp_supported;
+	bool sparse_udp;
+};
+void sqm_read_proc_ext(struct sqm_proc_ext *ext);
 int cmd_status_json(void);
 int cmd_history_json(int argc, char **argv);
 int cmd_alerts_json(int argc, char **argv);

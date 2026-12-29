@@ -20,10 +20,19 @@
  
  #define NF_SQM_MAX_MACS			128
  #define NF_SQM_MAC_TOP_APPS		24
-@@ -463,6 +463,10 @@
+@@ -454,6 +454,7 @@
+ 	u8				trust_dscp;	/* 0=off, 1=whitelist, 2=all_lan */
+ 	u8				wash_dscp_up;
+ 	u8				wash_dscp_down;
++	u8				sparse_udp;
+ 	s32				tz_offset_min;
+ 	u32				obs_pkts;
+ 	u32				fanout_thresh;
+@@ -463,6 +464,11 @@
  	u64				bw_down_bytes_ps;
  	u64				ds_bt_rate_bytes_ps;
  	u64				ds_bulk_rate_bytes_ps;
++	unsigned long			sparse_reset;
 +	u64				pcq_up_cir_bytes_ps;
 +	u64				pcq_up_pir_bytes_ps;
 +	u64				pcq_down_cir_bytes_ps;
@@ -31,15 +40,16 @@
  	u64				elephant_bytes;
  	u32				port_ttl_sec;
  	u32				p2p_ttl_sec;
-@@ -500,6 +504,7 @@
+@@ -500,6 +506,8 @@
  	atomic64_t			dpi_stun;
  	atomic64_t			dpi_web;
  	atomic64_t			dpi_sni;
 +	atomic64_t			dpi_quic_sni;
++	atomic64_t			sparse_udp_promotions;
  	atomic64_t			dpi_sig;
  	atomic64_t			fanout_triggers;
  	atomic64_t			demotions_elephant;
-@@ -562,7 +567,7 @@
+@@ -562,7 +570,7 @@
  
  	struct nf_sqm_oaf_stage		*oaf_stage;
  };
@@ -48,7 +58,7 @@
  static_assert(NF_SQM_UDP_SIG_MAX <= NF_SQM_TLS_BYTES);
  
  static const struct nf_sqm_hw_accel_ops __rcu *nf_sqm_hw_ops __read_mostly;
-@@ -620,6 +625,19 @@
+@@ -620,6 +628,19 @@
  	}
  	rcu_read_unlock();
  	return lim;
@@ -68,7 +78,7 @@
  }
  
  static void nf_sqm_local_clock_raw(s32 tz_offset_min, s64 *out_day,
-@@ -3554,61 +3572,74 @@
+@@ -3554,61 +3575,74 @@
  		}
  	}
  
@@ -198,7 +208,7 @@
  		}
  	}
  
-@@ -4108,6 +4139,13 @@
+@@ -4108,6 +4142,13 @@
  			if (nf_sqm_split_active(sqm) &&
  			    nf_sqm_mark_is_explicit(raw_mark, flags))
  				return q & 7U;
@@ -212,7 +222,7 @@
  			return nf_sqm_split_active(sqm) ? 4U : nf_sqm_ct_hash_q8(flow->ct);
  		}
  	}
-@@ -4124,23 +4162,63 @@
+@@ -4124,23 +4165,63 @@
  					   u8 new_q)
  {
  	u8 old_q = 0;
@@ -285,7 +295,7 @@
  				      struct flow_offload *flow)
  {
  	bool had_probe = false;
-@@ -4162,7 +4240,7 @@
+@@ -4162,7 +4243,7 @@
  {
  	struct net *net;
  	struct nf_sqm_net *sqm;
@@ -294,7 +304,7 @@
  	u16 meta = 0, app_id = 0, mac_gen = 0;
  	bool want_probe = false, web_probe = false, added_probe = false;
  	bool orig_is_wan;
-@@ -4260,28 +4338,37 @@
+@@ -4260,28 +4341,37 @@
  	if (!cat_id)
  		cat_id = nf_sqm_default_cat_for_queue(q, flags);
  
@@ -354,7 +364,7 @@
  	}
  
  	(void)meta;
-@@ -4382,6 +4469,7 @@
+@@ -4382,6 +4472,7 @@
  		cap_cookie = flow->sqm_cap_cookie;
  		flow->sqm_cap_id = 0;
  		flow->sqm_cap_cookie = 0;
@@ -362,7 +372,7 @@
  		was_bound = true;
  	}
  	if (flow->sqm_hw_probe) {
-@@ -4401,10 +4489,8 @@
+@@ -4401,10 +4492,8 @@
  	}
  	spin_unlock_bh(&sqm->lock);
  
@@ -374,10 +384,136 @@
  	if (had_probe)
  		atomic_dec(&sqm->active_probes);
  }
-@@ -4568,6 +4654,111 @@
+@@ -4568,6 +4657,237 @@
  }
  EXPORT_SYMBOL_GPL(nf_flow_sqm_stamp_skb);
  
++/*
++ * The existing private counters give IP byte and packet deltas, not packet
++ * sizes or RTTs. Require small means in BOTH directions so that a trickle
++ * of requests cannot promote a large download. Bound each counter before
++ * doing arithmetic, including on a bad hardware read.
++ */
++#define NF_SQM_SPARSE_POLLS	2U
++#define NF_SQM_SPARSE_REBASE	0xffU
++/* Non-aggregate tables run a three-second sweep, plus GC jitter. */
++#define NF_SQM_SPARSE_MAX_SEC	4UL
++#define NF_SQM_SPARSE_MAX_AGE	(NF_SQM_SPARSE_MAX_SEC * HZ)
++#define NF_SQM_SPARSE_BYTES_PS	(32U * 1024U) /* bytes/s, both directions */
++
++static bool nf_sqm_sparse_window(const struct flow_stats *stats,
++				 unsigned long elapsed, u32 max_pps)
++{
++	u64 pkts = 0, bytes = 0;
++	int dir;
++
++	if (elapsed < HZ / 2 || elapsed > NF_SQM_SPARSE_MAX_AGE || !max_pps)
++		return false;
++
++	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++		u64 p = stats[dir].pkts, b = stats[dir].bytes;
++
++		if (!stats[dir].used_hw_stats_valid || p < 2 ||
++		    p > (u64)max_pps * NF_SQM_SPARSE_MAX_SEC ||
++		    b < 28 * p || b > 256 * p)
++			return false;
++		pkts += p;
++		bytes += b;
++	}
++	return pkts * HZ <= (u64)max_pps * elapsed &&
++	       bytes * HZ <= (u64)NF_SQM_SPARSE_BYTES_PS * elapsed;
++}
++
++static bool nf_sqm_sparse_candidate(const struct nf_sqm_net *sqm,
++				    const struct flow_offload *flow, u32 mark)
++{
++	const struct nf_conntrack_tuple *t;
++
++	if (!READ_ONCE(sqm->sparse_udp) || !nf_sqm_split_active(sqm) ||
++	    !READ_ONCE(sqm->udp_game_max_pps) || !READ_ONCE(flow->sqm_hw_probe) ||
++	    READ_ONCE(flow->sqm_hw_demoted) || READ_ONCE(flow->sqm_cap_id) ||
++	    READ_ONCE(flow->sqm_mac_pol_applied) != NF_SQM_MAC_POL_NONE ||
++	    (mark & ~NF_SQM_FIN_ECT) != nf_sqm_encode_final_mark(4U, 0, 0))
++		return false;
++
++	t = &flow->ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
++	return t->dst.protonum == IPPROTO_UDP &&
++	       ntohs(t->src.u.udp.port) >= 1024 && ntohs(t->dst.u.udp.port) >= 1024;
++}
++
++/* Called once per serialized STATS work item, after both directions and
++ * elephant accounting. A missing direction, a stale poll or a bulk window
++ * cancels the override. No new polls, counters per flow or packet hooks.
++ */
++void nf_flow_sqm_sample_udp(struct flow_offload *flow, const struct flow_stats *stats)
++{
++	unsigned long now = jiffies, last;
++	struct nf_sqm_net *sqm;
++	u8 polls, next = 0;
++
++	if (!READ_ONCE(flow->sqm_hw_probe) || !flow->ct)
++		return;
++
++	rcu_read_lock();
++	sqm = rcu_dereference(nf_ct_net(flow->ct)->ft.sqm);
++	polls = READ_ONCE(flow->sqm_probe_polls);
++	if (!sqm || !READ_ONCE(sqm->sparse_udp)) {
++		/* A disabled policy leaves ordinary probes untouched. */
++		if (polls)
++			WRITE_ONCE(flow->sqm_probe_polls, 0);
++		rcu_read_unlock();
++		return;
++	}
++	last = READ_ONCE(flow->sqm_probe_ts);
++	/* A failed read leaves the driver's previous counter baseline in
++	 * place. A removed rule can also supply a final delta. Use the first
++	 * complete pair after either event only to realign both directions.
++	 */
++	if (READ_ONCE(flow->hw_mask) !=
++	    (BIT(FLOW_OFFLOAD_DIR_ORIGINAL) | BIT(FLOW_OFFLOAD_DIR_REPLY)) ||
++	    !stats[FLOW_OFFLOAD_DIR_ORIGINAL].used_hw_stats_valid ||
++	    !stats[FLOW_OFFLOAD_DIR_REPLY].used_hw_stats_valid) {
++		next = NF_SQM_SPARSE_REBASE;
++	} else if (polls != NF_SQM_SPARSE_REBASE &&
++		   nf_sqm_sparse_candidate(sqm, flow, READ_ONCE(flow->ct->mark))) {
++		unsigned long reset = READ_ONCE(sqm->sparse_reset);
++
++		/* Drop a window spanning a policy change. At the exact tick
++		 * of a reset the interval is usable, but the old streak isn't.
++		 */
++		if (!time_before(last, reset) &&
++		    nf_sqm_sparse_window(stats, now - last, READ_ONCE(sqm->udp_game_max_pps)))
++			next = last == reset ? 1 : min_t(u8, polls + 1, NF_SQM_SPARSE_POLLS);
++		if (next == NF_SQM_SPARSE_POLLS && polls != next)
++			atomic64_inc(&sqm->sparse_udp_promotions);
++	}
++	if (next != polls)
++		WRITE_ONCE(flow->sqm_probe_polls, next);
++	WRITE_ONCE(flow->sqm_probe_ts, now);
++	rcu_read_unlock();
++}
++
++/* The QoS token and both hardware actions must agree. Never overwrite the
++ * conntrack mark: losing eligibility restores the driver's default hash.
++ */
++static bool nf_sqm_hw_queue(const struct nf_sqm_net *sqm,
++			    const struct flow_offload *flow, u32 mark, u8 flags, u8 *q)
++{
++	unsigned long last;
++
++	if (nf_sqm_mark_is_explicit(mark, flags))
++		return true;
++	if (READ_ONCE(flow->sqm_probe_polls) != NF_SQM_SPARSE_POLLS)
++		return false;
++	last = READ_ONCE(flow->sqm_probe_ts);
++	if (!time_after(last, READ_ONCE(sqm->sparse_reset)) ||
++	    time_after(jiffies, last + NF_SQM_SPARSE_MAX_AGE) ||
++	    !nf_sqm_sparse_candidate(sqm, flow, mark))
++		return false;
++	*q = 2U;
++	return true;
++}
++
 +bool nf_flow_sqm_hw_poll_fast(const struct flow_offload *flow)
 +{
 +	struct net *net;
@@ -486,7 +622,7 @@
  void nf_flow_sqm_account(struct flow_offload *flow, int dir,
  			 u64 pkts, u64 bytes, bool hw)
  {
-@@ -4585,7 +4776,9 @@
+@@ -4585,7 +4905,9 @@
  	if (!sqm)
  		return;
  
@@ -497,7 +633,7 @@
  	atomic64_add(pkts, &sqm->qstats[q].pkts);
  	atomic64_add(bytes, &sqm->qstats[q].bytes);
  	if (nf_sqm_split_active(sqm))
-@@ -4609,6 +4802,8 @@
+@@ -4609,6 +4931,8 @@
  					  READ_ONCE(flow->sqm_mac_flush_ts) + HZ / 4))
  				nf_sqm_flush_flow_mac_pend(net, sqm, flow, q);
  		}
@@ -506,7 +642,7 @@
  	}
  }
  
-@@ -4729,6 +4924,25 @@
+@@ -4729,6 +5053,25 @@
  		  ((u32)scope_app << 16);
  }
  
@@ -532,7 +668,33 @@
  void nf_flow_sqm_account_scope(struct net *net, const u32 path[4],
  			       u64 pkts, u64 bytes)
  {
-@@ -4838,8 +5052,14 @@
+@@ -4791,14 +5134,14 @@
+  *   [23:22] hardware DSCP wash up/down bits
+  *   [24]    cap_cookie parity bit
+  *   [30:25] policy_gen & 0x3f
+- *   [31]    active token marker
++ *   [31]    regular token marker (temporary Q2 has bits 22/23 set and 31 clear)
+  */
+ u32 nf_flow_sqm_qos_token(struct net *net, const struct flow_offload *flow)
+ {
+ 	struct nf_sqm_net *sqm;
+ 	u8 q = 0, flags = 0, ds_act = 0;
+ 	u16 meta = 0, cap_id, cap_cookie;
+-	u32 gen, wash_bits = 0, cap_bits = 0;
++	u32 gen, wash_bits = 0, cap_bits = 0, marker = BIT(31);
+ 	bool sq_en, split_en, mark_ok = false, mark_explicit = false;
+ 	u8 pkts = 0U;
+ 
+@@ -4832,14 +5175,22 @@
+ 		if (raw_mark != NF_SQM_MARK_L7_DROP &&
+ 		    nf_sqm_decode_mark(raw_mark, &q, &flags, &pkts, &meta)) {
+ 			mark_ok = true;
+-			mark_explicit = nf_sqm_mark_is_explicit(raw_mark, flags);
++			mark_explicit = nf_sqm_hw_queue(sqm, flow, raw_mark, flags, &q);
++			if (split_en && mark_explicit && !nf_sqm_mark_is_explicit(raw_mark, flags))
++				marker = 0;
+ 		}
+ 	}
  	if (sq_en &&
  	    (READ_ONCE(sqm->wash_dscp_up) || READ_ONCE(sqm->wash_dscp_down)) &&
  	    (!mark_ok ||
@@ -548,7 +710,7 @@
  
  	if (split_en) {
  		wash_bits |= BIT(22);
-@@ -4865,10 +5085,10 @@
+@@ -4865,14 +5216,14 @@
  					ds_act = 2U;
  			}
  		} else {
@@ -561,7 +723,12 @@
  	}
  	gen = READ_ONCE(sqm->policy_gen) & 0x3fU;
  
-@@ -5215,97 +5435,132 @@
+-	return BIT(31) | (gen << 25) | wash_bits | cap_bits |
++	return marker | (gen << 25) | wash_bits | cap_bits |
+ 	       (((u32)(ds_act & 0x3U)) << 4) | (q & 7U);
+ }
+ 
+@@ -5215,97 +5566,132 @@
  	egress_wan = nf_sqm_tuple_egress_is_wan(net, sqm, flow, dir);
  	want_wash = sq_en && (egress_wan ? READ_ONCE(sqm->wash_dscp_up) :
  					   READ_ONCE(sqm->wash_dscp_down));
@@ -619,7 +786,7 @@
 +			if (raw_mark != NF_SQM_MARK_L7_DROP &&
 +			    nf_sqm_decode_mark(raw_mark, &q, &flags, &pkts, &meta)) {
 +				mark_ok = true;
-+				mark_explicit = nf_sqm_mark_is_explicit(raw_mark, flags);
++				mark_explicit = nf_sqm_hw_queue(sqm, flow, raw_mark, flags, &q);
 +			}
 +		}
 +
@@ -780,18 +947,36 @@
  		}
  	}
  
-@@ -6054,7 +6309,9 @@
+@@ -5688,6 +6074,8 @@
+ 	hash_init(sqm->domains_ht);
+ 	INIT_HLIST_HEAD(&sqm->substr_domains[0]);
+ 	INIT_HLIST_HEAD(&sqm->substr_domains[1]);
++	if (sqm->domains_count && !sqm->sigs_count)
++		WRITE_ONCE(sqm->sparse_reset, jiffies);
+ 	sqm->domains_count = 0;
+ 	sqm->substr_domains_count = 0;
+ 	sqm->custom_domains_count = 0;
+@@ -5751,6 +6139,8 @@
+ 
+ 	hash_init(sqm->sigs_dport_ht);
+ 	nf_sqm_init_wild_lists(sqm);
++	if (sqm->sigs_count && !sqm->domains_count)
++		WRITE_ONCE(sqm->sparse_reset, jiffies);
+ 	sqm->sigs_count = 0;
+ 	sqm->custom_sigs_count = 0;
+ 	WRITE_ONCE(sqm->udp_sig_bytes, NF_SQM_DPI_BYTES);
+@@ -6054,7 +6444,9 @@
  		   "sig_rules=%u custom_rules=%u mac_clients=%u mac_rules=%u "
  		   "wan_dev=%s active_probes=%d whitelist_count=%u "
  		   "learned_ports=%u active_p2p_clients=%u policy_gen=%u "
 -		   "flow_caps=%u cap_buckets=%u cap_buckets_max=%u seddr_mb=%u\n",
 +		   "flow_caps=%u cap_buckets=%u cap_buckets_max=%u seddr_mb=%u "
 +		   "pcq_up_cir_kbps=%llu pcq_up_pir_kbps=%llu "
-+		   "pcq_down_cir_kbps=%llu pcq_down_pir_kbps=%llu\n",
++		   "pcq_down_cir_kbps=%llu pcq_down_pir_kbps=%llu sparse_udp=%u\n",
  		   sqm->enabled, sqm->sensitivity, sqm->obs_pkts,
  		   sqm->fanout_thresh, sqm->ds_bt_mode,
  		   READ_ONCE(sqm->hi_prio_busy) ? 1U : 0U,
-@@ -6073,7 +6330,11 @@
+@@ -6073,7 +6465,12 @@
  		   sqm->whitelist_count, sqm->ports_used,
  		   active_p2p, sqm->policy_gen,
  		   sqm->cap_active_count, sqm->cap_hw_dirs_used,
@@ -800,30 +985,33 @@
 +		   div_u64(sqm->pcq_up_cir_bytes_ps * 8ULL, 1000ULL),
 +		   div_u64(sqm->pcq_up_pir_bytes_ps * 8ULL, 1000ULL),
 +		   div_u64(sqm->pcq_down_cir_bytes_ps * 8ULL, 1000ULL),
-+		   div_u64(sqm->pcq_down_pir_bytes_ps * 8ULL, 1000ULL));
++		   div_u64(sqm->pcq_down_pir_bytes_ps * 8ULL, 1000ULL),
++		   sqm->sparse_udp);
  
  	seq_printf(seq,
  		   "counters dpi_bt_handshake=%llu dpi_bt_dht=%llu "
-@@ -6081,7 +6342,7 @@
+@@ -6081,7 +6478,8 @@
  		   "dpi_sni=%llu dpi_sig=%llu fanout_triggers=%llu "
  		   "demotions_elephant=%llu demotions_retroactive=%llu "
  		   "demotions_bulk=%llu demotions_pps=%llu demotions_ack=%llu "
 -		   "whitelist_hits=%llu hw_port_hints=%llu\n",
-+		   "whitelist_hits=%llu hw_port_hints=%llu dpi_quic_sni=%llu\n",
++		   "whitelist_hits=%llu hw_port_hints=%llu dpi_quic_sni=%llu "
++		   "sparse_udp_promotions=%llu\n",
  		   (u64)atomic64_read(&sqm->dpi_bt_handshake),
  		   (u64)atomic64_read(&sqm->dpi_bt_dht),
  		   (u64)atomic64_read(&sqm->dpi_bt_tracker),
-@@ -6097,7 +6358,8 @@
+@@ -6097,7 +6495,9 @@
  		   (u64)atomic64_read(&sqm->demotions_pps),
  		   (u64)atomic64_read(&sqm->demotions_ack),
  		   (u64)atomic64_read(&sqm->whitelist_hits),
 -		   (u64)atomic64_read(&sqm->hw_port_hints));
 +		   (u64)atomic64_read(&sqm->hw_port_hints),
-+		   (u64)atomic64_read(&sqm->dpi_quic_sni));
++		   (u64)atomic64_read(&sqm->dpi_quic_sni),
++		   (u64)atomic64_read(&sqm->sparse_udp_promotions));
  
  	for (i = 0; i < NF_SQM_QUEUES; i++) {
  		seq_printf(seq, "queue id=%u flows=%d pkts=%llu bytes=%llu\n",
-@@ -6131,6 +6393,10 @@
+@@ -6131,6 +6531,11 @@
  	NF_SQM_CFG_WASH_DOWN,
  	NF_SQM_CFG_UDP_GAME_PPS,
  	NF_SQM_CFG_ACK_RATIO,
@@ -831,10 +1019,19 @@
 +	NF_SQM_CFG_PCQ_UP_PIR,
 +	NF_SQM_CFG_PCQ_DOWN_CIR,
 +	NF_SQM_CFG_PCQ_DOWN_PIR,
++	NF_SQM_CFG_SPARSE_UDP,
  };
  
  struct nf_sqm_cfg_stage {
-@@ -6153,6 +6419,10 @@
+@@ -6143,6 +6548,7 @@
+ 	u8 trust_dscp;
+ 	u8 wash_dscp_up;
+ 	u8 wash_dscp_down;
++	u8 sparse_udp;
+ 	u32 obs_pkts;
+ 	u32 fanout_thresh;
+ 	u32 port_ttl_sec;
+@@ -6153,6 +6559,10 @@
  	u64 bw_down_bytes_ps;
  	u64 ds_bt_rate_bytes_ps;
  	u64 ds_bulk_rate_bytes_ps;
@@ -845,7 +1042,18 @@
  	u64 elephant_bytes;
  };
  
-@@ -6268,6 +6538,26 @@
+@@ -6262,12 +6672,37 @@
+ 		} else if (!strcmp(tok, "wash_dscp_down")) {
+ 			st.wash_dscp_down = v ? 1 : 0;
+ 			st.mask |= BIT(NF_SQM_CFG_WASH_DOWN);
++		} else if (!strcmp(tok, "sparse_udp")) {
++			if (v > 1)
++				return -EINVAL;
++			st.sparse_udp = v;
++			st.mask |= BIT(NF_SQM_CFG_SPARSE_UDP);
+ 		} else if (!strcmp(tok, "udp_game_max_pps")) {
+ 			st.udp_game_max_pps = (u32)clamp_t(u64, v, 0ULL, 20000ULL);
+ 			st.mask |= BIT(NF_SQM_CFG_UDP_GAME_PPS);
  		} else if (!strcmp(tok, "ack_demote_ratio")) {
  			st.ack_demote_ratio = (u32)clamp_t(u64, v, 0ULL, 500ULL);
  			st.mask |= BIT(NF_SQM_CFG_ACK_RATIO);
@@ -872,8 +1080,37 @@
  		} else {
  			return -EINVAL;
  		}
-@@ -6361,6 +6651,34 @@
- 		sqm->udp_game_max_pps = st.udp_game_max_pps;
+@@ -6293,6 +6728,7 @@
+ 	}
+ 	if (st.mask & BIT(NF_SQM_CFG_ENABLED)) {
+ 		if (sqm->enabled != st.enabled) {
++			WRITE_ONCE(sqm->sparse_reset, jiffies);
+ 			sqm->enabled = st.enabled;
+ 			if (!st.enabled) {
+ 				WRITE_ONCE(sqm->hi_prio_busy, 0);
+@@ -6357,10 +6793,53 @@
+ 			bump_policy = true;
+ 		}
+ 	}
++	/* A controller without the new key must not inherit a previous opt-in.
++	 * Full policy uploads start with enabled=0. Partial updates preserve it.
++	 */
++	if (((st.mask & BIT(NF_SQM_CFG_SPARSE_UDP)) ||
++	     ((st.mask & BIT(NF_SQM_CFG_ENABLED)) && !st.enabled)) &&
++	    sqm->sparse_udp != st.sparse_udp) {
++		WRITE_ONCE(sqm->sparse_reset, jiffies);
++		WRITE_ONCE(sqm->sparse_udp, st.sparse_udp);
++		bump_policy = true;
++	}
+-	if (st.mask & BIT(NF_SQM_CFG_UDP_GAME_PPS))
+-		sqm->udp_game_max_pps = st.udp_game_max_pps;
++	if ((st.mask & BIT(NF_SQM_CFG_UDP_GAME_PPS)) &&
++	    sqm->udp_game_max_pps != st.udp_game_max_pps) {
++		WRITE_ONCE(sqm->sparse_reset, jiffies);
++		WRITE_ONCE(sqm->udp_game_max_pps, st.udp_game_max_pps);
++		if (sqm->enabled && sqm->sparse_udp)
++			bump_policy = true;
++	}
  	if (st.mask & BIT(NF_SQM_CFG_ACK_RATIO))
  		sqm->ack_demote_ratio = st.ack_demote_ratio;
 +	if (st.mask & BIT(NF_SQM_CFG_PCQ_UP_CIR)) {
@@ -907,19 +1144,36 @@
  
  	if (bump_plcr) {
  		if (++sqm->plcr_gen == 0)
+@@ -6397,6 +6876,7 @@
+ 			nf_ct_set_acct(net, true);
+ 		spin_lock_bh(&sqm->lock);
+ 		if (sqm->enabled != (u8)val) {
++			WRITE_ONCE(sqm->sparse_reset, jiffies);
+ 			sqm->enabled = (u8)val;
+ 			if (!val) {
+ 				WRITE_ONCE(sqm->hi_prio_busy, 0);
+@@ -7340,6 +7820,7 @@
+ 		atomic64_set(&sqm->demotions_elephant, 0);
+ 		atomic64_set(&sqm->demotions_retroactive, 0);
+ 		atomic64_set(&sqm->demotions_bulk, 0);
++		atomic64_set(&sqm->sparse_udp_promotions, 0);
+ 		atomic64_set(&sqm->demotions_pps, 0);
+ 		atomic64_set(&sqm->demotions_ack, 0);
+ 		atomic64_set(&sqm->whitelist_hits, 0);
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
-@@ -609,6 +609,9 @@
+@@ -609,6 +609,10 @@
  			    enum flow_offload_tuple_dir dir, u32 path[4]);
  void nf_flow_sqm_account_scope(struct net *net, const u32 path[4],
  			       u64 pkts, u64 bytes);
++void nf_flow_sqm_sample_udp(struct flow_offload *flow, const struct flow_stats *stats);
 +void nf_flow_sqm_scope_set_queue(struct flow_stats_scope *scope, u8 queue);
 +void nf_flow_sqm_flow_set_queue(struct flow_offload *flow,
 +				enum flow_offload_tuple_dir dir, u8 queue);
  u8 nf_flow_sqm_stats_tag(struct net *net, const struct flow_offload *flow);
  u32 nf_flow_sqm_qos_token(struct net *net, const struct flow_offload *flow);
  bool nf_flow_sqm_should_teardown(struct net *net, struct flow_offload *flow);
-@@ -913,6 +916,11 @@
+@@ -913,6 +917,11 @@
  					  u32 path[4]) {}
  static inline void nf_flow_sqm_account_scope(struct net *n, const u32 path[4],
  					     u64 p, u64 b) {}
@@ -931,6 +1185,72 @@
  static inline u8 nf_flow_sqm_stats_tag(struct net *n,
  				       const struct flow_offload *f)
  {
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1459,6 +1459,7 @@
+ 	struct flow_stats stats;
+ 	u32 want_tok, cur_tok = 0;
+ 	bool qos_sync, all_settled __maybe_unused = true;
++	bool sparse_sync, orig_tried = false;
+ 	int dir;
+ 
+ 	if (nf_flow_sqm_should_teardown(net, flow))
+@@ -1476,6 +1477,12 @@
+ 	cur_tok = READ_ONCE(flow->sqm_qos_token);
+ #endif
+ 	qos_sync = want_tok != cur_tok;
++	/* Only a temporary Q2 token or its pending retry is nonzero with
++	 * bit 31 clear. Include withdrawals even after the switch is off.
++	 */
++	sparse_sync = qos_sync &&
++		      ((cur_tok && !(cur_tok & BIT(31))) ||
++		       (want_tok && !(want_tok & BIT(31))));
+ 
+ 	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
+ 		u8 state;
+@@ -1532,12 +1539,15 @@
+ 			__nf_flow_offload_destroy(rule);
+ 		}
+ 		nf_flow_hw_record(flow, dir, &result, true);
+-		if (dir != FLOW_OFFLOAD_DIR_ORIGINAL &&
+-		    READ_ONCE(flow->hw[dir].state) == NF_FLOW_HW_RETRY)
++		if (dir == FLOW_OFFLOAD_DIR_ORIGINAL)
++			orig_tried = true;
++		else if (READ_ONCE(flow->hw[dir].state) == NF_FLOW_HW_RETRY)
+ 			all_settled = false;
+ 	}
+-	if (READ_ONCE(flow->hw[FLOW_OFFLOAD_DIR_ORIGINAL].state) ==
++	/* A temporary priority change must honor an outstanding retry delay. */
++	if ((!sparse_sync || orig_tried) &&
++	    READ_ONCE(flow->hw[FLOW_OFFLOAD_DIR_ORIGINAL].state) ==
+ 	    NF_FLOW_HW_RETRY) {
+ 		if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags) &&
+ 		    READ_ONCE(flow->hw[FLOW_OFFLOAD_DIR_REPLY].state) ==
+ 		    NF_FLOW_HW_INSTALLED &&
+@@ -1567,6 +1577,12 @@
+ #ifdef CONFIG_NF_FLOW_TABLE_SQM
+ 	if (all_settled)
+ 		WRITE_ONCE(flow->sqm_qos_token, want_tok);
++	else if (sparse_sync && READ_ONCE(flow->hw_mask))
++		/* A partial REPLACE can outlive a temporary priority. Force
++		 * resync even if the target reverts to the previous token.
++		 * BIT(30) alone cannot match a regular or temporary token.
++		 */
++		WRITE_ONCE(flow->sqm_qos_token, BIT(30));
+ #endif
+ 	nf_flow_hw_sync(flow);
+ }
+@@ -1643,6 +1659,10 @@
+ 
+ 	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++)
+ 		flow_offload_stats_account(offload, dir, &stats[dir]);
++#ifdef CONFIG_NF_FLOW_TABLE_SQM
++	if (offload->cmd == FLOW_CLS_STATS)
++		nf_flow_sqm_sample_udp(flow, stats);
++#endif
+ }
+ 
+ static void flow_offload_work_del(struct flow_offload_work *offload)
 --- a/drivers/net/ethernet/zte/zx279133-shared-stats.h
 +++ b/drivers/net/ethernet/zte/zx279133-shared-stats.h
 @@ -30,40 +30,54 @@

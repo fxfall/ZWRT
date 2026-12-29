@@ -53,6 +53,18 @@ zwrt-ppu-selftest --toggle-test   # Lossless runtime NPU-SQM (zfp-sqm) hook arm/
 | **USB Offload & BTTL SEC Crypto** | `zx-sec-ctl` | `/sys/kernel/debug/zx279133_usb`<br>`grep zx279133 /proc/crypto` |
 | **Dual-Slot Status & Switching (SR1010 / SR7420)** | `zte-fwslot status` / `zte-fwslot info -j` | `/proc/mtd` |
 
+### Checking UDP small-packet priority
+
+Enable **UDP small-packet priority** in the advanced NPU SQM settings (`sqm-npu.wan.sparse_udp`, off by default). This applies to routed PON and Ethernet WAN traffic in smart mode with OAF rules loaded and queue splitting active. Pure L2 bridging bypasses this flow table. Check the following fields in `sqm-npu-ctl status`.
+
+- `config.sparse_udp_supported` reports kernel support. The controller omits the option on older kernels.
+- `config.sparse_udp` indicates that the option and queue splitting are active. The existing pool tracks up to 256 flows with private probes. A zero `config.probes_max` means the kernel limit was unavailable. Only unclassified UDP flows with both ports above 1023 and valid hardware counters in both directions qualify.
+- `counters.sparse_udp_promotions` counts transitions into the temporary priority state. Check Q2 counters separately to verify hardware behavior. TCP ACKs can also use Q2.
+
+Q2 requires two consecutive windows of 0.5 to 4 seconds each. Each direction must carry at least two packets with a mean IP size of at most 256 bytes. Combined traffic must stay within 32 KiB/s and `udp_game_max_pps` (450 packets/s by default). The next rule sync withdraws priority after excess traffic, missing bidirectional counters or stale samples. Rate limits, explicit policies and cumulative elephant demotion retain precedence. Long low-rate flows can still reach the cumulative threshold. After toggling this option, restarting SQM or changing the packet rate limit, wait for two new qualifying windows. The first complete pair of counters after a failed read or a missing hardware rule only restores the baseline. The two windows start after that pair.
+
+Start with `sparse_udp=0` and an unclassified UDP flow. Record its queue and check that the promotion counter does not increase. Existing rules may still request Q2. Repeat with the option enabled, keeping the WAN, shaping rates and load fixed. Compare loaded latency, loss and throughput in each direction. Switch to one-way traffic or larger packets and verify that the flow leaves temporary priority. After disabling the option, check that active flows return to their normal policy on the next successful sync.
+
 ---
 
 ## 3. LuCI / rpcd Runtime Failure: `RPCError ... luci/getFeatures ... -32000: Object not found`

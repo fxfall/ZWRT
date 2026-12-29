@@ -53,6 +53,18 @@ zwrt-ppu-selftest --toggle-test   # 单独执行 NPU-SQM (zfp-sqm) 运行期动�
 | **USB 卸载 & BTTL SEC 硬件加解密** | `zx-sec-ctl` | `/sys/kernel/debug/zx279133_usb`<br>`grep zx279133 /proc/crypto` |
 | **双分区槽位查询与切换（SR1010 / SR7420）** | `zte-fwslot status` / `zte-fwslot info -j` | `/proc/mtd` |
 
+### 检查 UDP 小包优先
+
+在 NPU SQM 的高级设置中开启「UDP 小包优先」（`sqm-npu.wan.sparse_udp`，默认关闭）。适用于光口或以太网 WAN 的路由转发，需要智能模式、已加载的 OAF 规则和生效的队列划分。纯二层桥接不经过这条路由流表。可用 `sqm-npu-ctl status` 检查以下字段。
+
+- `config.sparse_udp_supported` 表示内核报告支持。旧内核上控制程序会跳过该选项。
+- `config.sparse_udp` 表示选项已开启且队列划分生效。现有独立探针最多同时跟踪 256 条连接。`config.probes_max` 为 0 时表示未取得内核报告的上限。只有两端端口均大于 1023、未命中优先级规则且双向硬件计数有效的 UDP 流才参与判定。
+- `counters.sparse_udp_promotions` 统计进入临时优先状态的次数。要确认硬件执行结果，还需核对 Q2 计数变化。原有 TCP ACK 也可能进入 Q2。
+
+连续两个有效窗口内，每个方向至少 2 包、平均 IP 包长不超过 256 字节，双向合计不超过 32 KiB/s 和 `udp_game_max_pps`（默认 450 包/秒），才请求 Q2。窗口为 0.5 至 4 秒。超限、失去双向统计或样本过期后，下一次规则同步会撤销临时优先。已有的限速、手动规则和累计大流量降级仍然优先，长时间的低速流也可能达到累计阈值。切换开关、重启 SQM 或修改包速上限后，需要重新积累两个合格窗口。若一个方向读数失败或硬件规则被撤销，恢复后的第一组完整读数只用来校准计数，之后才开始计算这两个窗口。
+
+先以 `sparse_udp=0` 测试未分类的 UDP 流，记录所在队列并确认提优次数没有增加。原有规则仍可指定 Q2。再打开选项，保持整形带宽、WAN 和负载一致，比较上下行满载时的交互延迟、丢包和吞吐量。把测试流改成单向或大包，检查临时优先能否撤销。最后关闭该选项，确认仍在传输的流在下次同步成功后恢复原有策略。
+
 ---
 
 ## 三、LuCI / rpcd 运行态故障：`RPCError ... luci/getFeatures ... -32000: Object not found`
