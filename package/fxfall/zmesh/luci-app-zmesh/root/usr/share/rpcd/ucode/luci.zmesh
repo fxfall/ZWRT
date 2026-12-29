@@ -5611,6 +5611,97 @@ const methods = {
 				system('/usr/libexec/zmesh/apply-local-ac >/dev/null 2>&1');
 			return { ok: true, acl_count: length(macs), daemon_reconciled: !!rec.ok };
 		}
+	},
+
+	get_topology_store: {
+		call: function() {
+			const path = '/etc/zmesh/topology_ui.json';
+			const allowed = {
+				'zmesh.topo.layout.v1': true,
+				'zmesh.topo.style.v1': true,
+				'zmesh.topo.pos.v1.modern': true,
+				'zmesh.topo.pos.v1.classic': true,
+				'zmesh.fp.plan.v1': true,
+				'zmesh.fp.pos.v2': true,
+				'zmesh.fp.edit.v1': true,
+				'zmesh.fp.custom.v1': true,
+				'zmesh.fp.expanded.v1': true,
+				'zmesh.fp.groups.v1': true
+			};
+			const raw = read_json_file(path);
+			const out = {};
+			if (type(raw) == 'object') {
+				for (let k, v in raw) {
+					if (allowed[k] && type(v) == 'string')
+						out[k] = v;
+				}
+			}
+			return { ok: true, data: out };
+		}
+	},
+
+	save_topology_store: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = (type(req.args?.payload) == 'object') ? req.args.payload : {};
+			const path = '/etc/zmesh/topology_ui.json';
+			const tmp_path = '/etc/zmesh/.topology_ui.json.tmp';
+			const allowed = {
+				'zmesh.topo.layout.v1': true,
+				'zmesh.topo.style.v1': true,
+				'zmesh.topo.pos.v1.modern': true,
+				'zmesh.topo.pos.v1.classic': true,
+				'zmesh.fp.plan.v1': true,
+				'zmesh.fp.pos.v2': true,
+				'zmesh.fp.edit.v1': true,
+				'zmesh.fp.custom.v1': true,
+				'zmesh.fp.expanded.v1': true,
+				'zmesh.fp.groups.v1': true
+			};
+
+			let data = {};
+			if (type(p.replace) == 'object') {
+				for (let k, v in p.replace) {
+					if (allowed[k] && type(v) == 'string')
+						data[k] = v;
+				}
+			} else {
+				const existing = read_json_file(path);
+				if (type(existing) == 'object') {
+					for (let k, v in existing) {
+						if (allowed[k] && type(v) == 'string')
+							data[k] = v;
+					}
+				}
+				if (type(p.set) == 'object') {
+					for (let k, v in p.set) {
+						if (allowed[k] && type(v) == 'string')
+							data[k] = v;
+					}
+				}
+				if (type(p.remove) == 'array') {
+					for (let k in p.remove) {
+						if (allowed[k])
+							delete data[k];
+					}
+				}
+			}
+
+			const serialized = sprintf('%J\n', data);
+			if (length(serialized) > 700000)
+				return { ok: false, error: '拓扑图数据超过路由器存储上限（700 KB），请缩小自定义底图图片' };
+
+			if (!access('/etc/zmesh'))
+				system('mkdir -p /etc/zmesh');
+			if (!write_json_file(tmp_path, data))
+				return { ok: false, error: '无法写入路由器拓扑存储文件' };
+			chmod(tmp_path, 0o644);
+			if (!rename(tmp_path, path)) {
+				unlink(tmp_path);
+				return { ok: false, error: '无法提交路由器拓扑存储文件' };
+			}
+			return { ok: true, keys: length(keys(data)), bytes: length(serialized) };
+		}
 	}
 };
 
