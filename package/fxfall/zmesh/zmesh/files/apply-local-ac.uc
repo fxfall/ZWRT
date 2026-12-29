@@ -714,11 +714,11 @@ if (!dry_run) {
 		system('/etc/init.d/firewall reload >/dev/null 2>&1');
 		system('/etc/init.d/dnsmasq reload >/dev/null 2>&1');
 	}
-	if (wireless_changed || length(find_orphaned_ap_radios()) > 0) {
+	if (wireless_changed) {
 		system('/sbin/wifi reload >/dev/null 2>&1');
 		system('sleep 3');
-		heal_orphaned_ap_radios('zmesh-ac');
 	}
+	heal_orphaned_ap_radios('zmesh-ac');
 }
 
 exit(0);
