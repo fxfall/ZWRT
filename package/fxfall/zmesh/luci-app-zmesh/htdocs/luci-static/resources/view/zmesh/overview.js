@@ -711,7 +711,7 @@ return view.extend({
 			E('div', { 'class': 'zmesh-head' }, [
 				E('div', {}, [
 					E('h3', { 'class': 'zmesh-title' }, _('Mesh-wide online clients and real-time 2.4G / 5G / Wired distribution')),
-					E('div', { 'class': 'zmesh-sub' }, _('Three-layer attribution using controller/agent wireless association tables, TP-Link Mesh+ / ZTE 1905 reports, and non-uplink port FDB; supports custom aliases, 802.11v roaming steering, and mesh-wide blocking'))
+					E('div', { 'class': 'zmesh-sub' }, _('Three-layer attribution using controller/agent wireless association tables, TP-Link Mesh+ / ZTE 1905 reports, and non-uplink port FDB; supports custom aliases, 802.11v roaming steering, and mesh-wide Wi-Fi blocking'))
 				]),
 				tabBar
 			]),
