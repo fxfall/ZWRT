@@ -23,6 +23,8 @@ cat > "$PRISM_SRC_PROFILE" <<'EOF'
     "http_client": { "detour": "missing", "domain_resolver": { "server": "local" } } } ],
   "services": [ { "type": "derp", "tag": "d",
     "verify_client_url": [ { "url": "https://a.example", "domain_resolver": "cn", "detour": "PROXY" } ] } ],
+  "endpoints": [ { "type": "tailscale", "tag": "ts", "domain_resolver": "local",
+    "derp_dialer": { "detour": "dns-out", "domain_resolver": "local" } } ],
   "http_clients": [ { "tag": "h", "domain_resolver": "google" } ],
   "outbounds": [
     { "type": "selector", "tag": "PROXY", "outbounds": [ "node", "dns-out", "missing" ], "default": "missing" },

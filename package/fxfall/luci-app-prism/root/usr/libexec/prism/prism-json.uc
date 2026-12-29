@@ -1072,8 +1072,8 @@ function sanitize_dialer_fields(obj, use_node_dns) {
 	}
 }
 
-// Sections that are taken over as they are can hold dialers at any depth, for
-// example an http_client
+// Endpoints and the sections that are taken over as they are can hold dialers at
+// any depth, for example an http_client
 function sanitize_nested_dialers(node, depth) {
 	if (depth > 8 || (type(node) != 'object' && type(node) != 'array'))
 		return node;
@@ -1086,8 +1086,10 @@ function sanitize_nested_dialers(node, depth) {
 
 for (let ob in outbounds)
 	sanitize_dialer_fields(ob, true);
-for (let ep in endpoints)
+for (let ep in endpoints) {
 	sanitize_dialer_fields(ep, true);
+	sanitize_nested_dialers(ep, 0);
+}
 
 let http_clients = [];
 if (type(src.http_clients) == 'array') {
