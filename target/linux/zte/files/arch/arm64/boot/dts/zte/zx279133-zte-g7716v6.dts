@@ -1,0 +1,722 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device tree for ZTE ZXHN G7716V6
+ * (ZX279133 + ZX279201 companion switch + QCN9224 Wi-Fi 7, 1 GiB DDR,
+ *  256 MiB SPI-NAND).
+ *
+ * [OEM-FDT] facts are taken verbatim from the stock G7716V6 device tree
+ * (g7716v6.dtb dumped from the running OEM firmware).  [G7715V5] facts are
+ * inherited from the closest ZWRT sibling, zx279133-zte-g7715v5.dts (same
+ * ZX279133 + ZX279201 + QCN9224 platform).  Confirmed on a real G7716V6
+ * with ZWRT 25.12 (Linux 7.3.10) + zwrt-uboot 2026.10: PON O5, 2.5G LAN1
+ * + 3x 1G, Wi-Fi 7 QCN9224 (2.4G/5G AP), dual USB, downstream FTTR fttr0,
+ * 15 LEDs and 3 keys all probe and work.
+ *
+ *  - SoC/DRAM: ZX279133, dual Cortex-A53, 1 GiB DDR @0x80000000
+ *              [OEM-FDT] memory@80000000 reg = <0x0 0x80000000 0x0 0x40000000>;
+ *              [OEM-FDT] EL3 secmon carveout patch@bff70000 (0x90000, no-map);
+ *              [OEM-FDT] 16 MiB reusable DMA pool idm-dma@9c000000 for NPPT IDM
+ *              (ZWRT instead uses the inherited size-based bmu/se-hash/idm
+ *              reservations below, same as every other ZWRT ONU).
+ *              [OEM-FDT] no CPU OPP / cpu-supply / PWM nodes: keep the
+ *              bootloader CPU clock like G7715V5.
+ *  - Flash:    256 MiB SPI-NAND on &spifc (2048 B page, 128 KiB eraseblock,
+ *              100 MHz in OEM DT; ZWRT drives it at 50 MHz like its siblings).
+ *              [OEM-ENV] stock layout: 14 MTD from the stock U-Boot
+ *              mtdparts (spi-nand0:262144k@0x0(whole flash),3072k@0x0
+ *              (u-boot),2048k@0x300000(others),2048k@0x500000(parameter
+ *              tags),2048k@0x700000(wlan),8192k@0x900000(usercfg),
+ *              6144k@0x1100000(middle),49152k@0x1700000(kernel1),
+ *              49152k@0x4700000(kernel2),36864k@0x7700000(osgi1),
+ *              36864k@0x9b00000(osgi2),66560k@0xbf00000(plugin_data),
+ *              49152k@0x1700000(rootfs1),49152k@0x4700000(rootfs2)):
+ *                0x00000000..0x10000000  whole flash    256 MiB
+ *                0x00000000..0x00300000  u-boot          3 MiB (RO)
+ *                0x00300000..0x00500000  others          2 MiB (RO)
+ *                0x00500000..0x00700000  parameter tags  2 MiB (RO)
+ *                0x00700000..0x00900000  wlan            2 MiB (RO)
+ *                0x00900000..0x01100000  usercfg         8 MiB (RO)
+ *                0x01100000..0x01700000  middle          6 MiB
+ *                0x01700000..0x04700000  kernel1        48 MiB (RO)
+ *                0x04700000..0x07700000  kernel2        48 MiB (UBI)
+ *                0x07700000..0x09b00000  osgi1          36 MiB (UBI)
+ *                0x09b00000..0x0bf00000  osgi2          36 MiB (UBI)
+ *                0x0bf00000..0x10000000  plugin_data    65 MiB (UBI)
+ *                (rootfs1/rootfs2 are aliases of kernel1/kernel2 used by
+ *                 the stock bootargs root=/dev/mtdblock12; kernel2 is the
+ *                 linux,ubi partition in the stock DT.)
+ *              ZWRT reclaims kernel1 + kernel2 + osgi1 + osgi2 +
+ *              plugin_data (0x01700000..0x10000000 = 233 MiB) into the
+ *              standard "raw FIT kernel + shared UBI" layout:
+ *                0x01700000..0x02700000  kernel  16 MiB bare FIT (config-1)
+ *                0x02700000..0x10000000  ubi    217 MiB linux,ubi
+ *              The six OEM factory / optical / WLAN calibration partitions
+ *              (u-boot, others, parameter tags, wlan, usercfg, middle) are
+ *              kept read-only and never touched.
+ *  - 2.5G LAN1: [OEM-FDT] port@0 = 2500base-x, np-port 5 (UNI57, 0x0703
+ *              companion tagging) on ZX279201 XMAC3; PHY @ MDIO1 addr 1,
+ *              PHY_RST = gpio1.0 (OEM phy-reset-gpios <0x10 1>);
+ *              ZX279201 reset = gpio2.3 (OEM chip201-reset-gpios <0x23 1>);
+ *              ZX279201 GPIO6 = upstream BOSA reset (OEM GN28L97 reset-gpios
+ *              <&chip201-gpio 6 1>).  The PHY part is ZTE ZX279051 (C45
+ *              fallback auto-detect in ZWRT); RTL8226B/RTL8221B BOMs bind
+ *              through the same C45 compatible.
+ *  - 1G LAN2..4: [OEM-FDT] MDIO0 PHY 0xb/0xc/0xd -> SMAC1..3.  Panel
+ *              mapping is lan4=0xb, lan3=0xc, lan2=0xd (identical to
+ *              G7715V5).
+ *  - PON:      [OEM-FDT] GN28L97 BOSA @0x51 on the p0-6/p0-7 optical
+ *              management bus.  OEM enables the SoC hardware I2C0 controller
+ *              (i2c@14f03000) on those pads; ZWRT keeps the inherited
+ *              bit-banged `pon_i2c` (i2c-gpio gpio0.7 SCL / gpio0.8 SDA, the
+ *              same pads, aliased as i2c0) and leaves &i2c0 disabled, exactly
+ *              like G7615V2 / G7606V6.  tx-power gpio2.2 active-low,
+ *              bob-en gpio2.4 active-high, pon-power gpio2.6, rx-sd gpio2.1,
+ *              ben gpio1.15 (= pad p2-2, claimed by pon_ben_pins).
+ *  - FTTR:     [G7715V5] ZX279201 downstream mini-OLT + UX3326 BoB on a
+ *              bit-banged I2C bus on p0-8/p0-9.  OEM DT enables the hardware
+ *              I2C1 controller on the same pads and drives the upstream
+ *              GN28L97 reset from ZX279201 GPIO6, so ux3326-reset-gpios is
+ *              deliberately NOT claimed here (on hardware zte-fttrd brings
+ *              fttr0 up through the ZX279201 mini-OLT; UX3326 register
+ *              readback / DDM warnings still need follow-up).
+ *  - Wi-Fi 7:  [OEM-FDT] QCN9224 (pci17cb,1109) on PCIe0; power/reset GPIOs
+ *              wifi-3v3 gpio3.6, wifi-1v8 gpio1.8, reset gpio2.5; WOE 32B
+ *              extended descriptors [G7715V5, same QCN9224].
+ *  - USB:      [OEM-FDT] both xHCI controllers (&usb2 @0x15008000 and
+ *              &usb3 @0x15010000) are enabled.
+ *  - LEDs:     [OEM-FDT] 15 direct active-low GPIO LEDs (see leds node).
+ *  - Keys:     [OEM-FDT] reset gpio1.9 (KEY_RESTART), wps gpio3.7
+ *              (KEY_WPS_BUTTON), led gpio3.3 (KEY_LIGHTS_TOGGLE).
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "ZTE ZXHN G7716V6";
+	compatible = "zte,g7716v6", "zte,zxhn-g7716v6", "zte,zx279133";
+
+	aliases {
+		serial0 = &uart0;
+		watchdog0 = &watchdog1;
+		led-boot = &led_power;
+		led-failsafe = &led_power_red;
+		led-running = &led_power;
+		led-upgrade = &led_power_red;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	cpus {
+		/*
+		 * [OEM-FDT] no CPU OPP table / cpu-supply (and no PWM node):
+		 * keep the bootloader's CPU clock/supply and free PWM0 (p0-13)
+		 * and p0-8/p0-9 for fttr_i2c, exactly like G7715V5.
+		 */
+		cpu@0 {
+			/delete-property/ cpu-supply;
+			/delete-property/ operating-points-v2;
+		};
+
+		cpu@1 {
+			/delete-property/ cpu-supply;
+			/delete-property/ operating-points-v2;
+		};
+	};
+
+	/* [OEM-FDT] 1 GiB DDR3/DDR4 @0x80000000. */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x40000000>;
+	};
+
+	/*
+	 * Inherited from zx279133-xgpon-onu.dtsi: ipsec_reserved @0x8f800000
+	 * (2 MiB) plus the size-based bmu / se-hash / idm NPPT reservations.
+	 * Only board-specific carveouts are added here.
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		linux_cma: linux-cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0x0 0x06000000>;
+			alignment = <0x0 0x00200000>;
+			linux,cma-default;
+		};
+
+		/* 32 MiB Wi-Fi WOE offload window (QCN9224, 32B ext descriptors). */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+
+		/*
+		 * [OEM-FDT] EL3 Secure Monitor / PSCI resident region sits at
+		 * the top of the 1 GiB DRAM window (OEM patch@bff70000,
+		 * 0x90000 bytes, no-map).
+		 */
+		secmon_reserved: buffer@bff70000 {
+			reg = <0x0 0xbff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	thermal-zones {
+		soc-thermal {
+			polling-delay = <5000>;
+			polling-delay-passive = <1000>;
+			thermal-sensors = <&pvt>;
+
+			trips {
+				/*
+				 * [OEM-FDT] cpu-crit = 0x1c138 (115 C);
+				 * the inherited 85 C passive trip / 125 C
+				 * critical trip of the shared dtsi stay active.
+				 */
+				board-critical {
+					temperature = <115000>;
+					hysteresis = <5000>;
+					type = "critical";
+				};
+			};
+		};
+	};
+
+	/*
+	 * [G7715V5] Downstream FTTR mini-OLT UX3326 BoB I2C bus on
+	 * p0-8 (gpio0.9 SCL) / p0-9 (gpio0.10 SDA).  Node name intentionally
+	 * omits "pon" so zte_find_pon_i2c_bus() never confuses UX3326 with the
+	 * upstream GN28L97 on the inherited &pon_i2c bus.
+	 */
+	fttr_i2c: i2c-fttr-bob {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gpio0 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gpio0 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&fttr_i2c_pins>;
+	};
+
+	/*
+	 * [OEM-FDT] Direct SoC GPIO front-panel LEDs, 15 lamps, all
+	 * active-low.  OEM global GPIO numbers are mapped to the ZWRT
+	 * gpio0..gpio4 banks (bank = global / 16, line = global % 16).
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;	/* OEM 0x1a */
+			default-state = "on";
+		};
+
+		led_power_red: led-power-red {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio1 11 GPIO_ACTIVE_LOW>;	/* OEM 0x1b */
+			default-state = "off";
+		};
+
+		led-pon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+			gpios = <&gpio3 0 GPIO_ACTIVE_LOW>;	/* OEM 0x30 */
+			default-state = "off";
+		};
+
+		led-los {
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;	/* OEM 0x00 */
+			default-state = "off";
+		};
+
+		led-wan {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "wan";
+			gpios = <&gpio1 12 GPIO_ACTIVE_LOW>;	/* OEM 0x1c */
+			default-state = "off";
+		};
+
+		led-lan1 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan1";
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;	/* OEM 0x42 */
+			default-state = "off";
+		};
+
+		led-lan2 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan2";
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;	/* OEM 0x43 */
+			default-state = "off";
+		};
+
+		led-lan3 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan3";
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;	/* OEM 0x44 */
+			default-state = "off";
+		};
+
+		led-lan4 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan4";
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;	/* OEM 0x45 */
+			default-state = "off";
+		};
+
+		led-wlan {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;	/* OEM 0x06 */
+			linux,default-trigger = "phy0radio";
+			default-state = "off";
+		};
+
+		led-wps {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
+			gpios = <&gpio3 2 GPIO_ACTIVE_LOW>;	/* OEM 0x32 */
+			default-state = "off";
+		};
+
+		led-usb {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			gpios = <&gpio2 15 GPIO_ACTIVE_LOW>;	/* OEM 0x2f */
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+			default-state = "off";
+		};
+
+		led-phone {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;	/* OEM 0x16 */
+			default-state = "off";
+		};
+
+		led-olt {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "olt";
+			gpios = <&gpio3 5 GPIO_ACTIVE_LOW>;	/* OEM 0x35 */
+			default-state = "off";
+		};
+
+		led-nas {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "nas";
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;	/* OEM 0x17 */
+			default-state = "off";
+		};
+	};
+
+	/* [OEM-FDT] Three active-low panel keys (OEM gpio-keys-polled). */
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio1 9 GPIO_ACTIVE_LOW>;	/* OEM 0x19 */
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio3 7 GPIO_ACTIVE_LOW>;	/* OEM 0x37 */
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+
+		button-led {
+			label = "led";
+			gpios = <&gpio3 3 GPIO_ACTIVE_LOW>;	/* OEM 0x33 */
+			linux,code = <KEY_LIGHTS_TOGGLE>;
+			debounce-interval = <60>;
+		};
+	};
+
+	soc {
+		/*
+		 * Vendor-neutral hardware metadata fallback for zte-pon-tools.
+		 * No board_info_id / optical_info_vendor so BOSA auto-detection
+		 * stays authoritative (OEM FDT carries no bdinfo node).
+		 * ZX279051 is the stock 2.5G PHY part; keep the family token
+		 * "phy_RTL8226" used by the other ZX279133 + ZX279201 boards.
+		 */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_name = "G7716V6";
+			outerphy_desc_name = "", "phy_RTL8226", "";
+		};
+	};
+};
+
+/delete-node/ &cpu_opp_table;
+/delete-node/ &cpu_regulator;
+
+&pinctrl {
+	fttr_i2c_pins: fttr-i2c-pins {
+		pins = "p0-8", "p0-9";
+		function = "gpio";
+	};
+};
+
+/* CPU DVFS is handled by the bootloader; keep p0-13 for PWM, free p0-8/p0-9. */
+&pwm_pins {
+	pins = "p0-13";
+};
+
+&pwm {
+	status = "disabled";
+};
+
+/*
+ * [OEM-FDT] PHY_RST = gpio1.0 (global 16) on pad p1-1: release p1-1 from
+ * the SSP0 pin group so the ZX279201 companion is reached on CS0 over the
+ * remaining four lines (strict pinmux safe).
+ */
+&ssp0_pins {
+	pins = "p1-0", "p1-2", "p1-3", "p1-4";
+};
+
+&ssp0 {
+	/* [G7715V5] same ZX279201 companion generation as G7715V5. */
+	zte,frame-format = <2>;
+	status = "okay";
+
+	zx279201: ethernet-switch@0 {
+		compatible = "zte,zx279201";
+		reg = <0>;
+		spi-max-frequency = <500000>;
+		phy-handle = <&phy_25g>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		zte,miniolt-enable;
+		zte,fttr-i2c = <&fttr_i2c>;
+		/*
+		 * No ux3326-reset-gpios here on purpose: [OEM-FDT] ZX279201
+		 * GPIO6 resets the upstream GN28L97 BOSA on this board.
+		 */
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* XMAC0: CPU-facing 10GBASE-R conduit to SoC XMAC0 (eth0). */
+			port@0 {
+				reg = <0>;
+				phy-mode = "10gbase-r";
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+				};
+			};
+
+			/* XMAC2: downstream FTTR mini-OLT internal PON channel. */
+			port@2 {
+				reg = <2>;
+				phy-mode = "10gbase-r";
+				status = "disabled";
+			};
+
+			/* XMAC3: 2.5G ZX279051 user port (lan1). */
+			zx201_lan: port@3 {
+				reg = <3>;
+				label = "lan1";
+				phy-mode = "2500base-x";
+				phy-handle = <&phy_25g>;
+			};
+		};
+	};
+};
+
+/* [OEM-FDT] MDIO0 carries the three internal 1G GE PHYs 0xb/0xc/0xd. */
+&mdio0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio0_pins>;
+};
+
+/*
+ * [OEM-FDT] 2.5G PHY sits on MDIO1 address 1 (OEM mdio_sel=1, ZX279051 /
+ * RTL8226B-class C45), with bus-level active-low reset on gpio1.0
+ * (OEM phy-reset-gpios <&gpio 0x10 1>).
+ */
+&mdio1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio1_pins>;
+	status = "okay";
+
+	reset-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+	reset-delay-us = <50000>;
+	reset-post-delay-us = <300000>;
+
+	phy_25g: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x1>;
+	};
+};
+
+/*
+ * [OEM-FDT] Architecture B (ZX279201 companion switch):
+ *  - SoC XMAC0/XPCS0/uni_serdes links to ZX279201 over 10GBASE-R with the
+ *    4-byte 0x0703 companion tag (UNI57); the 2.5G ZX279051 is exposed as
+ *    lan1 via zte,companion-lan while eth0 stays the internal conduit.
+ *  - ZX279201 reset line = gpio2.3 (OEM chip201-reset-gpios <&gpio 0x23 1>).
+ *  - Direct GE ports match reversed panel silkscreen: reg 1 = 0xb = lan4,
+ *    reg 2 = 0xc = lan3, reg 3 = 0xd = lan2 (same as G7715V5).
+ *  - QCN9224 Wi-Fi 7 uses 32B WOE extended descriptors (zte,woe-ext-desc-32b).
+ */
+&nppt {
+	label = "eth0";
+	zte,direct-multi-port;
+	zte,primary-xmac = <0>;
+	zte,primary-hw-port = <5>;
+	zte,companion-port;
+	zte,companion-lan = <&zx201_lan>;
+	zte,companion-miniolt;
+	zte,companion-fttr;
+	zte,woe-ext-desc-32b;
+	chip201-reset-gpios = <&gpio2 3 GPIO_ACTIVE_LOW>;	/* OEM 0x23 */
+	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>;
+	memory-region-names = "bmu", "se-hash", "idm";
+	phy-mode = "10gbase-r";
+	pcs-handle = <&xpcs0>;
+	phys = <&uni_serdes 0>;
+	phy-names = "serdes";
+	status = "okay";
+
+	fixed-link {
+		speed = <10000>;
+		full-duplex;
+	};
+
+	ge-ports {
+		compatible = "zte,zx279133-direct-ge-ports";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			label = "lan4";
+			phy-handle = <&phy11>;
+			phy-mode = "gmii";
+		};
+
+		port@2 {
+			reg = <2>;
+			label = "lan3";
+			phy-handle = <&phy12>;
+			phy-mode = "gmii";
+		};
+
+		port@3 {
+			reg = <3>;
+			label = "lan2";
+			phy-handle = <&phy13>;
+			phy-mode = "gmii";
+		};
+	};
+};
+
+/*
+ * [OEM-FDT] Upstream GN28L97 BOSA on the p0-6/p0-7 optical management bus.
+ * OEM drives hardware I2C0 (i2c@14f03000); ZWRT keeps the inherited
+ * bit-banged &pon_i2c (i2c-gpio on gpio0.7 = p0-6 SCL / gpio0.8 = p0-7 SDA,
+ * same pads, alias i2c0 -> &pon_i2c) and leaves &i2c0 disabled so only one
+ * driver owns the pads (same approach as G7615V2 / G7606V6):
+ *  - tx-power-gpios  gpio2.2 active-low  (OEM 0x22)
+ *  - bob-en-gpios    gpio2.4 active-high (OEM 0x24) -> xgpon-apd-gpios
+ *  - reset-gpios     ZX279201 GPIO6 active-low
+ *  - ben-gpios       gpio1.15 = pad p2-2, claimed via pon_ben_pins
+ *  - rx-sd-gpios     gpio2.1 active-high (not claimed: the driver tracks
+ *                    optical loss via SerDes RX_LOS; add opsd-gpios only
+ *                    if LOS detection needs it on hardware)
+ * [G7715V5] defer TX until calibrated/SN-configured, GPON SerDes A0.
+ */
+&pon_port {
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	xgpon-apd-gpios = <&gpio2 4 GPIO_ACTIVE_HIGH>;
+	reset-gpios = <&zx279201 6 GPIO_ACTIVE_LOW>;
+	zte,pri-i2c = <&pon_i2c>;
+	zte,defer-tx-until-configured;
+	zte,gpon-serdes-a0 = <0x55555555>;
+};
+
+&spifc {
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00300000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x00900000 0x00800000>;
+				read-only;
+			};
+
+			partition@1100000 {
+				label = "middle";
+				reg = <0x01100000 0x00600000>;
+				read-only;
+			};
+
+			/*
+			 * Reclaimed OEM kernel1 (48 MiB @0x1700000) +
+			 * kernel2 (48 MiB @0x4700000) + osgi1 (36 MiB
+			 * @0x7700000) + osgi2 (36 MiB @0x9b00000) +
+			 * plugin_data (65 MiB @0xbf00000) = 233 MiB ->
+			 * 16 MiB bare FIT kernel (starts at OEM kernel1
+			 * base) + 217 MiB shared dynamic UBI
+			 * (ubi0:rootfs + ubi0:rootfs_data).
+			 */
+			partition@1700000 {
+				label = "kernel";
+				reg = <0x01700000 0x01000000>;
+			};
+
+			partition@2700000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x02700000 0x0d900000>;
+			};
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&watchdog0 {
+	status = "disabled";
+};
+
+&watchdog1 {
+	timeout-sec = <60>;
+	zte,restart-watchdog;
+	status = "okay";
+};
+
+/*
+ * [OEM-FDT] OEM enables the SoC hardware I2C0 controller (i2c@14f03000) on
+ * p0-6/p0-7 for the GN28L97 BOSA.  ZWRT keeps those pads on the inherited
+ * bit-banged &pon_i2c (alias i2c0 -> &pon_i2c), so the hardware controller
+ * stays disabled and only one driver claims the pins.
+ */
+&i2c0 {
+	status = "disabled";
+};
+
+/* p0-8/p0-9 are used by the FTTR bit-banged I2C bus above. */
+&i2c1 {
+	status = "disabled";
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&usb3 {
+	status = "okay";
+};
+
+&msi0 {
+	status = "okay";
+};
+
+/* [G7715V5] PCIe0 x1 Gen3 + 40 MHz ref for QCN9224 (same as G7715V5). */
+&pcie0 {
+	bus-range = <0x00 0xff>;
+	max-link-speed = <3>;
+	clocks = <&topcrm ZX279133_TOPCRM_CLK_PCIE_PCLK>,
+		 <&topcrm ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK>,
+		 <&topcrm ZX279133_TOPCRM_CLK_PCIE_REF>;
+	clock-names = "pclk", "cci_aclk", "ref";
+	assigned-clocks = <&topcrm ZX279133_TOPCRM_CLK_PCIE_40M>,
+			  <&topcrm ZX279133_TOPCRM_CLK_PCIE_REF>;
+	assigned-clock-parents = <0>, <&topcrm ZX279133_TOPCRM_CLK_PCIE_40M>;
+	assigned-clock-rates = <40000000>;
+	/* DDR + 64 KiB inbound iATU window for WOE ring head/tail indices. */
+	dma-ranges = <0x42000000 0x0 0x80000000 0x0 0x80000000 0x0 0x40000000>,
+		     <0x02000000 0x0 0x19200000 0x0 0x19200000 0x0 0x10000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pcie0_pins>;
+	/* [OEM-FDT] QCN9224 power/reset sequencing GPIOs. */
+	wifi-3v3-gpios = <&gpio3 6 GPIO_ACTIVE_HIGH>;	/* OEM 0x36 */
+	wifi-1v8-gpios = <&gpio1 8 GPIO_ACTIVE_HIGH>;	/* OEM 0x18 */
+	reset-gpios = <&gpio2 5 GPIO_ACTIVE_LOW>;	/* OEM 0x25 */
+	status = "okay";
+
+	pcie@0,0 {
+		device_type = "pci";
+		reg = <0 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		bus-range = <0x01 0xff>;
+		ranges;
+
+		wifi@0,0 {
+			compatible = "pci17cb,1109";
+			reg = <0x10000 0 0 0 0>;
+			qcom,ath12k-dualmac-fallback;
+			qcom,ath12k-2ghz-cca-threshold = <(-30)>;
+			zte,woe-offload;
+		};
+	};
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};
