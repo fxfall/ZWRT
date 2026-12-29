@@ -48,7 +48,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  #endif
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-usb.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,82 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _ZX279133_USB_H
 +#define _ZX279133_USB_H
@@ -96,6 +96,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	bool phy_saved;
 +	bool np_saved;
 +	bool vport_hw_active;
++	u8 bind_seq;	/* SMAC0 counter owner, under datapath_lock */
 +	u16 phy_bmcr;
 +	u16 phy_reg15;
 +	u16 phy_reg17;
@@ -132,7 +133,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#endif
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-usb.c
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,849 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 USB WAN NPU hardware flow offload & SMAC0/PHY10 SQM shaper
@@ -788,6 +789,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		    zx279133_usb_bind_eligible(eth, cand) &&
 +		    !zx279133_wifi_bind_usb_vport(eth, cand, &usb->vport)) {
 +			usb->gro_lro_saved = saved_feat;
++			usb->bind_seq++;
 +			rcu_assign_pointer(usb->usb_ndev, cand);
 +			ndev = cand;
 +			cand = NULL;

@@ -248,7 +248,7 @@ static_assert boundary locking:
   */
  
  #include <linux/debugfs.h>
-@@ -766,7 +766,7 @@
+@@ -767,7 +767,7 @@
  		   "ifname=%s driver=%s vport=%u d22_pc=%u..%u smac0_active=%u shaped=%u blocked=%u max_loop_mbps=940\n",
  		   ndev ? ndev->name : "none", zx279133_usb_driver(ndev),
  		   usb->vport, ZX279133_PPU_USB_D22_PC,

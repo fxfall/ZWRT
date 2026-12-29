@@ -197,7 +197,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  /* Hardware QoS & RED queue telemetry snapshot (0x0d) */
  #define ZTE_NPU_QOS_TELEM_F_HW_READY	(1U << 0)
  #define ZTE_NPU_QOS_TELEM_F_RED_VALID	(1U << 1)
-@@ -437,4 +542,98 @@
+@@ -445,4 +550,98 @@
  #define ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY \
  	_IOR(ZTE_NPU_CTL_IOC_MAGIC, 0x0d, struct zte_npu_qos_telemetry)
  

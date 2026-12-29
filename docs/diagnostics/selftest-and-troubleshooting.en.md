@@ -108,3 +108,13 @@ dmesg | grep -Ei 'zx27913|npu|ppu|pon|woe|fnoffload|fttr|warn|bug|oops|panic' | 
 
 > [!CAUTION]
 > **Mandatory Privacy Redaction**: Before posting publicly, mask your **ONU Serial Number (SN), LOID / Password, PPPoE credentials, public IPv4/IPv6 addresses, and the last 3 octets of device MAC addresses**. `zte-onu-diag snapshot` prints raw on-device text (**no automatic redaction**). **Never upload unredacted `parameter tags` partitions or raw full-flash programmer dumps to public GitHub Issues.**
+
+---
+
+## 5. Checking SQM autorate across WAN changes
+
+Upgrade the driver and `sqm-npu-autorate` together. On a test network, give the two WANs different initial byte counts. Record the primary, failover and failback phases first at idle, then with the same offered load and shaping limits on both links. Run the full self-test separately because it can reload SQM.
+
+1. Check the active ports and shapers with `zte-wan-ports --status` and `sqm-npu-ctl status`. When upstream port shapers exist, only shaped WANs contribute to upstream telemetry. Changing the default route alone may leave the counter set unchanged. Cover both PON dial-up and Ethernet WAN routing.
+2. Record timestamps and `/var/run/sqm-npu-autorate.state` once per second for several complete samples in each phase. Autorate discards the interval across a change in counter sources. Allow the 100 ms telemetry cache to expire and inspect subsequent samples. Compare `ach_kbps` (combined throughput) with the offered load. Backlog on an unshaped backup should not reduce the applied limits `ul_kbps` and `dl_kbps`.
+3. Changing the upstream counter set or rebinding a USB adapter that contributes bytes resets the RTT baselines. A LAN-only counter change preserves them. With one-way shaping, both queue depths remain visible but only the shaped direction's backlog affects rate decisions. Older drivers do not identify the source ports and cannot provide full switch protection.
