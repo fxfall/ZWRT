@@ -43,7 +43,8 @@ define Device/zte_zxhn-z500
   DEVICE_MODEL := ZXHN Z500
   DEVICE_DTS := zx279128s-zte-zxhn-z500
   SUPPORTED_DEVICES := zte,zxhn-z500 zte,z500
-  KERNEL_NAME := zImage
+  KERNEL_NAME := zImage-z500
+  KERNEL_INITRAMFS_NAME := zImage-initramfs
   KERNEL_LOADADDR := 0x40008000
   KERNEL_ENTRY := 0x40008000
   KERNEL = kernel-bin | append-dtb | uImage none

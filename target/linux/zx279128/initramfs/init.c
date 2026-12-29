@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Minimal boot-shim /init embedded into ZX279128 persistent kernels.
+ * Minimal boot-shim /init embedded into the Z500 persistent kernel.
  *
  * Stock U-Boot passes root=/dev/mtdblock8 rootfstype=jffs2 for kernel2,
  * which mismatches our SquashFS rootfs in the "openwrt" MTD partition (mtd9)

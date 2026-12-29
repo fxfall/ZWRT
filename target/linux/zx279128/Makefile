@@ -25,13 +25,11 @@ ifneq ($(DUMP),1)
   endif
 endif
 
-# Persistent ZX279128 kernels embed a tiny source-built boot shim initramfs so
-# stock U-Boot's hardcoded root=/dev/mtdblock8 jffs2 cmdline cleanly switches
-# to SquashFS ("openwrt") + UBIFS ("rootfs_data"). Scoped strictly to this
-# target without touching include/kernel-defaults.mk.
-ZX279128_BOOT_INITRAMFS_DIR := $(KDIR)/zx279128-boot-initramfs
+# Z500's stock U-Boot hardcodes root=/dev/mtdblock8 rootfstype=jffs2.
+# Build its legacy boot shim into a dedicated persistent image.
+ZX279128_BOOT_INITRAMFS_DIR := $(KERNEL_BUILD_DIR)/zx279128-boot-initramfs
 
-define Kernel/SetNoInitramfs
+define Kernel/CompileImage/Z500
 	rm -rf $(ZX279128_BOOT_INITRAMFS_DIR)
 	mkdir -p $(ZX279128_BOOT_INITRAMFS_DIR)/dev \
 		$(ZX279128_BOOT_INITRAMFS_DIR)/proc \
@@ -43,14 +41,28 @@ define Kernel/SetNoInitramfs
 		-o $(ZX279128_BOOT_INITRAMFS_DIR)/init \
 		$(CURDIR)/initramfs/init.c
 	$(TARGET_CROSS)strip $(ZX279128_BOOT_INITRAMFS_DIR)/init
-	mv $(LINUX_DIR)/.config.set $(LINUX_DIR)/.config.old
-	grep -v INITRAMFS $(LINUX_DIR)/.config.old > $(LINUX_DIR)/.config.set
-	echo 'CONFIG_INITRAMFS_SOURCE="$(ZX279128_BOOT_INITRAMFS_DIR)"' >> $(LINUX_DIR)/.config.set
-	echo 'CONFIG_INITRAMFS_ROOT_UID=0' >> $(LINUX_DIR)/.config.set
-	echo 'CONFIG_INITRAMFS_ROOT_GID=0' >> $(LINUX_DIR)/.config.set
-	echo 'CONFIG_INITRAMFS_COMPRESSION_GZIP=y' >> $(LINUX_DIR)/.config.set
-	echo '# CONFIG_INITRAMFS_FORCE is not set' >> $(LINUX_DIR)/.config.set
-	echo '# CONFIG_INITRAMFS_PRESERVE_MTIME is not set' >> $(LINUX_DIR)/.config.set
+	+set -e; \
+		trap 'cp $(LINUX_DIR)/.config.set $(LINUX_DIR)/.config' EXIT; \
+		{ \
+			grep -v INITRAMFS $(LINUX_DIR)/.config.set; \
+			echo 'CONFIG_INITRAMFS_SOURCE="$(ZX279128_BOOT_INITRAMFS_DIR)"'; \
+			echo 'CONFIG_INITRAMFS_ROOT_UID=0'; \
+			echo 'CONFIG_INITRAMFS_ROOT_GID=0'; \
+			echo 'CONFIG_INITRAMFS_COMPRESSION_GZIP=y'; \
+			echo '# CONFIG_INITRAMFS_FORCE is not set'; \
+			echo '# CONFIG_INITRAMFS_PRESERVE_MTIME is not set'; \
+		} > $(LINUX_DIR)/.config; \
+		$(KERNEL_MAKE) $(KERNEL_MAKEOPTS_IMAGE) zImage; \
+		$(CP) $(LINUX_DIR)/arch/arm/boot/zImage $(KERNEL_BUILD_DIR)/zImage-z500
+endef
+
+# Start from the persistent config even after an install that produced a RAM image.
+# Build the Z500 variant first so its temporary Kconfig never reaches the shared images.
+define Kernel/CompileImage
+	rm -f $(KERNEL_BUILD_DIR)/zImage-z500
+	$(if $(CONFIG_TARGET_$(if $(CONFIG_TARGET_MULTI_PROFILE),DEVICE_)zx279128_generic_DEVICE_zte_zxhn-z500),$(call Kernel/CompileImage/Z500),cp $(LINUX_DIR)/.config.set $(LINUX_DIR)/.config)
+	$(call Kernel/CompileImage/Default)
+	$(call Kernel/CompileImage/Initramfs)
 endef
 
 $(eval $(call BuildTarget))
