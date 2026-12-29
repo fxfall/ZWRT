@@ -891,6 +891,95 @@ function setFpClientsExpanded(planId, nodeOrKey, expanded) {
 	setFpExpanded(planId, k, !!expanded);
 }
 
+var FP_BAND_RGB = {
+	'2g': [ 56, 189, 248 ],
+	'5g': [ 192, 132, 252 ],
+	'6g': [ 232, 121, 249 ],
+	'wired': [ 52, 211, 153 ],
+	'lan': [ 148, 163, 184 ],
+	'other': [ 148, 163, 184 ]
+};
+
+function fpClassifyClientBand(cli) {
+	if (!cli || typeof cli !== 'object')
+		return 'other';
+	var ct = String(cli.conn_type || '').toLowerCase();
+	if (ct === 'wired')
+		return 'wired';
+	if (ct === 'lan')
+		return 'lan';
+	var b = String(cli.band || cli.subband || '').toLowerCase();
+	if (b.indexOf('mlo') !== -1 || b.indexOf('6g') !== -1 || b === '6')
+		return '6g';
+	if (b.indexOf('5g') !== -1 || b === '5')
+		return '5g';
+	if (b.indexOf('2.4') !== -1 || b.indexOf('2g') !== -1 || b === '2')
+		return '2g';
+	var fq = Number(cli.freq || 0);
+	if (fq >= 5925)
+		return '6g';
+	if (fq >= 4900)
+		return '5g';
+	if (fq >= 2400 && fq < 2500)
+		return '2g';
+	return 'other';
+}
+
+function fpRgbStr(rgb) {
+	return 'rgb(' + rgb[0] + ', ' + rgb[1] + ', ' + rgb[2] + ')';
+}
+
+function fpClientDotColor(cli) {
+	return fpRgbStr(FP_BAND_RGB[fpClassifyClientBand(cli)] || FP_BAND_RGB.other);
+}
+
+function fpClientDotLabel(cli) {
+	var k = fpClassifyClientBand(cli);
+	if (k === '2g')
+		return '2.4G';
+	if (k === '5g')
+		return '5G';
+	if (k === '6g')
+		return '6G/MLO';
+	if (k === 'wired')
+		return fpText('Wired', '有线');
+	if (k === 'lan')
+		return 'LAN';
+	return fpText('Wi-Fi', '无线');
+}
+
+function fpGroupDotInfo(onlineEntries, offlineCount) {
+	var cnt = { '2g': 0, '5g': 0, '6g': 0, 'wired': 0, 'lan': 0, 'other': 0 };
+	var sr = 0, sg = 0, sb = 0, total = 0;
+	(Array.isArray(onlineEntries) ? onlineEntries : []).forEach(function(oe) {
+		var k = fpClassifyClientBand(oe && oe.client);
+		cnt[k] = (cnt[k] || 0) + 1;
+		var rgb = FP_BAND_RGB[k] || FP_BAND_RGB.other;
+		sr += rgb[0];
+		sg += rgb[1];
+		sb += rgb[2];
+		total++;
+	});
+	var color = total > 0 ?
+		fpRgbStr([ Math.round(sr / total), Math.round(sg / total), Math.round(sb / total) ]) :
+		fpRgbStr(FP_BAND_RGB.other);
+	var parts = [
+		fpText('2.4G: %d', '2.4G: %d 台').format(cnt['2g']),
+		fpText('5G: %d', '5G: %d 台').format(cnt['5g'])
+	];
+	if (cnt['6g'] > 0)
+		parts.push(fpText('6G/MLO: %d', '6G/MLO: %d 台').format(cnt['6g']));
+	if (cnt.wired > 0)
+		parts.push(fpText('Wired: %d', '有线: %d 台').format(cnt.wired));
+	if (cnt.lan > 0)
+		parts.push(fpText('LAN: %d', 'LAN: %d 台').format(cnt.lan));
+	if (cnt.other > 0)
+		parts.push(fpText('Other: %d', '其他: %d 台').format(cnt.other));
+	if (offlineCount > 0)
+		parts.push(fpText('Offline: %d', '离线: %d 台').format(offlineCount));
+	return { color: color, counts: cnt, tip: parts.join(' · ') };
+}
+
 function fpClientId(c) {
 	if (!c || typeof c !== 'object')
 		return '';
@@ -1954,6 +2043,38 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 	var mergeHintG = null;
 	var mergeOutlineEl = null;
 
+	var dotTipG = null;
+
+	function clearDotTip() {
+		if (dotTipG && dotTipG.parentNode)
+			dotTipG.parentNode.removeChild(dotTipG);
+		dotTipG = null;
+	}
+
+	function showDotTip(cand, text) {
+		clearDotTip();
+		if (!text)
+			return;
+		var pw = Math.max(96, Math.round(approxTextPx(text, 10.2) + 18));
+		var ph = 21;
+		var anchorX = cand.x + cand.w - 9;
+		var px = Math.round(clampNum(anchorX - pw / 2, MARGIN, W - MARGIN - pw));
+		var py = Math.round((cand.y - ph - 6) < MARGIN ? (cand.y + 22) : (cand.y - ph - 6));
+		dotTipG = svgEl('g', { 'class': 'zmesh-fp-dot-tip', 'pointer-events': 'none' }, [
+			svgEl('rect', {
+				'x': px, 'y': py, 'width': pw, 'height': ph, 'rx': 6,
+				'fill': 'rgba(15,23,42,0.94)',
+				'stroke': 'var(--zmesh-border-strong)', 'stroke-width': 1
+			}),
+			svgEl('text', {
+				'x': px + Math.round(pw / 2), 'y': py + 14,
+				'text-anchor': 'middle', 'fill': '#f8fafc',
+				'font-size': 10.2, 'font-weight': 600
+			}, [ text ])
+		]);
+		svg.appendChild(dotTipG);
+	}
+
 	function clearMergeHint() {
 		if (mergeHintG && mergeHintG.parentNode)
 			mergeHintG.parentNode.removeChild(mergeHintG);
@@ -2035,6 +2156,7 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 			var ctm = svg.getScreenCTM();
 			if (!ctm)
 				return;
+			clearDotTip();
 			setFloorFocus(item, false);
 			var startClientX = ev.clientX, startClientY = ev.clientY;
 			var pt = svg.createSVGPoint();
@@ -2270,7 +2392,13 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 			var dispCli = cli.alias || cli.hostname || cli.ip || cli.mac || _('Client Device');
 			var cName = truncStr(dispCli, modern ? 11 : 11);
 			var cSub = truncStr((cli.ip || cli.mac || '').toUpperCase(), modern ? 14 : 14);
-			var cliColorDot = (cli.conn_type === 'wired') ? 'var(--zmesh-ok)' : 'var(--zmesh-accent)';
+			var cliColorDot = fpClientDotColor(cli);
+			var cliDotLabel = fpClientDotLabel(cli);
+			var cliDotEl = svgEl('circle', {
+				'class': 'zmesh-fp-cli-dot',
+				'cx': item.w - 9, 'cy': 10, 'r': 2.9,
+				'fill': cliColorDot
+			}, [ svgEl('title', {}, [ cliDotLabel ]) ]);
 			var cliImg, cKids;
 			if (modern) {
 				cliImg = svgEl('image', {
@@ -2300,7 +2428,7 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 						'fill': 'var(--zmesh-muted)', 'font-size': 8.2,
 						'font-family': 'var(--zmesh-mono)'
 					}, [ cSub ]),
-					svgEl('circle', { 'cx': item.w - 9, 'cy': 10, 'r': 2.6, 'fill': cliColorDot })
+					cliDotEl
 				];
 			} else {
 				cliImg = svgEl('image', {
@@ -2327,7 +2455,8 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 						'x': 34, 'y': 27.5,
 						'fill': 'var(--zmesh-muted)', 'font-size': 8,
 						'font-family': 'var(--zmesh-mono)'
-					}, [ cSub ])
+					}, [ cSub ]),
+					cliDotEl
 				];
 			}
 			setSvgImageHref(cliImg, ouiIconUrl('computer.svg'), FALLBACK_CLIENT_SVG);
@@ -2340,19 +2469,37 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 			item._g = g;
 		} else if (item.kind === 'client_group') {
 			var grp = item.group;
-			var gDisp = truncPx(grp.name, modern ? 58 : 54, modern ? 10 : 9.6);
+			var gDisp = truncPx(grp.name, modern ? 66 : 62, modern ? 10.2 : 9.8);
 			var gSub = item.offlineIds.length ?
 				fpText('%d/%d clients', '%d/%d台终端').format(item.onlineCount, item.totalCount) :
 				fpText('%d clients', '%d台终端').format(item.totalCount);
-			var gTip = grp.name + ' (' + item.onlineCount + '/' + item.totalCount + '): ' +
-				item.onlineEntries.map(function(oe) { return oe.client.alias || oe.client.hostname || oe.client.ip || oe.client.mac; }).join(', ');
-			var gBadge = '×' + item.totalCount;
-			var gBadgeW = Math.max(20, Math.round(approxTextPx(gBadge, 8.6) + 8));
+			var gDotInfo = fpGroupDotInfo(item.onlineEntries, item.offlineIds.length);
+			var gTip = grp.name + ' (' + gDotInfo.tip + ')';
 			var gImg = svgEl('image', {
 				'x': modern ? 12 : 10, 'y': item.h / 2 - 8, 'width': 16, 'height': 16,
 				'preserveAspectRatio': 'xMidYMid meet'
 			});
 			setSvgImageHref(gImg, FALLBACK_GROUP_SVG, FALLBACK_GROUP_SVG);
+			var gDotG = svgEl('g', {
+				'class': 'zmesh-fp-group-dot',
+				'data-dot-tip': gDotInfo.tip
+			}, [
+				svgEl('title', {}, [ gDotInfo.tip ]),
+				svgEl('circle', { 'cx': item.w - 9, 'cy': 10, 'r': 9, 'fill': 'transparent' }),
+				svgEl('circle', {
+					'class': 'zmesh-fp-group-dot-fill',
+					'cx': item.w - 9, 'cy': 10, 'r': 3.2,
+					'fill': gDotInfo.color,
+					'stroke': 'var(--zmesh-surface)', 'stroke-width': 1
+				})
+			]);
+			(function(it, dotEl, tipTxt) {
+				dotEl.addEventListener('pointerenter', function() {
+					if (!activeTopoDrag)
+						showDotTip(it, tipTxt);
+				});
+				dotEl.addEventListener('pointerleave', clearDotTip);
+			})(item, gDotG, gDotInfo.tip);
 			var gKids = [
 				svgEl('rect', {
 					'x': 3, 'y': -3, 'width': item.w, 'height': item.h, 'rx': modern ? 11 : 7,
@@ -2382,14 +2529,7 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 					'x': modern ? 38 : 34, 'y': modern ? 29 : 27.5,
 					'fill': 'var(--zmesh-muted)', 'font-size': modern ? 8.4 : 8
 				}, [ gSub ]),
-				svgEl('rect', {
-					'x': item.w - gBadgeW - 4, 'y': 4, 'width': gBadgeW, 'height': 13, 'rx': 6.5,
-					'fill': 'var(--zmesh-accent)'
-				}),
-				svgEl('text', {
-					'x': item.w - 4 - Math.round(gBadgeW / 2), 'y': 13.4,
-					'text-anchor': 'middle', 'fill': '#fff', 'font-size': 8.5, 'font-weight': 700
-				}, [ gBadge ])
+				gDotG
 			];
 			g = svgEl('g', {
 				'class': 'zmesh-topo-node zmesh-topo-node-group zmesh-fp-node',
