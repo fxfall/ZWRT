@@ -88,14 +88,26 @@ return view.extend({
 			E('option', { 'value': 'wired', 'selected': cfg.backhaul_mode !== 'auto' && cfg.backhaul_mode !== 'wireless' ? 'selected' : null }, _('Wired Backhaul Only')),
 			E('option', { 'value': 'wireless', 'selected': cfg.backhaul_mode === 'wireless' ? 'selected' : null }, _('Wireless Backhaul Only (802.11s)'))
 		]);
-		var bhChSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr },
-			[ '36', '40', '44', '48', '149', '153', '157', '161', '165' ].map(function(c) {
-				return E('option', { 'value': c, 'selected': String(cfg.backhaul_channel || '36') === c ? 'selected' : null },
-					(_('5G Channel') + ' ') + c);
-			}));
+		var bhChOpts = [ '36', '40', '44', '48', '149', '153', '157', '161', '165' ];
+		var curBhCh = String(cfg.backhaul_channel || '36');
+		var bhChLabel = _('5G Channel');
+		var isZhCh = bhChLabel !== '5G Channel';
+		var bhChNodes = bhChOpts.map(function(c) {
+			return E('option', { 'value': c, 'selected': curBhCh === c ? 'selected' : null },
+				(bhChLabel + ' ') + c);
+		});
+		if (curBhCh && bhChOpts.indexOf(curBhCh) < 0) {
+			var curBhNum = Number(curBhCh);
+			var isCurDfs = curBhNum >= 52 && curBhNum <= 144;
+			var curTag = isZhCh ? (isCurDfs ? '（当前 DFS）' : '（当前）') : (isCurDfs ? ' (Current DFS)' : ' (Current)');
+			bhChNodes.push(E('option', { 'value': curBhCh, 'selected': 'selected' },
+				(bhChLabel + ' ') + curBhCh + curTag));
+		}
+		var bhChSel = E('select', { 'class': 'zmesh-select', 'disabled': disAttr }, bhChNodes);
 		var meshIdIn = E('input', { 'class': 'zmesh-input', 'value': cfg.mesh_id || 'ZMesh-11S-BACKHAUL', 'disabled': disAttr });
 		var meshKeyIn = E('input', { 'class': 'zmesh-input', 'type': 'password', 'value': cfg.mesh_key || '', 'placeholder': _('8~63 character key; leave empty to keep current'), 'disabled': disAttr });
-		var meshRssiIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '-95', 'max': '-40', 'value': String(cfg.mesh_rssi_threshold || -78), 'disabled': disAttr });
+		var meshRssiVal = (cfg.mesh_rssi_threshold !== undefined && cfg.mesh_rssi_threshold !== null) ? String(cfg.mesh_rssi_threshold) : '-78';
+		var meshRssiIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '-95', 'max': '0', 'value': meshRssiVal, 'disabled': disAttr });
 		var wpsGateChk = E('input', { 'type': 'checkbox', 'checked': cfg.wps_gate_1905 !== false ? 'checked' : null, 'disabled': disAttr });
 		var woeInfo = (cfg.woe && typeof cfg.woe === 'object') ? cfg.woe : { supported: false };
 		var woeChk = E('input', {
