@@ -1149,15 +1149,17 @@ for (let r in radios) {
 		let t_ssid = ssid;
 		let t_enc = enc_raw;
 		let t_key = key;
+		const raw_key_5g = trim('' + (g.passphrase_5g || g.key_5g || ''));
+		const raw_key_5gh = trim('' + (g.passphrase_5gh || g.key_5gh || ''));
 		if (!smart_connect && band == '5g') {
 			t_ssid = length(trim('' + (g.ssid_5g || ''))) > 0 ? trim('' + g.ssid_5g) : (ssid + sfx);
 			t_enc = length(trim('' + (g.encryption_5g || ''))) > 0 ? trim('' + g.encryption_5g) : enc_raw;
-			t_key = (g.key_5g != null && length(trim('' + g.key_5g)) > 0) ? trim('' + g.key_5g) : key;
+			t_key = length(raw_key_5g) > 0 ? raw_key_5g : key;
 		} else if (!smart_connect && (band == '5gh' || band == '6g')) {
 			const fb5 = length(trim('' + (g.ssid_5g || ''))) > 0 ? trim('' + g.ssid_5g) : (ssid + (band == '6g' ? '-6G' : '-5G2'));
 			t_ssid = length(trim('' + (g.ssid_5gh || ''))) > 0 ? trim('' + g.ssid_5gh) : fb5;
 			t_enc = length(trim('' + (g.encryption_5gh || ''))) > 0 ? trim('' + g.encryption_5gh) : (g.encryption_5g || enc_raw);
-			t_key = (g.key_5gh != null && length(trim('' + g.key_5gh)) > 0) ? trim('' + g.key_5gh) : ((g.key_5g != null && length(trim('' + g.key_5g)) > 0) ? trim('' + g.key_5g) : key);
+			t_key = length(raw_key_5gh) > 0 ? raw_key_5gh : (length(raw_key_5g) > 0 ? raw_key_5g : key);
 		}
 		const ov_ssid = local_ov ? trim('' + (local_ov.ssid_override || '')) : '';
 		if (length(ov_ssid) > 0)

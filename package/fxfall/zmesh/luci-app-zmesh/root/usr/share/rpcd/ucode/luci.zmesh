@@ -1923,6 +1923,47 @@ function normalize_remote_radios(raw_radios, norm_proto, ov) {
 	return out;
 }
 
+function read_mesh_backhaul_stats(ifname) {
+	const out = { rssi: null, tx_mbps: 0, rx_mbps: 0 };
+	if (!ifname || !is_wireless_bridge_port(ifname) || !match(ifname, /^[A-Za-z0-9_.-]{1,32}$/))
+		return out;
+	const p = popen(`iw dev ${ifname} station dump 2>/dev/null`, 'r');
+	if (!p)
+		return out;
+	const raw = p.read('all') || '';
+	p.close();
+	let cur = null;
+	let fallback = null;
+	for (let line in split(raw, '\n')) {
+		const sm = match(line, /^Station\s+[0-9a-fA-F:]{17}/);
+		if (sm) {
+			if (cur && !fallback)
+				fallback = cur;
+			cur = { rssi: null, tx_mbps: 0, rx_mbps: 0, estab: false };
+			continue;
+		}
+		if (!cur)
+			continue;
+		if (index(line, 'mesh plink:') >= 0 && index(line, 'ESTAB') >= 0)
+			cur.estab = true;
+		const sigm = match(line, /^\s*signal:\s*(-[0-9]+)/);
+		if (sigm && cur.rssi == null)
+			cur.rssi = +sigm[1];
+		const txm = match(line, /^\s*tx bitrate:\s*([0-9]+(\.[0-9]+)?)\s*MBit\/s/);
+		if (txm)
+			cur.tx_mbps = int(+txm[1] + 0.5);
+		const rxm = match(line, /^\s*rx bitrate:\s*([0-9]+(\.[0-9]+)?)\s*MBit\/s/);
+		if (rxm)
+			cur.rx_mbps = int(+rxm[1] + 0.5);
+	}
+	if (cur && cur.estab)
+		return { rssi: cur.rssi, tx_mbps: cur.tx_mbps, rx_mbps: cur.rx_mbps };
+	const pick = cur || fallback;
+	if (pick)
+		return { rssi: pick.rssi, tx_mbps: pick.tx_mbps, rx_mbps: pick.rx_mbps };
+	return out;
+}
+
 function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list, agent_info) {
 	const bridge = g.bridge || 'br-lan';
 	const net_maps = read_dhcp_arp_maps();
@@ -2023,11 +2064,16 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 			continue;
 		const ov = lookup_override(overrides, am);
 		const is_online_node = (r.online !== false);
-		const norm_bh = normalize_backhaul(r.backhaul_type);
+		let norm_bh = normalize_backhaul(r.backhaul_type);
 		const br_mac_lc = lc(trim('' + (r.br_mac || '')));
 		const node_fdb_port = fdb_map[am] || (valid_mac(br_mac_lc) ? (fdb_map[br_mac_lc] || '') : '');
 		const bh_port = node_fdb_port || r.backhaul_port || '';
 		const bh_spd = bh_port ? (port_info.speed_by_if[bh_port] || 0) : 0;
+		let bh_mesh_stats = null;
+		if (length(bh_port) > 0 && is_wireless_bridge_port(bh_port) && norm_bh == 'wired') {
+			norm_bh = '80211s';
+			bh_mesh_stats = read_mesh_backhaul_stats(bh_port);
+		}
 
 		if (is_online_node && length(node_fdb_port) > 0 && !is_wireless_bridge_port(node_fdb_port) && norm_bh == 'wired')
 			port_node_count[node_fdb_port] = (port_node_count[node_fdb_port] || 0) + 1;
@@ -2097,6 +2143,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 			norm_bh: norm_bh,
 			bh_port: bh_port,
 			bh_spd: bh_spd,
+			bh_mesh_stats: bh_mesh_stats,
 			r_clients: r_clients
 		});
 	}
@@ -2219,7 +2266,9 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 		};
 		const lstate = (r.light_state != null) ? +r.light_state : -1;
 		const led_str = (lstate == 1) ? 'on' : ((lstate == 0) ? 'off' : '');
-		const link_rssi = (r.link_rssi_dbm != null && +r.link_rssi_dbm < 0) ? +r.link_rssi_dbm : null;
+		let link_rssi = (r.link_rssi_dbm != null && +r.link_rssi_dbm < 0) ? +r.link_rssi_dbm : null;
+		if (link_rssi == null && item.bh_mesh_stats && item.bh_mesh_stats.rssi != null)
+			link_rssi = item.bh_mesh_stats.rssi;
 
 		push(nodes, {
 			node_id: am,
@@ -2255,8 +2304,8 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 			host_port_mbps: bh_spd,
 			parent_node_id: ctrl_mac,
 			link_rssi_dbm: link_rssi,
-			link_tx_mbps: +(r.link_tx_mbps || bh_spd || 0),
-			link_rx_mbps: +(r.link_rx_mbps || bh_spd || 0),
+			link_tx_mbps: +(r.link_tx_mbps || (item.bh_mesh_stats ? item.bh_mesh_stats.tx_mbps : 0) || bh_spd || 0),
+			link_rx_mbps: +(r.link_rx_mbps || (item.bh_mesh_stats ? item.bh_mesh_stats.rx_mbps : 0) || bh_spd || 0),
 			light_state: lstate,
 			led_state: led_str,
 			rx_packets: +(r.rx_packets || 0),
