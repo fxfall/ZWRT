@@ -505,7 +505,9 @@ static void check_rebuilt_acl(void)
 
 	/* A filter local to the IoT AP survives a rebuild, including while
 	 * the controller's list is active. It must not follow another profile. */
-	assert(system("uci set wireless.zmesh_ac_r0_s1.macfilter=allow && "
+	assert(system("uci delete wireless.zmesh_ac_r0_s1.network && "
+		      "uci add_list wireless.zmesh_ac_r0_s1.network=lan && "
+		      "uci set wireless.zmesh_ac_r0_s1.macfilter=allow && "
 		      "uci add_list wireless.zmesh_ac_r0_s1.maclist=10:00:00:00:00:98 && "
 		      "uci add_list wireless.zmesh_ac_r0_s1.maclist=10:00:00:00:00:99 && uci commit wireless") == 0);
 	plan.tx_id++;
@@ -528,10 +530,11 @@ static void check_rebuilt_acl(void)
 	assert(cfg_is("zmesh_ac_r0_s1", "macfilter", "allow"));
 	assert(cfg_is("zmesh_ac_r0_s1", "maclist", "10:00:00:00:00:98 10:00:00:00:00:99"));
 	assert(cfg_is("zmesh_ac_r0_s1", "zmesh_acl_maclist", NULL));
-	for (unsigned int i = 0U; i < 4U; i++) {
+	for (unsigned int i = 0U; i < 5U; i++) {
 		static const char *const change[] = {
 			"uci set wireless.zmesh_ac_r0_s1.ssid=Other",
 			"uci set wireless.zmesh_ac_r0_s1.network=guest",
+			"uci add_list wireless.zmesh_ac_r0_s1.network=guest",
 			"uci set wireless.zmesh_ac_r0_s1.device=radio1",
 			"uci rename wireless.zmesh_ac_r0_s1=zmesh_ac_r0_s2"
 		};
@@ -544,6 +547,56 @@ static void check_rebuilt_acl(void)
 		assert(cfg_is("zmesh_ac_r0_s1", "maclist", NULL));
 	}
 	printf("[PASS] AC rebuild keeps local filters on the original profile only\n");
+}
+
+/* Two default APs plus eight AC slots per radio exceed the old 16 entries. */
+static void check_full_ac_slots(void)
+{
+	static struct zmesh_ext_ac_vap_plan_msg plan = {
+		.tx_id = 710U, .vap_count = ZMESH_WIRE_MAX_AC_VAPS
+	};
+	static struct zmesh_intent_ir in = {
+		.tx_id = 720U, .ssid = "Main", .akm_mask = ZMESH_AKM_OPEN, .band_mask = 3U,
+		.acl = {
+			.present = true, .policy = ZMESH_WSC_ACL_DENY, .count = 1U,
+			.macs = { { 0x10, 0, 0, 0, 0, 1 } }
+		}
+	};
+	size_t i, nr, ni;
+
+	zput("etc/config/wireless",
+	     "config wifi-device 'radio0'\n\toption band '2g'\n"
+	     "config wifi-device 'radio1'\n\toption band '5g'\n"
+	     "config wifi-iface 'ap0'\n\toption device 'radio0'\n\toption mode 'ap'\n"
+	     "\toption network 'lan'\n\toption ssid 'Main'\n"
+	     "config wifi-iface 'ap1'\n\toption device 'radio1'\n\toption mode 'ap'\n"
+	     "\toption network 'lan'\n\toption ssid 'Main'\n");
+	for (i = 0U; i < plan.vap_count; ++i) {
+		struct zmesh_wire_ac_vap *vap = &plan.vaps[i];
+
+		vap->slot_idx = (uint8_t)i;
+		vap->band_mask = 3U;
+		vap->akm_mask = ZMESH_AKM_OPEN;
+		(void)snprintf(vap->ssid, sizeof(vap->ssid), "VAP%zu", i);
+	}
+	assert(zwrt_apply_ac_vap_plan(&plan, NULL, 0U) == ZMESH_OK);
+	assert(zwrt_confirm_2pc(plan.tx_id, NULL, 0U) == ZMESH_OK);
+	assert(cfg_is("zmesh_ac_r1_s7", "ssid", "VAP7"));
+	assert(system("uci set wireless.zmesh_ac_r1_s7.macfilter=allow && "
+		      "uci add_list wireless.zmesh_ac_r1_s7.maclist=10:00:00:00:00:99 && uci commit wireless") == 0);
+	apply_cfg(&in, ZMESH_OK);
+	assert(cfg_is("zmesh_ac_r1_s7", "macfilter", "deny"));
+	parse_wireless_uci(&nr, &ni);
+	assert(nr == 2U && ni == 2U + 2U * plan.vap_count);
+	for (i = 0U; i < ni; ++i)
+		assert(g_ifaces[i].acl[0]);
+	memset(&in.acl, 0, sizeof(in.acl));
+	in.acl.present = true;
+	apply_cfg(&in, ZMESH_OK);
+	assert(cfg_is("zmesh_ac_r1_s6", "macfilter", NULL) && cfg_is("zmesh_ac_r1_s6", "ssid", "VAP6"));
+	assert(cfg_is("zmesh_ac_r1_s7", "macfilter", "allow") && cfg_is("zmesh_ac_r1_s7", "ssid", "VAP7"));
+	assert(cfg_is("zmesh_ac_r1_s7", "maclist", "10:00:00:00:00:99"));
+	printf("[PASS] global MAC list reaches all AC slots and restores the last local filter\n");
 }
 
 static void check_settings(void)
@@ -737,6 +790,29 @@ static void check_settings(void)
 	(void)sleep(2U);
 	assert(cfg_is("radio1", "channel", "40") && cfg_is("radio1", "zmesh_orig_channel", NULL));
 	printf("[PASS] radio settings: one reload, refused values, backhaul, restore, write error, rollback\n");
+}
+
+static void check_list_networks(void)
+{
+	static struct zmesh_intent_ir in = {
+		.tx_id = 730U, .ssid = "Updated", .akm_mask = ZMESH_AKM_OPEN, .band_mask = 1U,
+		.acl = { .present = true, .policy = ZMESH_WSC_ACL_DENY, .count = 1U,
+			 .macs = { { 0x10, 0, 0, 0, 0, 1 } } }
+	};
+
+	zput("etc/config/wireless",
+	     "config wifi-device 'radio0'\n\toption band '2g'\n"
+	     "config wifi-iface 'home'\n\toption device 'radio0'\n\toption mode 'ap'\n"
+	     "\tlist network 'lan'\n\toption ssid 'Home'\n"
+	     "config wifi-iface 'guest'\n\toption device 'radio0'\n\toption mode 'ap'\n"
+	     "\tlist network 'guest'\n\toption ssid 'Guest'\n"
+	     "config wifi-iface 'mixed'\n\toption device 'radio0'\n\toption mode 'ap'\n"
+	     "\tlist network 'lan'\n\tlist network 'guest'\n\toption ssid 'Mixed'\n");
+	apply_cfg(&in, ZMESH_OK);
+	assert(cfg_is("home", "ssid", "Updated") && cfg_is("home", "macfilter", "deny"));
+	assert(cfg_is("guest", "ssid", "Guest") && cfg_is("guest", "macfilter", NULL));
+	assert(cfg_is("mixed", "ssid", "Mixed") && cfg_is("mixed", "macfilter", NULL));
+	printf("[PASS] single LAN list, guest and multi-network APs\n");
 }
 
 /* The MAC list of the controller on the APs, the user's own one is kept */
@@ -1032,6 +1108,8 @@ static void check_fakes(const char *dir)
 		check_dual_5g();
 		check_managed_vap();
 		check_rebuilt_acl();
+		check_full_ac_slots();
+		check_list_networks();
 	} else {
 		printf("[SKIP] radio settings: no uci on this host\n");
 	}
