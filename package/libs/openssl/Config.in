@@ -299,13 +299,14 @@ config OPENSSL_ENGINE_BUILTIN_DEVCRYPTO
 		https://openwrt.org/docs/techref/hardware/cryptographic.hardware.accelerators
 		for information on how to configure the engine.
 
+# The in-tree SEC driver provides /dev/crypto on both ZTE subtargets.
 config OPENSSL_ENGINE_BUILTIN_DEVCRYPTO_KMOD
 	bool
-	default y if OPENSSL_ENGINE_BUILTIN_DEVCRYPTO && !TARGET_zte_zx279133
+	default y if OPENSSL_ENGINE_BUILTIN_DEVCRYPTO && !TARGET_zte
 
 config OPENSSL_ENGINE_DEVCRYPTO_KMOD
 	bool
-	default y if PACKAGE_libopenssl-devcrypto && !TARGET_zte_zx279133
+	default y if PACKAGE_libopenssl-devcrypto && !TARGET_zte
 
 config OPENSSL_ENGINE_BUILTIN_PADLOCK
 	bool
