@@ -761,10 +761,12 @@ static void handle_ctc_churning(struct zte_pond_ctx *ctx,
 	zte_secure_zero(resp, sizeof(resp));
 
 	ctx->oam_churning_cnt++;
-	zte_pond_log_event(ctx, "oam",
-			   "CTC Triple Churning key_idx=%u (%uB, total=%u)",
-			   (unsigned int)out_idx, (unsigned int)key_len,
-			   (unsigned int)ctx->oam_churning_cnt);
+	/* Some OLTs rotate every 20 s. Leave room for faults in the event ring. */
+	if (ctx->oam_churning_cnt <= 3U || ctx->oam_churning_cnt % 100U == 0U)
+		zte_pond_log_event(ctx, "oam",
+				   "CTC Triple Churning key_idx=%u (%uB, total=%u)",
+				   (unsigned int)out_idx, (unsigned int)key_len,
+				   (unsigned int)ctx->oam_churning_cnt);
 	epon_maybe_mark_service_ready(ctx, "ctc_churning");
 }
 
