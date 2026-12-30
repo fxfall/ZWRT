@@ -969,6 +969,20 @@ int nnp_pon_rewrite_vlan_frame(const struct nnp_pon_vlan_cfg *cfg,
 		uint8_t pcp = (cfg->ani_pbit != NNP_PON_PBIT_PRESERVE) ?
 			      (cfg->ani_pbit & 7U) : 0U;
 
+		/*
+		 * PUSH_ANI is an untagged-UNI -> tagged-ANI rule.  Frames that
+		 * already carry a VLAN tag (e.g. PPPoE / IPTV 8021q subinterfaces)
+		 * belong to their own PASS/TRANSLATE flow and must not be
+		 * double-tagged here, otherwise the OLT drops them.
+		 */
+		if (nnp_pon_tpid_is_vlan(tpid)) {
+			if (out_cap < in_len)
+				return -EMSGSIZE;
+			memcpy(out_frame, in_frame, in_len);
+			*out_len = in_len;
+			return 0;
+		}
+
 		if (out_cap < in_len + 4U)
 			return -EMSGSIZE;
 		new_tci = (uint16_t)(((uint16_t)pcp << 13) |
