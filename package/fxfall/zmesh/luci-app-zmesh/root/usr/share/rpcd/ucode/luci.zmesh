@@ -3211,6 +3211,98 @@ function switch_bands_direct(g, bands) {
 	return errs;
 }
 
+/* zmesh-agent applies the controller's settings to wireless, not to the
+ * local ZMesh policy. Inspect running primary APs via netifd and hostapd
+ * only. Do not report an incomplete sample as a single-band result. */
+function local_ap_ft() {
+	const b = bus();
+	const radios = b ? b.call('network.wireless', 'status', {}) : null;
+	let active = false, inactive = false, missing = false;
+	for (let name, radio in (radios || {})) {
+		if (!radio || opt_bool(radio, 'disabled', null, false))
+			continue;
+		if (opt_bool(radio, 'pending', null, false)) {
+			missing = true;
+			continue;
+		}
+		if (!opt_bool(radio, 'up', null, false))
+			continue;
+		/* Match sync-local-wifi's primary_ap: prefer default_<radio>,
+		 * otherwise take the first non-isolated user AP on the LAN. */
+		let primary = null;
+		for (let vi in (radio.interfaces || [])) {
+			const cfg = vi.config || {};
+			const net = type(cfg.network) == 'array' ? join(' ', cfg.network) : cfg.network;
+			if (cfg.mode != 'ap' || (net && net != 'lan') || index(vi.section || '', 'zmesh_') == 0 ||
+			    opt_bool(cfg, 'disabled', null, false) || opt_bool(cfg, 'isolate', null, false))
+				continue;
+			if (!primary || vi.section == 'default_' + name)
+				primary = vi;
+		}
+		if (!primary)
+			continue;
+		const st = primary.ifname ? call_hostapd('hostapd.' + primary.ifname, 'get_status') : null;
+		if (st?.status != 'ENABLED') {
+			missing = true;
+			continue;
+		}
+		const info = b.call('hostapd', 'bss_info', { iface: primary.ifname });
+		const akm = trim(info?.wpa_key_mgmt || '');
+		if (!length(akm) && info?.wpa !== '0' && info?.wpa !== 0)
+			missing = true;
+		else if (match(akm, /(^|[ \t])FT-[A-Z0-9-]+([ \t]|$)/))
+			active = true;
+		else
+			inactive = true;
+	}
+	if (active && inactive)
+		return { effective_11r: null, ft_block_reason: 'mixed' };
+	if (missing || (!active && !inactive))
+		return { effective_11r: null, ft_block_reason: 'unavailable' };
+	return { effective_11r: active, ft_block_reason: 'local_bss' };
+}
+
+function read_roam_engine(g) {
+	const raw = lc(trim('' + (g.roam_11r ?? g.ieee80211r ?? 'auto')));
+	const mode = (raw == '0' || raw == 'false') ? '0' : ((raw == '1' || raw == 'true') ? '1' : 'auto');
+	const agent = canonical_role(g.role) == 'agent';
+	const local_mesh = g.enabled == '1' && g.fttr_slave != '1';
+	if (local_mesh && getenv('ZMESH_DRY_RUN') != '1') {
+		const re = call_ctl([ 'roam-status' ]);
+		if (re.ok && type(re.result) == 'object') {
+			/* Agents report statistics, but skip zmeshd_reconcile_ft_state. */
+			if (agent)
+				return { ...re.result, ...local_ap_ft(), mdid: null, roam_11r_mode: mode };
+			if (type(re.result.effective_11r) == 'bool')
+				return re.result;
+		}
+	}
+
+	/* A previous controller's file can survive adoption. Never substitute
+	 * the requested auto/on/off policy for an observed state. */
+	const path = getenv('ZMESH_FT_RUNTIME_JSON') || '/var/run/zmesh/ft_runtime.json';
+	const rt = local_mesh && !agent ? read_json_file(path) : null;
+	const known = type(rt?.effective_11r) == 'bool';
+	const ft = known
+		? { effective_11r: rt.effective_11r, ft_block_reason: rt.ft_block_reason || 'none' }
+		: local_ap_ft();
+	return {
+		...ft,
+		roam_11r_mode: known ? (rt.roam_11r_mode || mode) : mode,
+		mdid: known ? rt.mdid : null,
+		has_hetero_nodes: known && !!rt.has_hetero_nodes,
+		roam_11k: g.roam_11k != '0',
+		roam_11v: g.roam_11v != '0',
+		roam_auto_steer: g.roam_auto_steer != '0',
+		roam_hysteresis: +(g.roam_hysteresis || 8),
+		local_radios: [],
+		nr_candidates: [],
+		datapath: {},
+		steering: {},
+		recent_events: []
+	};
+}
+
 const methods = {
 	/*
 	 * High-frequency 5s polling endpoint:
@@ -3360,29 +3452,7 @@ const methods = {
 				rogue_dhcp_alerts: (type(live.rogue_dhcp_alerts) == 'array') ? live.rogue_dhcp_alerts : [],
 				fttr: topo.fttr,
 				protocols: build_protocols_info(g, mods, profs, topo.has_local_wifi, lldp.ready),
-				roam_engine: (() => {
-					const re = cfg_en ? call_ctl([ 'roam-status' ]) : { ok: false };
-					if (re.ok && type(re.result) == 'object')
-						return re.result;
-					const rt = read_json_file('/var/run/zmesh/ft_runtime.json') || {};
-					const raw_m = lc(trim('' + (g.roam_11r ?? g.ieee80211r ?? 'auto')));
-					const mode = (raw_m == '0' || raw_m == 'false') ? '0' : ((raw_m == '1' || raw_m == 'true') ? '1' : 'auto');
-					return {
-						effective_11r: ('effective_11r' in rt) ? !!rt.effective_11r : (mode != '0'),
-						roam_11r_mode: rt.roam_11r_mode || mode,
-						mdid: rt.mdid || (g.mobility_domain || '5a4d'),
-						has_hetero_nodes: !!rt.has_hetero_nodes,
-						ft_block_reason: rt.ft_block_reason || (mode == '0' ? 'disabled_by_config' : 'none'),
-						roam_11k: g.roam_11k != '0',
-						roam_11v: g.roam_11v != '0',
-						roam_auto_steer: g.roam_auto_steer != '0',
-						roam_hysteresis: +(g.roam_hysteresis || 8),
-						nr_candidates: [],
-						datapath: {},
-						steering: {},
-						recent_events: []
-					};
-				})(),
+				roam_engine: read_roam_engine(g),
 				roam_stats: {
 					events: rs_ev,
 					flushed_fdb: +(raw_rs.flushed_fdb ?? rs_hooks),
@@ -3406,32 +3476,7 @@ const methods = {
 			const uci = cdir ? cursor(cdir) : cursor();
 			uci.load('zmesh');
 			const g = uci.get_all('zmesh', 'global') || {};
-			const raw_m = lc(trim('' + (g.roam_11r ?? g.ieee80211r ?? 'auto')));
-			const mode = (raw_m == '0' || raw_m == 'false') ? '0' : ((raw_m == '1' || raw_m == 'true') ? '1' : 'auto');
-			if (g.enabled == '1' && getenv('ZMESH_DRY_RUN') != '1') {
-				const re = call_ctl([ 'roam-status' ]);
-				if (re.ok && type(re.result) == 'object')
-					return { ok: true, ...re.result };
-			}
-			const rt_path = getenv('ZMESH_FT_RUNTIME_JSON') || '/var/run/zmesh/ft_runtime.json';
-			const rt = read_json_file(rt_path) || {};
-			return {
-				ok: true,
-				effective_11r: ('effective_11r' in rt) ? !!rt.effective_11r : (mode != '0'),
-				roam_11r_mode: rt.roam_11r_mode || mode,
-				mdid: rt.mdid || (g.mobility_domain || '5a4d'),
-				has_hetero_nodes: !!rt.has_hetero_nodes,
-				ft_block_reason: rt.ft_block_reason || (mode == '0' ? 'disabled_by_config' : 'none'),
-				roam_11k: g.roam_11k != '0',
-				roam_11v: g.roam_11v != '0',
-				roam_auto_steer: g.roam_auto_steer != '0',
-				roam_hysteresis: +(g.roam_hysteresis || 8),
-				local_radios: [],
-				nr_candidates: [],
-				datapath: {},
-				steering: {},
-				recent_events: []
-			};
+			return { ok: true, ...read_roam_engine(g) };
 		}
 	},
 

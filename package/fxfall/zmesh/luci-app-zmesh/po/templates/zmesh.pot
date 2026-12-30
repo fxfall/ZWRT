@@ -1664,7 +1664,10 @@ msgstr ""
 msgid "Seamless Roaming Engine"
 msgstr ""
 
-msgid "Homogeneous white-box cluster (FT-SAE active)"
+msgid "Based on the primary Wi-Fi networks running on this device"
+msgstr ""
+
+msgid "No complete 802.11r runtime data is available"
 msgstr ""
 
 msgid "Disabled by user configuration"
@@ -1683,15 +1686,6 @@ msgid "Forced ON while heterogeneous node present"
 msgstr ""
 
 msgid "Auto-avoided for heterogeneous node"
-msgstr ""
-
-msgid "802.11r FT Active"
-msgstr ""
-
-msgid "802.11r Auto-Avoidance (11k/v Seamless)"
-msgstr ""
-
-msgid "802.11r Disabled"
 msgstr ""
 
 msgid "802.11k/v Active"
@@ -1769,7 +1763,13 @@ msgstr ""
 msgid "Runtime 802.11r: Active"
 msgstr ""
 
-msgid "Runtime 802.11r: 11k/v Safe Mode"
+msgid "Runtime 802.11r: Disabled"
+msgstr ""
+
+msgid "Runtime 802.11r: Partially active"
+msgstr ""
+
+msgid "Runtime 802.11r: Unknown"
 msgstr ""
 
 msgid "Active BTM Roam Arbitrator"

@@ -119,9 +119,13 @@ return view.extend({
 	topoResizeObserver: null,
 
 	formatFtReason: function(reason) {
-		var r = api.cleanUiText(reason || 'none', 160);
+		var r = api.cleanUiText(reason || '', 160);
+		if (r === 'mixed' || r === 'local_bss')
+			return _('Based on the primary Wi-Fi networks running on this device');
+		if (r === 'unavailable')
+			return _('No complete 802.11r runtime data is available');
 		if (r === 'none' || r === 'forced_on')
-			return _('Homogeneous white-box cluster (FT-SAE active)');
+			return '';
 		if (r === 'disabled_by_config')
 			return _('Disabled by user configuration');
 		if (r === 'boot_grace_hetero')
@@ -148,9 +152,6 @@ return view.extend({
 		var st = re.steering || {};
 		var cands = Array.isArray(re.nr_candidates) ? re.nr_candidates : [];
 		var evs = Array.isArray(re.recent_events) ? re.recent_events : [];
-		var eff11r = !!re.effective_11r;
-		var mode11r = String(re.roam_11r_mode || 'auto');
-		var mdid = String(re.mdid || '5a4d').toUpperCase();
 		var npuFlushes = Number(dp.npu_roam_flushes || 0);
 		var npuFdb = Number(dp.npu_flushed_fdb || (d.roam_stats && d.roam_stats.flushed_fdb) || 0);
 		var npuFlows = Number(dp.npu_flushed_flows || (d.roam_stats && d.roam_stats.flushed_flows) || 0);
@@ -161,10 +162,7 @@ return view.extend({
 		var btmOk = Number(st.btm_accepted || 0);
 		var btmRej = Number(st.btm_rejected || 0);
 
-		var ftPill = eff11r ?
-			api.pill('ok', _('802.11r FT Active') + ' · MDID ' + mdid) :
-			api.pill(mode11r === 'auto' ? 'cyan' : 'muted',
-				mode11r === 'auto' ? _('802.11r Auto-Avoidance (11k/v Seamless)') : _('802.11r Disabled'));
+		var ftPill = api.ftRuntimePill(re, true);
 		var kvPill = (re.roam_11k !== false && re.roam_11v !== false) ?
 			api.pill('accent', _('802.11k/v Active') + ' · ' + cands.length + ' ' + _('BSSIDs')) :
 			api.pill('muted', _('802.11k/v Partial'));

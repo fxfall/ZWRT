@@ -527,6 +527,18 @@ function pill(tone, text) {
 	return E('span', { 'class': 'zmesh-pill zmesh-pill-' + tone }, [ String(text == null ? '' : text) ]);
 }
 
+function ftRuntimePill(re, showMdid) {
+	if (re.effective_11r === true) {
+		var domain = showMdid && re.mdid ? ' · MDID ' + String(re.mdid).toUpperCase() : '';
+		return pill('ok', _('Runtime 802.11r: Active') + domain);
+	}
+	if (re.effective_11r === false)
+		return pill('muted', _('Runtime 802.11r: Disabled'));
+	if (re.ft_block_reason === 'mixed')
+		return pill('warn', _('Runtime 802.11r: Partially active'));
+	return pill('muted', _('Runtime 802.11r: Unknown'));
+}
+
 function formatHostUrl(ip, path) {
 	var s = String(ip || '').trim();
 	if (!s || s === '0.0.0.0' || s === '::' || s === 'DHCP' || s.indexOf('L2-') === 0)
@@ -4171,6 +4183,7 @@ return baseclass.extend({
 	getDashboard: callGetDashboard,
 	getConfig: callGetConfig,
 	getRoamStatus: callGetRoamStatus,
+	ftRuntimePill: ftRuntimePill,
 	getDiag: callGetDiag,
 	saveQuick: callSaveQuick,
 	saveNodeOverride: callSaveNodeOverride,

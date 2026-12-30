@@ -19,14 +19,14 @@ return view.extend({
 	load: function() {
 		api.ensureCss();
 		return api.ensureI18n().then(function() {
-			return Promise.all([ api.getConfig(), api.getDashboard(), api.getRoamStatus() ]);
+			return Promise.all([ api.getConfig(), api.getDashboard() ]);
 		});
 	},
 
 	render: function(res) {
 		var cfg = res[0] || {};
 		var dash = res[1] || {};
-		var roamSt = res[2] || dash.roam_engine || {};
+		var roamSt = dash.roam_engine || {};
 		var nodes = dash.nodes || [];
 		var protos = dash.protocols || {};
 		var isEnabled = !!cfg.enabled;
@@ -512,8 +512,7 @@ return view.extend({
 						E('h3', { 'class': 'zmesh-title' }, _('Roaming & Backhaul Policy')),
 						E('div', { 'class': 'zmesh-sub' }, _('Configure 802.11k/v/r roaming, backhaul switching, and new device pairing security'))
 					]),
-					api.pill(roamSt.effective_11r ? 'ok' : 'cyan',
-						roamSt.effective_11r ? _('Runtime 802.11r: Active') : _('Runtime 802.11r: 11k/v Safe Mode'))
+					api.ftRuntimePill(roamSt)
 				]),
 				ftWarnBanner,
 				E('div', { 'class': 'zmesh-form' }, [

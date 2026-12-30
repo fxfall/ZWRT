@@ -1768,8 +1768,11 @@ msgstr "光路详情"
 msgid "Seamless Roaming Engine"
 msgstr "无缝漫游引擎"
 
-msgid "Homogeneous white-box cluster (FT-SAE active)"
-msgstr "同构白盒集群（802.11r FT-SAE 极速漫游已激活）"
+msgid "Based on the primary Wi-Fi networks running on this device"
+msgstr "以本机主无线网络的运行状态为准"
+
+msgid "No complete 802.11r runtime data is available"
+msgstr "暂时无法获取完整的 802.11r 运行状态"
 
 msgid "Disabled by user configuration"
 msgstr "用户配置已关闭 802.11r"
@@ -1797,15 +1800,6 @@ msgstr "已开启，但原厂 ZTE 节点未开启：它们只有在 WPA2 加密�
 
 msgid "Exception: stock ZTE nodes take part when every Wi-Fi network uses WPA2 (tested with G1615)."
 msgstr "例外：所有 Wi-Fi 都用 WPA2 加密时，原厂 ZTE 节点也能参与快速漫游（已在 G1615 上测试）。"
-
-msgid "802.11r FT Active"
-msgstr "802.11r 极速漫游"
-
-msgid "802.11r Auto-Avoidance (11k/v Seamless)"
-msgstr "802.11r 异构避让（11k/v 无缝漫游）"
-
-msgid "802.11r Disabled"
-msgstr "802.11r 已关闭"
 
 msgid "802.11k/v Active"
 msgstr "802.11k/v 已就绪"
@@ -1880,10 +1874,16 @@ msgid "Force Enabled (Homogeneous White-Box Only)"
 msgstr "强制开启（仅限全白盒同构集群）"
 
 msgid "Runtime 802.11r: Active"
-msgstr "实时 802.11r：同构极速已生效"
+msgstr "实时 802.11r：已开启"
 
-msgid "Runtime 802.11r: 11k/v Safe Mode"
-msgstr "实时 802.11r：11k/v 安全避让态"
+msgid "Runtime 802.11r: Disabled"
+msgstr "实时 802.11r：已关闭"
+
+msgid "Runtime 802.11r: Partially active"
+msgstr "实时 802.11r：部分启用"
+
+msgid "Runtime 802.11r: Unknown"
+msgstr "实时 802.11r：状态未知"
 
 msgid "Active BTM Roam Arbitrator"
 msgstr "主动 802.11v 漫游引导"
