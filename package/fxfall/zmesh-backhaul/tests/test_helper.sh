@@ -341,6 +341,28 @@ wide
 echo 165 > "$T/top"
 up; has '"oper_chwidth": 1, "frequency": 5745, "center_freq1": 5775' || fail "80 at 149"
 
+# Watch reuses the same cache across ticks. On a non-DFS channel the
+# allowed band can change without an interface change: 149 still fits,
+# but after 153 becomes the last channel, 80 MHz does not.
+ap 5745 3 5775
+sed '/^switch (ARGV\[0\])/,$d' "$T/helper.uc" > "$T/steady.uc"
+cat >> "$T/steady.uc" <<'EOT'
+const cache = {}, test = { channel: 149, mesh_id: 'test', mesh_key: 'another key' };
+function tick(t) {
+	writefile(ARGV[0] + '/now', '' + (1000 + t));
+	return up(test, 'br-lan', false, cache);
+}
+assert(tick(0) == 2 && tick(10) == 0 && index(readfile(CONF), 'max_oper_chwidth=1') >= 0, 'initial 80 MHz');
+writefile(ARGV[0] + '/top', '153');
+for (let t = 20; t < 70; t += 10)
+	assert(tick(t) == 0, 'unnecessary early refresh');
+assert(tick(70) == 2 && index(readfile(CONF), 'max_oper_chwidth=0') >= 0, 'stale channel list');
+assert(tick(80) == 0, 'new channel width not stable');
+writefile(CONF, 'changed');
+assert(tick(90) == 2 && index(readfile(CONF), 'max_oper_chwidth=0') >= 0, 'ignored file change');
+EOT
+"$UCODE" -L "$T/*.uc" -L "$LIB/*.so" "$T/steady.uc" "$T" 2> "$T/err" || fail "watch cache"
+
 # Two 5 GHz radios, whichever is first in the list
 two() { # freq center (phy0) freq center (phy1) [order]
 	ap 5180 3 5210
