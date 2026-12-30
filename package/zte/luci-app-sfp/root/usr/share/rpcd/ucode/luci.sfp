@@ -457,19 +457,41 @@ function findTargetPort(ifname) {
 	return null;
 }
 
-// A mux switch can succeed before the module rejects its speed. If we
-// temporarily left copper to probe the module, put the port back on copper.
-function speedFailure(ifname, switched, error, rc) {
+// A previous apply may have succeeded without saving the speed.
+function opticalMode(ifname, saved) {
+	let et = parseEthtool(ifname);
+	if (et.autoneg == 'off') {
+		if (et.speed == '10000Mb/s') return '10000';
+		if (et.speed == '2500Mb/s') return '2500';
+		if (et.speed == '1000Mb/s') return '1000_noan';
+	}
+	if (et.autoneg == 'on')
+		return et.speed == '1000Mb/s' ? '1000_an' : 'auto';
+	return index(VALID_MODES, saved) >= 0 ? saved : 'auto';
+}
+
+// The driver can publish the new mux setting before phylink starts.
+// Even a failed write can leave the port on the other medium.
+function portFailure(ifname, original, error, rc, speed) {
 	let result = { ok: false, ifname, error };
 	if (rc)
 		result.rc = rc;
-	if (switched) {
-		let rollback = system([ APPLY_BIN, ifname, '', 'rj45' ]);
-		if (rollback != 0) {
-			result.applied = true;
-			result.rollback_rc = rollback;
-			result.error = 'SFP speed failed and the previous RJ45 mode could not be restored. Check the active port.';
-		}
+	if (!original)
+		return result;
+
+	let path = '/sys/class/net/' + ifname + '/combo_media';
+	let live = readComboMedia(path);
+	if (live == original)
+		return result;
+	if (!live) {
+		result.error = 'Port change failed and the active medium could not be read. Check the active port.';
+		return result;
+	}
+
+	result.rollback_rc = system([ APPLY_BIN, ifname, speed || '', original ]);
+	if (readComboMedia(path) != original || result.rollback_rc != 0) {
+		result.applied = true;
+		result.error = 'Port change failed and the previous settings could not be restored or verified. Check the active port.';
 	}
 	return result;
 }
@@ -499,24 +521,25 @@ function applyPort(target, media, mode) {
 	if (media)
 		result.media = media;
 
+	let original = media && media != active ? active : null;
 	if (media == 'rj45') {
+		let speed = original ? opticalMode(ifname, before?.mode) : null;
 		let rc = system([ APPLY_BIN, ifname, '', 'rj45' ]);
 		if (rc != 0)
-			return { ok: false, ifname, media, rc, error: 'Failed to switch port media to 2.5G RJ45 (exit ' + rc + ')' };
+			return portFailure(ifname, original, 'Failed to switch port media to 2.5G RJ45 (exit ' + rc + ')', rc, speed);
 	} else {
-		let switched = active == 'rj45';
-		if (switched) {
+		if (original) {
 			// The module capabilities are only available after switching the mux.
 			let rc = system([ APPLY_BIN, ifname, '-', 'sfp' ]);
 			if (rc != 0)
-				return { ok: false, ifname, media, rc, error: 'Failed to switch port media to 10G SFP+ (exit ' + rc + ')' };
+				return portFailure(ifname, original, 'Failed to switch port media to 10G SFP+ (exit ' + rc + ')', rc);
 		}
 
 		let et = parseEthtool(ifname);
 		let raw = readRawEeprom(ifname, target.has_sfp_opt && !target.has_sfp_bus);
 		let allowed = computeAllowedModes(et, parseEeprom(raw) != null);
 		if (mode && index(allowed, mode) < 0)
-			return speedFailure(ifname, switched, 'Selected speed mode is not supported by current SFP module');
+			return portFailure(ifname, original, 'Selected speed mode is not supported by current SFP module');
 
 		// Keep the stored preference when the caller only requested a
 		// media change. Fall back once if the current module needs it.
@@ -531,7 +554,7 @@ function applyPort(target, media, mode) {
 			push(args, 'sfp');
 		let rc = system(args);
 		if (rc != 0)
-			return speedFailure(ifname, switched, 'Failed to apply speed via ethtool (exit ' + rc + ')', rc);
+			return portFailure(ifname, original, 'Failed to apply speed via ethtool (exit ' + rc + ')', rc);
 		result.mode = speed;
 	}
 

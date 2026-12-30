@@ -111,8 +111,11 @@ msgstr "网口设置已生效，但尚未保存。请先检查同时发生的其
 msgid "Port setting applied but not saved. Check storage and try again."
 msgstr "网口设置已生效，但未能保存。请检查存储空间和写入权限后重试。"
 
-msgid "SFP speed failed and the previous RJ45 mode could not be restored. Check the active port."
-msgstr "设置 SFP 速率失败，且未能恢复原有的 RJ45 电口模式。请检查当前网口状态。"
+msgid "Port change failed and the active medium could not be read. Check the active port."
+msgstr "网口切换失败，无法读取当前介质。请检查网口状态。"
+
+msgid "Port change failed and the previous settings could not be restored or verified. Check the active port."
+msgstr "网口切换失败，无法恢复或确认原有设置。请检查网口状态。"
 
 msgid "Selected speed mode is not supported by current SFP module"
 msgstr "当前 SFP 模块不支持所选速率。"
