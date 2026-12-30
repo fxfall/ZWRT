@@ -152,8 +152,11 @@ zmesh-ctl mod-call zte_oem '{"op":"list"}'
 LuCI 在「网络 → Mesh 组网 → 原厂从光猫」（编入了 RoomPON 并装有 `zte_fttr` 配置时显示）。
 
 - 默认只在 FTTR 主光猫（`zte_fttr.global.enabled=1`）上运行；`require_fttr=0` 取消这个条件。
-- Mesh 关闭时 `zmeshd` 以 `--mgmt-only` 运行，只管理从光猫：不收发 1905，不改 Wi-Fi。
-- RoomPON 不同步 Wi-Fi 名称和密码，这部分走 EasyMesh。
+- 从光猫已通过 OMCI 开通业务，仍需单独检查 RoomPON 登记。用上面的 `status` 确认 `running` 和 `listening`，再用 `list` 确认从光猫 `registered` 和 `online`。
+- 完整 Mesh 模式下，只有控制器（`zmesh.global.role=controller`）运行 RoomPON。`role=auto` 不满足此条件。仅在承担控制器职责的主光猫上启用 Mesh（`zmesh.global.enabled=1`）来同步 Wi-Fi。
+- 「下发的 Mesh 开关」（`zmesh.roompon.mesh_enable=auto`）默认跟随本机 Mesh。关闭 Mesh 后，已启用的 RoomPON 可通过 `--mgmt-only` 继续管理从光猫，默认下发关闭，不收发 1905。若也不需要管理，显式设置 `zmesh.roompon.enabled=0`。
+- 登记时默认按从光猫能力下发 Mesh 开关和 WAN 灯指令（`push_meshcfg`、`push_wanled` 均默认为 `1`）。WAN 灯指令表示主从可达，不能据此判断互联网是否连通。
+- 状态文件中的 `mesh_given=1` 只记录已发出开启 Mesh 的指令。SSID 和密码由 EasyMesh 同步。仅需分频命名时才关闭双频合一（`smart_connect=0`）并分别设置 `ssid` 和 `ssid_5g`。
 - 修改从光猫设置的操作默认拒绝，分别由 `allow_mf_set`、`allow_wifi_set`、`allow_reset` 打开，并且要带确认词；重启和升级没有开关，也要带确认词。例外：zmesh 节点操作里的射频设置只看 `allow_mf_set`。
 - `perf`（ZSCP 性能数据，事件 44，调试用）默认会直接拒绝并说明原因：能力表里没有 44 时从光猫会丢弃应答。要用时在 `list master_cap` 里写全默认的事件（0-23、30-36、46，每个一项）并加上 44，再让从光猫重新登记（例如重启它）。G1615 只应答字段 6、7、9、18、19、20、23、24、33，其它字段会超时。
 - 从光猫接受重启指令后显示为「重启中」（`rebooting`），重新登记或再次发来报文后恢复在线；如果它其实没有重启，最迟约两分钟后主动查询一次，有应答就恢复在线。

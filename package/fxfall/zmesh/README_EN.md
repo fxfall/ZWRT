@@ -172,6 +172,21 @@ zmesh-ctl sync "MyHomeWiFi"
 zmesh-ctl roam AA:BB:CC:11:22:33 68:DB:54:AA:11:25
 ```
 
+### 4. Stock ZTE FTTR satellites (RoomPON)
+
+OMCI service activation and RoomPON registration are separate. With `CONFIG_ZMESH_ZTE_ROOMPON` and the `zte_fttr` configuration installed, open **Network → Mesh Network → Stock FTTR Slaves** in LuCI. RoomPON is off by default. Enable it there only if the master should manage stock satellites. By default the unit must be an FTTR master (`zte_fttr.global.enabled=1`). Use a trusted LAN only. RoomPON has no authentication and uses TCP 23003 on the master and 23002 on the satellite.
+
+```sh
+zmesh-ctl mod-call zte_oem '{"op":"status"}'
+zmesh-ctl mod-call zte_oem '{"op":"list"}'
+```
+
+- Check `running` and `listening` in `status`, then `registered` and `online` for the satellite in `list`.
+- Full Mesh requires `zmesh.global.enabled=1` and the controller role (`zmesh.global.role=controller`) for RoomPON. `role=auto` does not qualify. Only configure the designated controller this way.
+- `zmesh.roompon.mesh_enable=auto` follows local Mesh. With Mesh off, RoomPON can still run in `--mgmt-only` mode and send Mesh off without exchanging 1905 frames. To stop management too, set `zmesh.roompon.enabled=0` explicitly.
+- Registration sends Mesh and WAN LED settings according to satellite capabilities. Both `push_meshcfg` and `push_wanled` default to `1`. The LED indicates reachability between the two units, regardless of Internet access.
+- `mesh_given=1` in the state file records that Mesh enable was sent. Check EasyMesh for SSID and key synchronization. For separate band names, use `smart_connect=0` with `ssid` and `ssid_5g`.
+
 ---
 
 ## License
