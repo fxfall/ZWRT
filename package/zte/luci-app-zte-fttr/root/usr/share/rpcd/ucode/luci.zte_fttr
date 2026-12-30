@@ -108,6 +108,15 @@ function read_int(path) {
 	return match(v, /^-?[0-9]+$/) ? +v : 0;
 }
 
+/* Keep numeric replies from older daemons, including 0. Neither an
+ * absent key nor an empty string is a reading.
+ */
+function dbm_number(v) {
+	if (type(v) == 'string' && length(trim(v)))
+		v = +v;
+	return (type(v) in [ 'int', 'double' ] && v == v) ? v : null;
+}
+
 function valid_sn(sn) {
 	return match(sn || '', /^[A-Z]{4}[0-9A-Fa-f]{8}$|^[0-9A-Fa-f]{16}$/) != null;
 }
@@ -683,12 +692,12 @@ const methods = {
 						state: clean_ascii(o.state || 'OFFLINE', 24),
 						offline_reason: (o.offline_reason in [ 'no_signal', 'power_off' ]) ? o.offline_reason : '',
 						distance_m: o.distance_m ?? 0,
-						olt_rx_dbm: o.olt_rx_dbm,
-						onu_rx_dbm: o.onu_rx_dbm,
-						onu_tx_dbm: o.onu_tx_dbm,
+						olt_rx_dbm: dbm_number(o.olt_rx_dbm),
+						onu_rx_dbm: dbm_number(o.onu_rx_dbm),
+						onu_tx_dbm: dbm_number(o.onu_tx_dbm),
 						onu_optical_fixed: !!o.onu_optical_fixed,
-						onu_rx_raw_dbm: o.onu_optical_fixed ? o.onu_rx_raw_dbm : null,
-						onu_tx_raw_dbm: o.onu_optical_fixed ? o.onu_tx_raw_dbm : null,
+						onu_rx_raw_dbm: o.onu_optical_fixed ? dbm_number(o.onu_rx_raw_dbm) : null,
+						onu_tx_raw_dbm: o.onu_optical_fixed ? dbm_number(o.onu_tx_raw_dbm) : null,
 						data_gem: o.data_gem,
 						uptime_s: o.uptime_s || 0,
 						unis: o.unis || [],

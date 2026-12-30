@@ -1074,7 +1074,10 @@ int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu)
 	 */
 	c[0] = 0x00U;
 	c[1] = 0x44U;
-	return omci_send_pdu(ctx, onu->omci_gem, 0x49U, 263U, 0x8001U, c);
+	onu->optical_sent_ms = fttr_mono_ms();
+	int rc = omci_send_pdu(ctx, onu->omci_gem, 0x49U, 263U, 0x8001U, c);
+	onu->optical_tid = rc ? 0U : (uint16_t)(ctx->omci_tid_seq | 0x8000U);
+	return rc;
 }
 
 static void omci_mib_lost(struct fttr_ctx *ctx, struct fttr_onu *onu)
@@ -1228,17 +1231,23 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 					o->uni_count = (uint8_t)(p + 1U);
 				break;
 			}
-		} else if (action == 9U && me_class == 263U && f.content[0] == 0 &&
-			   f.content[1] == 0x00U && f.content[2] == 0x44U) {
-			/* ITU-T G.988 9.2.1 ANI-G: 2s complement in 0.002 dB units,
-			 * referenced to 1 mW. Kept as sent; omci_olt_optical_apply()
-			 * corrects the vendors that reference 1 uW.
+		} else if (action == 9U && me_class == 263U && ntohs(f.me_inst_be) == 0x8001U &&
+			   o->online && o->optical_tid && ntohs(f.tc_id_be) == o->optical_tid &&
+			   fttr_mono_ms() - o->optical_sent_ms < OMCI_TIMEOUT_MS) {
+			/* Only the requested attributes, packed in mask order. Zero
+			 * is a real level. Never reuse the other attribute or read
+			 * padding on a partial or failed Get.
 			 */
-			int16_t rx_raw = (int16_t)(((uint16_t)f.content[3] << 8) | f.content[4]);
-			int16_t tx_raw = (int16_t)(((uint16_t)f.content[5] << 8) | f.content[6]);
-
-			o->onu_rx_raw_dbm = (double)rx_raw * 0.002;
-			o->onu_tx_raw_dbm = (double)tx_raw * 0.002;
+			uint16_t mask = get16(&f.content[1]);
+			o->optical_tid = 0U;
+			if (f.content[0] != 0 || (mask & ~0x0044U))
+				mask = 0U;
+			o->onu_rx_valid = (mask & 0x0040U) != 0;
+			o->onu_tx_valid = (mask & 0x0004U) != 0;
+			/* G.988 9.2.1: signed 0.002 dB units, before dBuW correction. */
+			o->onu_rx_raw_dbm = o->onu_rx_valid ? (int16_t)get16(&f.content[3]) * 0.002 : 0;
+			o->onu_tx_raw_dbm = o->onu_tx_valid ?
+				(int16_t)get16(&f.content[o->onu_rx_valid ? 5 : 3]) * 0.002 : 0;
 			omci_olt_optical_apply(ctx, o);
 		}
 
@@ -1321,8 +1330,10 @@ void omci_olt_optical_apply(const struct fttr_ctx *ctx, struct fttr_onu *onu)
 	onu->onu_optical_fixed = ctx->cfg.onu_optical_fix && omci_olt_dbuw_vendor(onu) &&
 				 (tx > 15.0 || rx > 10.0);
 	if (onu->onu_optical_fixed) {
-		rx -= 30.0;
-		tx -= 30.0;
+		if (onu->onu_rx_valid)
+			rx -= 30.0;
+		if (onu->onu_tx_valid)
+			tx -= 30.0;
 	}
 	onu->onu_rx_dbm = rx;
 	onu->onu_tx_dbm = tx;
@@ -1331,6 +1342,12 @@ void omci_olt_optical_apply(const struct fttr_ctx *ctx, struct fttr_onu *onu)
 /* The ONU left O5 or ranges again: what its probe said goes with it */
 void omci_olt_onu_forget(struct fttr_onu *onu)
 {
+	/* A delayed Get from the previous registration must not refill these. */
+	onu->optical_tid = 0U;
+	onu->olt_rx_valid = onu->onu_rx_valid = onu->onu_tx_valid = false;
+	onu->olt_rx_dbm = onu->onu_rx_dbm = onu->onu_tx_dbm = 0;
+	onu->onu_rx_raw_dbm = onu->onu_tx_raw_dbm = 0;
+	onu->onu_optical_fixed = false;
 	onu->omci_zwrt_done = false;
 	onu->omci_is_zwrt = false;
 	onu->omci_zwrt_caps = 0U;

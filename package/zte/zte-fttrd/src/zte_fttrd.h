@@ -522,6 +522,11 @@ struct fttr_onu {
 	bool drift_dowi;
 	bool drift_capped;
 	double distance_m;
+	int64_t optical_sent_ms;
+	uint16_t optical_tid;	/* Last outstanding ANI-G Get of this registration */
+	bool olt_rx_valid;	/* No burst sample yet is distinct from 0 dBm */
+	bool onu_rx_valid;
+	bool onu_tx_valid;
 	double olt_rx_dbm;	/* OLT burst RX power via 0x03022d + UX3326 */
 	double onu_rx_dbm;	/* ONU remote RX power via OMCI ME 263 */
 	double onu_tx_dbm;	/* ONU remote TX power via OMCI ME 263 */

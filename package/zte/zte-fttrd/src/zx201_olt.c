@@ -3862,6 +3862,7 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 				      0xc100002bU | ((uint32_t)o->onu_id << 8));
 		usleep(1000);
 		o->olt_rx_dbm = ux3326_sample_burst_rssi_dbm(ctx);
+		o->olt_rx_valid = o->olt_rx_dbm > -39.5; /* -40 if unavailable */
 		/* Each attempt starts with a MIB Reset, so back off and give up.
 		 * Never for a slave that has not passed LOID authentication:
 		 * that one is asked again on its own timer.

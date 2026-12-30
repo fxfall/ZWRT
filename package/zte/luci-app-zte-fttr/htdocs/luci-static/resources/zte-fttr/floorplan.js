@@ -67,7 +67,7 @@ function deviceList(data) {
 		if (!sn)
 			return;
 		var online = !!(o.online && !o.blocked);
-		var sub = online ? ('在线 · ' + api.fmtDbm(o.onu_rx_dbm)) :
+		var sub = online ? ('在线 · ' + api.fmtDbm(o.onu_rx_dbm, online)) :
 			(o.blocked ? '已阻断' : (api.offlineText(o.offline_reason) || '离线'));
 		list.push({
 			key: 'fttr:onu:' + sn,

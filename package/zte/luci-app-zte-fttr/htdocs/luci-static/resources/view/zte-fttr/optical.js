@@ -19,15 +19,15 @@ return view.extend({
 		var onus = (data && data.onus) || [];
 
 		var budgetRows = onus.map(function(o) {
-			var loss = (isFinite(Number(olt.tx_dbm)) && isFinite(Number(o.onu_rx_dbm))) ?
+			var loss = (api.validDbm(olt.tx_dbm) && api.validDbm(o.onu_rx_dbm)) ?
 				((Number(olt.tx_dbm) - Number(o.onu_rx_dbm)).toFixed(2) + ' dB') : '--';
 			return E('tr', {}, [
 				E('td', {}, [ o.display_name || o.alias || o.sn ]),
 				E('td', {}, o.online ? (o.distance_m.toFixed(1) + ' m') : '-'),
 				E('td', {}, api.fmtDbm(olt.tx_dbm)),
-				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_rx_dbm)), api.opticalFixMark(o) ]),
+				E('td', {}, [ E('span', {}, api.fmtDbm(o.onu_rx_dbm, o.online)), api.opticalFixMark(o) ]),
 				E('td', {}, loss),
-				E('td', {}, api.fmtDbm(o.olt_rx_dbm)),
+				E('td', {}, api.fmtDbm(o.olt_rx_dbm, o.online)),
 				E('td', {}, o.onu_id >= 0 ? E('button', {
 					'type': 'button',
 					'class': 'zfttr-btn ' + (o.blocked ? '' : 'zfttr-btn-danger'),

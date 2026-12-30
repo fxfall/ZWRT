@@ -1753,6 +1753,15 @@ msgstr "光路健康"
 msgid "Weak Optical"
 msgstr "光路弱光"
 
+msgid "Optical overload"
+msgstr "光功率过载"
+
+msgid "No light"
+msgstr "无光"
+
+msgid "No optical reading"
+msgstr "暂无光功率读数"
+
 msgid "Optical Details"
 msgstr "光路详情"
 

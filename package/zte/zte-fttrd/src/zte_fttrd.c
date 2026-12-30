@@ -688,14 +688,21 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 		blobmsg_add_u32(&b, "drift_avg_pos", o->drift_avg_pos);
 		blobmsg_add_u32(&b, "drift_avg_neg", o->drift_avg_neg);
 		blobmsg_add_u8(&b, "dowi", o->drift_dowi);
-		blobmsg_add_double(&b, "olt_rx_dbm", o->olt_rx_dbm);
-		blobmsg_add_double(&b, "onu_rx_dbm", o->onu_rx_dbm);
-		blobmsg_add_double(&b, "onu_tx_dbm", o->onu_tx_dbm);
-		/* Levels corrected from dBuW; the raw ones as the ONU sent them */
-		blobmsg_add_u8(&b, "onu_optical_fixed", o->onu_optical_fixed);
-		if (o->onu_optical_fixed) {
-			blobmsg_add_double(&b, "onu_rx_raw_dbm", o->onu_rx_raw_dbm);
-			blobmsg_add_double(&b, "onu_tx_raw_dbm", o->onu_tx_raw_dbm);
+		/* Omit unsampled levels. Existing consumers accept missing keys,
+		 * and a measured 0 dBm must keep its numeric value.
+		 */
+		if (o->online && o->olt_rx_valid)
+			blobmsg_add_double(&b, "olt_rx_dbm", o->olt_rx_dbm);
+		blobmsg_add_u8(&b, "onu_optical_fixed", o->online && o->onu_optical_fixed);
+		if (o->online && o->onu_rx_valid) {
+			blobmsg_add_double(&b, "onu_rx_dbm", o->onu_rx_dbm);
+			if (o->onu_optical_fixed)
+				blobmsg_add_double(&b, "onu_rx_raw_dbm", o->onu_rx_raw_dbm);
+		}
+		if (o->online && o->onu_tx_valid) {
+			blobmsg_add_double(&b, "onu_tx_dbm", o->onu_tx_dbm);
+			if (o->onu_optical_fixed)
+				blobmsg_add_double(&b, "onu_tx_raw_dbm", o->onu_tx_raw_dbm);
 		}
 		blobmsg_add_u32(&b, "data_gem", o->data_gem);
 		blobmsg_add_u32(&b, "uptime_s", up_s);

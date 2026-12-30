@@ -2137,6 +2137,12 @@ function read_mesh_backhaul_stats(ifname) {
 	};
 }
 
+function fttr_dbm(v) {
+	if (type(v) == 'string' && length(trim(v)))
+		v = +v;
+	return (type(v) in [ 'int', 'double' ] && v > -60 && v < 15) ? v : null;
+}
+
 function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list, agent_info) {
 	const bridge = g.bridge || 'br-lan';
 	const net_maps = read_dhcp_arp_maps();
@@ -2605,19 +2611,20 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 				const is_on = (o.state == 'ONLINE' || !!o.online);
 				if (is_on)
 					fttr_summary.online_count++;
-				const onu_rx = (o.onu_rx_dbm != null && +o.onu_rx_dbm > -60 && +o.onu_rx_dbm < 15) ? +o.onu_rx_dbm : null;
-				const onu_tx = (o.onu_tx_dbm != null && +o.onu_tx_dbm > -60 && +o.onu_tx_dbm < 15) ? +o.onu_tx_dbm : null;
-				const olt_rx = (o.olt_rx_dbm != null && +o.olt_rx_dbm > -60 && +o.olt_rx_dbm < 15) ? +o.olt_rx_dbm : null;
+				const onu_rx = fttr_dbm(o.onu_rx_dbm);
+				const onu_tx = fttr_dbm(o.onu_tx_dbm);
+				const olt_rx = fttr_dbm(o.olt_rx_dbm);
 				let health = 'unknown';
 				if (o.blocked)
 					health = 'blocked';
 				else if (!is_on)
 					health = 'offline';
 				else if (onu_rx != null && onu_rx < -27) {
-					health = 'weak';
+					/* Keep the existing weak-count threshold, including no light. */
+					health = onu_rx <= -39.5 ? 'no_light' : 'weak';
 					fttr_summary.weak_count++;
-				} else
-					health = 'good';
+				} else if (onu_rx != null)
+					health = onu_rx > -6 ? 'overload' : 'good';
 
 				const raw_unis = (type(o.unis) == 'array') ? o.unis : [];
 				const build_fttr_ports = function(existing_ports) {

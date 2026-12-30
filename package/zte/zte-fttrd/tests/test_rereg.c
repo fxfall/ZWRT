@@ -1124,8 +1124,97 @@ static void test_native_recovery(uint8_t set, uint8_t dba_mode, bool idle)
 	       v2 ? "passed" : "off");
 }
 
+/* Exercise the actual ANI-G poll/response path without an optical port. */
+static void optical_get(struct fttr_onu *o, uint16_t mask, int16_t first, int16_t second)
+{
+	o->telemetry_turn = 4U;
+	assert(!rxn && !omci_olt_poll_onu_telemetry(&ctx, o) && rxn == 1U);
+	assert(ntohs(rxq[0].me_class_be) == 263U);
+	put16(&rxq[0].content[1], mask);
+	put16(&rxq[0].content[3], (uint16_t)first);
+	put16(&rxq[0].content[5], (uint16_t)second);
+}
+
+static void test_optical_samples(void)
+{
+	struct fttr_onu *o = &ctx.onus[0];
+	struct zx201_omci_frame late;
+
+	start(FTTR_LOID_LEGACY, 0);
+	omci_olt_handle_rx(&ctx);
+	omci_olt_optical_apply(&ctx, o); /* reload before the first reading */
+	assert(o->online && !o->onu_rx_valid && !o->onu_tx_valid);
+	optical_get(o, 0x0044U, 0, 1000);
+	omci_olt_handle_rx(&ctx);
+	assert(o->onu_rx_valid && o->onu_rx_dbm == 0);
+	assert(o->onu_tx_valid && o->onu_tx_dbm == 2);
+	/* An in-time reply is valid, including the last millisecond. */
+	optical_get(o, 0x0044U, -9000, 1000);
+	sim_usleep((OMCI_TIMEOUT_MS - 1U) * 1000U);
+	omci_olt_handle_rx(&ctx);
+	assert(o->onu_rx_valid && o->onu_rx_dbm == -18);
+	/* A late reply must not replace it, even before the next ANI-G Get. */
+	optical_get(o, 0x0044U, 0, 0);
+	sim_usleep(OMCI_TIMEOUT_MS * 1000U);
+	omci_olt_handle_rx(&ctx);
+	assert(o->onu_rx_dbm == -18 && o->onu_tx_dbm == 2);
+	optical_get(o, 0x0044U, 0, 0);
+	late = rxq[--rxn];
+	sim_usleep((OMCI_TIMEOUT_MS + 1U) * 1000U);
+	o->telemetry_turn = 1U;
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && rxn == 1U);
+	assert(ntohs(rxq[0].me_class_be) == 2U);
+	omci_olt_handle_rx(&ctx);
+	rxq[rxn++] = late;
+	omci_olt_handle_rx(&ctx);
+	assert(o->onu_rx_dbm == -18 && o->onu_tx_dbm == 2);
+	/* With another ONU ranging, ME 2 can go out just 150 ms later. */
+	optical_get(o, 0x0044U, -8000, 1000);
+	late = rxq[--rxn];
+	sim_usleep(150000U);
+	o->telemetry_turn = 1U;
+	assert(!omci_olt_poll_onu_telemetry(&ctx, o) && rxn == 1U);
+	assert(ntohs(rxq[0].me_class_be) == 2U);
+	omci_olt_handle_rx(&ctx);
+	sim_usleep(50000U);
+	rxq[rxn++] = late;
+	omci_olt_handle_rx(&ctx);
+	assert(o->onu_rx_dbm == -16 && o->onu_tx_dbm == 2);
+	optical_get(o, 0x0040U, -8500, 0);
+	omci_olt_handle_rx(&ctx);
+	assert(o->onu_rx_valid && o->onu_rx_dbm == -17 && !o->onu_tx_valid);
+	optical_get(o, 0x0004U, 1000, 0);
+	omci_olt_handle_rx(&ctx);
+	assert(!o->onu_rx_valid && o->onu_tx_valid && o->onu_tx_dbm == 2);
+	optical_get(o, 0x0044U, 0, 0);
+	rxq[0].content[0] = 1;
+	omci_olt_handle_rx(&ctx);
+	assert(!o->onu_rx_valid && !o->onu_tx_valid);
+	optical_get(o, 0x8044U, 0, 0);
+	omci_olt_handle_rx(&ctx);
+	assert(!o->onu_rx_valid && !o->onu_tx_valid);
+	memcpy(o->raw_sn, "YHTC", 4);
+	ctx.cfg.onu_optical_fix = true;
+	optical_get(o, 0x0044U, 6500, 16000);
+	omci_olt_handle_rx(&ctx);
+	assert(o->onu_optical_fixed && o->onu_rx_dbm == -17 && o->onu_tx_dbm == 2);
+	optical_get(o, 0x0044U, 0, 0);
+	late = rxq[0];
+	omci_olt_onu_forget(o);
+	omci_olt_handle_rx(&ctx);
+	omci_olt_optical_apply(&ctx, o);
+	assert(!o->onu_rx_valid && !o->onu_tx_valid && !o->olt_rx_valid && !o->onu_optical_fixed);
+	optical_get(o, 0x0044U, -9500, 0);
+	rxq[1] = rxq[0];
+	rxq[0] = late;
+	rxn = 2;
+	omci_olt_handle_rx(&ctx);
+	assert(o->onu_rx_valid && o->onu_rx_dbm == -19 && o->onu_tx_valid && o->onu_tx_dbm == 0);
+}
+
 int main(void)
 {
+	test_optical_samples();
 	test_due();
 	test_onu_stats();
 	test_cured(FTTR_LOID_LEGACY, false, 120);

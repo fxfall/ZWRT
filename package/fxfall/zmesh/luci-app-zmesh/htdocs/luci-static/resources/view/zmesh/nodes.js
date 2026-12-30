@@ -980,10 +980,9 @@ return view.extend({
 				isLocal ? api.pill('accent', api.roleLabel(n.role)) : api.pill(bhTone, api.backhaulLabel(n.backhaul_type)),
 				api.pill('muted', api.protoTag(n))
 			];
-			if (isFttr && n.onu_rx_dbm !== undefined && n.onu_rx_dbm !== null) {
-				var optTone = (n.optical_health === 'weak') ? 'warn' : (isOnline ? 'ok' : 'muted');
-				badges.push(api.pill(optTone, (n.optical_health === 'weak' ? _('Weak Optical') : _('Optical OK')) + ' (' + Number(n.onu_rx_dbm).toFixed(1) + 'dBm)'));
-			}
+			var optical = isFttr ? api.fttrOptical(n) : null;
+			if (optical && isOnline)
+				badges.push(api.pill(optical.tone, optical.text));
 
 			var isUbusUnreach = (n.proto === 'owrt-ubus' &&
 				(n.tx_status === 'conn_refused' || n.tx_status === 'conn_failed' || n.tx_status === 'rpc_timeout'));
@@ -1036,11 +1035,13 @@ return view.extend({
 			var fttrMetaLine = '';
 			if (isFttr && n.fttr_sn) {
 				var parts = [_('FTTR Optical'), 'SN: ' + n.fttr_sn];
-				if (n.onu_rx_dbm !== undefined && n.onu_rx_dbm !== null) {
-					var txS = (n.onu_tx_dbm !== undefined && n.onu_tx_dbm !== null) ?
-						(' / TX ' + Number(n.onu_tx_dbm).toFixed(1) + ' dBm') : '';
-					parts.push('RX ' + Number(n.onu_rx_dbm).toFixed(1) + ' dBm' + txS);
-				}
+				var power = [];
+				if (optical.level)
+					power.push('RX ' + optical.level);
+				if (n.onu_tx_dbm != null)
+					power.push('TX ' + Number(n.onu_tx_dbm).toFixed(1) + ' dBm');
+				if (power.length)
+					parts.push(power.join(' / '));
 				if (n.distance_m !== undefined && n.distance_m !== null)
 					parts.push(Number(n.distance_m).toFixed(1) + ' m');
 				fttrMetaLine = parts.join(' · ');

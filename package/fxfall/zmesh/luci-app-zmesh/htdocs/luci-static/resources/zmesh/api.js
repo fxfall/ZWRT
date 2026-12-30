@@ -554,6 +554,31 @@ function backhaulLabel(bh) {
 	return _('802.11s Wireless Backhaul');
 }
 
+/* The same optical status on the node card and in both topology views.
+ * A merged agent may still be reachable while its ONU is offline.
+ */
+function fttrOptical(node) {
+	var health = node.optical_health;
+	if (node.blocked || health === 'blocked')
+		return { tone: 'err', text: _('Node Isolated') };
+	if (node.online === false || health === 'offline')
+		return { tone: 'muted', text: _('Node Offline') };
+	if (health === 'no_light')
+		return { tone: 'muted', text: _('No light') };
+	var rx = node.onu_rx_dbm;
+	if (typeof rx === 'string' && rx.trim())
+		rx = Number(rx);
+	if (typeof rx !== 'number' || !isFinite(rx) || ['good', 'weak', 'overload'].indexOf(health) < 0)
+		return { tone: 'muted', text: _('No optical reading') };
+	var level = rx.toFixed(1) + ' dBm';
+	var label = ' (' + level + ')';
+	if (health === 'overload')
+		return { tone: 'err', text: _('Optical overload') + label, level: level };
+	if (health === 'weak')
+		return { tone: 'warn', text: _('Weak Optical') + label, level: level };
+	return { tone: 'ok', text: _('Optical OK') + label, level: level };
+}
+
 function backhaulStyle(node, online) {
 	var bh = node.backhaul_type;
 	if (node.blocked) {
@@ -593,13 +618,11 @@ function backhaulStyle(node, online) {
 		};
 	}
 	if (bh === 'fttr') {
-		var isWeak = (node.optical_health === 'weak');
-		var rxStr = (node.onu_rx_dbm !== undefined && node.onu_rx_dbm !== null) ?
-			(' · ' + Number(node.onu_rx_dbm).toFixed(1) + 'dBm') : '';
+		var optical = fttrOptical(node);
 		return {
-			color: isWeak ? 'var(--zmesh-warn)' : '#0284c7',
+			color: optical.tone === 'ok' ? '#0284c7' : 'var(--zmesh-' + optical.tone + ')',
 			dash: null,
-			label: 'FTTR · 2.5G' + rxStr
+			label: 'FTTR · 2.5G · ' + (optical.tone === 'ok' ? optical.level : optical.text)
 		};
 	}
 	if (bh === 'wired') {
@@ -4102,6 +4125,7 @@ return baseclass.extend({
 	isOemStockProto: isOemStockProto,
 	protoTag: protoTag,
 	backhaulLabel: backhaulLabel,
+	fttrOptical: fttrOptical,
 	formatHostUrl: formatHostUrl,
 	formatControllerUrl: formatControllerUrl,
 	confirmModal: confirmModal,

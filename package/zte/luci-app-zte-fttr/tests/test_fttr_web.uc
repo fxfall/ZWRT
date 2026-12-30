@@ -62,10 +62,24 @@ for (let x in so.slaves)
 		check('mgmt unreachable', x.web.ip, '');
 
 /* get_dashboard: every live ONU row carries web */
+fttr.onus[0].onu_tx_dbm = 2;
+fttr.onus[1].onu_rx_dbm = 0;
+fttr.onus[2].onu_rx_dbm = -40;
+fttr.onus[3].onu_rx_dbm = ' ';
+fttr.onus[4].onu_rx_dbm = false;
+fttr.onus[5].onu_rx_dbm = '-19.5';
 const d = t.methods.get_dashboard.call({ args: {} });
 const o = {};
 for (let x in d.onus)
 	o[x.sn] = x;
+check('unsampled RX', o.TSTA00000001.onu_rx_dbm === null, true);
+check('independent TX', o.TSTA00000001.onu_tx_dbm, 2);
+check('unsampled OLT', o.TSTA00000001.olt_rx_dbm === null, true);
+check('measured zero RX', o.TSTA00000002.onu_rx_dbm === 0, true);
+check('unsampled TX', o.TSTA00000002.onu_tx_dbm === null, true);
+check('empty RX', o.TSTB00000004.onu_rx_dbm === null, true);
+check('boolean RX', o.TSTA00000005.onu_rx_dbm === null, true);
+check('legacy numeric RX', o.TSTA00000006.onu_rx_dbm, -19.5);
 check('dash arp-only', o.TSTA00000001?.web?.ip, '192.0.2.47');
 check('dash stock', o.TSTB00000004?.web?.ip, '192.0.2.34');
 check('dash stock path', o.TSTB00000004?.web?.path, '/');

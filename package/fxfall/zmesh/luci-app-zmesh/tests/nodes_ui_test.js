@@ -39,6 +39,35 @@ const node = o => Object.assign({ node_id: '02:00:00:00:00:81', role: 'agent', p
 const page = (n, local) => text(view.renderBody([ { enabled: true, local_node_id: local ? n.node_id : '', nodes: [ n ] }, {} ], null));
 
 (async () => {
+	const apiSrc = fs.readFileSync(path.join(__dirname, '../htdocs/luci-static/resources/zmesh/api.js'), 'utf8');
+	const fttrApi = new Function('baseclass', 'rpc', '_',
+		apiSrc.replace('return baseclass.extend({', 'return baseclass.extend({backhaulStyle, '))(
+		{ extend: o => o }, { declare: () => () => {} }, s => s);
+	api.fttrOptical = fttrApi.fttrOptical;
+	const fttr = { fttr_sn: 'TEST00000001', fttr_merged: true, backhaul_type: 'fttr', optical_health: 'unknown' };
+	api.pill = (tone, label) => E('span', {}, [ label ]);
+	const pending = page(node({ ...fttr, onu_rx_dbm: null, onu_tx_dbm: 2 }));
+	check(pending.includes('TX 2.0 dBm'), true, 'FTTR TX alone is shown');
+	check(pending.includes('Optical OK') || pending.includes('RX 0.0 dBm'), false, 'missing RX is not a healthy zero');
+	for (const [ health, rx, label ] of [
+		[ 'overload', 0, 'Optical overload (0.0 dBm)' ], [ 'good', -18, 'Optical OK' ],
+		[ 'weak', -29, 'Weak Optical' ], [ 'unknown', null, 'No optical reading' ],
+		[ 'no_light', -40, 'No light' ], [ 'offline', -18, 'Node Offline' ], [ 'blocked', -18, 'Node Isolated' ]
+	]) {
+		const n = node({ ...fttr, onu_rx_dbm: rx, optical_health: health });
+		const card = page(n), link = fttrApi.backhaulStyle(n, true);
+		check(card.includes(label), true, 'FTTR card ' + health);
+		check(card.includes('Optical OK'), health === 'good', 'FTTR healthy only when good: ' + health);
+		check(link.label.includes(health === 'good' ? '-18.0 dBm' : label), true, 'FTTR topology ' + health);
+		if (health === 'overload') {
+			check(card.includes('RX 0.0 dBm'), true, 'real zero is shown');
+			check(link.color, 'var(--zmesh-err)', 'overload topology color');
+		}
+	}
+	for (const bad of [ null, false, ' ', 'bad' ])
+		check(fttrApi.fttrOptical({ optical_health: 'good', onu_rx_dbm: bad }).tone, 'muted', 'invalid RX overrides stale good');
+	delete api.fttrOptical;
+	delete api.pill;
 	check(page(node()).includes('5G: CH 36 · HE80 · 23 dBm · Load 12%'), true, 'live values');
 	check(page(node({ radios: [ radio({ channel: null, bw_mhz: null, htmode: null, txpower: null, chan_util_pct: null }) ] })).includes('5G: CH - · - · -'), true, 'unknown is "-"');
 	check(page(node({ radios: [] })).includes('Waiting for wireless radio capability report'), true, 'no radios: waiting');
