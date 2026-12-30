@@ -602,6 +602,21 @@ static void wipe_peer(struct owrt_peer *p)
 	p->fd = -1;
 }
 
+#ifndef ZMESH_MOD_BUILTIN
+/* All IR contexts share this table until the module is unloaded. */
+__attribute__((destructor)) static void owrt_release_peers(void)
+{
+	size_t i;
+
+	if (!g_owrt_peers)
+		return;
+	for (i = 0U; i < ZMESH_MAX_NODES; ++i)
+		wipe_peer(&g_owrt_peers[i]);
+	free(g_owrt_peers);
+	g_owrt_peers = NULL;
+}
+#endif
+
 static struct owrt_peer *get_or_alloc_peer(const uint8_t al_mac[6])
 {
 	size_t i, free_i = ZMESH_MAX_NODES;

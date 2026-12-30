@@ -7,7 +7,10 @@
 #   ZMESH_MOD_QWRT=0           — build pure 0-preset-backend base
 #   ZMESH_NO_WSC=1             — strip WSC M1-M2 DH-1536/AES-CBC
 
-CC                  ?= clang
+# GNU make supplies CC=cc even when the caller did not select a compiler.
+ifneq ($(filter default undefined,$(origin CC)),)
+  CC                := clang
+endif
 ifdef ZMESH_MOD_QWRT_QCOM
   ZMESH_MOD_QWRT    ?= $(ZMESH_MOD_QWRT_QCOM)
 else

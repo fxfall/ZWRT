@@ -9,7 +9,10 @@
 #   RoomPON (stock ZTE FTTR slaves) in the zte_oem module, needs json-c and zlib:
 #     make -f Makefile.standalone ZMESH_ZTE_ROOMPON=1 [JSONC_PREFIX=/opt/json-c] all
 
-CC                 ?= clang
+# GNU make supplies CC=cc even when the caller did not select a compiler.
+ifneq ($(filter default undefined,$(origin CC)),)
+  CC                := clang
+endif
 CFLAGS             := -std=gnu11 -O2 -g -Wall -Wextra -Werror -Iinclude -Isrc/daemon
 SAN_FLAGS          := -fsanitize=address,undefined
 BUILD_DIR          ?= /tmp/zmesh-controller-build
