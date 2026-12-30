@@ -130,6 +130,14 @@ function showMsdIgmpHint(st, channels) {
 	    d.mcast_iface !== st.wan_dev + '.' + st.mcast_vlan || d.igmp_iface !== d.mcast_iface)
 		return false;
 
+	// MSD refuses an independent IGMP join on the public WAN.
+	if ([ 'wan', 'wan6' ].some(function(net) {
+		var ports = uci.get('network', net, 'device') || uci.get('network', net, 'ifname') || '';
+		var devices = (Array.isArray(ports) ? ports.join(' ') : String(ports)).split(/\s+/);
+		return devices.indexOf(ipoe.device) >= 0 || devices.indexOf('@zte_iptv_wan') >= 0;
+	}))
+		return false;
+
 	var waiting = channels.some(function(ch) {
 		return ch.mode === 'multicast' && ch.clients > 0 && ch.kbps === 0;
 	});

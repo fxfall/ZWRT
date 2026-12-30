@@ -6,15 +6,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const source = fs.readFileSync(process.argv[2] || path.join(__dirname,
 	'../htdocs/luci-static/resources/view/zte-iptv/main.js'), 'utf8');
-let cfg, count = 0;
+let cfg, network, count = 0;
 const page = require('node:vm').runInNewContext(
 	'(function(){String.prototype.format = function(){ return String(this); };\n' + source + '\n})()', {
 		view: { extend: o => o }, rpc: { declare() {} }, form: { Value: { extend: o => o } },
 		ui: { createHandlerFn() {} }, _: s => s, E: (tag, attrs, children) => children,
-		uci: { sections: () => [], get: (pkg, sid, key) => cfg[key] }
+		uci: { sections: () => [], get: (pkg, sid, key) => pkg === 'network' ? network[sid]?.[key] : cfg[key] }
 	});
 
-function check(label, want, { status, ipoe, msd, daemon, channel, config } = {}) {
+function check(label, want, { status, ipoe, msd, daemon, channel, config, wan, wan6 } = {}) {
+	network = { wan, wan6 };
 	cfg = { enabled: '1', igmp_iface: 'auto', ...config };
 	const st = {
 		enabled: true, active: true, mode: 'ipoe_wan_only', wan_dev: 'pon', vlan_id: '45', mcast_vlan: '85',
@@ -30,6 +31,13 @@ function check(label, want, { status, ipoe, msd, daemon, channel, config } = {})
 }
 
 check('dual IPoE', true);
+check('shared WAN', false, { wan: { device: 'pon.45' } });
+check('shared WAN6', false, { wan6: { device: 'pon.45' } });
+check('WAN alias', false, { wan: { device: '@zte_iptv_wan' } });
+check('legacy WAN', false, { wan: { ifname: 'lan3 pon.45' } });
+check('legacy WAN6 list', false, { wan6: { ifname: [ 'pon.45', 'lan3' ] } });
+check('other VLAN', true, { wan: { device: 'pon.450' } });
+check('parent interface', true, { wan: { device: 'pon' } });
 check('router, legacy config', true, { status: { mode: 'ipoe_route' }, config: { igmp_iface: null } });
 for (const mode of ['ipoe_bridge', 'ipoe_bridge_hybrid'])
 	check(mode, false, { status: { mode } });
