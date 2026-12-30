@@ -8,7 +8,7 @@ LUCI_DEPENDS:=+luci-base +ethtool +ucode-mod-fs +ucode-mod-uci @TARGET_zte @(TAR
 LUCI_PKGARCH:=all
 
 PKG_VERSION:=1.1.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-only
 
 define Package/luci-app-sfp/conffiles
