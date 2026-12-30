@@ -84,11 +84,12 @@ int omci_olt_open(struct fttr_ctx *ctx)
 	return 0;
 }
 
-static int omci_send_pdu(struct fttr_ctx *ctx, uint16_t gem, uint8_t msg_type,
-			 uint16_t me_class, uint16_t me_inst,
-			 const uint8_t content[32])
+static ssize_t omci_send_frame(struct fttr_ctx *ctx, uint16_t gem, uint8_t msg_type,
+			       uint16_t me_class, uint16_t me_inst,
+			       const uint8_t content[32])
 {
 	struct zx201_omci_frame f;
+	ssize_t n;
 	static const uint8_t peer_mac[6] = { 0x02, 0x00, 0x5a, 0x54, 0x45, 0x01 };
 
 	if (ctx->omci_sock < 0)
@@ -109,7 +110,17 @@ static int omci_send_pdu(struct fttr_ctx *ctx, uint16_t gem, uint8_t msg_type,
 		memcpy(f.content, content, 32);
 	f.trailer_len_be = htonl(0x00000028U);
 
-	return send(ctx->omci_sock, &f, sizeof(f), 0) < 0 ? -errno : 0;
+	n = send(ctx->omci_sock, &f, sizeof(f), 0);
+	return n < 0 ? -errno : n;
+}
+
+static int omci_send_pdu(struct fttr_ctx *ctx, uint16_t gem, uint8_t msg_type,
+			 uint16_t me_class, uint16_t me_inst,
+			 const uint8_t content[32])
+{
+	ssize_t n = omci_send_frame(ctx, gem, msg_type, me_class, me_inst, content);
+
+	return n < 0 ? (int)n : 0;
 }
 
 /* Baseline OMCI is stop-and-wait: one request per ONU is in flight and a lost
@@ -451,6 +462,7 @@ static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool rese
 {
 	struct omci_req r;
 	uint16_t seq = ctx->omci_tid_seq;
+	ssize_t n;
 
 	if (!omci_prov_req(onu, &r)) {
 		bool ok = onu->prov_phase == OMCI_PROV_CONFIG && !onu->prov_failed;
@@ -471,10 +483,16 @@ static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool rese
 	if (resend) {
 		/* Same transaction ID, so a slow ONU cannot answer twice */
 		ctx->omci_tid_seq = (uint16_t)(onu->prov_tid - 1U);
-		(void)omci_send_pdu(ctx, onu->omci_gem, r.type, r.me_class, r.me_inst, r.c);
+	}
+	n = omci_send_frame(ctx, onu->omci_gem, r.type, r.me_class, r.me_inst, r.c);
+	ctx->omci_tx.provision_attempts++;
+	if (n != (ssize_t)sizeof(struct zx201_omci_frame)) {
+		ctx->omci_tx.provision_errors++;
+		ctx->omci_tx.last_errno = n < 0 ? (uint32_t)-n : EIO;
+	}
+	if (resend) {
 		ctx->omci_tid_seq = seq;
 	} else {
-		(void)omci_send_pdu(ctx, onu->omci_gem, r.type, r.me_class, r.me_inst, r.c);
 		onu->prov_tid = (uint16_t)(ctx->omci_tid_seq | 0x8000U);
 		onu->prov_resends = 0U;
 	}

@@ -108,6 +108,8 @@ static struct zx201_omci_frame rxq[64];
 static unsigned int rxn;
 static int rx_error;
 static bool rx_short;
+static int tx_error;
+static bool tx_short;
 
 static void put_le32_bytes(uint32_t *dst_le, uint32_t val)
 {
@@ -417,6 +419,12 @@ static ssize_t sim_send(int fd, const void *buf, size_t n, int flags)
 	(void)fd;
 	(void)flags;
 	assert(n == sizeof(f));
+	if (tx_error) {
+		errno = tx_error;
+		return -1;
+	}
+	if (tx_short)
+		return (ssize_t)n - 1;
 	memcpy(&f, buf, n);
 	if (!slave.here || slave.st != 5U || ntohs(f.gem_be) != slave.id)
 		return (ssize_t)n;
@@ -534,6 +542,8 @@ static void reset_sim_hw(void)
 	rxn = 0;
 	rx_error = 0;
 	rx_short = false;
+	tx_error = 0;
+	tx_short = false;
 	sim_periph_ready = true;
 	sim_lease_expire_next = false;
 	sim_last_lease_ms = 0;
@@ -737,6 +747,62 @@ static void test_omci_rx_counters(void)
 	assert(rx->responses == 2U && rx->provision_matches == 1U);
 }
 
+static void test_omci_tx_counters(void)
+{
+	const struct fttr_omci_tx *tx = &ctx.omci_tx;
+	struct fttr_onu *o = &ctx.onus[0];
+	const unsigned int errors[] = { 0, EAGAIN, EBADF, EIO };
+
+	for (unsigned int i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+		unsigned int err = errors[i];
+		uint16_t tid, seq;
+
+		reset_sim_hw();
+		o->present = o->online = true;
+		o->state = ONU_STATE_O5_OPERATION;
+		o->auth_state = FTTR_AUTH_OPEN;
+		ctx.cfg.loid_mode = FTTR_LOID_LEGACY;
+		if (err == EBADF)
+			ctx.omci_sock = -1;
+		tx_error = err == EAGAIN ? EAGAIN : 0;
+		tx_short = err == EIO;
+		assert(!tx->provision_attempts && !tx->provision_errors && !tx->last_errno);
+
+		/* Same Reset timeout whether the socket accepted the frame or not. */
+		assert(omci_olt_provision_onu(&ctx, o) == 0);
+		tid = o->prov_tid;
+		seq = ctx.omci_tid_seq;
+		for (unsigned int j = 0; j <= OMCI_RESENDS; j++) {
+			assert(o->prov_tid == tid && ctx.omci_tid_seq == seq);
+			assert(o->prov_phase == OMCI_PROV_RESET);
+			assert(tx->provision_attempts == j + 1U);
+			assert(tx->provision_errors == (err ? j + 1U : 0U));
+			assert(tx->last_errno == err);
+			sim_usleep(OMCI_TIMEOUT_SLOW_MS * 1000U);
+			assert(omci_olt_provision_tick(&ctx) == (j < OMCI_RESENDS));
+		}
+		assert(o->prov_phase == OMCI_PROV_IDLE && o->omci_timeouts == 1U);
+		assert(!ctx.omci_rx.socket_errors && !ctx.omci_rx.socket_frames);
+
+		/* Polls are independent, and a successful new run keeps the totals. */
+		assert(omci_olt_poll_onu_telemetry(&ctx, o) == (err == EBADF ? -EBADF : -tx_error));
+		assert(tx->provision_attempts == OMCI_RESENDS + 1U);
+		ctx.omci_sock = 9;
+		tx_error = 0;
+		tx_short = false;
+		slave.here = true;
+		slave.st = 5U;
+		assert(omci_olt_provision_onu(&ctx, o) == 0);
+		assert(rxn == 1U);
+		slave.here = false;
+		omci_olt_handle_rx(&ctx);
+		assert(o->prov_phase == OMCI_PROV_UPLOAD && ctx.omci_rx.provision_matches == 1U);
+		assert(tx->provision_attempts == OMCI_RESENDS + 3U);
+		assert(tx->provision_errors == (err ? OMCI_RESENDS + 1U : 0U));
+		assert(tx->last_errno == err);
+	}
+}
+
 static void run_daemon_loop(int steps)
 {
 	for (int s = 0; s < steps; s++) {
@@ -848,6 +914,7 @@ int main(void)
 	test_standby_and_hot_activation();
 	test_laser_lease_and_shutoff();
 	test_omci_rx_counters();
+	test_omci_tx_counters();
 	test_ranging_loid_omci_stats_and_hwdba();
 	cleanup_sysfs_dir();
 	printf("test_fpga132_olt: all passed\n");

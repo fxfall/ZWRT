@@ -621,6 +621,17 @@ static void fttr_status_omci_rx(struct blob_buf *b)
 	blobmsg_close_table(b, t);
 }
 
+static void fttr_status_omci_tx(struct blob_buf *b)
+{
+	const struct fttr_omci_tx *tx = &g_ctx.omci_tx;
+	void *t = blobmsg_open_table(b, "omci_tx");
+
+	blobmsg_add_u64(b, "provision_attempts", tx->provision_attempts);
+	blobmsg_add_u64(b, "provision_errors", tx->provision_errors);
+	blobmsg_add_u32(b, "last_errno", tx->last_errno);
+	blobmsg_close_table(b, t);
+}
+
 static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			    struct ubus_request_data *req, const char *method,
 			    struct blob_attr *msg)
@@ -797,6 +808,7 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	blobmsg_add_u32(&b, "online_count", online_cnt);
 	/* Keep the original prefix for readers with a fixed status buffer. */
 	fttr_status_omci_rx(&b);
+	fttr_status_omci_tx(&b);
 
 	return ubus_send_reply(ctx, req, b.head);
 }

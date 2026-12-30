@@ -831,11 +831,21 @@ struct fttr_omci_rx {
 	uint64_t provision_matches;	/* subset matching the pending transaction */
 };
 
+/* Process totals for provisioning requests (including retries), not polls.
+ * A full socket write does not imply delivery on the optical link.
+ */
+struct fttr_omci_tx {
+	uint64_t provision_attempts;
+	uint64_t provision_errors;
+	uint32_t last_errno;		/* last failure, zero until then, EIO for short write */
+};
+
 struct fttr_ctx {
 	int periph_fd;
 	int omci_sock;
 	int omci_ifindex;
 	struct fttr_omci_rx omci_rx;
+	struct fttr_omci_tx omci_tx;
 	uint8_t host_mac[6];
 	bool hw_ready;
 	bool laser_on;
