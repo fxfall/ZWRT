@@ -672,6 +672,15 @@ function uci_conf() {
 function watch() {
 	let used, changed;
 
+	/* connect() sets up uloop signal handlers, but this loop does not
+	 * run uloop. Let procd stop us before the init script calls down. */
+	signal('TERM', 'default');
+	signal('INT', 'default');
+
+	/* ucode caches the family list on the first netlink request. */
+	while (!length(glob('/sys/class/ieee80211/*/index')))
+		sleep(PERIOD * 1000);
+
 	while (true) {
 		const want = uci_conf();
 		const now = clock(true)[0];
