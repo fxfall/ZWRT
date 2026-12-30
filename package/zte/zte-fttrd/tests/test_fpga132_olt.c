@@ -768,24 +768,27 @@ static void test_omci_tx_counters(void)
 		tx_short = err == EIO;
 		assert(!tx->provision_attempts && !tx->provision_errors && !tx->last_errno);
 
-		/* Same Reset timeout whether the socket accepted the frame or not. */
+		/* All attempts use the same timer. Only a sent Reset can time out. */
 		assert(omci_olt_provision_onu(&ctx, o) == 0);
 		tid = o->prov_tid;
 		seq = ctx.omci_tid_seq;
 		for (unsigned int j = 0; j <= OMCI_RESENDS; j++) {
 			assert(o->prov_tid == tid && ctx.omci_tid_seq == seq);
 			assert(o->prov_phase == OMCI_PROV_RESET);
+			assert(o->prov_resends == j && o->prov_sent == (err ? 0U : j + 1U));
 			assert(tx->provision_attempts == j + 1U);
 			assert(tx->provision_errors == (err ? j + 1U : 0U));
 			assert(tx->last_errno == err);
 			sim_usleep(OMCI_TIMEOUT_SLOW_MS * 1000U);
 			assert(omci_olt_provision_tick(&ctx) == (j < OMCI_RESENDS));
 		}
-		assert(o->prov_phase == OMCI_PROV_IDLE && o->omci_timeouts == 1U);
+		assert(o->prov_phase == OMCI_PROV_IDLE && o->omci_timeouts == (err ? 0U : 1U));
 		assert(!ctx.omci_rx.socket_errors && !ctx.omci_rx.socket_frames);
 
 		/* Polls are independent, and a successful new run keeps the totals. */
-		assert(omci_olt_poll_onu_telemetry(&ctx, o) == (err == EBADF ? -EBADF : -tx_error));
+		o->telemetry_turn = 1U;
+		assert(omci_olt_poll_onu_telemetry(&ctx, o) == -(int)err);
+		assert(o->sync_unanswered == (err ? 0U : 1U));
 		assert(tx->provision_attempts == OMCI_RESENDS + 1U);
 		ctx.omci_sock = 9;
 		tx_error = 0;
