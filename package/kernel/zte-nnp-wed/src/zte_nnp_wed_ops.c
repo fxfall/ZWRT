@@ -293,10 +293,11 @@ static int zte_nnp_wed_tx_ring_setup(struct mtk_wed_device *dev, int ring,
 {
 	struct zte_nnp_woe_band_ctx *bc = zte_wed_ring_to_band(dev, ring);
 	struct mtk_wed_ring *wr;
+	bool first_setup;
 	u32 reg_off;
 	int ret;
 
-	if (!bc || ring < 0 || ring >= MTK_WED_TX_QUEUES)
+	if (!bc || bc->wed != dev || ring < 0 || ring >= MTK_WED_TX_QUEUES)
 		return -EINVAL;
 	wr = &dev->tx_ring[ring];
 	if (wr->desc_phys == 0 || upper_32_bits(wr->desc_phys) != 0U ||
@@ -307,7 +308,6 @@ static int zte_nnp_wed_tx_ring_setup(struct mtk_wed_device *dev, int ring,
 	/* `CP-M3-04`: Populate `wr->reg_base` so `wed.c` `q->wed_regs` hits exact BAR0 ring! */
 	wr->reg_base = reg_off;
 	wr->wpdma = regs;
-	wr->flags |= MTK_WED_RING_CONFIGURED;
 
 	bc->tx_reg_off = reg_off;
 	bc->wfdma_tx_regs = regs;
@@ -346,6 +346,7 @@ static int zte_nnp_wed_tx_ring_setup(struct mtk_wed_device *dev, int ring,
 			      ZTE_WFDMA_RING_CIDX_OFF;
 	bc->wfdma_tx_rd_bus = bc->pcie_bar0_bus_base + reg_off +
 			      ZTE_WFDMA_RING_DIDX_OFF;
+	first_setup = !bc->tx_ring_ready;
 	bc->tx_ring_ready = true;
 
 	/* Ensure Wi-Fi chip's own WFDMA ring registers carry `desc_phys` & `size` */
@@ -359,9 +360,24 @@ static int zte_nnp_wed_tx_ring_setup(struct mtk_wed_device *dev, int ring,
 	zte_nnp_woe_hw_band_apply_rings(bc);
 	if (!reset || !bc->tx_seeded) {
 		ret = zte_nnp_woe_tx_band_seed(bc);
-		if (ret)
+		if (ret) {
+			if (first_setup)
+				bc->tx_ring_ready = false;
 			return ret;
+		}
 	}
+
+	wr->flags |= MTK_WED_RING_CONFIGURED;
+
+	/*
+	 * On single-HIF MT7996, WED may start with only RX configured
+	 * for a secondary PHY. Enable its newly seeded TX ring without
+	 * restarting the other bands or reopening the gates during SER.
+	 */
+	if (first_setup && !reset && READ_ONCE(bc->started) &&
+	    !READ_ONCE(bc->parent->ser_in_progress))
+		zte_nnp_woe_hw_band_set_enable(bc, true);
+
 	return 0;
 }
 
