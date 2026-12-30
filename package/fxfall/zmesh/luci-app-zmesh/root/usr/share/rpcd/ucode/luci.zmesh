@@ -3077,16 +3077,18 @@ function local_ap_ft() {
 		}
 		if (!opt_bool(radio, 'up', null, false))
 			continue;
-		/* Match sync-local-wifi's primary_ap: prefer default_<radio>,
-		 * otherwise take the first non-isolated user AP on the LAN. */
+		/* Prefer the default LAN AP, then the legacy ZMesh primary,
+		 * then the first non-isolated LAN AP. Ignore generated extras. */
+		const def = 'default_' + name, legacy = 'zmesh_ap_' + name;
 		let primary = null;
 		for (let vi in (radio.interfaces || [])) {
 			const cfg = vi.config || {};
 			const net = type(cfg.network) == 'array' ? join(' ', cfg.network) : cfg.network;
-			if (cfg.mode != 'ap' || (net && net != 'lan') || index(vi.section || '', 'zmesh_') == 0 ||
+			if (cfg.mode != 'ap' || (net && net != 'lan') ||
+			    (index(vi.section || '', 'zmesh_') == 0 && vi.section != legacy) ||
 			    opt_bool(cfg, 'disabled', null, false) || opt_bool(cfg, 'isolate', null, false))
 				continue;
-			if (!primary || vi.section == 'default_' + name)
+			if (!primary || vi.section == def || (vi.section == legacy && primary.section != def))
 				primary = vi;
 		}
 		if (!primary)

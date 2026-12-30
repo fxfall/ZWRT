@@ -84,7 +84,25 @@ const extra = { ifname: 'phy0-ap1', section: 'other', config: { mode: 'ap', netw
 bss[extra.ifname] = off;
 radios.radio0.interfaces = [ extra, a ];
 check('prefer default over a second LAN AP', true, 'local_bss', '0');
+extra.section = 'zmesh_ap_radio0';
+radios.radio0.interfaces = [ a, extra ];
+check('default takes precedence over legacy primary', true, 'local_bss', '0');
 a.section = 'custom';
+check('legacy primary precedes other LAN APs', false, 'local_bss', '0');
+extra.config.disabled = '1';
+check('skip disabled legacy primary', true, 'local_bss', '0');
+extra.config.disabled = '0';
+extra.config.isolate = true;
+check('skip isolated legacy primary', true, 'local_bss', '0');
+extra.config.isolate = false;
+radios.radio0.interfaces = [ extra ];
+check('legacy primary without another LAN AP', false, 'local_bss', '0');
+for (let section in [ 'zmesh_ap_radio1', 'zmesh_ac_0_radio0', 'zmesh_iot_radio0', 'zmesh_bss_1_radio0' ]) {
+	extra.section = section;
+	check('ignore non-primary ' + section, null, 'unavailable', '0');
+}
+extra.section = 'other';
+radios.radio0.interfaces = [ extra, a ];
 check('otherwise first eligible AP', false, 'local_bss', '0');
 extra.config.isolate = true;
 check('ignore isolated AP', true, 'local_bss', '0');
