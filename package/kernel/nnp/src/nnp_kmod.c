@@ -878,6 +878,12 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 										goto repost_rx_buf;
 									}
 								}
+								/* Check the wire VID before translating it for the bridge. */
+								if (unlikely(rx_dev == READ_ONCE(priv->pon_ndev) &&
+									     nnp_pon_should_drop_bcast_echo(priv, skb))) {
+									dev_kfree_skb_any(skb);
+									goto repost_rx_buf;
+								}
 								if (unlikely(rx_dev == READ_ONCE(priv->pon_ndev) &&
 									     priv->pon_has_vlan_rewrite)) {
 									if (nnp_pon_rx_vlan_fixup(priv, skb)) {
@@ -907,11 +913,6 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 									   rx_info.is_fttr_roam_punt ||
 									   rx_info.is_bridge_hairpin) {
 									skb->mark = rx_info.skb_mark;
-								}
-								if (unlikely(rx_dev == READ_ONCE(priv->pon_ndev) &&
-									     nnp_pon_should_drop_bcast_echo(priv, skb))) {
-									dev_kfree_skb_any(skb);
-									goto repost_rx_buf;
 								}
 								if (unlikely(rx_info.is_wiretap_mirror ||
 									     m3 == NNP_WIRETAP_DEFAULT_TAG ||
@@ -1161,9 +1162,6 @@ static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
 		}
 	}
 
-	if (unlikely(np->is_pon_port))
-		nnp_pon_record_bcast_tx(priv, skb);
-
 	if (unlikely(np->companion_tpid != 0U)) {
 		if (np->companion_tpid == 0x0701U) {
 			if (skb->len < ETH_HLEN + 4U ||
@@ -1211,6 +1209,11 @@ static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
 		if (skb_put_padto(skb, ETH_ZLEN))
 			return NETDEV_TX_OK;
 	}
+
+	/* A short ARP request returns from the OLT padded to ETH_ZLEN. */
+	if (unlikely(np->is_pon_port))
+		nnp_pon_record_bcast_tx(priv, skb);
+
 	dma = dma_map_single(priv->dev, skb->data, skb->len, DMA_TO_DEVICE);
 	if (dma_mapping_error(priv->dev, dma)) {
 		dev_kfree_skb_any(skb);
