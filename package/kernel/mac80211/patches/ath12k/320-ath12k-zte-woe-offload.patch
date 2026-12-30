@@ -911,12 +911,11 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	spin_unlock_bh(&ar->ab->base_lock);
  
-@@ -6754,6 +6791,8 @@ static int ath12k_mac_handle_link_sta_st
+@@ -6754,6 +6791,7 @@ static int ath12k_mac_handle_link_sta_st
  				    arsta->addr);
  			goto exit;
  		}
 +		ath12k_woe_peer_reserve_tids(arvif, arsta->addr);
-+		ath12k_woe_peer_route(arvif, arsta->addr, true);
  
  		if (ath12k_wmi_supports_6ghz_cc_ext(ar) &&
  		    arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA) {
@@ -1146,7 +1145,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	struct ieee80211_key_conf *keys[WMI_MAX_KEY_INDEX + 1];
 --- /dev/null
 +++ b/drivers/net/wireless/ath/ath12k/woe.c
-@@ -0,0 +1,981 @@
+@@ -0,0 +1,1070 @@
 +// SPDX-License-Identifier: BSD-3-Clause-Clear
 +/*
 + * ZTE ZX279133 Stock Direct WOE client (REO8 + TCL3/WBM4) for ath12k.
@@ -1262,6 +1261,9 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	if (ret)
 +		ath12k_warn(ab, "WOE REO peer %pM vdev %u route %#x failed: %d\n",
 +			    addr, arvif->vdev_id, route, ret);
++	else
++		ath12k_info(ab, "WOE route %s %pM vdev %u -> %#x\n",
++			    enable ? "on" : "off", addr, arvif->vdev_id, route);
 +}
 +
 +void *ath12k_woe_rx_buffer(struct ath12k_base *ab, u32 cookie, dma_addr_t *dma)
@@ -1460,13 +1462,80 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	return tid->state == ATH12K_WOE_TID_READY ? tid->rx_generation : 0;
 +}
 +
++static void ath12k_woe_tid_route_on(struct ath12k_woe *woe, unsigned int group)
++{
++	struct ath12k_base *ab = woe->ab;
++	struct ath12k_woe_tid *tid = &woe->tids[group];
++	struct ath12k_peer *peer = NULL;
++	struct ath12k *ar;
++	u8 addr[ETH_ALEN];
++	u32 route;
++	bool ready = false;
++	const char *why = "state";
++	int ret, i;
++
++	spin_lock_bh(&ab->base_lock);
++	if (!woe->tids_enabled || tid->state != ATH12K_WOE_TID_READY ||
++	    tid->peer.bssid) {
++		why = "state";
++	} else {
++		peer = ath12k_peer_find(ab, tid->peer.vdev_id, tid->peer.mac);
++		if (!peer)
++			why = "no-peer";
++		else if (!peer->sta || peer->mlo)
++			why = "sta/mlo";
++		else if (!peer->is_authorized)
++			why = "unauth";
++		else if (!peer->woe_pairwise_key)
++			why = "nokey";
++		else if (peer->woe_tid_group != group + 1)
++			why = "tid-group";
++		else {
++			ether_addr_copy(addr, peer->addr);
++			ready = true;
++		}
++	}
++	spin_unlock_bh(&ab->base_lock);
++	if (!ready) {
++		ath12k_info(ab, "WOE route on skip tid %u (%s): state=%u pdev=%u vdev=%u woe_tid=%u\n",
++			    group, why, tid->state, tid->peer.pdev_id,
++			    tid->peer.vdev_id, peer ? peer->woe_tid_group : 0);
++		return;
++	}
++	for (i = 0, ar = NULL; i < ab->num_radios; i++) {
++		struct ath12k *cand = ab->pdevs[i].ar;
++
++		if (cand && cand->pdev &&
++		    cand->pdev->pdev_id == tid->peer.pdev_id) {
++			ar = cand;
++			break;
++		}
++	}
++	if (!ar) {
++		ath12k_info(ab, "WOE route on skip tid %u: no ar for pdev %u\n",
++			    group, tid->peer.pdev_id);
++		return;
++	}
++	route = HAL_RX_MSDU_DESC_REO_DEST_IND_SW8 << 1;
++	ret = ath12k_wmi_set_peer_param(ar, addr, tid->peer.vdev_id,
++					WMI_PEER_SET_DEFAULT_ROUTING, route);
++	if (ret)
++		ath12k_warn(ab, "WOE REO peer %pM vdev %u route %#x failed: %d\n",
++			    addr, tid->peer.vdev_id, route, ret);
++	else
++		ath12k_info(ab, "WOE route on (tid %u ready) %pM vdev %u -> %#x\n",
++			    group, addr, tid->peer.vdev_id, route);
++}
++
 +static void ath12k_woe_tid_work(struct work_struct *work)
 +{
 +	struct ath12k_woe *woe = container_of(to_delayed_work(work), struct ath12k_woe, tid_work);
 +	struct ath12k_base *ab = woe->ab;
 +	unsigned int group;
++	DECLARE_BITMAP(route_mask, ATH12K_WOE_TID_GROUPS);
 +	bool retry = false;
 +
++	bitmap_zero(route_mask, ATH12K_WOE_TID_GROUPS);
 +	spin_lock_bh(&ab->base_lock);
 +	for (group = 0; woe->tids_enabled && group < ARRAY_SIZE(woe->tids); group++) {
 +		struct ath12k_woe_tid *tid = &woe->tids[group];
@@ -1485,8 +1554,10 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +			ret = woe->ops->tid_set(woe->lease, group, &peer, ap_dev);
 +		dev_put(ap_dev);
 +		if (ret && ret != previous)
-+			ath12k_warn(ab, "WOE TID group %u %s failed: %d\n", group,
-+				    state == ATH12K_WOE_TID_PENDING ? "set" : "clear", ret);
++			ath12k_warn(ab, "WOE TID group %u %s (%s vdev %u peer %u %pM) failed: %d\n",
++				    group, state == ATH12K_WOE_TID_PENDING ? "set" : "clear",
++				    peer.bssid ? "AP" : "STA", peer.vdev_id, peer.peer_id,
++				    peer.mac, ret);
 +		spin_lock_bh(&ab->base_lock);
 +		if (tid->state != state)
 +			continue;
@@ -1498,13 +1569,20 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +				ath12k_dp_tx_put_bank_profile(&ab->dp, tid->peer.bank_id);
 +				tid->bank_held = false;
 +			}
-+			tid->state = state == ATH12K_WOE_TID_PENDING ?
-+				ATH12K_WOE_TID_READY : ATH12K_WOE_TID_FREE;
++			if (state == ATH12K_WOE_TID_PENDING) {
++				tid->state = ATH12K_WOE_TID_READY;
++				if (!peer.bssid)
++					set_bit(group, route_mask);
++			} else {
++				tid->state = ATH12K_WOE_TID_FREE;
++			}
 +		}
 +	}
 +	if (retry && woe->tids_enabled)
 +		queue_delayed_work(system_dfl_wq, &woe->tid_work, HZ);
 +	spin_unlock_bh(&ab->base_lock);
++	for_each_set_bit(group, route_mask, ATH12K_WOE_TID_GROUPS)
++		ath12k_woe_tid_route_on(woe, group);
 +}
 +
 +void ath12k_woe_peer_reserve_tids(struct ath12k_link_vif *arvif, const u8 *addr)
@@ -1521,7 +1599,12 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	if (!woe || !woe->tids_enabled)
 +		goto out;
 +	peer = ath12k_peer_find(ab, arvif->vdev_id, addr);
-+	if (!peer || peer->woe_tid_group || peer->mlo ||
++	if (!peer) {
++		ath12k_info(ab, "WOE TID reserve: peer %pM vdev %u not present\n",
++			    addr, arvif->vdev_id);
++		goto out;
++	}
++	if (peer->woe_tid_group || peer->mlo ||
 +	    (peer->sta && (!peer->is_authorized || !peer->woe_pairwise_key)))
 +		goto out;
 +	if (ab->dp.peer_metadata_ver != ATH12K_PEER_METADATA_V1B ||
@@ -1553,6 +1636,9 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +		tid->rx_generation = tid->peer.generation;
 +		peer->woe_tid_group = group + 1;
 +		tid->state = ATH12K_WOE_TID_PENDING;
++		ath12k_info(ab, "WOE TID group %u reserved for %s %pM vdev %u peer %u\n",
++			    group, peer->sta ? "STA" : "AP", peer->addr,
++			    peer->vdev_id, peer->peer_id);
 +		tid->peer.bssid = !peer->sta;
 +		tid->peer.peer_id = peer->peer_id;
 +		tid->peer.vdev_id = peer->vdev_id;
@@ -1593,6 +1679,8 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	lockdep_assert_held(&ab->base_lock);
 +	if (!id)
 +		return;
++	ath12k_info(ab, "WOE TID group %u release (%s vdev %u %pM)\n", id - 1,
++		    peer->sta ? "STA" : "AP", peer->vdev_id, peer->addr);
 +	peer->woe_tid_group = 0;
 +	if (!woe || !woe->tids_enabled)
 +		return;
