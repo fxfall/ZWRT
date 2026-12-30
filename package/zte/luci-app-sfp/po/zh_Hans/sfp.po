@@ -54,6 +54,18 @@ msgstr "应用 SFP 速率配置失败。"
 msgid "Failed to save speed setting."
 msgstr "保存速率配置失败。"
 
+msgid "Apply or revert pending SFP changes before setting the speed."
+msgstr "请先应用或撤销尚未保存的 SFP 更改，再设置速率。"
+
+msgid "Cannot update the SFP configuration. The speed was not changed."
+msgstr "无法更新 SFP 配置，速率未更改。"
+
+msgid "The speed was applied but could not be saved. Check storage and try again."
+msgstr "速率已生效，但配置未能保存。请检查存储空间和写入权限后重试。"
+
+msgid "The speed was applied but not saved. Review the new pending SFP changes first."
+msgstr "速率已生效，但配置尚未保存。请先检查刚才产生的 SFP 待应用更改。"
+
 msgid "SFP speed for %s set to %s."
 msgstr "网口 %s 的 SFP 速率已设置为 %s。"
 

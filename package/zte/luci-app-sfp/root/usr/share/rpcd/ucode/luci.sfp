@@ -503,14 +503,28 @@ const methods = {
 			if (!(mode in allowed))
 				return { ok: false, error: 'Selected speed mode is not supported by current SFP module' };
 
+			// Stage only in this cursor. Don't commit someone else's UCI edits
+			// or persist a speed that the driver rejected.
+			let cur = cursor();
+			let pending = cur.changes('sfp');
+			if (length(pending?.sfp))
+				return { ok: false, error: 'Apply or revert pending SFP changes before setting the speed.' };
+			if (!pending || !cur.set('sfp', ifname, 'port') || !cur.set('sfp', ifname, 'mode', mode))
+				return { ok: false, error: 'Cannot update the SFP configuration. The speed was not changed.' };
+
 			let rc = system([ APPLY_BIN, ifname, mode ]);
 			if (rc != 0)
 				return { ok: false, ifname: ifname, mode: mode, rc: rc, error: 'Failed to apply speed via ethtool (exit ' + rc + ')' };
 
-			let cur = cursor();
-			cur.set('sfp', ifname, 'port');
-			cur.set('sfp', ifname, 'mode', mode);
-			cur.commit('sfp');
+			// ethtool may take a while. Check again using a cursor that
+			// doesn't see our own in-memory changes.
+			let late = cursor().changes('sfp');
+			if (length(late?.sfp))
+				return { ok: false, ifname: ifname, mode: mode, applied: true,
+					error: 'The speed was applied but not saved. Review the new pending SFP changes first.' };
+			if (!late || !cur.commit('sfp'))
+				return { ok: false, ifname: ifname, mode: mode, applied: true,
+					error: 'The speed was applied but could not be saved. Check storage and try again.' };
 
 			return { ok: true, ifname: ifname, mode: mode };
 		}

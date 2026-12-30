@@ -4,11 +4,13 @@ include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=SFP / SFP+ Optical Port Info & Speed Control
 LUCI_DESCRIPTION:=View SFP/SFP+ module EEPROM, DDM optical telemetry, hardware signal pins, and configure port link speed (10G priority) on SFP-capable ZTE boards.
-LUCI_DEPENDS:=+luci-base +ethtool +ucode-mod-fs +ucode-mod-uci @TARGET_zte @(TARGET_zte_zx279132_DEVICE_zte_g100||TARGET_DEVICE_zte_zx279132_DEVICE_zte_g100||TARGET_zte_zx279132_DEVICE_zte_g100-nowifi||TARGET_DEVICE_zte_zx279132_DEVICE_zte_g100-nowifi||TARGET_zte_zx279133_DEVICE_zte_zxslc-sr7420||TARGET_DEVICE_zte_zx279133_DEVICE_zte_zxslc-sr7420)
+# The ZX279132-based G100 shares the zx279133 build subtarget.
+LUCI_DEPENDS:=+luci-base +ethtool +ucode-mod-fs +ucode-mod-uci @TARGET_zte \
+	@(TARGET_zte_zx279133_DEVICE_zte_g100||TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100||TARGET_zte_zx279133_DEVICE_zte_zxslc-sr7420||TARGET_DEVICE_zte_zx279133_DEVICE_zte_zxslc-sr7420)
 LUCI_PKGARCH:=all
 
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-only
 
 define Package/luci-app-sfp/conffiles

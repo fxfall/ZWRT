@@ -162,7 +162,7 @@ return view.extend({
 					return callSfpSetSpeed(port.ifname, data.sfp.mode);
 				}).then(function(res) {
 					if (!res || !res.ok)
-						throw new Error((res && res.error) ? res.error : _('Failed to apply SFP speed setting.'));
+						throw new Error((res && res.error) ? _(res.error) : _('Failed to apply SFP speed setting.'));
 					ui.hideModal();
 					ui.addTimeLimitedNotification(null,
 						E('p', _('SFP speed for %s set to %s.').format(port.ifname, modeLabel(data.sfp.mode))),
