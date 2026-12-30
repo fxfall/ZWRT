@@ -607,6 +607,15 @@ ZMESHD_FUNC uint16_t host_next_mid(void *host_ctx)
 	return st->mid_seq;
 }
 
+/* The module ABI takes opaque pointers. Keep the daemon callback typed. */
+static void host_report_wids(void *ctx, const uint8_t node_al[6], const void *report)
+{
+	struct zmeshd_state *st = ctx;
+
+	if (st && st->on_wids_report_fn)
+		st->on_wids_report_fn(st, node_al, report);
+}
+
 ZMESHD_FUNC void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *host)
 {
 	uint64_t now_ms = zmesh_mono_ms();
@@ -643,7 +652,7 @@ ZMESHD_FUNC void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_a
 	host->get_node_cred = host_get_node_cred;
 	host->is_node_unbound = host_is_node_unbound;
 	if (st->on_wids_report_fn)
-		host->report_wids = (void (*)(void *, const uint8_t *, const void *))st->on_wids_report_fn;
+		host->report_wids = host_report_wids;
 
 	(void)snprintf(host->bridge_if, sizeof(host->bridge_if), "%.31s", st->bridge);
 	host->is_agent_role = (st->role == ZMESH_ROLE_AGENT);
