@@ -1864,7 +1864,7 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 			return;
 		var startClientX = 0, startClientY = 0, startPt = null, startRect = null;
 		var moved = false, active = false, timer = null, ghost = null;
-		var pointerId = null, moveThreshold = 4, touchMode = false;
+		var pointerId = null, touchId = null, moveThreshold = 4, touchMode = false;
 		hit.style.cursor = 'grab';
 		hit.style.touchAction = 'none';
 		function cancelTimer() {
@@ -1894,6 +1894,7 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 			window.removeEventListener('pointermove', onPointerMove);
 			window.removeEventListener('pointerup', onPointerUp);
 			window.removeEventListener('pointercancel', onPointerUp);
+			window.removeEventListener('touchstart', onExtraTouch, true);
 			window.removeEventListener('touchmove', onTouchMove);
 			window.removeEventListener('touchend', onTouchEnd);
 			window.removeEventListener('touchcancel', onTouchEnd);
@@ -1953,7 +1954,7 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 			ghost.setAttribute('x', String(nx));
 			ghost.setAttribute('y', String(ny));
 		}
-		function finish() {
+		function finish(commit) {
 			if (!active)
 				return;
 			cleanup();
@@ -1963,7 +1964,7 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 			var dy = Number(hit.getAttribute('y')) - startRect.y;
 			hit.setAttribute('x', String(startRect.x));
 			hit.setAttribute('y', String(startRect.y));
-			if (moved && typeof opts.onRoomMoved === 'function' && (Math.abs(dx) > 1 || Math.abs(dy) > 1))
+			if (commit && moved && typeof opts.onRoomMoved === 'function' && (Math.abs(dx) > 1 || Math.abs(dy) > 1))
 				opts.onRoomMoved(rid, dx, dy);
 		}
 		function onPointerMove(ev) {
@@ -1974,16 +1975,16 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 				ev.preventDefault();
 		}
 		function onPointerUp(ev) {
-			if (!active || touchMode || (ev && ev.pointerId != null && pointerId != null && ev.pointerId !== pointerId))
+			if (!active || touchMode || (ev.pointerId != null && pointerId != null && ev.pointerId !== pointerId))
 				return;
-			finish();
+			finish(ev.type === 'pointerup');
 		}
 		function onDown(ev) {
 			/* Chromium ignores touch-action on SVG child shapes, so touch drags
 			 * are handled by non-passive touch listeners to stop scroll takeover. */
 			if (ev.pointerType === 'touch')
 				return;
-			if (activeTopoDrag || (ev.button !== undefined && ev.button !== 0))
+			if (active || activeTopoDrag || (ev.button !== undefined && ev.button !== 0))
 				return;
 			pointerId = ev.pointerId != null ? ev.pointerId : null;
 			begin(ev.clientX, ev.clientY, false);
@@ -1996,11 +1997,19 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 			if (ev.cancelable)
 				ev.preventDefault();
 		}
+		/* A second finger anywhere cancels this single-touch gesture. A
+		 * touchcancel or a different contact must never save the preview. */
+		function onExtraTouch(ev) {
+			if (ev.touches.length > 1)
+				finish(false);
+		}
 		function onTouchStart(ev) {
-			if (activeTopoDrag || !ev.touches || ev.touches.length !== 1)
+			if (active || activeTopoDrag || !ev.touches || ev.touches.length !== 1)
 				return;
 			var t = ev.touches[0];
+			touchId = t.identifier;
 			begin(t.clientX, t.clientY, true);
+			window.addEventListener('touchstart', onExtraTouch, true);
 			window.addEventListener('touchmove', onTouchMove, { passive: false });
 			window.addEventListener('touchend', onTouchEnd);
 			window.addEventListener('touchcancel', onTouchEnd);
@@ -2008,17 +2017,22 @@ function renderFloorplanTopologySvg(nodes, onSelectNode, opts) {
 				ev.preventDefault();
 		}
 		function onTouchMove(ev) {
-			if (!active || !touchMode || !ev.touches || !ev.touches.length)
+			if (!active || !touchMode)
 				return;
+			if (ev.touches.length !== 1 || ev.touches[0].identifier !== touchId) {
+				finish(false);
+				return;
+			}
 			var t = ev.touches[0];
 			move(t.clientX, t.clientY);
 			if (ev.cancelable)
 				ev.preventDefault();
 		}
-		function onTouchEnd() {
+		function onTouchEnd(ev) {
 			if (!active || !touchMode)
 				return;
-			finish();
+			finish(ev.type === 'touchend' && ev.touches.length === 0 &&
+				ev.changedTouches.length === 1 && ev.changedTouches[0].identifier === touchId);
 		}
 		hit.addEventListener('pointerdown', onDown);
 		hit.addEventListener('touchstart', onTouchStart, { passive: false });
