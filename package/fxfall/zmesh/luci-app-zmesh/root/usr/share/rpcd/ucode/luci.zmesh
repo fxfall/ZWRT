@@ -6061,6 +6061,7 @@ const methods = {
 				'zmesh.fp.groups.v1': true
 			};
 
+			const data = {};
 			const max_value_len = (k) => (k == 'zmesh.fp.custom.v1') ? 650000 : 60000;
 			const accept = (src) => {
 				if (type(src) != 'object')
@@ -6074,7 +6075,6 @@ const methods = {
 				}
 			};
 
-			let data = {};
 			if (type(p.replace) == 'object') {
 				accept(p.replace);
 			} else {
