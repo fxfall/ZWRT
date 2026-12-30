@@ -1300,10 +1300,12 @@ ZMESHD_FUNC void set_node_cred(struct zmeshd_state *st,
 	st->creds[free_idx].cred.port = port ? port : 80U;
 	(void)snprintf(st->creds[free_idx].cred.username,
 		       sizeof(st->creds[free_idx].cred.username),
-		       "%s", (user && user[0]) ? user : st->default_user);
+		       "%.*s", (int)sizeof(st->creds[free_idx].cred.username) - 1,
+		       (user && user[0]) ? user : st->default_user);
 	(void)snprintf(st->creds[free_idx].cred.password,
 		       sizeof(st->creds[free_idx].cred.password),
-		       "%s", pass ? pass : st->default_pass);
+		       "%.*s", (int)sizeof(st->creds[free_idx].cred.password) - 1,
+		       pass ? pass : st->default_pass);
 	st->creds[free_idx].cred.has_explicit = true;
 }
 
