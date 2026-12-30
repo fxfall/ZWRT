@@ -931,6 +931,13 @@ static unsigned int wsc_band_intents(struct zmeshd_state *st, unsigned int band,
 	return hb->bss_count;
 }
 
+/* EasyMesh WDS is independent of the optional 802.11s profile. */
+static uint8_t primary_map_role(const struct zmeshd_state *st)
+{
+	return st->bh_policy == ZMESH_BH_MODE_WIRED ? ZMESH_MAP_FRONTHAUL :
+		(ZMESH_MAP_FRONTHAUL | ZMESH_MAP_BACKHAUL);
+}
+
 static bool wsc_m2_per_band(struct zmeshd_state *st, const uint8_t src_mac[6],
 			    const uint8_t ruid[6], uint16_t mid,
 			    const struct zmesh_tlv_index *tlvs)
@@ -1296,8 +1303,7 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 	if (nidx >= 0 && with_acl)
 		st->node_renew[nidx].acl = true;
 
-	/* EasyMesh Multi-AP Backhaul BSS (0x60 = FH|BH) when wireless/auto backhaul is enabled */
-	st->wsc_sess.map_bss_flags = (st->bh_policy != ZMESH_BH_MODE_WIRED) ? 0x60U : 0x20U;
+	st->wsc_sess.map_bss_flags = primary_map_role(st);
 
 	if (wsc_m2_per_band(st, src_mac, ruid, mid, tlvs)) {
 		wsc_m2_sent(st, src_mac, widx, bands);
@@ -1771,6 +1777,7 @@ ZMESHD_FUNC bool broadcast_autocfg_renew(struct zmeshd_state *st)
  */
 ZMESHD_FUNC void renew_profile_loaded(struct zmeshd_state *st)
 {
+	const uint8_t map_role = primary_map_role(st);
 	uint32_t crc = 0xFFFFFFFFU, crc_all, crc_bh, crc_acl, pol;
 	bool changed;
 	size_t i;
@@ -1783,6 +1790,8 @@ ZMESHD_FUNC void renew_profile_loaded(struct zmeshd_state *st)
 		crc = nr_crc32_step(crc, p->passphrase, sizeof(p->passphrase));
 		crc = nr_crc32_step(crc, &p->akm_mask, sizeof(p->akm_mask));
 	}
+	/* Every WSC agent gets this role, even without the 802.11s extension. */
+	crc = nr_crc32_step(crc, &map_role, sizeof(map_role));
 	crc_all = !st->fh_cfg.zte_acd ? crc :
 		  nr_crc32_step(0xFFFFFFFFU, &st->fh, sizeof(st->fh));
 	crc_bh = nr_crc32_step(0xFFFFFFFFU, &st->bh, sizeof(st->bh));

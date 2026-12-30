@@ -429,6 +429,7 @@ static void test_m2_multi(void)
 		(void)snprintf(in[i].passphrase, sizeof(in[i].passphrase), "pass-%u-xyz", i);
 		in[i].akm_mask = ZMESH_AKM_PSK2;
 	}
+	reg->map_bss_flags = 0x60U; /* WDS on Home, not on Guest or IoT */
 	assert(zmesh_wsc_build_m2_tlvs(reg, ruid, in, 3U, 0x01U, NULL, tl, 2560U, &tl_len) == ZMESH_OK);
 	assert(tl_len > 1470U);  /* three BSS do not fit one frame: sent fragmented */
 	/* Walk TLVs: radio id, 3 x WSC in order, EOM last */
@@ -436,6 +437,8 @@ static void test_m2_multi(void)
 	p = 9U;
 	while (p + 3U <= tl_len) {
 		uint16_t l = (uint16_t)((tl[p + 1] << 8) | tl[p + 2]);
+		const uint8_t *map;
+		uint16_t ml = 0U;
 
 		assert(p + 3U + l <= tl_len);
 		if (tl[p] == ZMESH_TLV_EOM) {
@@ -447,6 +450,9 @@ static void test_m2_multi(void)
 		assert(zmesh_wsc_parse_m2_tlv(enr, tl + p + 3U, l, &out) == ZMESH_OK);
 		assert(n < 3U && strcmp(out.ssid, names[n]) == 0);
 		assert(strcmp(out.passphrase, in[n].passphrase) == 0);
+		map = m2_attr(enr->scratch, sizeof(enr->scratch), 0x1049U, &ml);
+		assert(map && ml == 6U && memcmp(map, "\x00\x37\x2a\x06\x01", 5U) == 0);
+		assert(map[5] == (n == 0U ? 0x60U : 0x20U));
 		n++;
 		p += 3U + l;
 	}

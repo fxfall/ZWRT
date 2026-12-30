@@ -92,6 +92,10 @@ struct zmesh_btm_report_ev {
 #define ZMESH_BH_MODE_AUTO     1U	/* wireless while there is no wired path */
 #define ZMESH_BH_MODE_WIRELESS 2U
 
+/* WFA Multi-AP roles in the BSS ConfigData of a WSC M2. */
+#define ZMESH_MAP_FRONTHAUL 0x20U
+#define ZMESH_MAP_BACKHAUL  0x40U
+
 struct zmesh_wsc_backhaul {
 	bool    present;
 	uint8_t mode;
