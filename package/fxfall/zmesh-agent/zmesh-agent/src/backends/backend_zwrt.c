@@ -3535,6 +3535,76 @@ static bool read_radio_acl(const char *dev, size_t n_if, struct zmesh_wsc_acl *a
 	return acl->present;
 }
 
+/* Rebuilding a section discards both the user's MAC filter and the one
+ * hidden by write_acl(). Restore only the exact same managed profile.
+ * The old export is complete even when the radio inventory was full. */
+static __attribute__((noinline)) bool
+restore_vap_filter(const char *old, const char *sec, const char *dev,
+		   const struct zmesh_wire_ac_vap *vp, bool controller_acl)
+{
+	char header[72], net[24], line[256], key[32], val[256], op[16], dst[80];
+	const char *p, *start, *src;
+	bool managed = false, ap = false, device = false, ssid = false;
+	bool network = false, marked = false;
+	unsigned int pass;
+
+	(void)snprintf(header, sizeof(header), "\nconfig wifi-iface '%s'\n", sec);
+	start = strstr(old, header);
+	if (!start)
+		return true;
+	start += strlen(header);
+	if (vp->vlan_id)
+		(void)snprintf(net, sizeof(net), "zmesh_vlan_%u", (unsigned)vp->vlan_id);
+	else
+		(void)snprintf(net, sizeof(net), "lan");
+
+	/* UCI can put the identity and controller mark after the list. */
+	for (pass = 0U; pass < 2U; ++pass) {
+		src = marked ? "zmesh_acl_" : "";
+		for (p = start; *p == '\t'; ) {
+			size_t n = strcspn(p, "\n");
+			const char *opt;
+			if (n >= sizeof(line))
+				return false;
+			memcpy(line, p, n);
+			line[n] = '\0';
+			p += n;
+			if (*p)
+				++p;
+			if (sscanf(line, "%15s %31s %255[^\n]", op, key, val) != 3)
+				continue;
+			strip_quotes(val);
+			if (!pass) {
+				if (strcmp(op, "option") != 0)
+					continue;
+				if (!strcmp(key, "zmesh_managed")) managed = !strcmp(val, "1");
+				if (!strcmp(key, "mode")) ap = !strcmp(val, "ap");
+				if (!strcmp(key, "device")) device = !strcmp(val, dev);
+				if (!strcmp(key, "network")) network = !strcmp(val, net);
+				if (!strcmp(key, "ssid")) ssid = !strcmp(val, vp->ssid);
+				if (!strcmp(key, "zmesh_acl")) marked = val[0] != '\0';
+				continue;
+			}
+			if (strncmp(key, src, strlen(src)))
+				continue;
+			opt = key + strlen(src);
+			if (strcmp(opt, "macfilter") && strcmp(opt, "maclist"))
+				continue;
+			if (!is_safe_uci_val(val) || strlen(val) > 90U)
+				return false;
+			(void)snprintf(dst, sizeof(dst), "wireless.%.31s.%s%.9s",
+				       sec, controller_acl ? "zmesh_acl_" : "", opt);
+			if (!strcmp(op, "list"))
+				uci_add_list_kv(dst, val);
+			else
+				uci_set_kv(dst, val);
+		}
+		if (!managed || !ap || !device || !network || !ssid)
+			break;
+	}
+	return true;
+}
+
 static bool ac_vap_on_radio(const struct zmesh_wire_ac_vap *vp, size_t r, size_t n_rad)
 {
 	uint8_t mask = vp->band_mask;
@@ -3584,6 +3654,13 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 				break;
 			}
 		}
+	}
+	/* Nothing below uses the capture buffer until the sections are rebuilt. */
+	if (plan->vap_count && !no_commands()) {
+		char *av[] = { "uci", "-q", "export", "wireless", NULL };
+
+		if (run_exec_capture(av, g_cmd_buf, sizeof(g_cmd_buf)) != 0)
+			return ZMESH_ERR_IO;
 	}
 	zwrt_arm_ac_2pc_snapshot(plan->tx_id, token);
 
@@ -3823,6 +3900,9 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 				uci_set_kv(kbuf, "1");
 				if (!vp->vlan_id && saved_acl[r].present)
 					write_acl(sec, false, &saved_acl[r]);
+				if (!restore_vap_filter(g_cmd_buf, sec, g_radios[r].uci_name, vp,
+							!vp->vlan_id && saved_acl[r].present))
+					g_uci_failed = true;
 				emitted++;
 			}
 		}

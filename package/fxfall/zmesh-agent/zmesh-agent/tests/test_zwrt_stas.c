@@ -502,6 +502,48 @@ static void check_rebuilt_acl(void)
 	assert(cfg_is("zmesh_ac_r0_s1", "zmesh_acl", NULL));
 	assert(cfg_is("zmesh_ac_r0_s1", "key", "OnlyForIoT"));
 	printf("[PASS] new AC VAP takes the MAC list of its own radio\n");
+
+	/* A filter local to the IoT AP survives a rebuild, including while
+	 * the controller's list is active. It must not follow another profile. */
+	assert(system("uci set wireless.zmesh_ac_r0_s1.macfilter=allow && "
+		      "uci add_list wireless.zmesh_ac_r0_s1.maclist=10:00:00:00:00:98 && "
+		      "uci add_list wireless.zmesh_ac_r0_s1.maclist=10:00:00:00:00:99 && uci commit wireless") == 0);
+	plan.tx_id++;
+	plan.vaps[0].vap_flags = ZMESH_VAP_F_11R;
+	assert(zwrt_apply_ac_vap_plan(&plan, log, sizeof(log)) == ZMESH_OK);
+	assert(zwrt_confirm_2pc(plan.tx_id++, NULL, 0U) == ZMESH_OK);
+	assert(cfg_is("zmesh_ac_r0_s1", "macfilter", "allow"));
+	assert(cfg_is("zmesh_ac_r1_s1", "macfilter", NULL));
+	in.acl.policy = ZMESH_WSC_ACL_DENY;
+	in.acl.count = 1U;
+	memcpy(in.acl.macs, "\x10\0\0\0\0\x01", 6U);
+	apply_cfg(&in, ZMESH_OK);
+	assert(zwrt_apply_ac_vap_plan(&plan, log, sizeof(log)) == ZMESH_OK);
+	assert(zwrt_confirm_2pc(plan.tx_id++, NULL, 0U) == ZMESH_OK);
+	assert(cfg_is("zmesh_ac_r0_s1", "macfilter", "deny"));
+	assert(cfg_is("zmesh_ac_r0_s1", "zmesh_acl_macfilter", "allow"));
+	memset(&in.acl, 0, sizeof(in.acl));
+	in.acl.present = true;
+	apply_cfg(&in, ZMESH_OK);
+	assert(cfg_is("zmesh_ac_r0_s1", "macfilter", "allow"));
+	assert(cfg_is("zmesh_ac_r0_s1", "maclist", "10:00:00:00:00:98 10:00:00:00:00:99"));
+	assert(cfg_is("zmesh_ac_r0_s1", "zmesh_acl_maclist", NULL));
+	for (unsigned int i = 0U; i < 4U; i++) {
+		static const char *const change[] = {
+			"uci set wireless.zmesh_ac_r0_s1.ssid=Other",
+			"uci set wireless.zmesh_ac_r0_s1.network=guest",
+			"uci set wireless.zmesh_ac_r0_s1.device=radio1",
+			"uci rename wireless.zmesh_ac_r0_s1=zmesh_ac_r0_s2"
+		};
+		assert(system("uci set wireless.zmesh_ac_r0_s1.macfilter=allow && "
+			      "uci add_list wireless.zmesh_ac_r0_s1.maclist=10:00:00:00:00:99") == 0);
+		assert(system(change[i]) == 0 && system("uci commit wireless") == 0);
+		assert(zwrt_apply_ac_vap_plan(&plan, log, sizeof(log)) == ZMESH_OK);
+		assert(zwrt_confirm_2pc(plan.tx_id++, NULL, 0U) == ZMESH_OK);
+		assert(cfg_is("zmesh_ac_r0_s1", "macfilter", NULL));
+		assert(cfg_is("zmesh_ac_r0_s1", "maclist", NULL));
+	}
+	printf("[PASS] AC rebuild keeps local filters on the original profile only\n");
 }
 
 static void check_settings(void)
