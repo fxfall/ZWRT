@@ -1158,14 +1158,16 @@ static void zte_nnp_wed_start(struct mtk_wed_device *dev, u32 irq_mask)
 		zte_nnp_woe_hw_band_set_enable(bc, true);
 		any_started = true;
 	}
-	if (any_started && dev->wlan.offload_enable)
+	if (!any_started) {
+		dev->running = false;
+		return;
+	}
+	if (dev->wlan.offload_enable)
 		(void)dev->wlan.offload_enable(dev);
 	dev->running = true;
-	if (any_started) {
-		zte_nnp_wed_ba_bar_rearm(w);
-		zte_nnp_woe_rx_napi_enable(w);
-		zte_nnp_woe_rx_didx_timer_start(w);
-	}
+	zte_nnp_wed_ba_bar_rearm(w);
+	zte_nnp_woe_rx_napi_enable(w);
+	zte_nnp_woe_rx_didx_timer_start(w);
 	if (!w->is_zx279132 || w->ext_rx_spa_active)
 		schedule_delayed_work(&w->rx_recycle_work, 1);
 }

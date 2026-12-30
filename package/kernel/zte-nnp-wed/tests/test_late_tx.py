@@ -18,6 +18,7 @@ def function(file, signature):
 
 enable = function('zte_nnp_woe_core.c', 'void zte_nnp_woe_hw_band_set_enable(')
 setup = function('zte_nnp_wed_ops.c', 'static int zte_nnp_wed_tx_ring_setup(')
+start = function('zte_nnp_wed_ops.c', 'static void zte_nnp_wed_start(')
 harness = r'''
 #include <assert.h>
 #include <errno.h>
@@ -43,7 +44,11 @@ harness = r'''
 #define nnp_wifi_hw_tx_band_drop(b,d) ((void)0)
 
 struct mtk_wed_ring { u64 desc_phys; int size; u32 flags, reg_base; void *wpdma; };
-struct mtk_wed_device { struct mtk_wed_ring tx_ring[2]; };
+struct mtk_wed_device {
+    struct mtk_wed_ring tx_ring[2];
+    bool running;
+    struct { int (*offload_enable)(struct mtk_wed_device *); } wlan;
+};
 struct zte_nnp_woe_band_rings {
     u32 wfdma_tx_dmad_pa;
     void *wfdma_tx_dmad_va, *ext_dmad_va, *cpu_dmad_va, *txwi_bounce_va, *txd_ring_va;
@@ -53,13 +58,16 @@ struct zte_nnp_woe_band_ctx {
     struct mtk_wed_device *wed;
     u32 band_idx, hw_ring_idx, tx_reg_off, tx_ring_depth, wfdma_tx_desc_pa;
     u32 wfdma_tx_wr_bus, wfdma_tx_rd_bus, pcie_bar0_bus_base;
-    void *wfdma_tx_regs;
+    void *wfdma_tx_regs, *wfdma_rx_regs;
+    u32 irq_mask, wfdma_rx_desc_pa, rx_ring_depth;
+    bool rx_seeded;
     bool attached, started, tx_ring_ready, tx_seeded, rx_ring_ready, rx_offload_en;
 };
 static struct zte_nnp_woe_dev {
     u8 *regs;
     bool is_zx279132, ser_in_progress;
-    u32 max_bands;
+    bool ext_rx_spa_active;
+    u32 max_bands, active_num_bands;
     struct zte_nnp_woe_band_ctx bands[2];
     struct { struct zte_nnp_woe_band_rings bands[2]; } ledger;
 } chip;
@@ -70,8 +78,14 @@ static u32 mmio[2 * ZX132_WOE_CORE_STRIDE / 4];
 
 /* Only the actual enable helper takes the MMIO lock in this fixture. */
 static unsigned enables;
-static bool checking, applied, seeded, fail_seed;
-#define spin_lock_irqsave(l,f) do { (f) = 0; if (checking) { assert(seeded); enables++; } } while (0)
+static bool checking, applied, seeded, fail_seed, stop_before_lock;
+static void lock_mmio(void) {
+    if (!checking) return;
+    assert(seeded);
+    enables++;
+    if (stop_before_lock) chip.bands[1].started = false;
+}
+#define spin_lock_irqsave(l,f) do { (f) = 0; lock_mmio(); } while (0)
 #define spin_unlock_irqrestore(l,f) ((void)(f))
 static void zte_nnp_woe_hw_band_apply_rings(struct zte_nnp_woe_band_ctx *b) {
     assert(b == &chip.bands[1] && b->tx_ring_ready);
@@ -83,7 +97,16 @@ static int zte_nnp_woe_tx_band_seed(struct zte_nnp_woe_band_ctx *b) {
     seeded = b->tx_seeded = true;
     return 0;
 }
-''' + enable + '\n' + setup + r'''
+static unsigned services;
+#define zte_nnp_woe_get_singleton() (&chip)
+#define dev_err(...) ((void)0)
+#define smp_wmb() ((void)0)
+#define zte_nnp_woe_rx_band_seed(b) ((b)->rx_seeded = true)
+#define zte_nnp_wed_ba_bar_rearm(w) (services++)
+#define zte_nnp_woe_rx_napi_enable(w) (services++)
+#define zte_nnp_woe_rx_didx_timer_start(w) (services++)
+#define schedule_delayed_work(work,delay) (services++)
+''' + enable + '\n' + setup + '\n' + start + r'''
 
 static struct mtk_wed_device dev;
 static int configure(bool reset) {
@@ -144,6 +167,28 @@ static void check(bool zx132) {
     fail_seed = false;
     assert(configure(false) == 0 && enables == 1);
     assert(dev.tx_ring[1].flags & MTK_WED_RING_CONFIGURED);
+
+    /* A late setup passed the outer started check but then lost to stop. */
+    zte_nnp_woe_hw_band_set_enable(b, false);
+    b->tx_ring_ready = b->tx_seeded = false;
+    stop_before_lock = true;
+    assert(configure(false) == 0 && enables == 1 && !b->started);
+    stop_before_lock = false;
+    if (zx132) assert(REG(ZX132_WOE_CORE_STRIDE + ZX132_WOE_CTRL) == 0);
+    else assert(REG(ZX133_WOE_TX_RING_EN) == 0x1041);
+
+    /* With only this band attached, failed initialization must stay stopped. */
+    chip.bands[0].attached = false;
+    chip.active_num_bands = 2;
+    dev.running = true;
+    b->tx_seeded = false;
+    services = 0;
+    fail_seed = true;
+    zte_nnp_wed_start(&dev, 0);
+    assert(!dev.running && !b->started && !services);
+    fail_seed = false;
+    zte_nnp_wed_start(&dev, 0);
+    assert(dev.running && b->started && b->tx_seeded && services == (zx132 ? 3U : 4U));
 }
 int main(void) {
     check(false);
