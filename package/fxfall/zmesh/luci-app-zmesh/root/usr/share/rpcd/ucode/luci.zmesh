@@ -5253,7 +5253,8 @@ const methods = {
 	/*
 	 * After the page applied its settings: with Mesh off zmeshd may be
 	 * disabled and have no reload trigger, so switching RoomPON on has to
-	 * start it. A running zmeshd is reloaded by its own trigger.
+	 * start it. Reload a running daemon explicitly so it picks up changes
+	 * to the optical port even when the service trigger is unavailable.
 	 */
 	roompon_apply: {
 		call: function() {
