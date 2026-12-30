@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run with ucode. No generated config may name a DNS server, outbound or rule-set
-# it does not contain, or sing-box exits at start.
+# it does not contain, or sing-box exits at start. This tests references across
+# core versions, including newer fields such as derp_dialer.
 set -eu
 umask 077
 gen=${1:-"$(dirname "$0")/../root/usr/libexec/prism/prism-json.uc"}
@@ -33,7 +34,10 @@ cat > "$PRISM_SRC_PROFILE" <<'EOF'
     { "type": "dns", "tag": "dns-out" }
   ],
   "route": {
-    "rule_set": [ { "type": "inline", "tag": "have-set", "rules": [ { "domain": "b.example" } ] } ],
+    "rule_set": [
+      { "type": "inline", "tag": "have-set", "rules": [ { "domain": "b.example" } ] },
+      { "type": "inline", "tag": "subnets", "rules": [ { "ip_cidr": "192.0.2.0/24" } ] }
+    ],
     "rules": [
       { "port": 1, "action": "resolve", "server": "google" },
       { "port": 2, "action": "resolve", "server": "cn" },
@@ -41,9 +45,28 @@ cat > "$PRISM_SRC_PROFILE" <<'EOF'
       { "port": 4, "action": "resolve", "server": "old-local" },
       { "port": 5, "action": "resolve", "server": "nowhere", "strategy": "ipv4_only" },
       { "port": 6, "action": "resolve", "server": "dns-remote" },
+      { "action": "resolve" },
+      { "action": "resolve", "strategy": "prefer_ipv4" },
+      { "rule_set": "gone-set", "action": "resolve", "server": "local" },
+      { "rule_set": "gone-set", "rule_set_ip_cidr_match_source": true, "action": "resolve", "server": "local" },
+      { "rule_set": "gone-set", "rule_set_ipcidr_match_source": true, "action": "resolve", "server": "local" },
+      { "rule_set": "gone-set", "port": 7, "action": "resolve", "server": "google" },
+      { "rule_set": "subnets", "rule_set_ip_cidr_match_source": true, "action": "resolve", "server": "local" },
+      { "rule_set_ipcidr_match_source": true, "rule_set": "subnets", "action": "resolve", "server": "google" },
+      { "inbound": "old-in", "action": "resolve", "server": "google" },
+      { "inbound": "tun-in", "action": "resolve", "server": "local" },
+      { "inbound": [ "mixed-in", "old-in", "tun-in" ], "action": "resolve", "server": "google" },
+      { "inbound": [ "mixed-in", "old-in" ], "invert": true, "action": "resolve", "server": "google" },
+      { "inbound": "tproxy-in", "action": "resolve", "server": "local" },
+      { "geosite": "gone", "action": "resolve", "rewrite_ttl": 300 },
       { "action": "resolve", "server": "local" },
+      { "type": "logical", "mode": "and", "action": "resolve", "rules": [
+        { "port": 8 }, { "rule_set": "gone-set" } ] },
+      { "type": "logical", "mode": "or", "invert": true, "action": "resolve", "rules": [
+        { "port": 9 }, { "rule_set": "gone-set" } ] },
       { "type": "logical", "mode": "or", "action": "resolve", "server": "local", "rules": [
         { "rule_set": [ "gone-set", "have-set" ] },
+        { "domain": "a.example", "inbound": "mixed-in", "action": "resolve", "server": "local", "strategy": "ipv4_only" },
         { "action": "resolve", "server": "local" },
         { "type": "logical", "mode": "and", "rules": [
           { "domain": "c.example", "action": "resolve", "server": "local", "strategy": "ipv4_only" },
@@ -94,18 +117,34 @@ for (let o in cfg.outbounds)
 	if (o.type == 'selector') need(out, [ ...o.outbounds, o['default'] ], o.tag);
 let resolve = [];
 for (let i, r in cfg.route.rules) {
-	if (r.action == 'resolve') push(resolve, (r.port ?? r.type ?? 'all') + '=' + r.server);
+	if (r.action == 'resolve') {
+		if (r.rule_set && (r.rule_set_ip_cidr_match_source !== true || exists(r, 'rule_set_ipcidr_match_source')))
+			push(bad, 'source rule-set flag not preserved');
+		if (r.type == 'logical' && (r.mode != 'or' || length(r.rules) != 2 ||
+		    r.rules[0].rule_set?.[0] != 'have-set' || r.rules[1].domain != 'a.example' ||
+		    r.rules[1].inbound?.[0] != 'mixed-in'))
+			push(bad, 'a filtered condition changed the logical rule');
+		let key = r.port ?? r.type ?? r.strategy ?? r.rule_set?.[0] ?? 'all';
+		if (r.inbound) key = join('+', r.inbound);
+		push(resolve, key + '=' + (r.server ?? 'default'));
+	}
 	if (r.ip_cidr) push(resolve, 'ip');
 }
 if (length(bad)) { print(join('\n', bad), '\n'); exit(1); }
 print(join(' ', resolve), '\n');
 EOF
 
-for mode in rule global direct; do
-	PRISM_MODE=$mode ucode "$gen"
-	got=$(ucode "$d/check.uc") || { echo "FAIL $mode: $got"; exit 1; }
-	# Every resolve step stays, ahead of the IP rule that depends on it
-	want='1=dns-remote 2=dns-direct 3=dns-remote 4=dns-direct 5=dns-direct 6=dns-remote all=dns-direct logical=dns-direct ip'
-	[ "$got" = "$want" ] || { echo "FAIL $mode: $got"; exit 1; }
+for plane in tun hybrid; do
+	# Keep unconditional resolve steps before the IP rule. Never turn a
+	# missing rule-set or a removed inbound into an unconditional resolve.
+	want='1=dns-remote 2=dns-direct 3=dns-remote 4=dns-direct 5=dns-direct 6=dns-remote all=default prefer_ipv4=default'
+	want="$want subnets=dns-direct subnets=dns-remote tun-in=dns-direct mixed-in+tun-in=dns-remote"
+	if [ "$plane" = hybrid ]; then want="$want tproxy-in=dns-direct"; fi
+	want="$want all=dns-direct logical=dns-direct ip"
+	for mode in rule global direct; do
+		PRISM_MODE=$mode PRISM_DATAPLANE_MODE=$plane ucode "$gen"
+		got=$(ucode "$d/check.uc") || { echo "FAIL $plane/$mode: $got"; exit 1; }
+		[ "$got" = "$want" ] || { echo "FAIL $plane/$mode: $got"; exit 1; }
+	done
 done
 echo 'PASS sing-box references'
