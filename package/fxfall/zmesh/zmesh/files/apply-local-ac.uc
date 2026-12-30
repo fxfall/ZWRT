@@ -493,12 +493,16 @@ for (let r in radios) {
 /* Map existing primary LAN AP section per radio & purge stale zmesh_ac_* sections */
 let primary_ap_by_dev = {};
 let stale_vaps = [];
+let release_ft = {};
 ctx.foreach('wireless', 'wifi-iface', function(s) {
 	let sname = s['.name'];
-	if (index(sname, 'zmesh_ac_') === 0) {
-		push(stale_vaps, sname);
+	if (index(sname, 'zmesh_') === 0) {
+		if (index(sname, 'zmesh_ac_') === 0)
+			push(stale_vaps, sname);
 		return;
 	}
+	if (s.zmesh_orig_nasid != null || s.zmesh_orig_beacon_prot != null)
+		release_ft[sname] = true;
 	if (s.mode === 'ap' && s.device && !primary_ap_by_dev[s.device] &&
 	    (!s.network || s.network === 'lan')) {
 		primary_ap_by_dev[s.device] = sname;
@@ -530,6 +534,39 @@ function derive_ft_nasid(sec, dev_mac) {
 	if (length(br_hex) === 12)
 		return substr(`${br_hex}_${clean_sec}`, 0, 48);
 	return substr(clean_sec, 0, 48);
+}
+
+/* Share ownership with sync-local-wifi. Only an existing LAN AP needs
+ * saving; zmesh_ac_* sections are recreated on every apply. */
+const ZMESH_UNSET = '__unset__';
+function set_ft_option(sec, opt, val) {
+	if (index(sec, 'zmesh_ac_') !== 0) {
+		const orig = `zmesh_orig_${opt}`, last = `zmesh_set_${opt}`;
+		const cur = ctx.get('wireless', sec, opt) ?? ZMESH_UNSET;
+		const wrote = ctx.get('wireless', sec, last);
+		delete release_ft[sec];
+		if (cur !== val && (ctx.get('wireless', sec, orig) == null || (wrote != null && cur !== wrote)))
+			ctx.set('wireless', sec, orig, cur);
+		if (ctx.get('wireless', sec, orig) != null)
+			ctx.set('wireless', sec, last, val);
+	}
+	ctx.set('wireless', sec, opt, val);
+}
+
+function restore_ft_options(sec) {
+	for (let opt in [ 'beacon_prot', 'nasid' ]) {
+		const orig = `zmesh_orig_${opt}`, last = `zmesh_set_${opt}`;
+		const saved = ctx.get('wireless', sec, orig);
+		const wrote = ctx.get('wireless', sec, last);
+		if (saved != null && (wrote == null || ctx.get('wireless', sec, opt) === wrote)) {
+			if (saved === ZMESH_UNSET)
+				ctx.delete('wireless', sec, opt);
+			else
+				ctx.set('wireless', sec, opt, saved);
+		}
+		ctx.delete('wireless', sec, orig);
+		ctx.delete('wireless', sec, last);
+	}
 }
 
 function write_vap_section(sec, dev_name, is_6g, vap, dev_mac) {
@@ -576,14 +613,12 @@ function write_vap_section(sec, dev_name, is_6g, vap, dev_mac) {
 		ctx.set('wireless', sec, 'ft_over_ds', '0');
 		if (sec_info.is_sae && vap.kh_key && length(vap.kh_key) === 32) {
 			ctx.set('wireless', sec, 'ft_psk_generate_local', '0');
-			ctx.set('wireless', sec, 'beacon_prot', '0');
-			ctx.set('wireless', sec, 'nasid', derive_ft_nasid(sec, dev_mac));
+			set_ft_option(sec, 'beacon_prot', '0');
+			set_ft_option(sec, 'nasid', derive_ft_nasid(sec, dev_mac));
 			ctx.set('wireless', sec, 'r0kh', [ `ff:ff:ff:ff:ff:ff,*,${vap.kh_key}` ]);
 			ctx.set('wireless', sec, 'r1kh', [ `00:00:00:00:00:00,00:00:00:00:00:00,${vap.kh_key}` ]);
 		} else {
 			ctx.set('wireless', sec, 'ft_psk_generate_local', '1');
-			ctx.delete('wireless', sec, 'beacon_prot');
-			ctx.delete('wireless', sec, 'nasid');
 			ctx.delete('wireless', sec, 'r0kh');
 			ctx.delete('wireless', sec, 'r1kh');
 		}
@@ -591,8 +626,6 @@ function write_vap_section(sec, dev_name, is_6g, vap, dev_mac) {
 		ctx.set('wireless', sec, 'ieee80211r', '0');
 		ctx.delete('wireless', sec, 'mobility_domain');
 		ctx.delete('wireless', sec, 'ft_psk_generate_local');
-		ctx.delete('wireless', sec, 'beacon_prot');
-		ctx.delete('wireless', sec, 'nasid');
 		ctx.delete('wireless', sec, 'r0kh');
 		ctx.delete('wireless', sec, 'r1kh');
 	}
@@ -617,7 +650,9 @@ for (let r in radios) {
 		write_vap_section(sec_name, r.name, r.is_6g, entry.vap, r.macaddr_base);
 	}
 }
-
+/* Includes APs no longer targeted by the plan. */
+for (let sec in keys(release_ft))
+	restore_ft_options(sec);
 
 /*
  * On co-located AP + 802.11s mesh radios (e.g. mt7915e on DFS channels),

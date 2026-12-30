@@ -6,8 +6,8 @@
  * Idempotent: only commits and reloads Wi-Fi when at least one UCI option changes.
  *
  * zmesh_orig_<opt> has the value an option had before (wifi-iface, wifi-device).
- * On a wifi-device zmesh_set_<opt> also keeps what was written: when the current
- * value differs from it, the user changed the option later and that value stays.
+ * For radios and FT-SAE overrides zmesh_set_<opt> also keeps what was written.
+ * A different current value was set by the user later and stays.
  *
  *   --force        also sync an untouched default profile
  *   --restore      put the saved user values back, drop the zmesh_* sections
@@ -506,27 +506,21 @@ function sched_undo() {
 if ('--guest-check' in ARGV)
 	exit(guest_wan_zone() ? 0 : 1);
 
-if (do_restore) {
+uci.load('zmesh');
+const g = uci.get_all('zmesh', 'global') || {};
+
+if (do_restore || g.role == 'agent' || g.fttr_slave == '1') {
 	let rchanged = sched_undo();
 	const del_secs = [];
 	const restore_jobs = [];
 	const set_marks = [];
-	uci.foreach('wireless', 'wifi-iface', (s) => {
-		const sn = s['.name'] || '';
-		if (extra_section(sn)) {
-			push(del_secs, sn);
-			return;
-		}
-		if (index(sn, 'zmesh_') == 0)
-			return;
-		for (let k in keys(s)) {
-			if (index(k, 'zmesh_orig_') == 0 && length(k) > 11)
-				push(restore_jobs, { sec: sn, orig_key: k, opt: substr(k, 11), val: s[k] });
-		}
-	});
-	uci.foreach('wireless', 'wifi-device', (s) => {
+	function collect_restore(s) {
 		const sn = s['.name'] || '';
 		for (let k in keys(s)) {
+			/* On handoff only release the controller's FT-SAE overrides.
+			 * zmesh-agent manages the rest of the AP configuration. */
+			if (!do_restore && !match(k, /^zmesh_(orig|set)_(nasid|beacon_prot)$/))
+				continue;
 			if (index(k, 'zmesh_set_') == 0) {
 				push(set_marks, { sec: sn, key: k });
 				continue;
@@ -538,7 +532,16 @@ if (do_restore) {
 			push(restore_jobs, { sec: sn, orig_key: k, opt, val: s[k],
 				keep: wrote != null && '' + (s[opt] ?? ZMESH_UNSET) != '' + wrote });
 		}
+	}
+	uci.foreach('wireless', 'wifi-iface', (s) => {
+		const sn = s['.name'] || '';
+		if (extra_section(sn))
+			push(del_secs, sn);
+		else if (index(sn, 'zmesh_') != 0)
+			collect_restore(s);
 	});
+	if (do_restore)
+		uci.foreach('wireless', 'wifi-device', collect_restore);
 	for (let m in set_marks) {
 		uci.delete('wireless', m.sec, m.key);
 		rchanged = true;
@@ -565,26 +568,6 @@ if (do_restore) {
 	exit(0);
 }
 
-uci.load('zmesh');
-const g = uci.get_all('zmesh', 'global') || {};
-
-if (g.role == 'agent' || g.fttr_slave == '1') {
-	/* Left from the time as a controller: zmesh-agent would take them for its own APs */
-	const undone = sched_undo();
-	const left = [];
-	uci.foreach('wireless', 'wifi-iface', (s) => {
-		if (extra_section(s['.name'] || ''))
-			push(left, s['.name']);
-	});
-	for (let sn in left)
-		uci.delete('wireless', sn);
-	if (undone || length(left)) {
-		uci.commit('wireless');
-		reload_wifi();
-	}
-	guest_net_down();
-	exit(0);
-}
 if (g.enabled != '1')
 	exit(0);
 
@@ -724,7 +707,7 @@ function restore_opt(sec, opt) {
 }
 
 /*
- * Options of a wifi-device: as above, and what was written is kept, so that a
+ * Radio and FT-SAE options: as above, and what was written is kept, so that a
  * value the user gave the radio later (Network > Wireless) is not put back to
  * an older one when the mesh setting is removed. val null deletes the option.
  */
@@ -771,6 +754,16 @@ function restore_dev(dev, opt) {
 	} else if (uci.get('wireless', dev, `zmesh_orig_${opt}`) != null) {
 		uci.delete('wireless', dev, `zmesh_orig_${opt}`);
 		marked = true;
+	}
+}
+
+function restore_ft_options(sec) {
+	for (let opt in [ 'beacon_prot', 'nasid' ]) {
+		/* Older sync-local-wifi saved only the original value. */
+		if (uci.get('wireless', sec, `zmesh_set_${opt}`) == null)
+			restore_opt(sec, opt);
+		else
+			restore_dev(sec, opt);
 	}
 }
 
@@ -1246,6 +1239,16 @@ function put_extra_ap(sn, dev, opts, sec) {
 		del_if_set(sn, 'hostapd_bss_options');
 }
 
+/* An automatic FT transition can also run this script outside zmeshd.init.
+ * With AC profiles, apply-local-ac owns the primary AP. */
+let ac_profiles = false;
+uci.foreach('zmesh', 'wlan_profile', (s) => {
+	/* Match zmesh-compile-cfg: ignore drafts without an SSID. */
+	if (length(trim('' + (s.ssid || ''))))
+		ac_profiles = true;
+});
+const ft_aps = {};
+
 for (let r in radios) {
 	const dev = r.name;
 	const band = r.band;
@@ -1260,8 +1263,7 @@ for (let r in radios) {
 		if (s.device != dev || s.mode != 'ap')
 			continue;
 		const sn = s['.name'] || '';
-		if (extra_section(sn) ||
-		    index(sn, 'zmesh_extra_') == 0 || index(sn, 'zmesh_bh_') == 0)
+		if (index(sn, 'zmesh_') == 0)
 			continue;
 		if (s.network && s.network != 'lan')
 			continue;
@@ -1269,7 +1271,7 @@ for (let r in radios) {
 			primary = s;
 	}
 
-	if (primary) {
+	if (primary && !ac_profiles) {
 		const psec = primary['.name'];
 		let t_ssid = ssid;
 		let t_enc = enc_raw;
@@ -1312,22 +1314,19 @@ for (let r in radios) {
 			if (is_sae) {
 				const kh_key = derive_ft_kh_key(sec_cfg.key, mdom, t_ssid);
 				set_if_diff(psec, 'ft_psk_generate_local', '0');
-				set_if_diff(psec, 'beacon_prot', '0');
-				set_if_diff(psec, 'nasid', derive_ft_nasid(psec, r.sec, local_mac));
+				ft_aps[psec] = true;
+				set_dev(psec, 'beacon_prot', '0');
+				set_dev(psec, 'nasid', derive_ft_nasid(psec, r.sec, local_mac));
 				set_list_if_diff(psec, 'r0kh', [ `ff:ff:ff:ff:ff:ff,*,${kh_key}` ]);
 				set_list_if_diff(psec, 'r1kh', [ `00:00:00:00:00:00,00:00:00:00:00:00,${kh_key}` ]);
 			} else {
 				set_if_diff(psec, 'ft_psk_generate_local', '1');
-				restore_opt(psec, 'beacon_prot');
-				restore_opt(psec, 'nasid');
 				del_if_set(psec, 'r0kh');
 				del_if_set(psec, 'r1kh');
 			}
 		} else {
 			set_if_diff(psec, 'ieee80211r', '0');
 			del_if_set(psec, 'ft_psk_generate_local');
-			restore_opt(psec, 'beacon_prot');
-			restore_opt(psec, 'nasid');
 			del_if_set(psec, 'r0kh');
 			del_if_set(psec, 'r1kh');
 		}
@@ -1371,6 +1370,10 @@ for (let s in all_ifaces) {
 	if (extra_section(sn) && !keep_extra[sn]) {
 		uci.delete('wireless', sn);
 		changed = true;
+	} else if (!ac_profiles && !ft_aps[sn] && index(sn, 'zmesh_') != 0 &&
+		   (s.zmesh_orig_nasid != null || s.zmesh_orig_beacon_prot != null)) {
+		/* FT-PSK, FT disabled or an AP no longer selected as primary. */
+		restore_ft_options(sn);
 	}
 }
 

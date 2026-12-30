@@ -498,14 +498,23 @@ seed_enroll_file() {
 	rm -f "${tmp}.in"
 }
 
+# Match zmesh-compile-cfg: a blank draft leaves the simple settings in charge.
+_ac_profile_ssid() {
+	local name
+	config_get name "$1" ssid ''
+	case "$name" in *[![:space:]]*) ac_present=1 ;; esac
+}
+
+has_ac_wlan_profiles() {
+	local ac_present=0
+	config_foreach _ac_profile_ssid wlan_profile
+	[ "$ac_present" = 1 ]
+}
+
 # Give the local Wi-Fi back once: sync-local-wifi --restore removes all its
 # marks (zmesh_orig_*, zmesh_sched_off, the guest, IoT and additional sections),
 # and without them there is nothing to restore on the reloads that follow while
 # Mesh is off
-has_ac_wlan_profiles() {
-	uci -q show zmesh 2>/dev/null | grep -q '=wlan_profile$'
-}
-
 restore_local_wifi_if_disabled() {
 	local en slave rl
 	grep -qE 'zmesh_(orig|guest|iot|bss|sched|ac)_' /etc/config/wireless 2>/dev/null || return 0
@@ -522,7 +531,7 @@ restore_local_wifi_if_disabled() {
 # additional APs from its time as a controller go away, zmesh-agent would run
 # them as its own
 drop_controller_aps() {
-	grep -qE 'zmesh_(guest|iot|bss|sched|ac|vlan)_' /etc/config/wireless /etc/config/network 2>/dev/null || return 0
+	grep -qE 'zmesh_((guest|iot|bss|sched|ac|vlan)_|orig_(beacon_prot|nasid))' /etc/config/wireless /etc/config/network 2>/dev/null || return 0
 	[ "$(uci_bool "$(uci -q get zmesh.global.fttr_slave)" 0)" = 1 ] || \
 		[ "$(uci -q get zmesh.global.role)" = agent ] || return 0
 	[ ! -x /usr/libexec/zmesh/sync-local-wifi ] || \

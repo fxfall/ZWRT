@@ -40,7 +40,7 @@ opt() {
 run_sync() {
 	ZMESH_UCI_CONFDIR="$C" ZMESH_DRY_RUN=1 ZMESH_SCHED_JSON="$T/sched.json" \
 	ZMESH_LOCAL_MAC=02:00:00:00:00:01 ZMESH_WIFI_WAIT_FILE="$T/wait" \
-	ZMESH_FT_RUNTIME_JSON="$T/none" ZMESH_CLUSTER_STATE_JSON="$T/none" \
+	ZMESH_FT_RUNTIME_JSON="$T/ft_runtime.json" ZMESH_CLUSTER_STATE_JSON="$T/none" \
 		LD_LIBRARY_PATH="${UCODE_LIB:-}" "$UCODE" "$SYNC_SCRIPT" "$@" 2>"$T/err" ||
 		{ echo "FAIL sync-local-wifi exit $?"; cat "$T/err"; fails=$((fails + 1)); }
 }
@@ -276,6 +276,126 @@ EOF
 run_ac "$T/plan_no_ft.json"
 check "ac 11r off deletes beacon_prot" "$(opt default_radio1 beacon_prot)" "<unset>"
 check "ac 11r off deletes nasid" "$(opt default_radio1 nasid)" "<unset>"
+
+# Case 7: only FT-SAE may take over these options on an existing LAN AP.
+user_ap() {
+	reset_wireless
+	printf "\toption nasid 'usernas01'\n\toption beacon_prot '1'\n" >> "$W"
+}
+ft_marks() {
+	grep -cE 'zmesh_(orig|set)_(nasid|beacon_prot)' "$W" || true
+}
+user_ap
+sed 's/"akm_mask": 2/"akm_mask": 1/' "$T/plan_ft.json" > "$T/plan_psk.json"
+run_ac "$T/plan_no_ft.json"
+check "ac initial off keeps user nasid" "$(opt default_radio1 nasid)" usernas01
+check "ac initial off keeps user beacon_prot" "$(opt default_radio1 beacon_prot)" 1
+run_ac "$T/plan_psk.json"
+check "ac psk keeps user nasid" "$(opt default_radio1 nasid)" usernas01
+check "ac psk keeps user beacon_prot" "$(opt default_radio1 beacon_prot)" 1
+run_ac "$T/plan_ft.json"
+run_ac "$T/plan_ft.json"
+check "ac repeated SAE tracks only primary" "$(ft_marks)" 4
+run_ac "$T/plan_psk.json"
+check "ac psk restores nasid" "$(opt default_radio1 nasid)" usernas01
+check "ac psk restores beacon_prot" "$(opt default_radio1 beacon_prot)" 1
+check "ac psk releases markers" "$(ft_marks)" 0
+run_ac "$T/plan_ft.json"
+sed -i "s/option nasid '020000000011'/option nasid 'newnas01'/" "$W"
+run_ac "$T/plan_no_ft.json"
+check "ac off keeps manual edit" "$(opt default_radio1 nasid)" newnas01
+check "ac off restores beacon_prot" "$(opt default_radio1 beacon_prot)" 1
+run_ac "$T/plan_ft.json"
+sed -i "s/option nasid '020000000011'/option nasid 'newnas02'/" "$W"
+run_ac "$T/plan_ft.json"
+echo '{"vaps":[]}' > "$T/empty.json"
+run_ac "$T/empty.json"
+check "ac removed primary restores latest edit" "$(opt default_radio1 nasid)" newnas02
+check "ac removed primary releases markers" "$(ft_marks)" 0
+
+# Case 8: auto-11r sync during AC and returning to simple mode.
+user_ap
+run_ac "$T/plan_ft.json"
+sed -i "s/roam_11r '1'/roam_11r 'auto'/" "$C/zmesh"
+cp "$C/zmesh" "$T/simple"
+cat >> "$C/zmesh" <<'EOF'
+config wlan_profile 'corp'
+	option ssid 'Corp-5G'
+	option passphrase 'pass-5g-1234'
+	option encryption 'sae'
+	option bands '5g'
+	option roam_11r 'auto'
+EOF
+echo '{"effective_11r":false}' > "$T/ft_runtime.json"
+run_sync
+check "sync leaves AC primary" "$(opt default_radio1 ssid)" Corp-5G
+check "sync leaves AC FT-SAE intact" "$(opt default_radio1 nasid)" 020000000011
+cp "$T/simple" "$C/zmesh"
+run_sync
+check "simple takes primary back" "$(opt default_radio1 ssid)" Home
+check "simple restores user nasid" "$(opt default_radio1 nasid)" usernas01
+check "simple restores user beacon_prot" "$(opt default_radio1 beacon_prot)" 1
+user_ap
+echo '{"effective_11r":true}' > "$T/ft_runtime.json"
+run_sync
+sed -i "s/option nasid '020000000011'/option nasid 'newnas03'/" "$W"
+echo '{"effective_11r":false}' > "$T/ft_runtime.json"
+run_sync
+check "simple auto off keeps manual edit" "$(opt default_radio1 nasid)" newnas03
+check "simple auto off releases markers" "$(ft_marks)" 0
+cp "$C/zmesh" "$T/no-profiles"
+echo '{"effective_11r":true}' > "$T/ft_runtime.json"
+run_sync
+printf "\nconfig wlan_profile 'draft'\n\toption ssid '  '\n" >> "$C/zmesh"
+echo '{"effective_11r":false}' > "$T/ft_runtime.json"
+run_sync
+check "blank draft allows FT off" "$(opt default_radio1 ieee80211r)" 0
+check "blank draft restores nasid" "$(opt default_radio1 nasid)" newnas03
+check "blank draft restores beacon" "$(opt default_radio1 beacon_prot)" 1
+printf "\nconfig wlan_profile 'valid'\n\toption ssid 'Corp'\n\toption enabled '0'\n" >> "$C/zmesh"
+echo '{"effective_11r":true}' > "$T/ft_runtime.json"
+run_sync
+check "named disabled profile still belongs to AC" "$(opt default_radio1 ieee80211r)" 0
+cp "$T/no-profiles" "$C/zmesh"
+echo '{"effective_11r":true}' > "$T/ft_runtime.json"
+run_sync
+sed -i "/option beacon_prot '0'/d" "$W"
+run_sync --restore
+check "restore keeps manual deletion" "$(opt default_radio1 beacon_prot)" "<unset>"
+check "restore returns previous nasid" "$(opt default_radio1 nasid)" newnas03
+check "restore releases markers" "$(ft_marks)" 0
+for mode in ac simple; do
+	user_ap
+	run_ac "$T/plan_ft.json"
+	sed -i "/^config wifi-iface 'default_radio1'/,/^$/s/option network 'lan'/option network 'other'/" "$W"
+	if [ "$mode" = ac ]; then run_ac "$T/plan_ft.json"; else run_sync; fi
+	check "$mode releases previous primary nasid" "$(opt default_radio1 nasid)" usernas01
+	check "$mode releases previous primary beacon" "$(opt default_radio1 beacon_prot)" 1
+done
+
+# Case 9: survive upgrades and leave no controller FT overrides on an agent.
+user_ap
+run_sync
+sed -i '/zmesh_set_nasid/d; /zmesh_set_beacon_prot/d' "$W"
+run_ac "$T/plan_no_ft.json"
+check "ac restores legacy saved nasid" "$(opt default_radio1 nasid)" usernas01
+check "ac restores legacy beacon_prot" "$(opt default_radio1 beacon_prot)" 1
+user_ap
+run_ac "$T/plan_ft.json"
+sed -i "s/option nasid '020000000011'/option nasid 'newnas04'/" "$W"
+sed -i "s/role 'controller'/role 'agent'/" "$C/zmesh"
+run_sync
+check "agent keeps later nasid" "$(opt default_radio1 nasid)" newnas04
+check "agent restores beacon_prot" "$(opt default_radio1 beacon_prot)" 1
+check "agent releases controller markers" "$(ft_marks)" 0
+
+# A legacy guest on lan must never stand in for a missing primary.
+reset_wireless
+sed -i "s/default_radio1/zmesh_guest_radio1/" "$W"
+run_ac "$T/plan_ft.json"
+check "ac leaves legacy guest alone" "$(opt zmesh_guest_radio1 ssid)" User-5G
+check "ac creates its own AP instead" "$(opt zmesh_ac_1_radio1 ssid)" Corp-5G
+check "generated VAPs have no restore markers" "$(ft_marks)" 0
 
 if [ "$fails" -ne 0 ]; then
 	echo "FAILED: $fails assertion(s)"

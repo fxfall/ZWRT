@@ -15,8 +15,13 @@ sed \
 	"$FILES/zmeshd.init" > "$T/zmeshd"
 
 clients=""
+profiles=""
 config_load() { :; }
 config_foreach() {
+	if [ "$2" = wlan_profile ]; then
+		for _p in $profiles; do "$1" "$_p"; done
+		return 0
+	fi
 	[ "$2" = client ] || return 0
 	for _c in $clients; do
 		"$1" "$_c"
@@ -28,6 +33,8 @@ config_get_bool() {
 }
 config_get() {
 	case "$2.$3" in
+	draft.ssid) eval "$1='  '"; return ;;
+	valid.ssid) eval "$1='example'"; return ;;
 	c1.mac) eval "$1=02:00:00:00:00:01"; return ;;
 	c1.pinned_node) eval "$1=02:00:00:00:00:A1"; return ;;
 	c2.mac) eval "$1=02:00:00:00:00:02"; return ;;
@@ -52,6 +59,14 @@ config_get() {
 }
 
 . "$T/zmeshd"
+
+has_ac_wlan_profiles && fail "no profiles"
+profiles=draft
+has_ac_wlan_profiles && fail "empty draft must not take over Wi-Fi"
+profiles="draft valid"
+has_ac_wlan_profiles || fail "named AC profile missed"
+profiles=""
+has_ac_wlan_profiles && fail "stale profile state"
 
 pins() { grep -o '"client_pins": .*' "$T/run/zmeshd.json"; }
 
