@@ -88,6 +88,94 @@ opt() {
 }
 check() { [ "$2" = "$3" ] || { echo "FAIL $1: got '$2', expected '$3'"; exit 1; }; }
 count() { check "$1" "$(grep -c "option ssid '$1'" wireless || true)" "$2"; }
+
+# A borrowed AP's FT key-holder lists and ACL belong to the user on release.
+# Start directly in AC mode, without an earlier simple sync saving the lists.
+(
+	mkdir borrowed
+	cp plan borrowed/
+	cd borrowed
+	export ZMESH_UCI_CONFDIR="$PWD"
+	values() {
+		awk -v k="$1" '
+			$1 == "config" { here = ($3 == "\047default_radio0\047") }
+			here && ($1 == "option" || $1 == "list") && $2 == k {
+				gsub(/\047/, "", $3); print $1, $3
+			}
+		'
+	}
+	for path in disabled agent fttr flat absent equal edit reapply; do
+		printf "config wifi-device 'radio0'\n\toption band '2g'\n" > wireless
+		ap default_radio0 radio0 User
+		if [ "$path" != absent ]; then
+			cat >> wireless <<'EOF'
+	option ieee80211r '1'
+	list r0kh 'original-0a'
+	list r0kh 'original-0b'
+	list r1kh 'original-1'
+	option macfilter 'allow'
+	list maclist '02:00:00:00:00:11'
+	list maclist '02:00:00:00:00:12'
+EOF
+		fi
+		acl=deny
+		[ "$path" != equal ] || acl=allow
+		config wired 0
+		cat >> zmesh <<EOF
+	option acl_mode '$acl'
+	list acl_mac '02:00:00:00:00:11'
+	list acl_mac '02:00:00:00:00:12'
+
+config wlan_profile 'office'
+	option ssid 'Office'
+	option passphrase 'test-office-key'
+	option encryption 'sae'
+	option roam_11r '1'
+	option bands '2g'
+EOF
+		[ "$path" = equal ] || sed -i "s/00:12'/00:13'/" zmesh
+		expected_acl="option $acl"
+		if [ "$path" = disabled ]; then
+			sed -i '/option acl_mode /d; /list acl_mac /d' zmesh
+			expected_acl=''
+		fi
+		cp wireless before
+		compile; sync_wifi; apply; apply
+		check "$path AC" "$(opt default_radio0 ssid)" Office
+		check "$path ACL" "$(values macfilter < wireless)" "$expected_acl"
+		case "$(values r0kh < wireless)" in 'list ff:'*) ;; *) echo "FAIL $path FT-SAE"; exit 1 ;; esac
+		case "$path" in
+		disabled)
+			printf "\toption enabled '0'\n" >> zmesh
+			compile; sync_wifi; apply ;;
+		agent)
+			sed -i "s/role 'controller'/role 'agent'/" zmesh
+			sync_wifi ;;
+		fttr)
+			sed -i "/config zmesh 'global'/a\\
+	option fttr_slave '1'" zmesh
+			sync_wifi ;;
+		flat)
+			config wired 0; compile; sync_wifi; apply
+			check "simple AP" "$(opt default_radio0 ssid)" Main
+			uc sync-local-wifi --restore --no-reload ;;
+		*)
+			if [ "$path" = edit ] || [ "$path" = reapply ]; then
+				# Delete one list, edit another and remove just one ACL entry.
+				sed -i "/list r0kh /d; s/list r1kh .*/list r1kh 'edited'/; /list maclist .*00:1[23]'/d" wireless before
+				[ "$path" != reapply ] || apply
+			fi
+			uc sync-local-wifi --restore --no-reload ;;
+		esac
+		for field in r0kh r1kh macfilter maclist; do
+			[ "$(values "$field" < wireless)" = "$(values "$field" < before)" ] ||
+				{ echo "FAIL $path: did not restore $field"; exit 1; }
+			[ -z "$(values "zmesh_orig_$field" < wireless)$(values "zmesh_set_$field" < wireless)" ] ||
+				{ echo "FAIL $path: stale marks on $field"; exit 1; }
+		done
+	done
+)
+
 for r in 0:2g 1:5g; do
 	printf "config wifi-device 'radio%s'\n\toption band '%s'\n\n" "${r%:*}" "${r#*:}" >> wireless
 done

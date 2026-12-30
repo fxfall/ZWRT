@@ -501,6 +501,12 @@ function sched_undo() {
 	return length(devs) > 0;
 }
 
+/* UCI returns fresh arrays for list options. Compare their contents in order. */
+function same_ap_value(a, b) {
+	return a === b || (type(a) == 'array' && type(b) == 'array' &&
+		sprintf('%J', a) === sprintf('%J', b));
+}
+
 if ('--guest-check' in ARGV)
 	exit(guest_wan_zone() ? 0 : 1);
 
@@ -526,7 +532,7 @@ if (do_restore || handoff) {
 				continue;
 			const wrote = s[`zmesh_set_${opt}`];
 			push(restore_jobs, { sec: sn, orig_key: k, opt, val: s[k],
-				keep: wrote != null && '' + (s[opt] ?? ZMESH_UNSET) != '' + wrote });
+				keep: wrote != null && !same_ap_value(s[opt] ?? ZMESH_UNSET, wrote) });
 		}
 	}
 	uci.foreach('wireless', 'wifi-iface', (s) => {
@@ -754,7 +760,7 @@ function set_dev(dev, opt, val) {
  */
 function dev_is_ours(dev, opt) {
 	const wrote = uci.get('wireless', dev, `zmesh_set_${opt}`);
-	return wrote != null && '' + (uci.get('wireless', dev, opt) ?? ZMESH_UNSET) == wrote;
+	return wrote != null && same_ap_value(uci.get('wireless', dev, opt) ?? ZMESH_UNSET, wrote);
 }
 
 function restore_dev(dev, opt) {
