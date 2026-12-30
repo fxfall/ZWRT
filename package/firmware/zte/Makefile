@@ -11,7 +11,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=nnp-firmware
 PKG_VERSION:=3.4.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=LicenseRef-ZWRT-NNP-Firmware
 PKG_LICENSE_FILES:=LICENSE.nnp-firmware
 
@@ -46,6 +46,8 @@ PKG_FILE_DEPENDS:=$(NNP_DIST_DIR)
 
 define Package/nnp-firmware/install
 	$(INSTALL_DIR) $(1)/lib/firmware/nnp/zx279133 $(1)/lib/firmware/nnp/zx279132
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/LICENSE.nnp-firmware $(1)/lib/firmware/nnp/
+	$(INSTALL_DATA) $(NNP_DIST_DIR)/SHA256SUMS $(1)/lib/firmware/nnp/
 	$(INSTALL_DATA) $(NNP_DIST_DIR)/zx279133/nnp.bin $(1)/lib/firmware/nnp/zx279133/
 	$(INSTALL_DATA) $(NNP_DIST_DIR)/zx279133/nnp-eth.bin $(1)/lib/firmware/nnp/zx279133/
 	$(INSTALL_DATA) $(NNP_DIST_DIR)/zx279133/SHA256SUMS $(1)/lib/firmware/nnp/zx279133/
