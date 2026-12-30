@@ -991,7 +991,7 @@ static void rpc_handle_roam_trigger(struct zmeshd_state *st, const char *req,
 	else
 		rreq.disassoc_timer = force_hard ? 100U : 0U;
 
-	channel = bssid_channel(st, rreq.dst_bssid);
+	channel = bssid_channel(st, rreq.dst_bssid, NULL);
 	if (channel < 0) {
 		(void)snprintf(resp, resp_sz,
 			       "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":false,\"sta_mac\":\"%s\","
@@ -1530,7 +1530,9 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 						act_ir.steer_flags = st->roam_cfg.roam_force ?
 							ZMESH_STEER_F_HARD : ZMESH_STEER_F_SOFT;
 					if (kind == ZMESH_ACT_STEER) {
-						int channel = bssid_channel(st, act_ir.target_bssid);
+						int target_band;
+						int channel = bssid_channel(st, act_ir.target_bssid,
+									    &target_band);
 
 						if (channel < 0) {
 							err_str = "target_unavailable";
@@ -1538,6 +1540,12 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 						}
 						if (act_ir.channel == 0U)
 							act_ir.channel = (uint8_t)channel;
+						if (target_band >= 0 &&
+						    !zmesh_is_valid_primary_channel((uint8_t)target_band,
+										    act_ir.channel)) {
+							err_str = "target_channel_unknown";
+							break;
+						}
 					}
 
 					build_host_api(st, &host);

@@ -469,7 +469,8 @@ static inline bool zmeshd_roam_candidate_ready(const struct zmeshd_state *st,
 ZMESHD_FUNC void age_nodes(struct zmeshd_state *st, uint64_t now_ms);
 ZMESHD_FUNC const char * band_name(uint8_t b);
 ZMESHD_FUNC bool broadcast_autocfg_renew(struct zmeshd_state *st);
-ZMESHD_FUNC int bssid_channel(const struct zmeshd_state *st, const uint8_t bssid[6]);
+ZMESHD_FUNC int bssid_channel(const struct zmeshd_state *st, const uint8_t bssid[6],
+			      int *target_band);
 ZMESHD_FUNC void build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *host);
 ZMESHD_FUNC void clear_node_unbound(struct zmeshd_state *st, const uint8_t al_mac[6]);
 ZMESHD_FUNC size_t decode_hex(const char *hex, uint8_t *out, size_t out_cap);

@@ -340,7 +340,7 @@ static void test_m2_r3_r4_special_ssid_gc_frag_and_twin_hapd(void)
 		if (c == 1U) {
 			const struct zmesh_radio_ir *local = &st->local_hapd.radios[0];
 
-			assert(bssid_channel(st, local->bssid) < 0);
+			assert(bssid_channel(st, local->bssid, NULL) < 0);
 		}
 		if (c == 0U)
 			st->local_hapd.vaps[0].last_nr_hash = 17U;
@@ -393,7 +393,7 @@ static void test_m2_r3_r4_special_ssid_gc_frag_and_twin_hapd(void)
 		uint32_t sig = compute_cluster_nr_topo_sig(st);
 
 		assert(zmeshd_collect_roam_cand_pool(st) == 2U);
-		assert(bssid_channel(st, bss_remote) == 149);
+		assert(bssid_channel(st, bss_remote, NULL) == 149);
 		remote->valid |= ZMESH_RV_STATE;
 		remote->up = false;
 		assert(zmeshd_collect_roam_cand_pool(st) == 1U);
@@ -401,14 +401,43 @@ static void test_m2_r3_r4_special_ssid_gc_frag_and_twin_hapd(void)
 		assert(zmeshd_synthesize_nr_for_radio(st, st->local_hapd.radios[0].bssid,
 						      special_ssid, 1U, parsed_nr, 4U, NULL) == 0U);
 		/* A manual trigger must not restore the filtered target by its old channel. */
-		assert(bssid_channel(st, bss_remote) < 0);
+		assert(bssid_channel(st, bss_remote, NULL) < 0);
 		rpc_handle_roam_trigger(st, "{\"sta_mac\":\"aa:bb:cc:00:00:01\","
 					"\"dst_bssid\":\"02:5a:4d:02:00:05\"}", jbuf, sizeof(jbuf));
 		assert(strstr(jbuf, "target_unavailable") && strstr(jbuf, "\"frames_sent\":0"));
 		remote->up = true;
-		assert(bssid_channel(st, bss_remote) == 149);
+		assert(bssid_channel(st, bss_remote, NULL) == 149);
 		assert(zmeshd_collect_roam_cand_pool(st) == 2U);
 		assert(compute_cluster_nr_topo_sig(st) == sig);
+	}
+
+	/* Channel 37 is valid only on 6 GHz. A manual steer must also
+	 * skip the invalid 5 GHz target omitted by the pool and 11k. */
+	{
+		struct zmesh_radio_ir *remote = &st->nodes[idx_b].radios[0];
+		int target_band;
+
+		remote->channel = 37U;
+		assert(zmeshd_collect_roam_cand_pool(st) == 1U);
+		assert(zmeshd_synthesize_nr_for_radio(st, st->local_hapd.radios[0].bssid,
+						      special_ssid, 1U, parsed_nr, 4U, NULL) == 0U);
+		assert(bssid_channel(st, bss_remote, &target_band) == 0 && target_band == 1);
+		rpc_handle_roam_trigger(st, "{\"sta_mac\":\"aa:bb:cc:00:00:01\","
+					"\"dst_bssid\":\"02:5a:4d:02:00:05\"}", jbuf, sizeof(jbuf));
+		assert(strstr(jbuf, "target_channel_unknown") && strstr(jbuf, "\"frames_sent\":0"));
+		remote->channel = 0U;
+		rpc_handle_node_action(st, "{\"action\":\"steer\",\"al_mac\":\"02:00:00:00:00:99\","
+				       "\"target_bssid\":\"02:5a:4d:02:00:05\"}", jbuf, sizeof(jbuf));
+		assert(strstr(jbuf, "target_channel_unknown"));
+		remote->band = 2U;
+		remote->channel = 37U;
+		assert(bssid_channel(st, bss_remote, &target_band) == 37 && target_band == 2);
+		remote->band = 1U;
+		remote->channel = 149U;
+		rpc_handle_node_action(st, "{\"action\":\"steer\",\"al_mac\":\"02:00:00:00:00:99\","
+				       "\"target_bssid\":\"02:5a:4d:00:01:05\",\"channel\":37}",
+				       jbuf, sizeof(jbuf));
+		assert(strstr(jbuf, "target_channel_unknown"));
 	}
 
 	/* Local duplicates may overlap while VAPs are being rebuilt.
@@ -420,15 +449,15 @@ static void test_m2_r3_r4_special_ssid_gc_frag_and_twin_hapd(void)
 		assert(a->up && a->channel && !b->present);
 		*b = *a;
 		b->up = false;
-		assert(bssid_channel(st, a->bssid) < 0);
+		assert(bssid_channel(st, a->bssid, NULL) < 0);
 		assert(!zmeshd_roam_candidate_ready(st, a));
 		b->up = true;
 		a->up = false;
-		assert(bssid_channel(st, b->bssid) < 0);
+		assert(bssid_channel(st, b->bssid, NULL) < 0);
 		assert(!zmeshd_roam_candidate_ready(st, b));
 		a->up = true;
 		memset(b, 0, sizeof(*b));
-		assert(bssid_channel(st, a->bssid) == a->channel);
+		assert(bssid_channel(st, a->bssid, NULL) == a->channel);
 	}
 
 	/* A supplied channel must not override a known down VAP. */
@@ -438,8 +467,9 @@ static void test_m2_r3_r4_special_ssid_gc_frag_and_twin_hapd(void)
 		struct zmesh_radio_ir *remote = &st->nodes[idx_b].radios[0];
 		struct zmesh_node_ir *copy;
 		uint8_t saved_local_ch = local->channel;
+		int target_band;
 
-		assert(bssid_channel(st, other) == 0);
+		assert(bssid_channel(st, other, &target_band) == 0 && target_band == -1);
 		assert(st->node_count < ZMESH_MAX_NODES);
 		copy = &st->nodes[st->node_count];
 		/* Simulate stale observations during topology convergence. */
@@ -449,21 +479,21 @@ static void test_m2_r3_r4_special_ssid_gc_frag_and_twin_hapd(void)
 		copy->radios[0] = *remote;
 		st->node_count++;
 		remote->channel = 0U;
-		assert(bssid_channel(st, bss_remote) == 149);
+		assert(bssid_channel(st, bss_remote, NULL) == 149);
 		copy->online = false;
-		assert(bssid_channel(st, bss_remote) == 0);
+		assert(bssid_channel(st, bss_remote, NULL) == 0);
 		remote->channel = 149U;
 		copy->online = true;
 		st->nodes[idx_b].online = false;
-		assert(bssid_channel(st, bss_remote) == 149);
+		assert(bssid_channel(st, bss_remote, NULL) == 149);
 		st->nodes[idx_b].online = true;
 		copy->radios[0] = *local;
 		copy->radios[0].channel = 44U;
 		local->channel = 0U;
-		assert(bssid_channel(st, local->bssid) == 44);
+		assert(bssid_channel(st, local->bssid, NULL) == 44);
 		local->channel = saved_local_ch;
 		local->up = false;
-		assert(bssid_channel(st, local->bssid) < 0);
+		assert(bssid_channel(st, local->bssid, NULL) < 0);
 		assert(zmeshd_collect_roam_cand_pool(st) == 1U);
 		assert(zmeshd_synthesize_nr_for_radio(st, bss_remote, special_ssid, 1U,
 						      parsed_nr, 4U, NULL) == 0U);
@@ -480,14 +510,14 @@ static void test_m2_r3_r4_special_ssid_gc_frag_and_twin_hapd(void)
 		local->up = true;
 		copy->radios[0].present = false;
 		memcpy(copy->radios[0].bssid, other, sizeof(other));
-		assert(bssid_channel(st, other) == 0);
+		assert(bssid_channel(st, other, NULL) == 0);
 		st->node_count--;
 		memset(copy, 0, sizeof(*copy));
 	}
 
 	/* Offline node GC (M2-R3): remote node goes offline -> REMOVE_NEIGHBOR issued! */
 	st->nodes[idx_b].online = false;
-	assert(bssid_channel(st, bss_remote) < 0);
+	assert(bssid_channel(st, bss_remote, NULL) < 0);
 	zmeshd_reconcile_11k_neighbors(st, 15000ULL, true);
 	assert(twin.rm_nr_cnt == 1U);
 	assert(strstr(twin.last_rm_nr, "02:5a:4d:02:00:05") != NULL);

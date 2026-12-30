@@ -1756,14 +1756,18 @@ ZMESHD_FUNC void resolve_verified_node_src_bssid(const struct zmesh_node_ir *nd,
 	memset(out_bssid, 0, 6U);
 }
 
-/* Positive channel, 0 for unknown, negative for a known unavailable AP.
- * Keep an explicit channel usable for targets outside the mesh inventory. */
-ZMESHD_FUNC int bssid_channel(const struct zmeshd_state *st, const uint8_t bssid[6])
+/* Positive primary channel, 0 for unknown, negative for a known down AP.
+ * A target may have a known band even when its channel is not usable.
+ * Do not infer that band from the source AP of a cross-band steer. */
+ZMESHD_FUNC int bssid_channel(const struct zmeshd_state *st, const uint8_t bssid[6],
+			      int *target_band)
 {
 	size_t i;
 	uint8_t r;
 	bool unavailable = false, ready = false;
 
+	if (target_band)
+		*target_band = -1;
 	if (zmesh_mac_is_zero(bssid))
 		return 0;
 	for (r = 0U; r < ZMESHD_LOCAL_MAX_VAPS; ++r) {
@@ -1774,7 +1778,9 @@ ZMESHD_FUNC int bssid_channel(const struct zmeshd_state *st, const uint8_t bssid
 		/* A local STATUS response takes precedence over remote copies. */
 		if (!zmeshd_roam_candidate_ready(st, rad))
 			return -1;
-		if (rad->channel)
+		if (target_band)
+			*target_band = rad->band;
+		if (zmesh_is_valid_primary_channel(rad->band, rad->channel))
 			return rad->channel;
 		ready = true;
 	}
@@ -1791,7 +1797,9 @@ ZMESHD_FUNC int bssid_channel(const struct zmeshd_state *st, const uint8_t bssid
 				unavailable = true;
 				continue;
 			}
-			if (rad->channel)
+			if (target_band)
+				*target_band = rad->band;
+			if (zmesh_is_valid_primary_channel(rad->band, rad->channel))
 				return rad->channel;
 			ready = true;
 		}
