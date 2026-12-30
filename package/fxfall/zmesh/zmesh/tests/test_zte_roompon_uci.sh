@@ -5,7 +5,7 @@
 # roompon-conf.json, and what start and reload do.
 # Usage: test_zte_roompon_uci.sh <path to uci>   (python3 checks the JSON)
 set -u
-UCI_BIN=${1:-uci}
+UCI_BIN=$(command -v "${1:-uci}") || { echo "uci not found: $0 <path to uci>" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 INIT=$HERE/../files/zmeshd.init
 T=$(mktemp -d)
@@ -41,6 +41,9 @@ init_eval() {
 		SOCK_PATH=$T/run/none.sock
 		ROOMPON_CONF=$T/run/roompon-conf.json
 		ROOMPON_MARK=$T/mark
+		# rc.common's enabled() checks autostart, independently of Mesh UCI.
+		autostart=${2:-0}
+		enabled() { [ "$autostart" = 1 ]; }
 		config_load() { :; }
 		config_get() { eval "$1=\$(uci -q get zmesh.$2.$3 || echo \"\${4:-}\")"; }
 		config_get_bool() { eval "$1=\$(uci_bool \"\$(uci -q get zmesh.$2.$3)\" \"\${4:-0}\")"; }
@@ -52,7 +55,7 @@ init_eval() {
 		procd_set_param() { [ "$1" = command ] && case "$*" in *--mgmt-only*) echo "mgmt-only" ;; esac; }
 		procd_append_param() { :; }
 		procd_close_instance() { :; }
-		procd_add_reload_trigger() { echo "trigger $1"; }
+		procd_add_reload_trigger() { for config in "$@"; do echo "trigger $config"; done; }
 		procd_running() { [ -e "$T/up" ]; }
 		procd_send_signal() { echo "signal $3"; }
 		eval "$1"
@@ -88,13 +91,15 @@ ucis zmesh zmesh.roompon.enabled=1
 is "Mesh off, FTTR master: mode mgmt" "$(init_eval zmesh_mode)" mgmt
 ucis zte_fttr zte_fttr.global.enabled=0
 is "Mesh off, no FTTR master: mode off" "$(init_eval zmesh_mode)" off
-is "no FTTR master: reload keeps the service registered" "$(init_eval "$RL")" start
+is "no FTTR master, autostart on: keeps service registered" "$(init_eval "$RL" 1)" start
+is "no FTTR master, autostart off: stays stopped" "$(init_eval "$RL" 0)" stop
 ucis zmesh zmesh.roompon.require_fttr=0
 is "require_fttr 0: mode mgmt" "$(init_eval zmesh_mode)" mgmt
 rm -f "$T/mark"
 is "not built in: mode off" "$(init_eval zmesh_mode)" off
 is "not built in: reload stops" "$(init_eval "$RL")" stop
-is "not built in: triggers" "$(init_eval service_triggers)" "trigger zmesh"
+# FTTR also controls whether fttr0 is trusted when RoomPON is not built in.
+is "not built in: triggers" "$(init_eval service_triggers)" "trigger zmesh trigger zte_fttr"
 touch "$T/mark"
 is "built in: triggers" "$(init_eval service_triggers)" "trigger zmesh trigger zte_fttr"
 ucis zmesh zmesh.global.enabled=1
@@ -144,7 +149,8 @@ is "reload full -> full: signal" "$(init_eval "$RLUP")" "full-json signal HUP"
 ucis zmesh zmesh.global.enabled=0
 is "reload full -> mgmt: restart" "$(init_eval "$RLUP")" start
 ucis zmesh zmesh.roompon.enabled=0
-is "reload, both off: stop" "$(init_eval "$RLUP")" stop
+is "both off, autostart off: stop" "$(init_eval "$RLUP" 0)" stop
+is "both off, autostart on: keep reload triggers" "$(init_eval "$RLUP" 1)" start
 
 echo "$fails failure(s)"
 [ "$fails" -eq 0 ]

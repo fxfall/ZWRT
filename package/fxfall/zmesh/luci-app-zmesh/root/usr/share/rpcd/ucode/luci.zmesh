@@ -5112,7 +5112,7 @@ const methods = {
 	/*
 	 * After the page applied its settings: with Mesh off zmeshd may be
 	 * disabled and have no reload trigger, so switching RoomPON on has to
-	 * start it. A running zmeshd is reloaded by its own trigger.
+	 * start it. If the socket exists, request a reload for either setting.
 	 */
 	roompon_apply: {
 		call: function() {
