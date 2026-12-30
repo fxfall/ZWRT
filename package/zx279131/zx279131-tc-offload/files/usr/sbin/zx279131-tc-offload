@@ -25,7 +25,7 @@ Usage:
   zx279131-tc-offload status [in_dev ...]
   zx279131-tc-offload add <in_dev> <out_dev> <tcp|udp> <src_ip> <dst_ip> <sport> <dport>
             [pref N] [src-mac MAC] [dst-mac MAC]
-  zx279131-tc-offload del <in_dev> <pref N>
+  zx279131-tc-offload del <in_dev> <N>
   zx279131-tc-offload flush <in_dev>
   zx279131-tc-offload list <in_dev>
 
@@ -34,6 +34,10 @@ Examples:
   zx279131-tc-offload add lan1 lan2 udp 192.168.1.10 192.168.1.20 5353 5353 src-mac 02:00:00:00:00:02 dst-mac 02:00:00:00:00:01
   zx279131-tc-offload list lan1
   zx279131-tc-offload del lan1 100
+
+Use a free ingress pref (decimal 1..65535, default 100). Add never replaces
+existing filters. The explicit del and flush commands remove all filters at
+the given pref or on the entire ingress, respectively.
 
 If src-mac is omitted, the neighbor entry for src_ip is used.  If dst-mac is
 omitted, the bridge master MAC (or the ingress port MAC when not bridged) is
@@ -55,11 +59,13 @@ is_ipv4() {
 	}'
 }
 
-is_u16() {
-	case "${1:-}" in
-	''|*[!0-9]*) return 1 ;;
+set_pref() {
+	case "$1" in
+	''|*[!0-9]*) die "invalid filter pref: $1" ;;
 	esac
-	[ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+	# tc treats a leading zero as octal, even for a delete.
+	PREF="$(printf '%s\n' "$1" | sed 's/^0*//')"
+	[ -n "$PREF" ] && [ "$PREF" -le 65535 ] || die "invalid filter pref: $1"
 }
 
 is_port() {
@@ -81,6 +87,9 @@ is_mac() {
 }
 
 dev_exists() {
+	case "$1" in
+	''|.|..|*/*) return 1 ;;
+	esac
 	[ -d "/sys/class/net/$1" ]
 }
 
@@ -131,8 +140,7 @@ ensure_offload() {
 ensure_clsact() {
 	dev="$1"
 	if ! $TC qdisc show dev "$dev" 2>/dev/null | grep -q 'clsact'; then
-		$TC qdisc add dev "$dev" clsact 2>/dev/null || \
-			$TC qdisc replace dev "$dev" clsact || \
+		$TC qdisc add dev "$dev" clsact || \
 			die "failed to add clsact qdisc on $dev"
 	fi
 }
@@ -208,7 +216,7 @@ add_rule() {
 	is_ipv4 "$DST_IP" || die "invalid IPv4 dst_ip: $DST_IP"
 	is_port "$SPORT" || die "invalid TCP/UDP sport: $SPORT"
 	is_port "$DPORT" || die "invalid TCP/UDP dport: $DPORT"
-	is_u16 "$PREF" || die "invalid filter pref: $PREF"
+	set_pref "$PREF"
 
 	if [ -z "$SRC_MAC" ]; then
 		SRC_MAC="$(neighbor_mac "$SRC_IP" "$IN" || true)"
@@ -229,24 +237,29 @@ add_rule() {
 	ensure_offload "$IN"
 	ensure_clsact "$IN"
 
-	$TC filter del dev "$IN" ingress pref "$PREF" 2>/dev/null || true
-	$TC filter add dev "$IN" ingress protocol ip pref "$PREF" flower skip_sw \
+	# A pref can contain multiple filters. Never delete them to make room.
+	out="$($TC filter show dev "$IN" ingress pref "$PREF")" || \
+		die "cannot check ingress pref $PREF on $IN"
+	[ -z "$out" ] || die "ingress pref $PREF on $IN is in use; choose a free pref"
+
+	# An explicit handle makes concurrent adds exclusive and lets us query
+	# this rule alone, even if another filter appears at the same pref.
+	$TC filter add dev "$IN" ingress protocol ip pref "$PREF" handle 1 flower skip_sw \
 		src_mac "$SRC_MAC" dst_mac "$DST_MAC" ip_proto "$PROTO" \
 		src_ip "$SRC_IP" dst_ip "$DST_IP" \
 		src_port "$SPORT" dst_port "$DPORT" \
 		action mirred egress redirect dev "$OUT"
 
-	out="$($TC filter show dev "$IN" ingress pref "$PREF" 2>/dev/null || true)"
+	out="$($TC filter get dev "$IN" ingress protocol ip pref "$PREF" handle 1 flower)" || \
+		die "tc accepted pref $PREF on $IN but could not read it back"
+	# Only an exact in_hw flag on the filter confirms hardware offload.
+	printf '%s\n' "$out" | awk '
+		$1 == "action" || $1 == "not_in_hw" { exit }
+		$1 == "in_hw" { found = 1 }
+		END { exit !found }
+	' || die "tc accepted pref $PREF on $IN but did not report in_hw"
 	echo "installed pref $PREF on $IN -> $OUT"
 	echo "$out" | sed 's/^/  /'
-	case "$out" in
-	*in_hw*)
-		;;
-	*)
-		echo "$PROG: warning: tc accepted the rule but did not report in_hw" >&2
-		exit 1
-		;;
-	esac
 	if [ -r "$DEBUG_STATUS" ]; then
 		echo "PP offload status:"
 		cat "$DEBUG_STATUS" | sed 's/^/  /'
@@ -255,9 +268,9 @@ add_rule() {
 
 del_rule() {
 	[ $# -eq 2 ] || usage
-	IN="$1"; PREF="$2"
+	IN="$1"
 	dev_exists "$IN" || die "no such netdev: $IN"
-	is_u16 "$PREF" || die "invalid filter pref: $PREF"
+	set_pref "$2"
 	$TC filter del dev "$IN" ingress pref "$PREF"
 	echo "deleted pref $PREF on $IN"
 }
