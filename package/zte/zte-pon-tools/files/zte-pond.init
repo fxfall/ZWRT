@@ -577,6 +577,24 @@ prepare_pon_mode_switch() {
 	fi
 }
 
+# Report the disabled setting only when this boot has no successful record.
+# A module may retain its calibration across power cycles.
+warn_bosa_calibration_disabled() {
+	local auto_cal
+	auto_cal="$(uci -q get pon.main.auto_calibrate 2>/dev/null)" || return 0
+	case "$auto_cal" in
+		0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]|[Dd][Ii][Ss][Aa][Bb][Ll][Ee][Dd]) ;;
+		*) return 0 ;;
+	esac
+	grep -Eq '^calib_status=(applied|already_calibrated)[[:space:]]*$' "$CALIB_STATE" 2>/dev/null && return 0
+
+	# /var/run is volatile. Concurrent starts share one warning per boot.
+	mkdir "$CALIB_STATE.warned" 2>/dev/null || return 0
+	logger -t zte-pond -p daemon.warn \
+		"BOSA auto-calibration is disabled by pon.main.auto_calibrate. No calibration recorded this boot. Some modules may fail to register after power loss." \
+		2>/dev/null || rmdir "$CALIB_STATE.warned" 2>/dev/null || true
+}
+
 calib_was_newly_applied() {
 	local st=""
 	[ -r "$CALIB_STATE" ] || return 1
@@ -758,6 +776,9 @@ start_service() {
 	[ -x /usr/libexec/zte-pon-mgmt ] && /usr/libexec/zte-pon-mgmt restore >/dev/null 2>&1
 
 	mkdir -p /var/run
+	if [ -x /usr/sbin/zte-pon-calibrate ]; then
+		warn_bosa_calibration_disabled
+	fi
 	procd_open_instance
 	procd_set_param command "$PROG" -c /etc/config/pon -d /dev/zte-pon -s /var/run/zte-pond.sock
 	procd_set_param respawn 3600 2 5

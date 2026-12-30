@@ -423,7 +423,8 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('general', form.Flag, 'auto_calibrate', _('Auto-Apply BOSA Calibration'),
-			_('Automatically program factory GN28L96/GN28L97 optical lookup tables over I2C on startup.'));
+			_('Automatically program factory GN28L96/GN28L97 optical lookup tables over I2C on startup.') + ' ' +
+			_('Some modules need to reload calibration data after a power loss. Disabling this option may prevent PON registration.'));
 		o.default = '1';
 		o.rmempty = false;
 

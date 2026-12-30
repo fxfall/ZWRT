@@ -210,6 +210,35 @@ assert_eq() {
 	done
 )
 
+# A disabled setting must not generate a warning if a calibration is recorded.
+(
+	# shellcheck source=/dev/null
+	. "$init_script"
+	CALIB_STATE="$tmp/disabled.state"
+	uci() {
+		[ "$*" = "-q get pon.main.auto_calibrate" ] && [ "$setting" != missing ] || return 1
+		printf '%s\n' "$setting"
+	}
+	warnings=0
+	logger() {
+		[ "$1 $2 $3 $4" = "-t zte-pond -p daemon.warn" ] || exit 1
+		warnings=$((warnings + 1))
+	}
+	for setting in missing 1 '' invalid; do
+		warn_bosa_calibration_disabled
+	done
+	setting=0
+	for status in applied already_calibrated; do
+		printf 'calib_status=%s\n' "$status" > "$CALIB_STATE"
+		warn_bosa_calibration_disabled
+	done
+	assert_eq "$warnings" 0 "init auto-calibration enabled, unknown or already recorded"
+	rm "$CALIB_STATE"
+	warn_bosa_calibration_disabled
+	warn_bosa_calibration_disabled
+	assert_eq "$warnings" 1 "init disabled auto-calibration without state warns once"
+)
+
 # 2) zte-pon-mgr capabilities JSON & helper checks
 sed "s|^CALIB_STATE=.*|CALIB_STATE=\"$tmp/calib.state\"|" "$mgr_script" > "$tmp/zte-pon-mgr.test"
 chmod 0755 "$tmp/zte-pon-mgr.test"

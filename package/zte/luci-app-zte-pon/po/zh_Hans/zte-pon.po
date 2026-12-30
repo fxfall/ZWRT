@@ -534,6 +534,9 @@ msgstr "开机自动加载光模块校准表"
 msgid "Automatically program factory GN28L96/GN28L97 optical lookup tables over I2C on startup."
 msgstr "启动时自动通过 I2C 刷入出厂 GN28L96/GN28L97 偏置与 APD 查表。"
 
+msgid "Some modules need to reload calibration data after a power loss. Disabling this option may prevent PON registration."
+msgstr "部分光模块断电后需要重新加载校准数据。关闭此选项可能导致 PON 无法注册。"
+
 msgid "Optical I2C Bus Override"
 msgstr "光模块 I2C 总线覆盖"
 
