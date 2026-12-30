@@ -635,7 +635,7 @@ const methods = {
 				hairpin: g.hairpin != '0',
 				hw_upstream: g.hw_upstream != '0',
 				/* Slaves with 2.488G upstream, experimental */
-				gpon_sym: int(g.gpon_sym || 0) > 0,
+				gpon_sym: g.gpon_sym === '1',
 				dba_mode: dba_mode_of(g.dba_mode),
 				guaranteed_mbps: dba_mbps(g.guaranteed_mbps) ?? 0,
 				max_mbps: dba_mbps(g.max_mbps) ?? 0,
@@ -815,8 +815,10 @@ const methods = {
 			 */
 			const old_dba = dba_mode_of(uci.get('zte_fttr', 'global', 'dba_mode'));
 			const new_dba = (p.dba_mode != null) ? p.dba_mode : old_dba;
-			const old_sym = int(uci.get('zte_fttr', 'global', 'gpon_sym') || 0) > 0;
+			const old_sym = uci.get('zte_fttr', 'global', 'gpon_sym') === '1';
 			const new_sym = p.gpon_sym ?? old_sym;
+			if (new_sym != old_sym && bus_call('zte.fttr', 'status')?.gpon_sym == 'unsupported')
+				return { ok: false, error: '本机仅支持 1.244G 上行接收，无法更改对称 GPON 设置' };
 
 			const switched = (uci.get('zte_fttr', 'global', 'enabled') == '1') != !!p.enabled;
 

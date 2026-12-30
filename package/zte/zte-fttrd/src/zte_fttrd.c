@@ -356,8 +356,6 @@ static void load_uci_config(struct fttr_ctx *ctx)
 					ctx->cfg.urx_profile = strcmp(v, "stock") == 0 ? FTTR_URX_STOCK :
 							       strcmp(v, "legacy") == 0 ? FTTR_URX_LEGACY :
 							       FTTR_URX_AUTO;
-				if ((v = uci_lookup_option_string(u, s, "gpon_sym")))
-					ctx->cfg.gpon_sym = atoi(v) != 0;
 				if ((v = uci_lookup_option_string(u, s, "dba_mode")))
 					ctx->cfg.dba_mode = strcmp(v, "hw") == 0 ? FTTR_DBA_HW :
 							    strcmp(v, "auto") == 0 ? FTTR_DBA_AUTO :
@@ -374,6 +372,9 @@ static void load_uci_config(struct fttr_ctx *ctx)
 				 * until the context is freed below.
 				 */
 				if (strcmp(s->e.name, "global") == 0) {
+					/* Only an explicit 1 enables the experimental receiver. */
+					v = uci_lookup_option_string(u, s, "gpon_sym");
+					ctx->cfg.gpon_sym = v && !strcmp(v, "1");
 					lo.auth = uci_lookup_option_string(u, s, "loid_auth");
 					lo.me = uci_lookup_option_string(u, s, "loid_me");
 					lo.profile = uci_lookup_option_string(u, s, "loid_profile");

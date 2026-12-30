@@ -34,7 +34,7 @@ function check(name, got, want) {
 check('la_add', t.mac_la_add('00:00:5e:00:53:10', 8), '02:00:5e:00:53:18');
 check('la_add carry', t.mac_la_add('00:00:5e:ff:ff:fc', 8), '02:00:5e:00:00:04');
 
-const uci = cursor(global.__confdir);
+const uci = cursor(global.__confdir, global.__confdir + '/../saved');
 uci.load('zte_fttr');
 let mgmt = t.mgmt_config(uci);
 let so = t.slaves_of(uci, mgmt, fttr.onus);
@@ -101,6 +101,22 @@ check('symmetric GPON defaults off', d.config.gpon_sym, false);
 check('invalid GPON switch rejected',
       t.methods.set_global.call({ args: { payload: { enabled: true, gpon_sym: '0' } } }).ok, false);
 check('invalid GPON switch leaves service unchanged', t.methods.get_dashboard.call({ args: {} }).config.gpon_sym, false);
+/* Only the literal '1' enables the experimental receiver. */
+for (let value in [ '0', '2', '-1', '01', '1x', ' 1', 'auto', [ '1' ] ]) {
+	uci.set('zte_fttr', 'global', 'gpon_sym', value);
+	uci.commit('zte_fttr');
+	check('ignore GPON switch ' + sprintf('%J', value),
+	      t.methods.get_dashboard.call({ args: {} }).config.gpon_sym, false);
+	check('no restart when normalizing ' + sprintf('%J', value), set_sym({ gpon_sym: false }), false);
+}
+fttr.hw_ready = true;
+fttr.gpon_sym = 'unsupported';
+check('native receiver reports unsupported', t.methods.get_dashboard.call({ args: {} }).olt.gpon_sym, 'unsupported');
+check('native receiver switch rejected',
+      t.methods.set_global.call({ args: { payload: { enabled: true, gpon_sym: true } } }).ok, false);
+check('native receiver saves other settings', set_sym({}), false);
+check('native receiver still off', t.methods.get_dashboard.call({ args: {} }).config.gpon_sym, false);
+fttr.gpon_sym = 'off';
 check('enable symmetric GPON', set_sym({ gpon_sym: true }), true);
 check('keep symmetric GPON on', set_sym({ gpon_sym: true }), false);
 check('older client omits option', set_sym({}), false);
