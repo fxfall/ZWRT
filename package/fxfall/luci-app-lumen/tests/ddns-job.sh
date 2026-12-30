@@ -34,6 +34,7 @@ sed \
 	-e "s#^DDNS_JOB_FILE=.*#DDNS_JOB_FILE=\"$tmp/run/ddns_job.json\"#" \
 	-e "s#^DDNS_LOCK_FILE=.*#DDNS_LOCK_FILE=\"$tmp/run/ddns.lock\"#" \
 	-e "s#^ACME_LOCK_FILE=.*#ACME_LOCK_FILE=\"$tmp/run/acme.lock\"#" \
+	-e "s#mv -f #$tmp/mock_mv.sh -f #g" \
 	-e "s#/usr/libexec/lumen/lumen-ctl#$tmp/lumen-ctl#g" \
 	"$src" > "$ctl"
 chmod +x "$ctl"
@@ -44,8 +45,44 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 out="$(sh "$ctl" ddns-sync-start 'bad;id' 1)"
 case "$out" in *'"ok":false'*'invalid ddns id'*) ;; *) fail "invalid id accepted: $out" ;; esac
 
-# Start one async sync; force flag and id must be passed through.
-out="$(sh "$ctl" ddns-sync-start v4 1)"
+# Pause the first caller just after it publishes the running job, before
+# it can spawn the worker. A second caller must not claim this slot.
+cat > "$tmp/mock_mv.sh" <<'MOCK'
+#!/bin/sh
+mv "$@" || exit 1
+if [ -n "${MOCK_GATE:-}" ] && [ ! -f "$MOCK_GATE/ready" ]; then
+	: > "$MOCK_GATE/ready"
+	i=0
+	while [ ! -f "$MOCK_GATE/resume" ]; do
+		i=$((i + 1))
+		[ "$i" -lt 100 ] || exit 1
+		sleep 0.05
+	done
+fi
+MOCK
+chmod +x "$tmp/mock_mv.sh"
+(
+	out="$(MOCK_GATE="$tmp" sh "$ctl" ddns-sync-start v4 1)"
+	printf '%s\n' "$out" > "$tmp/start.json"
+) &
+starter=$!
+i=0
+while [ ! -f "$tmp/ready" ]; do
+	i=$((i + 1))
+	[ "$i" -lt 100 ] || fail "first caller did not publish the job"
+	sleep 0.05
+done
+touch -d '10 seconds ago' "$tmp/run/ddns_job.json" 2>/dev/null || true
+pending="$(sh "$ctl" ddns-job-status)"
+other="$(sh "$ctl" ddns-sync-start v6 1)"
+: > "$tmp/resume"
+wait "$starter"
+case "$other" in *'"already_running":true'*) ;; *) fail "second start accepted before worker: $other" ;; esac
+
+case "$pending" in *'"id":"v4"'*'"running":true'*) ;; *) fail "reserved job lost: $pending" ;; esac
+
+# The accepted request must return before the mock worker completes.
+out="$(cat "$tmp/start.json")"
 case "$out" in *'"ok":true'*'"started":true'*) ;; *) fail "start failed: $out" ;; esac
 sleep 0.2
 
@@ -67,7 +104,7 @@ case "$out" in
 	*) fail "unexpected final job status: $out" ;;
 esac
 case "$(cat "$MOCK_ARGS_LOG")" in
-	*"ddns-sync v4 --force"*) ;;
+	"ddns-sync v4 --force") ;;
 	*) fail "worker arguments not passed through" ;;
 esac
 
