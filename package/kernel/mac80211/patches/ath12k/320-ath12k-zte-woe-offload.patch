@@ -1145,7 +1145,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	struct ieee80211_key_conf *keys[WMI_MAX_KEY_INDEX + 1];
 --- /dev/null
 +++ b/drivers/net/wireless/ath/ath12k/woe.c
-@@ -0,0 +1,1070 @@
+@@ -0,0 +1,1081 @@
 +// SPDX-License-Identifier: BSD-3-Clause-Clear
 +/*
 + * ZTE ZX279133 Stock Direct WOE client (REO8 + TCL3/WBM4) for ath12k.
@@ -1980,6 +1980,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +{
 +	struct ath12k_woe *woe = ab->woe;
 +	u32 info0 = le32_to_cpu(status->info0);
++	u32 src = FIELD_GET(HAL_WBM_COMPL_TX_INFO0_REL_SRC_MODULE, info0);
 +	dma_addr_t address;
 +	bool trusted;
 +
@@ -1987,8 +1988,14 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +		return false;
 +	if (info0 & HAL_WBM_COMPL_TX_INFO0_CC_DONE)
 +		goto fault;
++	/* A TX MSDU is normally released by TQM, but frames dropped or flushed
++	 * by firmware (peer teardown, queue remove) come back with the FW
++	 * release source while still carrying the MSDU buffer address.  Both
++	 * release a WOE payload slot and must not trip the TX fault latch.
++	 */
 +	trusted = !(info0 & HAL_WBM_COMPL_TX_INFO0_WBM_INTERNAL_ERROR) &&
-+		  FIELD_GET(HAL_WBM_COMPL_TX_INFO0_REL_SRC_MODULE, info0) == HAL_WBM_REL_SRC_MODULE_TQM &&
++		  (src == HAL_WBM_REL_SRC_MODULE_TQM ||
++		   src == HAL_WBM_REL_SRC_MODULE_FW) &&
 +		  FIELD_GET(HAL_WBM_COMPL_TX_INFO0_DESC_TYPE, info0) == HAL_WBM_REL_DESC_TYPE_REL_MSDU;
 +	if (!trusted)
 +		goto fault;
@@ -1996,7 +2003,11 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +		  ((u64)le32_get_bits(status->buf_va_hi, BUFFER_ADDR_INFO1_ADDR) << 32);
 +	batch->address[batch->count++] = address;
 +	batch->last = status;
-+	if (FIELD_GET(HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON, info0) ==
++	if (src == HAL_WBM_REL_SRC_MODULE_FW)
++		dev_info_ratelimited(ab->dev, "WOE WBM4 FW-released MSDU: info0 %#x\n",
++				     info0);
++	if (src == HAL_WBM_REL_SRC_MODULE_TQM &&
++	    FIELD_GET(HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON, info0) ==
 +	    HAL_WBM_TQM_REL_REASON_FRAME_ACKED)
 +		batch->acked++;
 +	if (batch->count == ARRAY_SIZE(batch->address))
