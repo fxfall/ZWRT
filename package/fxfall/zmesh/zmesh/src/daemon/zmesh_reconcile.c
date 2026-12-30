@@ -696,8 +696,9 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 				    size_t node_idx,
 				    zmesh_reconcile_dom_t dom,
 				    const struct zmesh_node_plan *plan,
-				    struct zmesh_dom_shadow *ds)
+				    struct zmesh_node_shadow *sh)
 {
+	struct zmesh_dom_shadow *ds = &sh->dom[dom];
 	struct zmesh_action_ir *act = &st->ac_act_scratch;
 	bool is_wsc_ext;
 	uint8_t i, r;
@@ -800,6 +801,8 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 			act->ac_payload = vmsg;
 			act->mgmt_vid   = st->mgmt->active->mgmt_vlan;
 			rc = zmeshd_ir_exec_action(&st->ir, hapi, nd, act);
+			if (rc == ZMESH_OK && strcmp(nd->proto_id, "owrt_ubus") == 0)
+				sh->owrt_vap_tx_id = vmsg->tx_id;
 			zmesh_wipe_secret(vmsg, sizeof(*vmsg));
 			if (rc == ZMESH_OK)
 				return ZMESH_OK;
@@ -1022,11 +1025,17 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 
 			/* A group may start with a 5 GHz or tagged VAP. Forward the
 			 * per-profile FT settings without replaying UCI add. */
+			if (sh->dom[ZMESH_DOM_VAP_PLAN].pushed_hash != plan->hashes[ZMESH_DOM_VAP_PLAN])
+				return ZMESH_ERR_NOT_READY;
 			memset(msg, 0, sizeof(*msg));
+			msg->tx_id = sh->owrt_vap_tx_id;
+			msg->cfg_rev = st->mgmt->active->generation;
 			msg->vap_count = plan->vap_count > ZMESH_WIRE_MAX_AC_VAPS ?
 					 ZMESH_WIRE_MAX_AC_VAPS : plan->vap_count;
-			for (i = 0U; i < msg->vap_count; ++i)
+			for (i = 0U; i < msg->vap_count; ++i) {
+				msg->vaps[i].slot_idx = i;
 				fill_vap_ft(&msg->vaps[i], &plan->vaps[i]);
+			}
 			act->kind = ZMESH_ACT_SYNC_FT;
 			act->ft_enable = want_ft;
 			act->mdid = mdid; /* Legacy plugins read the first profile. */
@@ -1132,7 +1141,7 @@ void zmesh_reconcile_tick(struct zmeshd_state *st, uint64_t now_ms)
 
 			ds->state = ZMESH_SYNC_INFLIGHT;
 			rc = push_node_domain(st, &st->poll_host_api, nd, i,
-					      (zmesh_reconcile_dom_t)d, plan, ds);
+					      (zmesh_reconcile_dom_t)d, plan, sh);
 			node_touched = true;
 
 			if (rc == ZMESH_OK) {

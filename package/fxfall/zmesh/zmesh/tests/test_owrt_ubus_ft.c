@@ -51,6 +51,86 @@ static void check_pair(struct owrt_peer *p, const struct zmesh_mod_host_api *h,
 	}
 }
 
+/* If radio1 has no main wifi-iface yet, its primary network is an
+ * outstanding UCI add. FT changes must not restart the guest/VLAN work. */
+static void check_pending_add(struct zmeshd_state *st, struct owrt_peer *p,
+			      const char *grouped, const char *local)
+{
+	static const char mixed[] =
+		"{\"base_mobility_domain\":\"1234\",\"profiles\":["
+		"{\"id\":\"corp_main\",\"ssid\":\"Low\",\"passphrase\":\"TestPass2\","
+		"\"bands\":\"2g 5g\",\"roam_11r\":\"on\"},"
+		"{\"id\":\"extra\",\"ssid\":\"Extra\",\"passphrase\":\"TestPass3\","
+		"\"bands\":\"5g\",\"roam_11r\":\"on\"}]}";
+	const struct zmesh_mod_host_api *h = &st->poll_host_api;
+	const struct zmesh_node_cred cred = { .host = "twin:ft" };
+	struct zmesh_action_ir late = { .kind = ZMESH_ACT_SYNC_FT };
+	struct zmesh_ext_ac_vap_plan_msg *old = &st->ac_vap_msg_scratch;
+	struct zmesh_wlan_profile *high;
+	uint32_t tx;
+	uint64_t now;
+
+	p->uci_sec_5g[0] = '\0';
+	sync_ft(st, true, 0x1234);
+	reload(st, grouped);
+	high = &st->mgmt->active->profiles[1];
+	tx = p->ac_vap_plan.tx_id;
+	assert(tx && p->pending_ac_vap);
+	p->ac_net_vid_cursor = p->ac_vap_plan.vap_count;
+	p->ac_vap_cursor = 3U; /* the first slot (guest) was already added */
+	now = 10000ULL * st->mgmt->reload_count;
+	high->roam_11r_mode = ZMESH_11R_OFF;
+	zmesh_reconcile_tick(st, now + 1000ULL);
+	assert(p->ac_vap_plan.tx_id == tx && p->ac_vap_cursor == 3U);
+	assert(!owrt_has_more_ac_net_vlan(p));
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"ssid\":\"High\"") && !strstr(p->tx_buf, "\"ieee80211r\":\"1\""));
+
+	high->roam_11r_mode = ZMESH_11R_ON;
+	high->derived_mdid = 0x3456;
+	zmesh_reconcile_tick(st, now + 2000ULL);
+	assert(p->ac_vap_plan.tx_id == tx && p->ac_vap_cursor == 3U);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"mobility_domain\":\"3456\""));
+	sync_ft(st, false, 0x1234);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(!strstr(p->tx_buf, "\"ieee80211r\":\"1\"") && !strstr(p->tx_buf, "\"mobility_domain\""));
+
+	/* A delayed FT action cannot update another slot or a replacement plan. */
+	assert(old->tx_id == tx && old->cfg_rev && old->vaps[1].slot_idx == 1U);
+	late.ac_payload = old;
+	old->vaps[1].mdid = 0x4321;
+	old->vaps[1].slot_idx = 2U;
+	assert(owrt_ubus_exec_action(h, &st->nodes[0], &late) == ZMESH_OK);
+	assert(p->ft_profile_mdid[1] == 0x3456);
+	old->vaps[1].slot_idx = 1U;
+	old->tx_id = tx + 1U;
+	assert(owrt_ubus_exec_action(h, &st->nodes[0], &late) == ZMESH_OK);
+	assert(p->ft_profile_mdid[1] == 0x3456);
+	old->tx_id = tx;
+	old->cfg_rev--;
+	assert(owrt_ubus_exec_action(h, &st->nodes[0], &late) == ZMESH_OK);
+	assert(p->ft_profile_mdid[1] == 0x3456);
+
+	/* A scalar update reaches the missing default main, never the second
+	 * untagged SSID on that radio or a non-default group's only VAP. */
+	reload(st, mixed);
+	sync_ft(st, true, 0x7777);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"ssid\":\"Low\"") && strstr(p->tx_buf, "\"mobility_domain\":\"7777\""));
+	p->ac_vap_cursor++;
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"ssid\":\"Extra\"") && strstr(p->tx_buf, "\"mobility_domain\""));
+	assert(!strstr(p->tx_buf, "\"mobility_domain\":\"7777\""));
+	sync_ft(st, false, 0x7777);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(!strstr(p->tx_buf, "\"mobility_domain\""));
+	reload(st, local);
+	sync_ft(st, true, 0x7777);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"mobility_domain\"") && !strstr(p->tx_buf, "\"mobility_domain\":\"7777\""));
+}
+
 int main(void)
 {
 	static const char grouped[] =
@@ -183,6 +263,8 @@ int main(void)
 	check_pair(p, h, lo, lo);
 	sync_ft(st, true, 0x7777);
 	check_pair(p, h, 0x7777, 0x7777);
+	h->split_band = true;
+	check_pending_add(st, p, grouped, local);
 	wipe_peer(p);
 	zmesh_mgmt_destroy(st->mgmt);
 	zmeshd_ir_destroy(&st->ir);

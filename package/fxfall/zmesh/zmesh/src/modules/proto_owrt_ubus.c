@@ -978,34 +978,28 @@ static int owrt_format_hostapd_cli_set_nr_json(char *out, size_t out_cap,
 			(unsigned)id, sid, eif, bmac, hex_ssid, e->nr_hex26);
 }
 
+/* Both UCI set and add use the first untagged profile on each radio.
+ * A second untagged SSID on that radio keeps its own FT domain. */
+static bool owrt_ac_vap_primary(const struct owrt_peer *p, uint8_t slot, uint8_t b)
+{
+	uint8_t i;
+
+	for (i = 0U; i <= slot; ++i) {
+		const struct zmesh_wire_ac_vap *v = &p->ac_vap_plan.vaps[i];
+
+		if (v->vlan_id < 2U && (v->band_mask & (1U << b)))
+			return i == slot;
+	}
+	return false;
+}
+
 static bool owrt_ac_vap_needs_add(const struct owrt_peer *p, uint8_t slot, uint8_t b)
 {
-	const struct zmesh_wire_ac_vap *wv;
-	const char *primary_sec;
-	uint8_t prev;
-
-	if (!p || b >= 2U || slot >= p->ac_vap_plan.vap_count)
+	if (!p || b >= 2U || slot >= p->ac_vap_plan.vap_count || !p->uci_dev[b][0])
 		return false;
-	if (!p->uci_dev[b][0])
+	if (!(p->ac_vap_plan.vaps[slot].band_mask & (1U << b)))
 		return false;
-	wv = &p->ac_vap_plan.vaps[slot];
-	if ((wv->band_mask & (uint8_t)(1U << b)) == 0U)
-		return false;
-	if (wv->vlan_id >= 2U)
-		return true;
-
-	/* Reuse the band's existing primary wifi-iface for the first non-VLAN
-	 * VAP on that band (e.g. split 2.4G/5G corp_main + corp_5g). */
-	primary_sec = (b == 0U) ? p->uci_sec_2g : p->uci_sec_5g;
-	if (primary_sec[0]) {
-		for (prev = 0U; prev < slot; ++prev) {
-			const struct zmesh_wire_ac_vap *pv = &p->ac_vap_plan.vaps[prev];
-			if (pv->vlan_id < 2U && (pv->band_mask & (uint8_t)(1U << b)) != 0U)
-				return true;
-		}
-		return false;
-	}
-	return true;
+	return !(b ? p->uci_sec_5g[0] : p->uci_sec_2g[0]) || !owrt_ac_vap_primary(p, slot, b);
 }
 
 /* Keep the runtime FT gate separate from the first untagged VAP on each
@@ -1017,6 +1011,23 @@ static bool owrt_ft_plan(struct owrt_peer *p, const struct zmesh_ext_ac_vap_plan
 	bool off[2] = { false, false };
 	uint8_t i, b;
 	bool changed = false;
+
+	/* FT-only reconciliation must not revive a retired plan or change a
+	 * different SSID after a plan replacement. Validate before any writes. */
+	if (act->kind == ZMESH_ACT_SYNC_FT && msg->tx_id) {
+		const struct zmesh_ext_ac_vap_plan_msg *q = &p->ac_vap_plan;
+
+		if (msg->tx_id != q->tx_id || msg->cfg_rev < q->cfg_rev ||
+		    (msg->vap_count && msg->vap_count != q->vap_count))
+			return false;
+		for (i = 0U; i < msg->vap_count; ++i) {
+			if (msg->vaps[i].slot_idx != q->vaps[i].slot_idx ||
+			    msg->vaps[i].band_mask != q->vaps[i].band_mask ||
+			    msg->vaps[i].vlan_id != q->vaps[i].vlan_id)
+				return false;
+		}
+		p->ac_vap_plan.cfg_rev = msg->cfg_rev;
+	}
 
 	if (!msg->vap_count) {
 		/* A hot reload can retire a plan while waiting for the peer. */
@@ -1055,6 +1066,11 @@ static bool owrt_ft_plan(struct owrt_peer *p, const struct zmesh_ext_ac_vap_plan
 	if (md[0])
 		p->ft_state_known = true;
 	return changed;
+}
+
+static uint16_t owrt_ft_domain(const struct owrt_peer *p, uint8_t b)
+{
+	return p->ft_profile_mdid[b] ? p->ft_profile_mdid[b] : p->ft_mdid;
 }
 
 static bool owrt_ft_enabled(const struct owrt_peer *p, uint8_t b)
@@ -1256,7 +1272,7 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 			bool can_ft = owrt_ft_enabled(p, fb) && strcmp(enc, "none") != 0 &&
 				      strlen(eff_pass) >= 8U;
 			bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
-			uint16_t mdid = p->ft_profile_mdid[fb] ? p->ft_profile_mdid[fb] : p->ft_mdid;
+			uint16_t mdid = owrt_ft_domain(p, fb);
 			if (can_ft && is_sae) {
 				char kh[33];
 				if (zmesh_derive_ft_kh_key(eff_pass, mdid, eff_ssid, kh)) {
@@ -1369,6 +1385,7 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		const struct zmesh_wire_ac_vap *wv = NULL;
 		uint8_t b = 0U, slot = 0U;
 		const char *enc, *net_s;
+		bool primary, ft;
 		char essid[136], ekey[144], edev[64], net_buf[24], ft_ext[256] = "";
 
 		while (p->ac_vap_cursor < total) {
@@ -1392,9 +1409,12 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		} else {
 			net_s = "lan";
 		}
-		if ((wv->vap_flags & ZMESH_VAP_F_11R) != 0U &&
-		    strcmp(enc, "none") != 0 && strlen(wv->passphrase) >= 8U) {
-			uint16_t mdid = wv->mdid ? wv->mdid : 0x5A4DU;
+		/* The queued add may predate a per-band or global FT change. */
+		primary = owrt_ac_vap_primary(p, slot, b);
+		ft = primary ? owrt_ft_enabled(p, b) :
+		     ((!p->ft_mdid || p->ft_enabled) && (wv->vap_flags & ZMESH_VAP_F_11R) != 0U);
+		if (ft && strcmp(enc, "none") != 0 && strlen(wv->passphrase) >= 8U) {
+			uint16_t mdid = primary ? owrt_ft_domain(p, b) : (wv->mdid ? wv->mdid : 0x5A4DU);
 			bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
 			if (is_sae) {
 				char kh[33];
