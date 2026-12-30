@@ -422,7 +422,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +#endif /* _ZX279133_WOE_SER_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
-@@ -0,0 +1,2862 @@
+@@ -0,0 +1,2937 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 QCN9224 Stock Direct WOE backend (REO8 + TCL3/WBM4).
@@ -625,6 +625,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	struct zx279133_woe_ap_row global;
 +	struct zx279133_woe_tid tids[ZTE_NPPT_WOE_TID_GROUPS];
 +	struct zx279133_woe_sta stations[ZTE_NPPT_WOE_TID_GROUPS];
++	unsigned long diag_stamp;
 +};
 +
 +struct zte_nppt_woe {
@@ -710,6 +711,17 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	int (*ser_collect)(void *private, u32 dma);
 +	void *ser_private;
 +};
++
++static bool zx279133_woe_diag(struct zx279133_woe_provider *provider)
++{
++	unsigned long now = jiffies;
++
++	if (time_after(now, READ_ONCE(provider->diag_stamp) + HZ / 2)) {
++		WRITE_ONCE(provider->diag_stamp, now);
++		return true;
++	}
++	return false;
++}
 +
 +static DEFINE_MUTEX(zx279133_qca_woe_lock);
 +static LIST_HEAD(zx279133_qca_woe_providers);
@@ -2139,11 +2151,23 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	u8 hash_key[16] = {};
 +	u8 *header = (u8 *)(row->installed + words) - 1;
 +	u32 actual[16];
-+	int ret;
++	int ret, tries;
 +
 +	memcpy(hash_key, key, keylen);
-+	ret = zte_nppt_zcam_alloc(np, hash_key, table_id,
-+				  &row->block, &row->cell, &row->addr);
++	/*
++	 * The host ZCAM allocator returns -EAGAIN while a host topology
++	 * sync is pending. WOE TID programming is serialized against the
++	 * topology reset by eth->datapath_lock, so a short retry is safe
++	 * and avoids failing the whole TID while an unrelated host sync
++	 * drains.
++	 */
++	for (tries = 0; tries < 20; tries++) {
++		ret = zte_nppt_zcam_alloc(np, hash_key, table_id,
++					  &row->block, &row->cell, &row->addr);
++		if (ret != -EAGAIN)
++			break;
++		usleep_range(1000, 2000);
++	}
 +	if (ret)
 +		return ret;
 +	ret = zte_nppt_zcam_read(np, row->block, row->cell, row->addr,
@@ -2226,8 +2250,25 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +		     owner->peer.peer_id == peer->peer_id))
 +			return -EBUSY;
 +	}
-+	if (!logical_ssid)
++	if (!logical_ssid) {
++		if (zx279133_woe_diag(provider)) {
++			dev_info(provider->dev,
++				 "WOE sta_add: no ready AP for vdev %u peer_id %u group %u\n",
++				 peer->vdev_id, peer->peer_id, group);
++			for (i = 0; i < ARRAY_SIZE(provider->stations); i++) {
++				struct zx279133_woe_sta *s = &provider->stations[i];
++
++				if (!s->logical_ssid && !s->ap_ready && !s->ssid.installed[0] &&
++				    !s->peer.generation)
++					continue;
++				dev_info(provider->dev,
++					 "  WOE sta[%u] ap=%u ready=%u lssid=%u vdev=%u gen=%llu grp=%u\n",
++					 i, s->peer.bssid, s->ap_ready, s->logical_ssid,
++					 s->peer.vdev_id, s->peer.generation, s->group);
++			}
++		}
 +		return -EAGAIN;
++	}
 +
 +	sta->group = group;
 +	sta->logical_ssid = logical_ssid;
@@ -2343,6 +2384,13 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	if (group >= ARRAY_SIZE(lease->aps))
 +		return;
 +	ap = &lease->aps[group];
++	if (zx279133_woe_diag(provider))
++		dev_info(provider->dev,
++			 "WOE ap_revoke group %u gen=%llu: bssid=%u vdev=%u lssid=%u ready=%u\n",
++			 group, generation, provider->stations[group].peer.bssid,
++			 provider->stations[group].peer.vdev_id,
++			 provider->stations[group].logical_ssid,
++			 provider->stations[group].ap_ready);
 +	spin_lock_bh(&provider->ap_lock);
 +	if (generation >= ap->generation) {
 +		ap->generation = generation;
@@ -2404,6 +2452,12 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	sta->ap_ready = false;
 +	spin_unlock_bh(&provider->ap_lock);
 +
++	if (zx279133_woe_diag(provider))
++		dev_info(provider->dev,
++			 "WOE group_restore %u: bssid=%u vdev=%u lssid=%u ready=%u tid=%u ssid=%u bssid_row=%u mac=%u v2=%u\n",
++			 group, sta->peer.bssid, sta->peer.vdev_id, sta->logical_ssid,
++			 sta->ap_ready, provider->tids[group].dirty, sta->ssid.dirty,
++			 sta->bssid.dirty, sta->mac.words, sta->v2.words);
 +	if (!provider->tids[group].dirty && !sta->ssid.dirty &&
 +	    !sta->bssid.dirty && !sta->ppuinit_dirty &&
 +	    !sta->mac.words && !sta->v2.words) {
@@ -2470,6 +2524,10 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +		ret = zx279133_qca_woe_tid_update(eth, group,
 +						  &provider->tids[group],
 +						  true, peer->bssid);
++		if (ret && zx279133_woe_diag(provider))
++			dev_info(provider->dev,
++				 "WOE tid_set group %u bssid=%u: tid_update=%d\n",
++				 group, peer->bssid, ret);
 +		if (!ret) {
 +			if (peer->bssid)
 +				ret = zx279133_woe_ap_add(provider, group,
@@ -2477,6 +2535,11 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +			else
 +				ret = zx279133_woe_sta_add(provider, group,
 +							   peer);
++			if (ret && zx279133_woe_diag(provider))
++				dev_info(provider->dev,
++					 "WOE tid_set group %u bssid=%u vdev=%u peer_id=%u: %s add=%d\n",
++					 group, peer->bssid, peer->vdev_id, peer->peer_id,
++					 peer->bssid ? "ap" : "sta", ret);
 +			if (ret && zx279133_woe_group_restore(provider, group))
 +				ret = -EUCLEAN;
 +		}
@@ -2516,6 +2579,12 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +			ret = zx279133_woe_tx_start_locked(lease);
 +		if (!ret)
 +			zx279133_qca_sync_active_locked(lease);
++	} else if (zx279133_woe_diag(provider)) {
++		dev_info(provider->dev,
++			 "WOE tid_set group %u bssid=%u not ready: rx_prep=%u tx_prep=%u hw_prep=%u d18=%u ff=%u\n",
++			 group, peer->bssid, lease->rx_prepared,
++			 lease->tx_prepared, eth->hardware_prepared,
++			 eth->ppu_wifi_d18_loaded, !!eth->flow_offload);
 +	}
 +	mutex_unlock(&eth->datapath_lock);
 +	if (!ret) {
@@ -2542,6 +2611,12 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	mutex_lock(&eth->datapath_lock);
 +	was_ap = provider->stations[group].peer.bssid &&
 +		 provider->stations[group].ap_ready;
++	if (zx279133_woe_diag(provider))
++		dev_info(provider->dev,
++			 "WOE tid_clear group %u: was_ap=%u bssid=%u vdev=%u lssid=%u\n",
++			 group, was_ap, provider->stations[group].peer.bssid,
++			 provider->stations[group].peer.vdev_id,
++			 provider->stations[group].logical_ssid);
 +	ret = zx279133_woe_group_restore(provider, group);
 +	if (!ret && lease->tx_enabled && !lease->tx_started)
 +		ret = zx279133_woe_tx_start_locked(lease);
