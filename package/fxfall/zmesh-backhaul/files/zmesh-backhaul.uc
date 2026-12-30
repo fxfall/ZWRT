@@ -389,8 +389,13 @@ function ap_gone(st, phys, mesh) {
 
 /* A setting of the access points in the file for hostapd */
 function hostapd_conf(ap, key) {
-	return match(readfile('/var/run/hostapd-' + ap.name + '.conf') || '',
-		     regexp('(^|\n)' + key + '=([^\n]*)'))?.[2];
+	const prefix = key + '=';
+	const plen = length(prefix);
+
+	for (let line in split(readfile('/var/run/hostapd-' + ap.name + '.conf') || '', '\n'))
+		if (substr(line, 0, plen) == prefix)
+			return substr(line, plen);
+	return null;
 }
 
 /*
@@ -526,9 +531,19 @@ function move_ap(ap, ch, st) {
 	return 1;
 }
 
-function step(c, st, bridge, locked) {
-	const ifaces = dump_ifaces(), phys = dump_phys();
+function step(c, st, bridge, locked, cache) {
+	const ifaces = dump_ifaces();
 	const mesh = find_mesh(ifaces);
+	const has_5g = length(filter(ifaces, (w) =>
+		w.iftype == nl80211.const.NL80211_IFTYPE_AP &&
+		w.wiphy_freq >= 5150 && w.wiphy_freq <= 5895)) > 0;
+
+	if (cache && !has_5g && !mesh && !st.radio && !st.start && !st.gone && !st.dev && !st.orig) {
+		cache.idle_no5g = true;
+		return 1;
+	}
+
+	const phys = dump_phys();
 	const aps = list_aps(ifaces, phys);
 	const freq = chan_freq(c.channel);
 	const used = filter(aps, (a) => a.name == st.radio)[0];
@@ -583,8 +598,9 @@ function step(c, st, bridge, locked) {
 		return move_ap(ap, c.channel, st);
 	}
 
+	const bi = +hostapd_conf(ap, 'beacon_int') || 100;
 	const want = mesh_chan(ap, c.channel, st);
-	const text = supplicant_conf(c, want, +hostapd_conf(ap, 'beacon_int') || 100);
+	const text = supplicant_conf(c, want, bi);
 	if (mesh && readfile(CONF) == text &&
 	    (!bridge || access(`/sys/class/net/${bridge}/brif/${IFNAME}`))) {
 		if (mesh.wiphy_freq == freq) {
@@ -593,6 +609,22 @@ function step(c, st, bridge, locked) {
 			delete st.made;
 			if (st.started != null && uptime() - st.started >= STEADY)
 				delete st.started;
+			if (cache && st.radio && st.made == null && st.started == null &&
+			    st.cac == null && st.gone == null && st.start == null) {
+				cache.ok = true;
+				cache.idle_no5g = false;
+				cache.conf = c;
+				cache.conf_text = text;
+				cache.radio = st.radio;
+				cache.ap_ifname = ap.ifname;
+				cache.ap_wiphy = mesh.wiphy;
+				cache.ap_width = ap.width;
+				cache.ap_center = ap.center;
+				cache.beacon_int = bi;
+				cache.country = want.country || null;
+				cache.has_radar = length(filter(covered(ap.freqs, ap), (f) => f?.radar)) > 0;
+				cache.checked = uptime();
+			}
 			return 0;
 		}
 		if (!mesh.wiphy_freq) {
@@ -619,16 +651,96 @@ function step(c, st, bridge, locked) {
 	return 2;
 }
 
-function up(c, bridge, locked) {
+function same_conf(a, b) {
+	return !!a && !!b &&
+	       a.bridge == b.bridge && a.mode == b.mode &&
+	       a.channel == b.channel && a.mesh_id == b.mesh_id &&
+	       a.mesh_key == b.mesh_key && a.rssi == b.rssi;
+}
+
+/*
+ * Fast-path check for watch(): avoids NL80211_CMD_GET_WIPHY split_wiphy_dump
+ * and JSON state re-parsing on every 10s tick while mesh0 and its AP stay
+ * completely steady (or while no 5 GHz AP exists and no recovery is pending).
+ */
+function steady_ok(c, bridge, cache) {
+	if (!cache || (!cache.ok && !cache.idle_no5g))
+		return false;
+	if (!same_conf(c, cache.conf) || readfile(STATE) != cache.state_raw)
+		return false;
+
+	const ifaces = dump_ifaces();
+	const mesh = find_mesh(ifaces);
+
+	if (cache.idle_no5g) {
+		if (mesh)
+			return false;
+		for (let w in ifaces)
+			if (w.iftype == nl80211.const.NL80211_IFTYPE_AP &&
+			    w.wiphy_freq >= 5150 && w.wiphy_freq <= 5895)
+				return false;
+		return true;
+	}
+
+	const freq = chan_freq(c.channel);
+	if (!mesh || mesh.wiphy_freq != freq || mesh.wiphy != cache.ap_wiphy)
+		return false;
+	if (bridge && !access(`/sys/class/net/${bridge}/brif/${IFNAME}`))
+		return false;
+	if (readfile(CONF) != cache.conf_text)
+		return false;
+	if (cache.has_radar && uptime() - cache.checked >= 60)
+		return false;
+
+	let ap_ok = false;
+	for (let w in ifaces) {
+		if (w.iftype == nl80211.const.NL80211_IFTYPE_AP &&
+		    w.ifname == cache.ap_ifname && w.wiphy == cache.ap_wiphy &&
+		    w.wiphy_freq == freq &&
+		    (WIDTHS['' + w.channel_width] ?? 20) == cache.ap_width &&
+		    w.center_freq1 == cache.ap_center) {
+			ap_ok = true;
+			break;
+		}
+	}
+	if (!ap_ok)
+		return false;
+
+	const ap_ref = { name: cache.radio };
+	if ((+hostapd_conf(ap_ref, 'beacon_int') || 100) != cache.beacon_int)
+		return false;
+	if (cache.country &&
+	    match(hostapd_conf(ap_ref, 'country_code') || '', /^[A-Z][A-Z]$/)?.[0] != cache.country)
+		return false;
+
+	return true;
+}
+
+function up(c, bridge, locked, cache) {
 	if (!valid(c)) {
+		if (cache) {
+			cache.ok = false;
+			cache.idle_no5g = false;
+		}
 		log('settings not usable');
 		return 1;
 	}
+	if (steady_ok(c, bridge, cache))
+		return cache.idle_no5g ? 1 : 0;
+
+	if (cache) {
+		cache.ok = false;
+		cache.idle_no5g = false;
+	}
 
 	const st = load_state(), before = sprintf('%J', st);
-	const rc = step(c, st, bridge, locked);
+	const rc = step(c, st, bridge, locked, cache);
 	if (sprintf('%J', st) != before)
 		save_state(st);
+	if (cache && (cache.ok || cache.idle_no5g)) {
+		cache.conf = c;
+		cache.state_raw = readfile(STATE);
+	}
 	return rc;
 }
 
@@ -657,8 +769,15 @@ function peers() {
 	return n;
 }
 
+let uci_ctx;
+
 function uci_conf() {
-	const g = cursor().get_all('zmesh', 'global') || {};
+	uci_ctx ??= cursor();
+	if (type(uci_ctx.unload) == 'function')
+		uci_ctx.unload('zmesh');
+	const g = uci_ctx.get_all('zmesh', 'global') || {};
+	if (type(uci_ctx.unload) == 'function')
+		uci_ctx.unload('zmesh');
 	return {
 		bridge: match(g.bridge || '', /^[A-Za-z0-9._-]{1,15}$/) ? g.bridge : 'br-lan',
 		mode: g.backhaul_policy || 'wired',
@@ -670,13 +789,23 @@ function uci_conf() {
 }
 
 function watch() {
-	let used, changed;
+	let used, changed, ticks = 0;
+	const cache = {};
+
+	/* connect() sets up uloop signal handlers, but this loop does not
+	 * run uloop. Let procd stop us before the init script calls down. */
+	signal('TERM', 'default');
+	signal('INT', 'default');
+
+	/* ucode caches the family list on the first netlink request. */
+	while (!length(glob('/sys/class/ieee80211/*/index')))
+		sleep(PERIOD * 1000);
 
 	while (true) {
 		const want = uci_conf();
 		const now = clock(true)[0];
 
-		if (sprintf('%J', want) == sprintf('%J', used)) {
+		if (same_conf(want, used)) {
 			changed = null;
 		} else {
 			changed ??= now;
@@ -685,8 +814,16 @@ function watch() {
 				changed = null;
 			}
 		}
-		if (used.mode in [ 'auto', 'wireless' ])
-			up(used, used.bridge, false);
+		if (used.mode in [ 'auto', 'wireless' ]) {
+			up(used, used.bridge, false, cache);
+		} else {
+			cache.ok = false;
+			cache.idle_no5g = false;
+		}
+		if (++ticks >= 30) {
+			ticks = 0;
+			gc();
+		}
 		sleep(PERIOD * 1000);
 	}
 }

@@ -259,6 +259,27 @@ del run/hostapd-phy0.1.conf
 # The controller: the port is open, but isolated before it is up just as well
 ap 5180 3 5210
 echo '{"backhaul_policy":"auto","backhaul_channel":"36","mesh_key":"another key","bridge":"br-lan"}' > "$T/uci"
+# A configured PHY can appear late. Model the handlers set by ubus and
+# add the first PHY after one poll, in the same watcher.
+del sys/class/ieee80211/phy0/index sys/class/ieee80211/phy1/index
+cat > "$T/tick" <<EOT
+signal('TERM', 'ignore');
+signal('INT', 'ignore');
+function tick() {
+	assert(signal('TERM') == 'default' && signal('INT') == 'default', 'watch signals');
+	if (access('$T/sys/class/ieee80211/phy0/index'))
+		exit(0);
+	assert(!length(readfile('$T/calls')) && !access(STATE), 'watch before driver');
+	writefile('$T/sys/class/ieee80211/phy0/index', '0');
+	writefile('$T/sys/class/ieee80211/phy1/index', '1');
+}
+EOT
+sed "/^const ubus = connect();/r $T/tick
+     s/sleep(PERIOD \\* 1000);/tick();/" "$T/helper.uc" > "$T/late.uc"
+: > "$T/calls"
+"$UCODE" -L "$T/*.uc" -L "$LIB/*.so" "$T/late.uc" watch 2> "$T/err" || fail "late PHY"
+has '^create mesh0 phy0' || fail "watch did not resume"
+ap 5180 3 5210
 LIMIT="timeout 2"
 run watch
 LIMIT=
