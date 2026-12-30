@@ -13,6 +13,7 @@
 | **`development/`** | [新机型适配与 PR 提交规范](development/new-device-and-pr-guide.md) ([English](development/new-device-and-pr-guide.en.md)) | 适配新光猫前需采集的 10 项原厂硬件参数、`.dts + .mk` 编写模板、内核补丁 `0-offset` 要求与微码修改规范 |
 | **`development/`** | [G7615 V1 电信 VID 105 下行 FTTR 调试记录](development/g7615-v1-fttr.md) ([English](development/g7615-v1-fttr.en.md)) | 禁光 RAM 实测、引脚复用、FPGA 与 UX3326 检查及待验证项 |
 | **上海电信 IPTV** | [上海电信 A+B 双平面 IPTV 配置](iptv-shanghai.md) ([English](iptv-shanghai.en.md)) | A+B 混合口桥接拓扑（VLAN 1 未标记 + VLAN 85 标记）、插件预设值与 Option 125 自动注入、验证与排障 |
+| **F7015TV3_免TTL刷ZWRT_脱敏实录** | [F7015TV3_免TTL刷ZWRT_脱敏实录](F7015TV3_免TTL刷ZWRT_脱敏实录.md)  | 免TTL刷ZWRT实录、可免拆机刷ZWRT、但是建议刷机前还是备好TTL以备不时之需 |
 
 ## 常用入口
 
