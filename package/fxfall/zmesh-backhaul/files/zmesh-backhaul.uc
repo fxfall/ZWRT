@@ -622,7 +622,6 @@ function step(c, st, bridge, locked, cache) {
 				cache.ap_center = ap.center;
 				cache.beacon_int = bi;
 				cache.country = want.country || null;
-				cache.has_radar = length(filter(covered(ap.freqs, ap), (f) => f?.radar)) > 0;
 				cache.checked = uptime();
 			}
 			return 0;
@@ -689,7 +688,8 @@ function steady_ok(c, bridge, cache) {
 		return false;
 	if (readfile(CONF) != cache.conf_text)
 		return false;
-	if (cache.has_radar && uptime() - cache.checked >= 60)
+	/* Channel restrictions can change while the AP stays on a non-DFS channel. */
+	if (uptime() - cache.checked >= 60)
 		return false;
 
 	let ap_ok = false;
