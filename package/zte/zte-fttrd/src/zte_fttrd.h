@@ -1080,6 +1080,7 @@ const char *omci_olt_mgmt_state_name(const struct fttr_ctx *ctx, const struct ft
 void omci_olt_close(struct fttr_ctx *ctx);
 
 /* zte_fttrd.c */
+bool fttr_g301_auto_olt_led(void);
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force);
 void fttr_flush_onu_datapath(uint8_t onu_id);
 void fttr_schedule_relight(struct fttr_ctx *ctx, int delay_ms);

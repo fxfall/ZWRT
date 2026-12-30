@@ -283,6 +283,38 @@ static bool board_is(const char *name)
 	return !strcmp(buf, name);
 }
 
+/* G301 has function = "olt" without a color. Keep the existing :olt name
+ * and leave any saved LuCI / system LED assignment in control. */
+bool fttr_g301_auto_olt_led(void)
+{
+	struct uci_context *u;
+	struct uci_package *pkg = NULL;
+	struct uci_element *e;
+	bool allow = false;
+
+	if (!board_is("zte,g301"))
+		return false;
+	u = uci_alloc_context();
+	if (!u)
+		return false;
+	if (uci_load(u, "system", &pkg) != UCI_OK)
+		goto out;
+	uci_foreach_element(&pkg->sections, e) {
+		struct uci_section *s = uci_to_section(e);
+		const char *name;
+
+		if (strcmp(s->type, "led"))
+			continue;
+		name = uci_lookup_option_string(u, s, "sysfs");
+		if (name && !strcmp(name, ":olt"))
+			goto out;
+	}
+	allow = true;
+out:
+	uci_free_context(u);
+	return allow;
+}
+
 static void load_uci_config(struct fttr_ctx *ctx)
 {
 	struct uci_context *u = uci_alloc_context();

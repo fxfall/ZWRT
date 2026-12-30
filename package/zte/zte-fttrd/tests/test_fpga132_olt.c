@@ -43,6 +43,7 @@
 #define FPGA132_DBA_GUARD "test_fpga132.dba-hw.arming"
 
 static int sim_open(const char *path, int flags, ...);
+static int sim_access(const char *path, int mode);
 static int sim_close(int fd);
 static int sim_ioctl(int fd, unsigned long cmd, ...);
 static int sim_usleep(unsigned int us);
@@ -51,6 +52,7 @@ static ssize_t sim_send(int fd, const void *buf, size_t n, int flags);
 static ssize_t sim_recv(int fd, void *buf, size_t n, int flags);
 
 #define open sim_open
+#define access sim_access
 #define close sim_close
 #define ioctl sim_ioctl
 #define usleep sim_usleep
@@ -60,6 +62,7 @@ static ssize_t sim_recv(int fd, void *buf, size_t n, int flags);
 #include "../src/fpga132_olt.c"
 #include "../src/omci_olt.c"
 #undef open
+#undef access
 #undef close
 #undef ioctl
 #undef usleep
@@ -93,6 +96,9 @@ static uint32_t sim_last_lease_ms;
 static unsigned int sim_lease_calls;
 static uint32_t sim_last_datapath_mask;
 static unsigned int sim_relight_sched;
+static const char *sim_led_path;
+static bool sim_led_auto;
+static bool sim_muted;
 
 static struct {
 	bool here;
@@ -140,7 +146,7 @@ static void cleanup_sysfs_dir(void)
 {
 	static const char * const files[] = {
 		"olt_type", "fpga_state", "fpga_vendor",
-		"fpga_version", "fpga_uid", "fpga_temp_mc", NULL
+		"fpga_version", "fpga_uid", "fpga_temp_mc", "brightness", NULL
 	};
 	char path[256];
 
@@ -164,10 +170,24 @@ static int sim_open(const char *path, int flags, ...)
 	}
 	/* Disallow touching real host /sys/class/leds during unit tests */
 	if (strncmp(path, "/sys/class/leds/", 16) == 0) {
+		if (sim_led_path && !strcmp(path, sim_led_path))
+			return open(TEST_SYSFS_DIR "/brightness", flags);
 		errno = ENOENT;
 		return -1;
 	}
 	return open(path, flags);
+}
+
+static int sim_access(const char *path, int mode)
+{
+	if (!strcmp(path, "/var/run/zte-leds-muted"))
+		return sim_muted ? 0 : -1;
+	return access(path, mode);
+}
+
+bool fttr_g301_auto_olt_led(void)
+{
+	return sim_led_auto;
 }
 
 static int sim_close(int fd)
@@ -818,6 +838,50 @@ static void run_daemon_loop(int steps)
 	}
 }
 
+static void check_led(char expected)
+{
+	char value;
+	int fd;
+
+	fpga132_led_update(&ctx);
+	fd = open(TEST_SYSFS_DIR "/brightness", O_RDONLY);
+	assert(fd >= 0);
+	assert(read(fd, &value, 1) == 1);
+	close(fd);
+	assert(value == expected);
+}
+
+static void test_online_leds(void)
+{
+	/* G301: function = "olt" without a color. Don't claim a manual LED. */
+	sim_led_path = "/sys/class/leds/:olt/brightness";
+	write_host_file("brightness", "?");
+	check_led('?');
+	sim_led_auto = true;
+	check_led('1');
+	sim_muted = true;
+	check_led('0');
+	sim_muted = false;
+	check_led('1');
+	ctx.onus[0].online = false;
+	check_led('0');
+	ctx.onus[0].online = true;
+	check_led('1');
+	ctx.laser_on = false;
+	check_led('0');
+	ctx.laser_on = true;
+
+	sim_led_auto = false;
+	sim_led_path = "/sys/class/leds/green:olt/brightness";
+	check_led('1');
+	sim_muted = true;
+	check_led('0');
+	sim_muted = false;
+	sim_led_path = "/sys/class/leds/green:fttr/brightness";
+	check_led('1');
+	sim_led_path = NULL;
+}
+
 static void test_ranging_loid_omci_stats_and_hwdba(void)
 {
 	const struct fttr_loid_opts lo = {
@@ -858,6 +922,7 @@ static void test_ranging_loid_omci_stats_and_hwdba(void)
 	assert(ctx.onus[0].state == ONU_STATE_OMCI_SYNCED);
 	assert(slave.ranged_eqd == ctx.onus[0].eqd_bits);
 	assert(sim_last_datapath_mask == 0x00000001U);
+	test_online_leds();
 	/* OMCC GEM 0 -> CPU (2), Data GEM 0x100 -> GE/NPU (1) */
 	assert(ursm_gem_dest[0] == 2U);
 	assert(ursm_gem_dest[0x100] == 1U);
