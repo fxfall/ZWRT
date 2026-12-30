@@ -96,7 +96,8 @@ uci.foreach('zmesh', 'wlan_profile', (s) => {
 });
 
 /* FG-AC-16: Idempotent synthesis from legacy v1 global + bss if no wlan_profile exists */
-if (length(profiles) == 0) {
+const flat = (length(profiles) == 0);
+if (flat) {
 	const ssid = trim('' + (g.ssid || ''));
 	const key = '' + (g.passphrase ?? g.key ?? '');
 	const enc = trim('' + (g.encryption || 'sae-mixed'));
@@ -381,6 +382,7 @@ uci.foreach('zmesh', 'ac_guard', (s) => {
 
 const compiled = {
 	schema_version: 3,
+	flat,
 	bridge,
 	mgmt_vlan,
 	base_mobility_domain: match(base_mdid, /^[0-9a-f]{4}$/) ? base_mdid : '5a4d',

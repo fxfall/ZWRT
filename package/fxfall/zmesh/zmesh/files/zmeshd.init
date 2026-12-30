@@ -502,10 +502,6 @@ seed_enroll_file() {
 # marks (zmesh_orig_*, zmesh_sched_off, the guest, IoT and additional sections),
 # and without them there is nothing to restore on the reloads that follow while
 # Mesh is off
-has_ac_wlan_profiles() {
-	uci -q show zmesh 2>/dev/null | grep -q '=wlan_profile$'
-}
-
 restore_local_wifi_if_disabled() {
 	local en slave rl
 	grep -qE 'zmesh_(orig|guest|iot|bss|sched|ac)_' /etc/config/wireless 2>/dev/null || return 0
@@ -522,7 +518,7 @@ restore_local_wifi_if_disabled() {
 # additional APs from its time as a controller go away, zmesh-agent would run
 # them as its own
 drop_controller_aps() {
-	grep -qE 'zmesh_(guest|iot|bss|sched|ac|vlan)_' /etc/config/wireless /etc/config/network 2>/dev/null || return 0
+	grep -qE 'zmesh_(guest|iot|bss|sched|ac|vlan)_|zmesh_(orig_wds|orig_multi_ap|orig_wps_pushbutton|set_ac_ap)' /etc/config/wireless /etc/config/network 2>/dev/null || return 0
 	[ "$(uci_bool "$(uci -q get zmesh.global.fttr_slave)" 0)" = 1 ] || \
 		[ "$(uci -q get zmesh.global.role)" = agent ] || return 0
 	[ ! -x /usr/libexec/zmesh/sync-local-wifi ] || \
@@ -559,7 +555,8 @@ start_service() {
 		if [ -n "$psk" ] || [ "$ssid" != "ZMesh" ]; then
 			[ -x /etc/init.d/zmesh-agent ] && /etc/init.d/zmesh-agent stop >/dev/null 2>&1 || true
 		fi
-		if ! has_ac_wlan_profiles && [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
+		# sync-local-wifi owns the guest bridge even with explicit AC profiles.
+		if [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
 			/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1 || true
 		fi
 	fi
@@ -625,10 +622,10 @@ reload_service() {
 	generate_json_config
 	generate_roompon_conf
 	if [ -S "$SOCK_PATH" ] && procd_running zmeshd; then
-		procd_send_signal zmeshd '*' HUP 2>/dev/null || true
-		if [ "$role" != "agent" ] && ! has_ac_wlan_profiles && [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
+		if [ "$role" != "agent" ] && [ -x /usr/libexec/zmesh/sync-local-wifi ]; then
 			/usr/libexec/zmesh/sync-local-wifi >/dev/null 2>&1 || true
 		fi
+		procd_send_signal zmeshd '*' HUP 2>/dev/null || true
 		return 0
 	fi
 	start

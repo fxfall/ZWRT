@@ -504,25 +504,15 @@ function sched_undo() {
 if ('--guest-check' in ARGV)
 	exit(guest_wan_zone() ? 0 : 1);
 
-if (do_restore) {
+uci.load('zmesh');
+const g = uci.get_all('zmesh', 'global') || {};
+const handoff = g.role == 'agent' || g.fttr_slave == '1';
+if (do_restore || handoff) {
 	let rchanged = sched_undo();
 	const del_secs = [];
 	const restore_jobs = [];
 	const set_marks = [];
-	uci.foreach('wireless', 'wifi-iface', (s) => {
-		const sn = s['.name'] || '';
-		if (extra_section(sn)) {
-			push(del_secs, sn);
-			return;
-		}
-		if (index(sn, 'zmesh_') == 0)
-			return;
-		for (let k in keys(s)) {
-			if (index(k, 'zmesh_orig_') == 0 && length(k) > 11)
-				push(restore_jobs, { sec: sn, orig_key: k, opt: substr(k, 11), val: s[k] });
-		}
-	});
-	uci.foreach('wireless', 'wifi-device', (s) => {
+	function collect_saved(s) {
 		const sn = s['.name'] || '';
 		for (let k in keys(s)) {
 			if (index(k, 'zmesh_set_') == 0) {
@@ -532,11 +522,22 @@ if (do_restore) {
 			if (index(k, 'zmesh_orig_') != 0 || length(k) <= 11)
 				continue;
 			const opt = substr(k, 11);
+			if (handoff && !s.zmesh_set_ac_ap && !(opt in [ 'wds', 'multi_ap', 'wps_pushbutton' ]))
+				continue;
 			const wrote = s[`zmesh_set_${opt}`];
 			push(restore_jobs, { sec: sn, orig_key: k, opt, val: s[k],
 				keep: wrote != null && '' + (s[opt] ?? ZMESH_UNSET) != '' + wrote });
 		}
+	}
+	uci.foreach('wireless', 'wifi-iface', (s) => {
+		const sn = s['.name'] || '';
+		if (extra_section(sn) || (index(sn, 'zmesh_ac_') == 0 && s.zmesh_managed != '1'))
+			push(del_secs, sn);
+		else if (index(sn, 'zmesh_ap_') == 0 || (s.zmesh_managed != '1' && index(sn, 'zmesh_') != 0))
+			collect_saved(s);
 	});
+	if (!handoff)
+		uci.foreach('wireless', 'wifi-device', collect_saved);
 	for (let m in set_marks) {
 		uci.delete('wireless', m.sec, m.key);
 		rchanged = true;
@@ -563,28 +564,24 @@ if (do_restore) {
 	exit(0);
 }
 
-uci.load('zmesh');
-const g = uci.get_all('zmesh', 'global') || {};
-
-if (g.role == 'agent' || g.fttr_slave == '1') {
-	/* Left from the time as a controller: zmesh-agent would take them for its own APs */
-	const undone = sched_undo();
-	const left = [];
-	uci.foreach('wireless', 'wifi-iface', (s) => {
-		if (extra_section(s['.name'] || ''))
-			push(left, s['.name']);
-	});
-	for (let sn in left)
-		uci.delete('wireless', sn);
-	if (undone || length(left)) {
-		uci.commit('wireless');
-		reload_wifi();
-	}
-	guest_net_down();
-	exit(0);
-}
 if (g.enabled != '1')
 	exit(0);
+
+/* Match zmesh-compile-cfg. Even a disabled profile owns its SSID. */
+let ac_profiles = false, ac_guest = false, ac_guest_net = false;
+uci.foreach('zmesh', 'wlan_profile', (s) => {
+	const name = trim('' + (s.ssid || ''));
+	if (!length(name))
+		return;
+	ac_profiles = true;
+	if (lc(trim('' + (s.kind || ''))) != 'guest')
+		return;
+	if (s['.name'] == 'guest_net' || name == trim('' + (g.guest_ssid || '')))
+		ac_guest = true;
+	if (!(lc(trim('' + (s.enabled ?? '1'))) in [ '0', 'false', 'off', 'no', 'disabled' ]) &&
+	    int(s.vlan_id || 0) == 0)
+		ac_guest_net = true;
+});
 
 /* Nothing to sync: only a radio that a schedule rule left off comes back */
 function no_profile() {
@@ -596,14 +593,14 @@ function no_profile() {
 }
 
 const ssid = trim('' + (g.ssid || ''));
-if (length(ssid) == 0)
+if (!ac_profiles && length(ssid) == 0)
 	no_profile();
 
 const key = trim('' + (g.passphrase || g.key || ''));
 const enc_raw = trim('' + (g.encryption || 'sae-mixed'));
 
 /* Protect factory-default Wi-Fi until user configures ZMesh or forces sync */
-if (!force && ssid == 'ZMesh' && length(key) == 0 && g.onboard_state != 'configured')
+if (!ac_profiles && !force && ssid == 'ZMesh' && length(key) == 0 && g.onboard_state != 'configured')
 	no_profile();
 
 uci.load('wireless');
@@ -680,7 +677,9 @@ let changed = false;
 let marked = false;
 
 function save_orig(sec, opt) {
-	if (!sec || index(sec, 'zmesh_') == 0 || index(opt, 'zmesh_orig_') == 0)
+	/* Older installations also have primary zmesh_ap_<radio> sections. */
+	if (!sec || (index(sec, 'zmesh_') == 0 && index(sec, 'zmesh_ap_') != 0) ||
+	    index(opt, 'zmesh_orig_') == 0)
 		return;
 	const okey = `zmesh_orig_${opt}`;
 	if (uci.get('wireless', sec, okey) != null)
@@ -1132,32 +1131,35 @@ const raw_acl = g.acl_mac;
 const acl_list = (type(raw_acl) == 'array') ? raw_acl : (raw_acl ? [ raw_acl ] : []);
 const acl_on = (acl_mode == 'allow' || acl_mode == 'deny') && length(acl_list) > 0;
 
-let guest_en = (g.guest_enabled == '1' && length(trim('' + (g.guest_ssid || ''))) > 0);
+let guest_en = (!ac_guest && g.guest_enabled == '1' && length(trim('' + (g.guest_ssid || ''))) > 0);
 const guest_ssid = trim('' + (g.guest_ssid || 'ZMesh-Guest'));
 const guest_key = trim('' + (g.guest_key || g.guest_passphrase || ''));
-const iot_en = (g.iot_enabled == '1' && length(trim('' + (g.iot_ssid || ''))) > 0);
+const iot_en = (!ac_profiles && g.iot_enabled == '1' && length(trim('' + (g.iot_ssid || ''))) > 0);
 const iot_ssid = trim('' + (g.iot_ssid || 'ZMesh-IoT'));
 const iot_key = trim('' + (g.iot_key || g.iot_passphrase || ''));
 
 /* No router, no guest network: in the home LAN a guest would reach everything */
-const guest_wan = guest_en ? guest_wan_zone() : null;
-if (guest_en && !guest_wan) {
-	warn('sync-local-wifi: this unit does not route to a WAN, guest Wi-Fi not started\n');
-	guest_en = false;
-}
-/* A key hostapd would refuse: no AP, no network either */
 if (guest_en && !key_sec(guest_key))
 	guest_en = false;
-if (guest_en && !guest_net_up(guest_wan)) {
-	warn('sync-local-wifi: no free address range, guest Wi-Fi not started\n');
-	guest_en = false;
+let guest_net = guest_en || ac_guest_net;
+if (guest_net) {
+	const wan = guest_wan_zone();
+	if (!wan || !guest_net_up(wan)) {
+		warn(wan ? 'sync-local-wifi: no free address range, guest Wi-Fi not started\n' :
+			'sync-local-wifi: this unit does not route to a WAN, guest Wi-Fi not started\n');
+		guest_net = false;
+		guest_en = false;
+	}
 }
 
 /* Additional networks of the Quick Setup page */
 const extra_bss = [];
 uci.foreach('zmesh', 'bss', (s) => {
+	/* Tagged additional networks are bound to their VLAN by apply-local-ac. */
+	if (int(s.vlan_id || 0) != 0)
+		return;
 	const name = trim('' + (s.ssid ?? ''));
-	if (s.enabled != '0' && length(name) && length(extra_bss) < 4)
+	if (!ac_profiles && s.enabled != '0' && length(name) && length(extra_bss) < 4)
 		push(extra_bss, {
 			band: (s.band in [ '2g', '5g' ]) ? s.band : 'both',
 			ssid: name,
@@ -1189,6 +1191,21 @@ const all_ifaces = [];
 uci.foreach('wireless', 'wifi-iface', (s) => {
 	push(all_ifaces, s);
 });
+
+/* Release the previous owner's options before the next profile is applied. */
+for (let s in all_ifaces) {
+	const sn = s['.name'];
+	if (ac_profiles) {
+		restore_opt(sn, 'multi_ap');
+		restore_opt(sn, 'wps_pushbutton');
+	} else if (s.zmesh_set_ac_ap) {
+		for (let k in keys(s))
+			if (index(k, 'zmesh_set_') == 0 && k != 'zmesh_set_ac_ap')
+				restore_dev(sn, substr(k, 10));
+		uci.delete('wireless', sn, 'zmesh_set_ac_ap');
+		marked = true;
+	}
+}
 
 const keep_extra = {};
 
@@ -1239,16 +1256,17 @@ for (let r in radios) {
 		if (s.device != dev || s.mode != 'ap')
 			continue;
 		const sn = s['.name'] || '';
-		if (extra_section(sn) ||
+		if (extra_section(sn) || index(sn, 'zmesh_ac_') == 0 ||
 		    index(sn, 'zmesh_extra_') == 0 || index(sn, 'zmesh_bh_') == 0)
 			continue;
 		if (s.network && s.network != 'lan')
 			continue;
-		if (!primary || sn == `default_${dev}`)
+		if (!primary || sn == `default_${dev}` ||
+		    (sn == `zmesh_ap_${dev}` && primary['.name'] != `default_${dev}`))
 			primary = s;
 	}
 
-	if (primary) {
+	if (primary && !ac_profiles) {
 		const psec = primary['.name'];
 		let t_ssid = ssid;
 		let t_enc = enc_raw;
@@ -1341,6 +1359,14 @@ for (let r in radios) {
 
 for (let s in all_ifaces) {
 	const sn = s['.name'] || '';
+	if (index(sn, 'zmesh_ac_') == 0 && s.zmesh_ac_guest == '1') {
+		if (s.network == GUEST_NET && !guest_net) {
+			uci.delete('wireless', sn);
+			changed = true;
+			continue;
+		}
+		set_if_diff(sn, 'disabled', quiet.guest ? '1' : '0');
+	}
 	if (extra_section(sn) && !keep_extra[sn]) {
 		uci.delete('wireless', sn);
 		changed = true;
@@ -1358,6 +1384,6 @@ if (waiting) {
 }
 if (changed)
 	reload_wifi();
-if (!guest_en)
+if (!guest_net)
 	guest_net_down();
 exit(0);

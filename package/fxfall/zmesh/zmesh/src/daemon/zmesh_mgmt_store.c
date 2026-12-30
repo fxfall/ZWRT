@@ -517,6 +517,8 @@ static zmesh_err_t parse_v3_profiles(struct zmesh_ac_store *st,
 				p->bss_kind = ZMESH_HOST_BSS_GUEST;
 			else if (strcasecmp(tmp, "iot") == 0)
 				p->bss_kind = ZMESH_HOST_BSS_IOT;
+			else if (strcasecmp(tmp, "extra") == 0)
+				p->bss_kind = ZMESH_AC_BSS_EXTRA;
 		}
 
 		slen = strlen(p->ssid);
@@ -919,6 +921,7 @@ static zmesh_err_t synthesize_from_legacy_v1(struct zmesh_ac_store *st,
 	uint8_t r11r;
 	struct zmesh_jspan rarr;
 
+	st->flat = true;
 	(void)zmesh_json_get_str(root, "ssid", ssid, sizeof(ssid));
 	(void)zmesh_json_get_str(root, "passphrase", psk, sizeof(psk));
 	(void)zmesh_json_get_str(root, "encryption", enc, sizeof(enc));
@@ -1084,6 +1087,7 @@ zmesh_err_t zmesh_mgmt_reload_json(struct zmesh_mgmt_ctx *ctx,
 	(void)zmesh_json_get_str(root, "default_group",
 				 staging->default_group, sizeof(staging->default_group));
 	(void)zmesh_json_get_bool(root, "wifi5_compat", &staging->wifi5_compat);
+	(void)zmesh_json_get_bool(root, "flat", &staging->flat);
 	if (zmesh_json_get_u32(root, "beacon_interval", &uval) && uval >= 40U && uval <= 1000U)
 		staging->beacon_int_ms = (uint16_t)uval;
 

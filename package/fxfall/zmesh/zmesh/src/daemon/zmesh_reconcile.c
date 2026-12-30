@@ -304,9 +304,14 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 		}
 	}
 
-	if (plan->vap_count > 0U) {
+	/* An all-disabled AC plan still has to retire stale local VAPs at boot. */
+	if (plan->vap_count > 0U || (!nd && !ac->flat && ac->profile_count)) {
 		uint32_t crc = 0xFFFFFFFFU;
 		uint8_t k;
+		if (!nd) {
+			crc = crc32_u8(crc, ac->flat ? 1U : 0U);
+			crc = crc32_u8(crc, st->bh_policy);
+		}
 		crc = crc32_u8(crc, ac->wifi5_compat ? 1U : 0U);
 		crc = crc32_u16(crc, ac->beacon_int_ms);
 		for (k = 0U; k < plan->vap_count; ++k) {
@@ -318,6 +323,8 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 			crc = crc32_u8(crc, p->akm_mask);
 			crc = crc32_u16(crc, ev->vlan_id);
 			crc = crc32_u8(crc, p->band_mask);
+			if (!nd)
+				crc = crc32_u8(crc, p->bss_kind);
 			crc = crc32_u8(crc, (uint8_t)((p->hidden ? 1U : 0U) |
 						      (ev->l2_isolate ? 2U : 0U) |
 						      (p->roam_11k ? 4U : 0U) |
@@ -521,6 +528,8 @@ bool zmesh_reconcile_write_local_plan(struct zmeshd_state *st,
 	zmesh_jbuf_init(&jb, buf, buf_cap);
 	zmesh_jbuf_obj_open(&jb);
 	zmesh_jbuf_kv_u32(&jb, "generation", ac->generation);
+	zmesh_jbuf_kv_bool(&jb, "flat", ac->flat);
+	zmesh_jbuf_kv_bool(&jb, "wireless_backhaul", st->bh_policy != ZMESH_BH_MODE_WIRED);
 	zmesh_jbuf_kv_str(&jb, "bridge", st->bridge[0] ? st->bridge : ac->bridge);
 	zmesh_jbuf_kv_u32(&jb, "mgmt_vlan", ac->mgmt_vlan);
 	zmesh_jbuf_kv_bool(&jb, "wifi5_compat", ac->wifi5_compat);
@@ -539,6 +548,9 @@ bool zmesh_reconcile_write_local_plan(struct zmeshd_state *st,
 
 		zmesh_jbuf_obj_open(&jb);
 		zmesh_jbuf_kv_str(&jb, "id", pr->id);
+		zmesh_jbuf_kv_str(&jb, "kind", pr->bss_kind == ZMESH_HOST_BSS_GUEST ? "guest" :
+				 pr->bss_kind == ZMESH_HOST_BSS_IOT ? "iot" :
+				 pr->bss_kind == ZMESH_AC_BSS_EXTRA ? "extra" : "primary");
 		zmesh_jbuf_kv_str(&jb, "ssid", pr->ssid);
 		zmesh_jbuf_kv_str(&jb, "passphrase", pr->passphrase);
 		zmesh_jbuf_kv_u32(&jb, "akm_mask", pr->akm_mask);
