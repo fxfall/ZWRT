@@ -681,6 +681,14 @@ static void reconcile_local_controller(struct zmeshd_state *st, uint64_t now_ms)
 	}
 }
 
+static void fill_vap_ft(struct zmesh_wire_ac_vap *wv, const struct zmesh_effective_vap *ev)
+{
+	wv->band_mask = ev->prof->band_mask ? ev->prof->band_mask : 0x07U;
+	wv->vlan_id = ev->vlan_id;
+	wv->mdid = ev->derived_mdid;
+	wv->vap_flags = ev->ft_11r_en ? ZMESH_VAP_F_11R : 0U;
+}
+
 ZMESH_NOINLINE
 static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 				    const struct zmesh_mod_host_api *hapi,
@@ -688,8 +696,9 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 				    size_t node_idx,
 				    zmesh_reconcile_dom_t dom,
 				    const struct zmesh_node_plan *plan,
-				    struct zmesh_dom_shadow *ds)
+				    struct zmesh_node_shadow *sh)
 {
+	struct zmesh_dom_shadow *ds = &sh->dom[dom];
 	struct zmesh_action_ir *act = &st->ac_act_scratch;
 	bool is_wsc_ext;
 	uint8_t i, r;
@@ -772,16 +781,13 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 				struct zmesh_wire_ac_vap *wv = &vmsg->vaps[k];
 
 				wv->slot_idx     = k;
-				wv->band_mask    = pr->band_mask ? pr->band_mask : 0x07U;
+				fill_vap_ft(wv, ev);
 				wv->akm_mask     = pr->akm_mask;
-				wv->vap_flags    = (uint8_t)(
+				wv->vap_flags   |= (uint8_t)(
 					(pr->hidden ? ZMESH_VAP_F_HIDDEN : 0U) |
 					(ev->l2_isolate ? ZMESH_VAP_F_L2_ISOLATE : 0U) |
 					(pr->roam_11k ? ZMESH_VAP_F_11K : 0U) |
-					(pr->roam_11v ? ZMESH_VAP_F_11V : 0U) |
-					(ev->ft_11r_en ? ZMESH_VAP_F_11R : 0U));
-				wv->vlan_id      = ev->vlan_id;
-				wv->mdid         = ev->derived_mdid;
+					(pr->roam_11v ? ZMESH_VAP_F_11V : 0U));
 				wv->max_sta      = 0U;
 				wv->rate_ul_kbps = pr->up_limit_kbps;
 				wv->rate_dl_kbps = pr->down_limit_kbps;
@@ -790,9 +796,13 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 					       "%s", pr->passphrase);
 			}
 			act->kind       = ZMESH_ACT_APPLY_VAP_PLAN;
+			if (strcmp(nd->proto_id, "owrt_ubus") == 0)
+				act->mdid = st->mgmt->active->base_mdid;
 			act->ac_payload = vmsg;
 			act->mgmt_vid   = st->mgmt->active->mgmt_vlan;
 			rc = zmeshd_ir_exec_action(&st->ir, hapi, nd, act);
+			if (rc == ZMESH_OK && strcmp(nd->proto_id, "owrt_ubus") == 0)
+				sh->owrt_vap_tx_id = vmsg->tx_id;
 			zmesh_wipe_secret(vmsg, sizeof(*vmsg));
 			if (rc == ZMESH_OK)
 				return ZMESH_OK;
@@ -1010,8 +1020,29 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 	case ZMESH_DOM_FT_11R: {
 		bool want_ft = (plan->vap_count > 0U) ? plan->vaps[0].ft_11r_en : false;
 		uint16_t mdid = (plan->vap_count > 0U) ? plan->vaps[0].derived_mdid : 0x5A4DU;
+		if (strcmp(nd->proto_id, "owrt_ubus") == 0) {
+			struct zmesh_ext_ac_vap_plan_msg *msg = &st->ac_vap_msg_scratch;
+
+			/* A group may start with a 5 GHz or tagged VAP. Forward the
+			 * per-profile FT settings without replaying UCI add. */
+			if (sh->dom[ZMESH_DOM_VAP_PLAN].pushed_hash != plan->hashes[ZMESH_DOM_VAP_PLAN])
+				return ZMESH_ERR_NOT_READY;
+			memset(msg, 0, sizeof(*msg));
+			msg->tx_id = sh->owrt_vap_tx_id;
+			msg->cfg_rev = st->mgmt->active->generation;
+			msg->vap_count = plan->vap_count > ZMESH_WIRE_MAX_AC_VAPS ?
+					 ZMESH_WIRE_MAX_AC_VAPS : plan->vap_count;
+			for (i = 0U; i < msg->vap_count; ++i) {
+				msg->vaps[i].slot_idx = i;
+				fill_vap_ft(&msg->vaps[i], &plan->vaps[i]);
+			}
+			act->kind = ZMESH_ACT_SYNC_FT;
+			act->ft_enable = want_ft;
+			act->mdid = mdid; /* Legacy plugins read the first profile. */
+			act->ac_payload = msg;
+			return zmeshd_ir_exec_action(&st->ir, hapi, nd, act);
+		}
 		if (strcmp(nd->proto_id, "zmesh_ext") != 0 &&
-		    strcmp(nd->proto_id, "owrt_ubus") != 0 &&
 		    !(strcmp(nd->proto_id, "zte_oem") == 0 && st->zte_ft_used))
 			return ZMESH_ERR_UNSUPPORTED;
 		act->kind = ZMESH_ACT_SYNC_FT;
@@ -1110,7 +1141,7 @@ void zmesh_reconcile_tick(struct zmeshd_state *st, uint64_t now_ms)
 
 			ds->state = ZMESH_SYNC_INFLIGHT;
 			rc = push_node_domain(st, &st->poll_host_api, nd, i,
-					      (zmesh_reconcile_dom_t)d, plan, ds);
+					      (zmesh_reconcile_dom_t)d, plan, sh);
 			node_touched = true;
 
 			if (rc == ZMESH_OK) {

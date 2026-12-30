@@ -4,10 +4,9 @@
  * Host ucode unit test for luci.zmesh client_action set_pin (UCI persistence,
  * 2g/5g/6g validation, pin clearing, and immediate zmeshd reload).
  */
-import { readfile, writefile, unlink } from 'fs';
+import { readfile } from 'fs';
 
 const SRC = ARGV[0] || 'luci-app-zmesh/root/usr/share/rpcd/ucode/luci.zmesh';
-const TMP = '/tmp/zmesh_client_pin_harness_' + time() + '.uc';
 
 let code = readfile(SRC);
 if (!code) {
@@ -20,8 +19,6 @@ code = replace(code, "import { connect } from 'ubus';", 'const connect = () => g
 code = replace(code, 'system(', 'global.__sys(');
 code = replace(code, "return { 'luci.zmesh': methods };",
 	"global.__methods = methods;\nreturn { 'luci.zmesh': methods };");
-
-writefile(TMP, code);
 
 let store = { 'zmesh.global.enabled': '1' };
 let commits = 0;
@@ -50,13 +47,7 @@ global.__uci = {
 };
 
 let ok = true;
-try {
-	loadfile(TMP)();
-} catch (e) {
-	unlink(TMP);
-	die(e);
-}
-unlink(TMP);
+loadstring(code)();
 
 function check(cond, msg) {
 	if (!cond) {

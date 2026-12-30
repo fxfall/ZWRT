@@ -1,0 +1,274 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Follow a real AC group through reconciliation to the two UCI requests.
+ * No get_node_cred callback is installed, so the peer never dials out. */
+#include "zmeshd_internal.h"
+#include "../src/modules/proto_owrt_ubus.c"
+
+#include <assert.h>
+
+static void reload(struct zmeshd_state *st, const char *json)
+{
+	assert(zmesh_mgmt_reload_json(st->mgmt, json, strlen(json)) == ZMESH_OK);
+	zmesh_reconcile_tick(st, 10000ULL * st->mgmt->reload_count);
+}
+
+static void sync_ft(struct zmeshd_state *st, bool enable, uint16_t mdid)
+{
+	struct zmesh_action_ir act = {
+		.kind = ZMESH_ACT_SYNC_FT, .ft_enable = enable, .mdid = mdid
+	};
+
+	assert(zmeshd_ir_exec_action(&st->ir, &st->poll_host_api, &st->nodes[0], &act) == ZMESH_OK);
+}
+
+static void check_pair(struct owrt_peer *p, const struct zmesh_mod_host_api *h,
+		       uint16_t low, uint16_t high)
+{
+	const struct zmesh_node_cred cred = { .host = "twin:ft" };
+	uint8_t b;
+
+	for (b = 0U; b < 2U; ++b) {
+		uint16_t md = b ? high : low;
+		enum owrt_rpc_step step = b ? OWRT_STEP_UCI_SET_5G : OWRT_STEP_UCI_SET_2G;
+		enum owrt_rpc_step del = b ? OWRT_STEP_UCI_DEL_FT_5G : OWRT_STEP_UCI_DEL_FT_2G;
+		char expected[48], kh[33];
+		const char *first;
+
+		assert(build_ubus_http_req(p, h, &cred, step));
+		assert((next_write_step(p, step) == del) == !md);
+		if (!md) {
+			assert(strstr(p->tx_buf, "\"ieee80211r\":\"0\""));
+			assert(!strstr(p->tx_buf, "\"mobility_domain\""));
+			continue;
+		}
+		assert(strstr(p->tx_buf, "\"ieee80211r\":\"1\""));
+		snprintf(expected, sizeof(expected), "\"mobility_domain\":\"%04x\"", (unsigned)md);
+		assert(strstr(p->tx_buf, expected));
+		assert(zmesh_derive_ft_kh_key(b && h->split_band ? h->passphrase_5g : h->passphrase,
+					      md, b && h->split_band ? h->ssid_5g : h->ssid, kh));
+		first = strstr(p->tx_buf, kh);
+		assert(first && strstr(first + strlen(kh), kh)); /* R0KH and R1KH */
+	}
+}
+
+/* If radio1 has no main wifi-iface yet, its primary network is an
+ * outstanding UCI add. FT changes must not restart the guest/VLAN work. */
+static void check_pending_add(struct zmeshd_state *st, struct owrt_peer *p,
+			      const char *grouped, const char *local)
+{
+	static const char mixed[] =
+		"{\"base_mobility_domain\":\"1234\",\"profiles\":["
+		"{\"id\":\"corp_main\",\"ssid\":\"Low\",\"passphrase\":\"TestPass2\","
+		"\"bands\":\"2g 5g\",\"roam_11r\":\"on\"},"
+		"{\"id\":\"extra\",\"ssid\":\"Extra\",\"passphrase\":\"TestPass3\","
+		"\"bands\":\"5g\",\"roam_11r\":\"on\"}]}";
+	const struct zmesh_mod_host_api *h = &st->poll_host_api;
+	const struct zmesh_node_cred cred = { .host = "twin:ft" };
+	struct zmesh_action_ir late = { .kind = ZMESH_ACT_SYNC_FT };
+	struct zmesh_ext_ac_vap_plan_msg *old = &st->ac_vap_msg_scratch;
+	struct zmesh_wlan_profile *high;
+	uint32_t tx;
+	uint64_t now;
+
+	p->uci_sec_5g[0] = '\0';
+	sync_ft(st, true, 0x1234);
+	reload(st, grouped);
+	high = &st->mgmt->active->profiles[1];
+	tx = p->ac_vap_plan.tx_id;
+	assert(tx && p->pending_ac_vap);
+	p->ac_net_vid_cursor = p->ac_vap_plan.vap_count;
+	p->ac_vap_cursor = 3U; /* the first slot (guest) was already added */
+	now = 10000ULL * st->mgmt->reload_count;
+	high->roam_11r_mode = ZMESH_11R_OFF;
+	zmesh_reconcile_tick(st, now + 1000ULL);
+	assert(p->ac_vap_plan.tx_id == tx && p->ac_vap_cursor == 3U);
+	assert(!owrt_has_more_ac_net_vlan(p));
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"ssid\":\"High\"") && !strstr(p->tx_buf, "\"ieee80211r\":\"1\""));
+
+	high->roam_11r_mode = ZMESH_11R_ON;
+	high->derived_mdid = 0x3456;
+	zmesh_reconcile_tick(st, now + 2000ULL);
+	assert(p->ac_vap_plan.tx_id == tx && p->ac_vap_cursor == 3U);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"mobility_domain\":\"3456\""));
+	sync_ft(st, false, 0x1234);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(!strstr(p->tx_buf, "\"ieee80211r\":\"1\"") && !strstr(p->tx_buf, "\"mobility_domain\""));
+
+	/* A delayed FT action cannot update another slot or a replacement plan. */
+	assert(old->tx_id == tx && old->cfg_rev && old->vaps[1].slot_idx == 1U);
+	late.ac_payload = old;
+	old->vaps[1].mdid = 0x4321;
+	old->vaps[1].slot_idx = 2U;
+	assert(owrt_ubus_exec_action(h, &st->nodes[0], &late) == ZMESH_OK);
+	assert(p->ft_profile_mdid[1] == 0x3456);
+	old->vaps[1].slot_idx = 1U;
+	old->tx_id = tx + 1U;
+	assert(owrt_ubus_exec_action(h, &st->nodes[0], &late) == ZMESH_OK);
+	assert(p->ft_profile_mdid[1] == 0x3456);
+	old->tx_id = tx;
+	old->cfg_rev--;
+	assert(owrt_ubus_exec_action(h, &st->nodes[0], &late) == ZMESH_OK);
+	assert(p->ft_profile_mdid[1] == 0x3456);
+
+	/* A scalar update reaches the missing default main, never the second
+	 * untagged SSID on that radio or a non-default group's only VAP. */
+	reload(st, mixed);
+	sync_ft(st, true, 0x7777);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"ssid\":\"Low\"") && strstr(p->tx_buf, "\"mobility_domain\":\"7777\""));
+	p->ac_vap_cursor++;
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"ssid\":\"Extra\"") && strstr(p->tx_buf, "\"mobility_domain\""));
+	assert(!strstr(p->tx_buf, "\"mobility_domain\":\"7777\""));
+	sync_ft(st, false, 0x7777);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(!strstr(p->tx_buf, "\"mobility_domain\""));
+	reload(st, local);
+	sync_ft(st, true, 0x7777);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"mobility_domain\"") && !strstr(p->tx_buf, "\"mobility_domain\":\"7777\""));
+}
+
+int main(void)
+{
+	static const char grouped[] =
+		"{\"base_mobility_domain\":\"1234\",\"profiles\":["
+		"{\"id\":\"corp_main\",\"ssid\":\"Low\",\"passphrase\":\"TestPass2\","
+		"\"bands\":\"2g\",\"roam_11r\":\"on\"},"
+		"{\"id\":\"corp_5g\",\"ssid\":\"High\",\"passphrase\":\"TestPass5\","
+		"\"bands\":\"5g\",\"roam_11r\":\"on\"},"
+		"{\"id\":\"guest\",\"ssid\":\"Guest\",\"vlan_id\":19,\"roam_11r\":\"off\"}],"
+		"\"groups\":[{\"id\":\"default\",\"profiles\":[\"guest\",\"corp_5g\",\"corp_main\"]}]}";
+	static const char flat[] =
+		"{\"ssid\":\"Low\",\"passphrase\":\"TestPass2\",\"smart_connect\":false,"
+		"\"ssid_5g\":\"High\",\"passphrase_5g\":\"TestPass5\","
+		"\"roam_11r\":\"on\",\"mobility_domain\":\"1234\"}";
+	static const char local[] =
+		"{\"base_mobility_domain\":\"1234\",\"profiles\":["
+		"{\"id\":\"corp_main\",\"ssid\":\"Other\",\"passphrase\":\"TestPass2\","
+		"\"roam_11r\":\"on\"},"
+		"{\"id\":\"local\",\"ssid\":\"Low\",\"passphrase\":\"TestPass2\","
+		"\"bands\":\"2g 5g\",\"roam_11r\":\"on\"}],"
+		"\"groups\":[{\"id\":\"default\",\"profiles\":[\"local\"]}]}";
+	static const char common[] =
+		"{\"base_mobility_domain\":\"1234\",\"profiles\":["
+		"{\"id\":\"corp_main\",\"ssid\":\"Low\",\"passphrase\":\"TestPass2\","
+		"\"bands\":\"2g 5g\",\"roam_11r\":\"on\"}]}";
+	struct zmeshd_state *st = calloc(1, sizeof(*st));
+	struct zmesh_mod_host_api *h;
+	struct zmesh_wlan_profile *profiles;
+	struct owrt_peer *p;
+	uint16_t lo, hi, group_md;
+	uint32_t tx_id;
+
+	assert(st);
+	st->net.l2_fd = -1;
+	st->role = ZMESH_ROLE_CONTROLLER;
+	st->node_count = 1U;
+	st->nodes[0].online = true;
+	st->nodes[0].al_mac[0] = 2U;
+	strcpy(st->nodes[0].proto_id, "owrt_ubus");
+	zmeshd_ir_init(&st->ir);
+	zmeshd_ir_register_builtins(&st->ir);
+	st->mgmt = zmesh_mgmt_create();
+	assert(st->mgmt);
+	h = &st->poll_host_api;
+	h->split_band = true;
+	strcpy(h->ssid, "Low");
+	strcpy(h->ssid_5g, "High");
+	strcpy(h->passphrase, "TestPass2");
+	strcpy(h->passphrase_5g, "TestPass5");
+	h->akm_mask = h->akm_mask_5g = ZMESH_AKM_SAE;
+	p = get_or_alloc_peer(st->nodes[0].al_mac);
+	assert(p);
+	strcpy(p->uci_sec_2g, "low");
+	strcpy(p->uci_sec_5g, "high");
+	strcpy(p->uci_dev[0], "radio0");
+	strcpy(p->uci_dev[1], "radio1");
+
+	sync_ft(st, true, 0U);
+	check_pair(p, h, 0x5A4D, 0x5A4D);
+	sync_ft(st, true, 0x1234);
+	reload(st, grouped);
+	profiles = st->mgmt->active->profiles;
+	lo = profiles[0].derived_mdid;
+	hi = profiles[1].derived_mdid;
+	assert(lo == 0x1234 && hi && hi != lo);
+	check_pair(p, h, lo, hi);
+	sync_ft(st, false, lo);
+	check_pair(p, h, 0U, 0U);
+	sync_ft(st, true, lo);
+	check_pair(p, h, lo, hi);
+
+	/* FT-only changes must not queue another AC VAP add. */
+	tx_id = p->ac_vap_plan.tx_id;
+	assert(tx_id && p->pending_ac_vap);
+	p->ac_net_vid_cursor = p->ac_vap_plan.vap_count;
+	p->ac_vap_cursor = 2U * p->ac_vap_plan.vap_count;
+	p->pending_ac_vap = false;
+	p->pending_sync = false;
+	profiles[1].roam_11r_mode = ZMESH_11R_OFF;
+	zmesh_reconcile_tick(st, 13000ULL);
+	assert(p->pending_sync);
+	check_pair(p, h, lo, 0U);
+	p->pending_sync = false;
+	profiles[0].roam_11r_mode = ZMESH_11R_OFF;
+	profiles[1].roam_11r_mode = ZMESH_11R_ON;
+	zmesh_reconcile_tick(st, 14000ULL);
+	assert(p->pending_sync);
+	check_pair(p, h, 0U, hi);
+	assert(!p->pending_ac_vap && !owrt_has_more_ac_net_vlan(p) && !owrt_has_more_ac_vaps(p));
+	assert(p->ac_vap_plan.tx_id == tx_id);
+	p->pending_sync = false;
+	zmesh_reconcile_tick(st, 15000ULL);
+	assert(!p->pending_sync && !p->pending_ac_vap);
+
+	/* Legacy split settings also synthesize two profiles in the AC store. */
+	reload(st, flat);
+	check_pair(p, h, lo, hi);
+	sync_ft(st, true, lo);
+	check_pair(p, h, lo, hi);
+
+	/* Retiring AC before the first send must not leak queued VLAN or
+	 * guest additions into the next plain wireless sync. */
+	reload(st, grouped);
+	assert(owrt_has_more_ac_net_vlan(p) && owrt_has_more_ac_vaps(p));
+	reload(st, flat);
+	assert(!p->pending_ac_vap && !owrt_has_more_ac_net_vlan(p) && !owrt_has_more_ac_vaps(p));
+	assert(next_write_step(p, OWRT_STEP_UCI_SET_5G) == OWRT_STEP_UCI_APPLY);
+
+	/* Both bands can use a single non-default group profile. It must
+	 * survive a global toggle even if the numbers temporarily coincide. */
+	h->split_band = false;
+	sync_ft(st, true, lo);
+	reload(st, local);
+	group_md = st->mgmt->active->profiles[1].derived_mdid;
+	assert(group_md && group_md != lo);
+	/* Old plugins only see the scalar first-profile domain. */
+	assert(st->ac_act_scratch.kind == ZMESH_ACT_SYNC_FT);
+	assert(st->ac_act_scratch.mdid == group_md);
+	check_pair(p, h, group_md, group_md);
+	sync_ft(st, false, lo);
+	check_pair(p, h, 0U, 0U);
+	sync_ft(st, true, lo);
+	check_pair(p, h, group_md, group_md);
+	sync_ft(st, true, group_md);
+	sync_ft(st, true, lo);
+	check_pair(p, h, group_md, group_md);
+
+	/* The primary unified profile does follow the runtime domain. */
+	reload(st, common);
+	check_pair(p, h, lo, lo);
+	sync_ft(st, true, 0x7777);
+	check_pair(p, h, 0x7777, 0x7777);
+	h->split_band = true;
+	check_pending_add(st, p, grouped, local);
+	wipe_peer(p);
+	zmesh_mgmt_destroy(st->mgmt);
+	zmeshd_ir_destroy(&st->ir);
+	free(st);
+	puts("test_owrt_ubus_ft: per-band mobility domains and FT gating passed");
+	return 0;
+}

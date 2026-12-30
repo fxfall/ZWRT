@@ -5,10 +5,9 @@
  * Usage:
  *   ucode -L <ucode_lib>/* luci-app-zmesh/tests/topology_fdb_test.uc <path/to/luci.zmesh>
  */
-import { readfile, writefile, unlink } from 'fs';
+import { readfile } from 'fs';
 
 const SRC = ARGV[0] || 'luci-app-zmesh/root/usr/share/rpcd/ucode/luci.zmesh';
-const TMP = '/tmp/zmesh_topo_fdb_harness_' + time() + '.uc';
 
 let code = readfile(SRC);
 if (!code) {
@@ -32,7 +31,6 @@ code = replace(code, 'function build_topology_nodes(',
 code = replace(code, "return { 'luci.zmesh': methods };",
 	"global.__topo = build_topology_nodes;\nreturn { 'luci.zmesh': methods };");
 
-writefile(TMP, code);
 global.__ubus = { call: () => null, list: () => [] };
 global.__uci = {
 	load: () => true,
@@ -41,13 +39,7 @@ global.__uci = {
 };
 
 let ok = true;
-try {
-	loadfile(TMP)();
-} catch (e) {
-	unlink(TMP);
-	die(e);
-}
-unlink(TMP);
+loadstring(code)();
 
 const CTRL = '02:00:00:00:00:01';
 const NODE_A = '02:00:00:00:00:aa';
