@@ -11,7 +11,9 @@ import { readfile } from 'fs';
 
 const dir = ARGV[1];
 const fttr = json(readfile(`${dir}/fttr_status.json`));
-global.__confdir = `${dir}/config`;
+if (!ARGV[2])
+	die('Run test_fttr_web.sh with a private copy of the UCI fixture');
+global.__confdir = ARGV[2];
 global.__fake_bus = function(obj, method) {
 	return (obj == 'zte.fttr' && method == 'status') ? fttr : null;
 };
@@ -85,6 +87,27 @@ check('up error', d.olt.hw_upstream_error, 'held');
 const ml = t.methods.get_mgmt_leases.call({ args: {} });
 check('mgmt leases', join(',', map(ml.leases, (l) => l.ip)), '198.51.100.20,198.51.100.30');
 check('mgmt slaves', length(ml.slaves), 8);
+
+/* set_global: either start-only option restarts an enabled service.
+ * Write only the private copy of the fixture supplied by the harness. */
+function set_sym(opts) {
+	const r = t.methods.set_global.call({ args: { payload: { enabled: true, ...opts } } });
+	if (!r.ok)
+		die('set_global failed');
+	return r.restarted;
+}
+
+check('symmetric GPON defaults off', d.config.gpon_sym, false);
+check('invalid GPON switch rejected',
+      t.methods.set_global.call({ args: { payload: { enabled: true, gpon_sym: '0' } } }).ok, false);
+check('invalid GPON switch leaves service unchanged', t.methods.get_dashboard.call({ args: {} }).config.gpon_sym, false);
+check('enable symmetric GPON', set_sym({ gpon_sym: true }), true);
+check('keep symmetric GPON on', set_sym({ gpon_sym: true }), false);
+check('older client omits option', set_sym({}), false);
+check('option still on', t.methods.get_dashboard.call({ args: {} }).config.gpon_sym, true);
+check('disable symmetric GPON', set_sym({ gpon_sym: false }), true);
+check('DBA change still restarts', set_sym({ dba_mode: 'hw' }), true);
+check('service disabled', set_sym({ enabled: false, gpon_sym: true }), false);
 
 print(fails ? `FAILED ${fails}\n` : 'ALL OK\n');
 exit(fails ? 1 : 0);

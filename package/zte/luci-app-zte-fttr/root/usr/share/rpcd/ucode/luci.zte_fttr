@@ -801,6 +801,8 @@ const methods = {
 			if (g_mbps == null || m_mbps == null ||
 			    (g_mbps > 0 && m_mbps > 0 && g_mbps > m_mbps))
 				return { ok: false, error: 'DBA 带宽无效（0..2488 Mbps 的整数，0 为原厂默认；两者都不为 0 时保证带宽不得大于最大带宽）' };
+			if (p.gpon_sym != null && type(p.gpon_sym) != 'bool')
+				return { ok: false, error: '对称 GPON 开关必须为布尔值' };
 			if (p.dba_mode != null && p.dba_mode != dba_mode_of(p.dba_mode))
 				return { ok: false, error: 'DBA 模式无效' };
 
@@ -808,11 +810,13 @@ const methods = {
 			uci.load('zte_fttr');
 			if (!uci.get('zte_fttr', 'global'))
 				uci.set('zte_fttr', 'global', 'fttr');
-			/* dba_mode is read at start: zte-fttrd refuses to reload a
-			 * change, and its init script then restarts it
+			/* Changes to dba_mode or gpon_sym require a restart.
+			 * zte-fttrd refuses the reload so its init script restarts it.
 			 */
 			const old_dba = dba_mode_of(uci.get('zte_fttr', 'global', 'dba_mode'));
 			const new_dba = (p.dba_mode != null) ? p.dba_mode : old_dba;
+			const old_sym = int(uci.get('zte_fttr', 'global', 'gpon_sym') || 0) > 0;
+			const new_sym = p.gpon_sym ?? old_sym;
 
 			const switched = (uci.get('zte_fttr', 'global', 'enabled') == '1') != !!p.enabled;
 
@@ -822,9 +826,8 @@ const methods = {
 			uci.set('zte_fttr', 'global', 'hairpin', p.hairpin ? '1' : '0');
 			if (p.hw_upstream != null)
 				uci.set('zte_fttr', 'global', 'hw_upstream', p.hw_upstream ? '1' : '0');
-			/* Read at start only: the reload answers a change with a restart */
 			if (p.gpon_sym != null)
-				uci.set('zte_fttr', 'global', 'gpon_sym', p.gpon_sym ? '1' : '0');
+				uci.set('zte_fttr', 'global', 'gpon_sym', new_sym ? '1' : '0');
 			if (p.onu_optical_fix != null)
 				uci.set('zte_fttr', 'global', 'onu_optical_fix', p.onu_optical_fix ? '1' : '0');
 			uci.set('zte_fttr', 'global', 'dba_mode', new_dba);
@@ -885,7 +888,7 @@ const methods = {
 			} else {
 				system(['/bin/sh', '-c', `(${init_cmd}) >/dev/null 2>&1 &`]);
 			}
-			return { ok: true, restarted: !!p.enabled && new_dba != old_dba };
+			return { ok: true, restarted: !!p.enabled && (new_dba != old_dba || new_sym != old_sym) };
 		}
 	},
 

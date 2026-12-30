@@ -20,7 +20,7 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 
 sed -e "s|^import { connect } from 'ubus';|const connect = function() { return null; };|" \
-    -e "s|cursor()|cursor(global.__confdir)|g" \
+    -e "s|cursor()|cursor(global.__confdir, '$T/saved')|g" \
     -e "s|'/tmp/dhcp.leases'|'$FX/dhcp.leases'|g" \
     -e "s|'/proc/net/arp'|'$FX/arp'|g" \
     -e "s|^const FTTR_FDB_PATH = .*|const FTTR_FDB_PATH = '$FX/fdb';|" \
@@ -32,6 +32,6 @@ grep -q "global.__t" "$T/luci.zte_fttr" || { echo "FAIL stub: export not inserte
 grep -q "__fake_bus" "$T/luci.zte_fttr" || { echo "FAIL stub: bus_call not stubbed"; exit 1; }
 
 cd "$T"
-mkdir "$T/config"
+mkdir "$T/config" "$T/saved"
 cp "$FX/config/zte_fttr" "$T/config/"
 LD_LIBRARY_PATH="$UCODE_LIB" "$UCODE" "$HERE/test_fttr_web.uc" "$T/luci.zte_fttr" "$FX" "$T/config"
