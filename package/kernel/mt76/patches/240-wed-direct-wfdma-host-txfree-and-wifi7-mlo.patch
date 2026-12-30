@@ -415,7 +415,7 @@ index 2acabdb..4c66c3c 100644
  	return dir;
  }
 diff --git a/dma.c b/dma.c
-index f5203f3..f1c31d7 100644
+index f5203f3..d508f12 100644
 --- a/dma.c
 +++ b/dma.c
 @@ -221,7 +221,8 @@ mt76_dma_sync_idx(struct mt76_dev *dev, struct mt76_queue *q)
@@ -575,19 +575,15 @@ index f5203f3..f1c31d7 100644
  	if (mt76_npu_device_active(dev))
  		return mt76_npu_dma_add_buf(phy, q, skb, &tx_info.buf[1], txwi);
  
-@@ -872,8 +971,11 @@ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
- 	if (ret)
- 		return ret;
+@@ -874,6 +973,7 @@ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
  
-+	mt76_wed_punt_cleanup(dev);
-+
  	if (mtk_wed_device_active(&dev->mmio.wed)) {
  		if ((mtk_wed_get_rx_capa(&dev->mmio.wed) && mt76_queue_is_wed_rro(q)) ||
 +		    mt76_queue_is_wed_rx_direct(q) ||
  		    mt76_queue_is_wed_tx_free(q))
  			return 0;
  	}
-@@ -892,7 +994,7 @@ mt76_dma_rx_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
+@@ -892,7 +992,7 @@ mt76_dma_rx_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
  	void *buf;
  	bool more;
  
@@ -596,7 +592,7 @@ index f5203f3..f1c31d7 100644
  		return;
  
  	if (mt76_queue_is_npu(q)) {
-@@ -938,6 +1040,11 @@ mt76_dma_rx_reset(struct mt76_dev *dev, enum mt76_rxq_id qid)
+@@ -938,6 +1038,11 @@ mt76_dma_rx_reset(struct mt76_dev *dev, enum mt76_rxq_id qid)
  	if (!q->ndesc)
  		return;
  
@@ -608,7 +604,7 @@ index f5203f3..f1c31d7 100644
  	if (!mt76_queue_is_wed_rro_ind(q) &&
  	    !mt76_queue_is_wed_rro_rxdmad_c(q) && !mt76_queue_is_npu(q)) {
  		int i;
-@@ -1168,6 +1275,10 @@ mt76_dma_init(struct mt76_dev *dev,
+@@ -1168,6 +1273,10 @@ mt76_dma_init(struct mt76_dev *dev,
  	mt76_for_each_q_rx(dev, i) {
  		if (mt76_queue_is_wed_rro(&dev->q_rx[i]))
  			continue;
@@ -619,7 +615,7 @@ index f5203f3..f1c31d7 100644
  
  		mt76_dma_rx_queue_init(dev, i, poll);
  	}
-@@ -1226,6 +1337,8 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
+@@ -1226,6 +1335,8 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
  		page_pool_destroy(q->page_pool);
  	}
  
@@ -5619,7 +5615,7 @@ index 9ad130e..0528479 100644
  }
  EXPORT_SYMBOL_GPL(mt76_token_release);
 diff --git a/wed.c b/wed.c
-index ae2c0f7..cd4e610 100644
+index ae2c0f7..3d40ec9 100644
 --- a/wed.c
 +++ b/wed.c
 @@ -83,24 +83,6 @@ unmap:
@@ -5704,7 +5700,7 @@ index ae2c0f7..cd4e610 100644
  		ret = mtk_wed_device_rx_ring_setup(q->wed, ring, q->regs,
  						   reset);
  		if (!ret)
-@@ -183,6 +194,159 @@ int mt76_wed_dma_setup(struct mt76_dev *dev, struct mt76_queue *q, bool reset)
+@@ -183,6 +194,154 @@ int mt76_wed_dma_setup(struct mt76_dev *dev, struct mt76_queue *q, bool reset)
  	return ret;
  }
  EXPORT_SYMBOL_GPL(mt76_wed_dma_setup);
@@ -5766,14 +5762,9 @@ index ae2c0f7..cd4e610 100644
 +	}
 +	rcu_read_unlock();
 +
-+	if (done < budget &&
-+	    skb_queue_empty(&dev->wed_punt_q[0]) &&
-+	    skb_queue_empty(&dev->wed_punt_q[1])) {
-+		if (napi_complete_done(napi, done) &&
-+		    (!skb_queue_empty(&dev->wed_punt_q[0]) ||
-+		     !skb_queue_empty(&dev->wed_punt_q[1])))
-+			napi_schedule(napi);
-+	}
++	/* napi_schedule() on either queue sets MISSED while we poll. */
++	if (done < budget)
++		napi_complete_done(napi, done);
 +
 +	return done;
 +}
