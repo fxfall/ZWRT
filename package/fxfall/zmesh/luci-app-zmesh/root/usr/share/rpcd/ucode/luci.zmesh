@@ -417,6 +417,8 @@ function action_error_text(code, proto) {
 		'node offline': '该节点当前不在线',
 		'node is not admitted': '该节点还没有被允许加入',
 		'invalid_target_bssid': '目标节点的 Wi-Fi 无效，无法引导',
+		'target_unavailable': '目标节点的 Wi-Fi 尚未就绪，无法引导',
+		'target_channel_unknown': '目标节点的 Wi-Fi 信道未知或无效，无法引导',
 		'sta_not_associated': '该终端当前没有连接任何节点的 Wi-Fi',
 		'io error': '指令发送失败',
 		'channel not supported': '该射频不支持这个信道，或所选频宽在此信道不可用',
@@ -432,6 +434,11 @@ function ctl_result(r, proto) {
 		return r;
 	return { ok: false, daemon_online: true, refused: true, code: r.result?.error || '',
 		 error: action_error_text(r.result?.error, proto) };
+}
+
+/* A different sender cannot make a rejected destination usable. */
+function steer_target_refused(r) {
+	return r.refused && (r.code in [ 'target_unavailable', 'target_channel_unknown' ]);
 }
 
 /*
@@ -4860,6 +4867,8 @@ const methods = {
 					const sr = node_action(at.node, 'steer', sp, at.proto);
 					if (sr.ok)
 						return { ok: true, steered: true, remote: true };
+					if (steer_target_refused(sr))
+						return { ok: false, error: sr.error };
 					err = sr.error;
 				}
 
@@ -4867,6 +4876,8 @@ const methods = {
 				const r = ctl_result(call_ctl([ 'roam', mac, dst.bssid ]));
 				if (r.ok)
 					return { ok: true, steered: true, remote: false, daemon: true };
+				if (steer_target_refused(r))
+					return { ok: false, error: r.error };
 				if (length(at.obj)) {
 					const nr = neighbor_report(dst);
 					const btm = {
