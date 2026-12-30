@@ -42,9 +42,8 @@
  *              * FTTR downstream optical port (OEM netdev "mini-olt"): no
  *                open-source mini-OLT driver in ZWRT; omitted without
  *                placeholder bindings.
- *              * Front-panel status LEDs / buttons: LAN1..LAN4 socket LEDs are
- *                verified on gpio4.2..gpio4.5 (active-low); PON/LOS/WLAN lamps
- *                are not wired on this GPIO bank and remain untouched.
+ *              * Buttons and the remaining status LEDs (LOS, WPS and the
+ *                two USB port assignments) still need board-specific checks.
  */
 /dts-v1/;
 
@@ -56,16 +55,17 @@
 	compatible = "zte,f7615uv3b", "zte,zxhn-f7615uv3b", "zte,f7615uv3",
 		     "zte,zx279133";
 
-	/*
-	 * Front-panel Ethernet socket LEDs (verified on hardware, PR #123).
-	 * Plain SoC GPIOs on bank 4 wired active-low (gpio4.2..gpio4.5 ->
-	 * LAN1..LAN4); bound automatically to lan1..lan4 by /etc/board.d/01_leds.
-	 * PON, LOS and WLAN lamps are not reachable on this bank and retain
-	 * their power-on state.
-	 */
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
 	leds {
 		compatible = "gpio-leds";
 
+		/* Socket LEDs verified in PR #123, bound by /etc/board.d/01_leds. */
 		led-lan1 {
 			color = <LED_COLOR_ID_GREEN>;
 			function = "lan1";
@@ -91,6 +91,34 @@
 			color = <LED_COLOR_ID_GREEN>;
 			function = "lan4";
 			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/*
+		 * Candidate pins from the vid 63 board table. The owner in
+		 * #767 reported working power, WLAN and PON indicators with
+		 * this mapping, without testing each GPIO in isolation.
+		 */
+		led_power: led-power {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led-wlan {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "phy0tpt";
+			default-state = "off";
+		};
+
+		/* zte-pond looks up this LED by its node name. */
+		led-pon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
 	};
