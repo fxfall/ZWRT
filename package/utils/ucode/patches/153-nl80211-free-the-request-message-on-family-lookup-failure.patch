@@ -1,0 +1,32 @@
+From ed3296b5d435e16fa3c22cd61f6fb9618ca82d20 Mon Sep 17 00:00:00 2001
+From: Matthew Cather <mattbob4@gmail.com>
+Date: Fri, 18 Sep 2026 14:14:24 -0700
+Subject: [PATCH] nl80211: free the request message on family lookup failure
+
+uc_nl_request_common() allocates the request message before resolving the
+generic netlink family id. When that lookup fails, the error return skips
+nlmsg_free(), leaking the nl_msg and its payload buffer on every call.
+
+The family cache is never refreshed, so a process that asks before the
+driver is loaded keeps leaking for the rest of its life.
+
+Signed-off-by: Matthew Cather <mattbob4@gmail.com>
+---
+ lib/nl80211.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/lib/nl80211.c b/lib/nl80211.c
+--- a/lib/nl80211.c
++++ b/lib/nl80211.c
+@@ -2821,8 +2821,10 @@ uc_nl_request_common(struct nl_sock *sock, uc_vm_t *vm, size_t nargs)
+ 		st.spec = &nl80211_msg;
+ 	}
+ 
+-	if (id < 0)
++	if (id < 0) {
++		nlmsg_free(msg);
+ 		err_return(-id, NULL);
++	}
+ 
+ 	genlmsg_put(msg, 0, 0, id, 0, flagval, cid, 0);
+ 
