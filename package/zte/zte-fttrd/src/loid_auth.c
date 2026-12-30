@@ -327,6 +327,7 @@ void fttr_onu_auth_reset(const struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->auth_me = FTTR_LOID_ME_AUTO;
 	o->auth_try_me = FTTR_LOID_ME_AUTO;
 	o->auth_unsupp = 0U;
+	o->auth_lost = false;
 	o->auth_set_val = 0U;
 	o->auth_loid_ok = false;
 	o->auth_pw_ok = false;
@@ -343,6 +344,7 @@ void fttr_onu_auth_reset(const struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->prov_phase = 0U;	/* OMCI_PROV_IDLE */
 	o->prov_step = 0U;
 	o->prov_resends = 0U;
+	o->prov_sent = 0U;
 }
 
 /*
