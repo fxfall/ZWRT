@@ -603,6 +603,24 @@ static int ubus_fttr_onu_stats(struct ubus_context *ctx, struct ubus_object *obj
 	return ubus_send_reply(ctx, req, b.head);
 }
 
+static void fttr_status_omci_rx(struct blob_buf *b)
+{
+	const struct fttr_omci_rx *rx = &g_ctx.omci_rx;
+	void *t = blobmsg_open_table(b, "omci_rx");
+
+	blobmsg_add_u8(b, "socket_open", g_ctx.omci_sock >= 0);
+	blobmsg_add_u64(b, "socket_errors", rx->socket_errors);
+	blobmsg_add_u64(b, "socket_frames", rx->socket_frames);
+	blobmsg_add_u64(b, "short_frames", rx->short_frames);
+	blobmsg_add_u64(b, "other_tpid", rx->other_tpid);
+	blobmsg_add_u64(b, "bad_format", rx->bad_format);
+	blobmsg_add_u64(b, "non_response", rx->non_response);
+	blobmsg_add_u64(b, "unknown_gem", rx->unknown_gem);
+	blobmsg_add_u64(b, "responses", rx->responses);
+	blobmsg_add_u64(b, "provision_matches", rx->provision_matches);
+	blobmsg_close_table(b, t);
+}
+
 static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 			    struct ubus_request_data *req, const char *method,
 			    struct blob_attr *msg)
@@ -777,6 +795,8 @@ static int ubus_fttr_status(struct ubus_context *ctx, struct ubus_object *obj,
 	}
 	blobmsg_close_array(&b, arr);
 	blobmsg_add_u32(&b, "online_count", online_cnt);
+	/* Keep the original prefix for readers with a fixed status buffer. */
+	fttr_status_omci_rx(&b);
 
 	return ubus_send_reply(ctx, req, b.head);
 }

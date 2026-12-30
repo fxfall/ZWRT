@@ -815,10 +815,27 @@ void fttr_dba_build(const struct fttr_dba_in *in, unsigned int n_in,
 		    uint32_t guaranteed_mbps, uint32_t max_mbps,
 		    struct fttr_dba_table *t);
 
+/* Process totals across all ONUs. The six frame classes below are exclusive.
+ * ETH_P_ALL may deliver local requests too, so these are socket observations,
+ * independent of the hardware counters returned by onu_stats.
+ */
+struct fttr_omci_rx {
+	uint64_t socket_errors;
+	uint64_t socket_frames;
+	uint64_t short_frames;
+	uint64_t other_tpid;
+	uint64_t bad_format;
+	uint64_t non_response;
+	uint64_t unknown_gem;
+	uint64_t responses;		/* includes polls and late replies */
+	uint64_t provision_matches;	/* subset matching the pending transaction */
+};
+
 struct fttr_ctx {
 	int periph_fd;
 	int omci_sock;
 	int omci_ifindex;
+	struct fttr_omci_rx omci_rx;
 	uint8_t host_mac[6];
 	bool hw_ready;
 	bool laser_on;
