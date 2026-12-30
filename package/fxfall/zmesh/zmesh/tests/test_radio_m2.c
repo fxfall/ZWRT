@@ -176,6 +176,110 @@ static const uint8_t *m2_radio(struct zmeshd_state *st, uint8_t n, uint32_t cap)
 	return hit;
 }
 
+static void test_station_caps(void)
+{
+	static struct zmesh_tlv_index tl;
+	uint8_t a[26] = { 2, 0, 0, 0, 0, 3, 1, 2, 0, 0, 0, 1, 1 };
+	uint8_t b[26] = { 2, 0, 0, 0, 0, 4, 1, 2, 0, 0, 0, 1, 1 };
+	uint8_t ext[] = { 0x02, 0x5A, 0x4D, 0x5A, 1, 0x20, 0, 0x0D, 0x16 };
+	const uint8_t al[6] = { 2, 0, 0, 0, 0, 1 };
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	struct zmesh_remote_sta *rs;
+	struct zmesh_client_ir cli;
+	size_t pos = 0U;
+
+	assert(st);
+	st->node_count = 1U;
+	memcpy(st->nodes[0].al_mac, al, 6U);
+	rs = st->node_clients[0];
+	a[25] = b[25] = 120U;
+	tl.count = 3U;
+	tl.items[0] = (struct zmesh_tlv_span){ ZMESH_TLV_ASSOC_STA_LINK_METRIC, sizeof(a), a };
+	tl.items[1] = (struct zmesh_tlv_span){ ZMESH_TLV_ASSOC_STA_LINK_METRIC, sizeof(b), b };
+	tl.items[2] = (struct zmesh_tlv_span){ ZMESH_TLV_VENDOR_SPECIFIC, sizeof(ext), ext };
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	assert(st->node_client_cnt[0] == 2U && rs[0].metric_caps == 0x0DU && rs[1].metric_caps == 0x16U);
+	assert(!rs[0].info.rrm_capable && !rs[1].info.btm_capable && !st->roam_events);
+	assert(append_node_clients_json(rs, 2U, zmesh_mono_ms(), g_js, sizeof(g_js), &pos));
+	assert(strstr(g_js, "\"wifi_gen\":5,\"kv_11k\":true,\"kv_11v\":false") &&
+	       strstr(g_js, "\"wifi_gen\":6,\"kv_11k\":false,\"kv_11v\":true"));
+	pos = 0U;
+	assert(append_node_clients_json(rs, 2U, rs[1].metrics_ms + ZMESH_SIGNAL_STALE_MS + 1U,
+					g_js, sizeof(g_js), &pos) && !strstr(g_js, "wifi_gen"));
+
+	/* Preserve the standard rows on invalid or missing display data. */
+	tl.items[3] = tl.items[2];
+	tl.count = 4U;
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	assert(!rs[0].metric_caps && !rs[1].metric_caps && rs[1].info.signal_dbm == -50);
+	tl.count = 3U;
+	tl.truncated = true;
+	assert(!sta_caps_for_metrics(&tl));
+	tl.truncated = false;
+	tl.items[2].len--;
+	assert(!sta_caps_for_metrics(&tl));
+	tl.items[2].len++;
+	ext[6] = 1U;
+	assert(!sta_caps_for_metrics(&tl));
+	ext[6] = 0U;
+	ext[7] = 0x20U;
+	assert(!sta_caps_for_metrics(&tl));
+	ext[7] = 3U;
+	assert(!sta_caps_for_metrics(&tl));
+	ext[7] = 0U;
+	a[6] = 2U;
+	assert(!sta_caps_for_metrics(&tl));
+	a[6] = 1U;
+	/* A rejected first STA still occupies its original position. */
+	a[0] = a[5] = 0U;
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	assert(!rs[0].metric_caps && rs[1].metric_caps == 0x16U);
+	tl.count = 2U;
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	assert(!rs[1].metric_caps);
+	tl.count = 3U;
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	cli = rs[1].info;
+	cli.source_bit = ZMESH_CLI_SRC_1905_ASSOC;
+	host_report_client(st, al, &cli);
+	assert(rs[1].metric_caps == 0x16U);
+	cli.bssid[5]++;
+	host_report_client(st, al, &cli);
+	assert(!rs[1].metric_caps);
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	assert(rs[1].metric_caps == 0x16U);
+	/* Secondary BSSID: require both an associated client and a known AP.
+	 * The normal roam BSSID checks still run for each metrics row. */
+	st->nodes[0].radio_count = 1U;
+	st->nodes[0].radios[0].present = true;
+	st->nodes[0].radios[0].bssid_verified = true;
+	memcpy(st->nodes[0].radios[0].bssid, b + 7U, 6U);
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	assert(rs[1].metric_caps == 0x16U);
+	b[12]++;
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	assert(!rs[1].metric_caps);
+	memcpy(st->node_ext[0].bss[0], b + 7U, 6U);
+	st->node_ext[0].bss_cnt = 1U;
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	assert(!rs[1].metric_caps);
+	host_report_client(st, al, &cli);
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	assert(rs[1].metric_caps == 0x16U && !rs[1].info.btm_capable);
+	st->node_ext[0].bss_cnt = 0U;
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	assert(!rs[1].metric_caps);
+	st->node_ext[0].bss_cnt = 1U;
+	parse_sta_link_metrics_tlvs(st, 0, &tl);
+	assert(rs[1].metric_caps == 0x16U);
+	cli.source_bit = ZMESH_CLI_SRC_OEM_WIRED;
+	(void)snprintf(cli.conn_type, sizeof(cli.conn_type), "wired");
+	host_report_client(st, al, &cli);
+	assert(!rs[1].metric_caps);
+	zmeshd_state_free(st);
+	printf("[PASS] STA_CAPS: ordered metrics, legacy, invalid, stale, reassociation and wired\n");
+}
+
 static void test_node_radio(void)
 {
 	static const char one[] = "\"ssid\": \"Home\", \"passphrase\": \"pass-2g-1234\"";
@@ -542,6 +646,7 @@ int main(void)
 	test_largest_m2();
 	test_radio_cfg_check();
 	test_other_radio_state();
+	test_station_caps();
 	test_node_radio();
 	(void)unlink(g_conf);
 	return 0;

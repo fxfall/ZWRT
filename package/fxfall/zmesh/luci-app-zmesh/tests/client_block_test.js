@@ -31,6 +31,13 @@ const nodes = [ node('good', true, true), node('bad', false, true), node('gone',
 	assert(!pills('wired', true).includes('still connected') && pills('wired', true).includes('Wi-Fi blocked'));
 	assert(!pills('wifi', false).includes('blocked'));
 
+	const badges = c => text(api.renderClientBandPills({ conn_type: 'wifi', band: '5G', ...c }));
+	assert.strictEqual(badges({ wifi_gen: 6, kv_11k: true, kv_11v: true }), '5G · Wi-Fi 6 11k/v');
+	assert.strictEqual(badges({ wifi_gen: 5, kv_11k: true }), '5G · Wi-Fi 5 11k');
+	assert.strictEqual(badges({ kv_11v: true }), '5G 11v');
+	assert.strictEqual(badges({ tx_mbps: 1201 }), '5G');
+	assert(!/Wi-Fi|11k/.test(badges({ conn_type: 'wired', wifi_gen: 6, kv_11k: true })));
+
 	const dialog = async (list, conn_type) => {
 		shown = null;
 		await api.openClientActionModal({ mac: '02:00:00:00:00:01', conn_type }, nodes[0], list);

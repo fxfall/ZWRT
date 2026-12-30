@@ -707,14 +707,21 @@ static void test_t2d_radio_state_and_metrics(void)
 		r[i].extra_count = 0U;
 
 	/* Metrics: all clients within a few answers, none of them over one frame */
+	for (i = 0U; i < ZMESH_MAX_AGENT_STAS; ++i) {
+		st[i].wifi_gen = i ? (uint8_t)(4U + i % 4U) : 0U;
+		st[i].rrm_capable = (i & 1U) != 0U;
+		st[i].btm_capable = (i & 2U) != 0U;
+	}
 	for (rounds = 0U; rounds < 2U; ++rounds) {
-		size_t apm = 0U;
+		size_t apm = 0U, rows = 0U;
 
 		assert(zmesh_1905_build_ap_metrics_resp(buf, sizeof(buf), &len, 2U, r, 3U,
 							st, ZMESH_MAX_AGENT_STAS) == ZMESH_OK);
 		assert(len <= ZMESH_1905_MTU && zmesh_cmdu_parse(buf, len, &hdr, &tl) == ZMESH_OK);
 		assert(zmesh_ext_find_sub(&tl, ZMESH_EXT_SUB_RADIO_STATE, NULL, &plen));
 		assert(!zmesh_tlv_find(&tl, ZMESH_TLV_PROFILE2_RADIO_METRIC));
+		p = zmesh_ext_find_sub(&tl, ZMESH_EXT_SUB_STA_CAPS, NULL, &plen);
+		assert(p && plen > 0U);
 		for (k = 0U; k < tl.count; ++k) {
 			t = &tl.items[k];
 			if (t->type == ZMESH_TLV_AP_METRICS) {
@@ -722,14 +729,45 @@ static void test_t2d_radio_state_and_metrics(void)
 				/* Only the radio whose load is known */
 				assert(t->val[5] == 0U && t->val[6] == 102U && t->val[8] == 40U);
 			} else if (t->type == ZMESH_TLV_ASSOC_STA_LINK_METRIC) {
-				seen[t->val[5]] = true;
+				unsigned id = t->val[5];
+
+				assert(id < ZMESH_MAX_AGENT_STAS && rows < plen);
+				assert(p[rows++] == (id ? (4U + id % 4U) | ((id & 3U) << 3U) : 0U));
+				seen[id] = true;
 				assert(t->val[25] == (t->val[5] ? 100U : 255U));
 			}
 		}
-		assert(apm == 1U);
+		assert(apm == 1U && rows == plen);
 	}
 	for (i = 0U; i < ZMESH_MAX_AGENT_STAS; ++i)
 		assert(seen[i]);
+
+	/* One requested station, no extension for missing data, exact MTU. */
+	assert(zmesh_1905_build_sta_metrics_resp(buf, sizeof(buf), &len, 4U, st,
+						 ZMESH_MAX_AGENT_STAS, st[3].mac) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(buf, len, &hdr, &tl) == ZMESH_OK);
+	assert(hdr.msg_type == ZMESH_CMDU_ASSOC_STA_METRICS_R && hdr.mid == 4U);
+	t = zmesh_tlv_find(&tl, ZMESH_TLV_ASSOC_STA_LINK_METRIC);
+	p = zmesh_ext_find_sub(&tl, ZMESH_EXT_SUB_STA_CAPS, NULL, &plen);
+	assert(t && t->len == 26U && t->val[5] == 3U && p && plen == 1U && *p == 0x1FU);
+	assert(zmesh_1905_build_sta_metrics_resp(buf, 40U, &len, 5U, st, 4U,
+						 st[3].mac) == ZMESH_OK && len == 40U);
+	assert(zmesh_cmdu_parse(buf, len, &hdr, &tl) == ZMESH_OK);
+	assert(zmesh_tlv_find(&tl, ZMESH_TLV_ASSOC_STA_LINK_METRIC) &&
+	       !zmesh_ext_find_sub(&tl, ZMESH_EXT_SUB_STA_CAPS, NULL, &plen));
+	assert(zmesh_1905_build_sta_metrics_resp(buf, sizeof(buf), &len, 6U, st, 1U,
+						 NULL) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(buf, len, &hdr, &tl) == ZMESH_OK);
+	t = zmesh_tlv_find(&tl, ZMESH_TLV_ASSOC_STA_LINK_METRIC);
+	assert(t && t->val[25] == 120U && !zmesh_tlv_find_vendor(&tl, oui));
+	assert(zmesh_1905_build_sta_metrics_resp(buf, sizeof(buf), &len, 7U, st,
+						 ZMESH_MAX_AGENT_STAS, (uint8_t[6]){0}) == ZMESH_OK);
+	assert(len <= ZMESH_1905_MTU && zmesh_cmdu_parse(buf, len, &hdr, &tl) == ZMESH_OK);
+	assert(zmesh_ext_find_sub(&tl, ZMESH_EXT_SUB_STA_CAPS, NULL, &plen) && plen == 49U);
+	assert(zmesh_1905_build_sta_metrics_resp(buf, sizeof(buf), &len, 8U, st, 1U,
+						 st[3].mac) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(buf, len, &hdr, &tl) == ZMESH_OK);
+	assert(!zmesh_tlv_find(&tl, ZMESH_TLV_ASSOC_STA_LINK_METRIC) && !zmesh_tlv_find_vendor(&tl, oui));
 
 	/* A backend without live state: no such TLV */
 	r[0].valid = 0U;

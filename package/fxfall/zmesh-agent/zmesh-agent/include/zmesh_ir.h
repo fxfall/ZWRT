@@ -207,6 +207,10 @@ struct zmesh_sta_metric_ir {
 	uint16_t tx_mbps;
 	uint16_t rx_mbps;
 	uint32_t online_sec;
+	/* Live hostapd association, for display only. Zero means unreported. */
+	uint8_t  wifi_gen;
+	bool     rrm_capable;
+	bool     btm_capable;
 };
 
 struct zmesh_node_ir {

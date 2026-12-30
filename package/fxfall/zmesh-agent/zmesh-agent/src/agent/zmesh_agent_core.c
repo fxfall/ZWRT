@@ -249,6 +249,15 @@ zmesh_err_t zmesh_agent_refresh_telemetry(struct zmesh_agent_ctx *ag)
 		if (ops->collect_stas(ag->stas, ZMESH_MAX_AGENT_STAS, &scnt) == ZMESH_OK) {
 			ag->sta_count = scnt;
 			count_radio_stas(ag);
+		} else {
+			/* Keep the last standard metrics, but do not advertise old association capabilities. */
+			size_t i;
+
+			for (i = 0U; i < ag->sta_count && i < ZMESH_MAX_AGENT_STAS; ++i) {
+				ag->stas[i].wifi_gen = 0U;
+				ag->stas[i].rrm_capable = false;
+				ag->stas[i].btm_capable = false;
+			}
 		}
 	}
 	if (ops->probe_ports) {
@@ -1864,41 +1873,16 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		 */
 		const struct zmesh_tlv_span *qm = zmesh_tlv_find(tlvs,
 								 ZMESH_TLV_STA_MAC_ADDR);
-		struct zmesh_cmdu_writer w;
-		size_t i;
+		const uint8_t *filter = (qm && qm->len >= 6U) ? qm->val : NULL;
 
 		if (!reply_buf || reply_cap == 0U)
 			return ZMESH_OK;
 		(void)zmesh_agent_refresh_telemetry(ag);
-		zmesh_cmdu_init(&w, reply_buf, reply_cap,
-				ZMESH_CMDU_ASSOC_STA_METRICS_R, hdr.mid,
-				ZMESH_1905_FLAG_LAST_FRAG);
-		for (i = 0U; i < ag->sta_count &&
-			     i < ZMESH_MAX_AGENT_STAS && !w.overflow; ++i) {
-			const struct zmesh_sta_metric_ir *s = &ag->stas[i];
-			uint8_t slm[26];
-
-			if (qm && qm->len >= 6U && !zmesh_mac_is_zero(qm->val) &&
-			    memcmp(qm->val, s->mac, 6U) != 0)
-				continue;
-			memset(slm, 0, sizeof(slm));
-			memcpy(slm, s->mac, 6U);
-			slm[6] = 1U;
-			memcpy(slm + 7U, s->bssid, 6U);
-			/* 50 ms measurement age (bytes 13..16, informational) */
-			slm[16] = 50U;
-			/* tx/rx rates as 4-byte BE32 at offsets 17 and 21 */
-			slm[19] = (uint8_t)((s->tx_mbps >> 8) & 0xFFU);
-			slm[20] = (uint8_t)(s->tx_mbps & 0xFFU);
-			slm[23] = (uint8_t)((s->rx_mbps >> 8) & 0xFFU);
-			slm[24] = (uint8_t)(s->rx_mbps & 0xFFU);
-			slm[25] = s->rcpi ? s->rcpi : 120U;
-			(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_ASSOC_STA_LINK_METRIC,
-						 slm, sizeof(slm));
-		}
-		if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
+		rc = zmesh_1905_build_sta_metrics_resp(reply_buf, reply_cap, reply_len,
+						       hdr.mid, ag->stas, ag->sta_count, filter);
+		if (rc == ZMESH_OK)
 			ag->tx_frames++;
-		return ZMESH_OK;
+		return rc;
 	}
 
 	if (hdr.msg_type == ZMESH_CMDU_CLIENT_STEER_REQ) {

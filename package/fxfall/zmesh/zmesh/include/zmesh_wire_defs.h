@@ -191,8 +191,16 @@ typedef enum {
 	ZMESH_EXT_SUB_BSTA_CFG        = 0x1C, /* v2.0 takeover: bSTA 4-addr/MWDS setup */
 	ZMESH_EXT_SUB_NODE_TELEM      = 0x1D, /* v2.0 takeover: CPU permille / RAM / temp mC */
 	ZMESH_EXT_SUB_PAIR_TOKEN      = 0x1E, /* v2.0 takeover: pairing handshake token */
-	ZMESH_EXT_SUB_LED_CTRL_V2     = 0x1F  /* v2.0 takeover: structured LED ctrl (1=on,2=off,3=loc) */
+	ZMESH_EXT_SUB_LED_CTRL_V2     = 0x1F, /* v2.0 takeover: structured LED ctrl (1=on,2=off,3=loc) */
+	ZMESH_EXT_SUB_STA_CAPS        = 0x20  /* optional display data in 0x800C/0x800E */
 } zmesh_ext_subtype_t;
+
+/* STA_CAPS: flags 0, one byte per single-BSSID 0x96 in this CMDU, in wire
+ * order. Zero means unreported. Bits 0..2: Wi-Fi generation (0 or 4..7).
+ * Bits 3..4: RRM and BSS transition support. Bits 5..7 are reserved. */
+#define ZMESH_STA_GEN_MASK   0x07U
+#define ZMESH_STA_RRM        0x08U
+#define ZMESH_STA_BTM        0x10U
 
 #define ZMESH_EXT_SUB_AC_WIDS_REPORT  ZMESH_EXT_SUB_AC_WIDS_RPT
 
@@ -455,6 +463,7 @@ _Static_assert(ZMESH_EXT_SUB_RADIO_CFG == 0x0C && ZMESH_EXT_SUB_BEACON_REP == 0x
 	       "OS v1.1 published subtypes must remain 0x0C..0x13");
 _Static_assert(ZMESH_EXT_SUB_AC_VAP_PLAN == 0x14 && ZMESH_EXT_SUB_AC_WIDS_RPT == 0x17,
 	       "FG-AC-21: v3.1 Enterprise AC subtypes must occupy 0x14..0x17");
+_Static_assert(ZMESH_EXT_SUB_STA_CAPS == 0x20, "Station display capabilities use 0x20");
 _Static_assert(ZMESH_EXT_SUB_RADIO_STATE == 0x18 && ZMESH_EXT_SUB_LED_CTRL_V2 == 0x1F,
 	       "PR #543 & v2.0 takeover subtypes must occupy 0x18..0x1F");
 _Static_assert(ZMESH_EXT_CAP_LED == (1U << 9) &&

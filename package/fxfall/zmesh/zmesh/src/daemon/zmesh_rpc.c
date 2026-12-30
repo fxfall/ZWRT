@@ -28,6 +28,8 @@ static bool append_node_clients_json(const struct zmesh_remote_sta *clients,
 		const struct zmesh_client_ir *ci = &clients[c].info;
 		char smac[18], sbss[18], cip[64], chost[128], ctype[24];
 		char cband[24], cvap[32], cport[32], cphy[32];
+		char extra[64] = "";
+		uint8_t data = clients[c].metric_caps;
 		int sig = ci->signal_dbm;
 		int n;
 
@@ -35,6 +37,14 @@ static bool append_node_clients_json(const struct zmesh_remote_sta *clients,
 		if ((clients[c].source_mask & (ZMESH_CLI_SRC_OEM_WIFI | ZMESH_CLI_SRC_OEM_WIRED)) == 0U &&
 		    now_ms > clients[c].signal_ms + ZMESH_SIGNAL_STALE_MS)
 			sig = 0;
+		if (data && clients[c].metrics_ms && now_ms >= clients[c].metrics_ms &&
+		    now_ms - clients[c].metrics_ms <= ZMESH_SIGNAL_STALE_MS &&
+		    strcmp(ci->conn_type, "wired") != 0)
+			(void)snprintf(extra, sizeof(extra),
+				       ",\"wifi_gen\":%u,\"kv_11k\":%s,\"kv_11v\":%s",
+				       (unsigned)(data & ZMESH_STA_GEN_MASK),
+				       (data & ZMESH_STA_RRM) ? "true" : "false",
+				       (data & ZMESH_STA_BTM) ? "true" : "false");
 		zmesh_format_mac(ci->mac, smac);
 		zmesh_format_mac(ci->bssid, sbss);
 		zmesh_json_escape(cip, sizeof(cip), ci->ip);
@@ -50,12 +60,12 @@ static bool append_node_clients_json(const struct zmesh_remote_sta *clients,
 			     "\"hostname\":\"%s\",\"conn_type\":\"%s\",\"band\":\"%s\","
 			     "\"vap_role\":\"%s\",\"port_label\":\"%s\",\"phy_mode\":\"%s\","
 			     "\"signal\":%d,\"tx_mbps\":%u,\"rx_mbps\":%u,"
-			     "\"online_sec\":%u,\"roam_count\":%u}",
+			     "\"online_sec\":%u,\"roam_count\":%u%s}",
 			     (c > 0U) ? "," : "", smac, sbss, cip,
 			     chost, ctype, cband, cvap, cport, cphy,
 			     sig, (unsigned)ci->tx_mbps,
 			     (unsigned)ci->rx_mbps, (unsigned)ci->online_sec,
-			     (unsigned)ci->roam_count);
+			     (unsigned)ci->roam_count, extra);
 		if (n < 0 || pos + 8U >= out_sz || (size_t)n >= out_sz - pos - 8U) {
 			out[pos] = '\0';
 			break;

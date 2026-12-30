@@ -224,26 +224,68 @@ static void parse_assoc_clients_tlv(struct zmeshd_state *st, int idx,
 				   sweep_ts - ZMESH_METRICS_KEEP_MS : 1U);
 }
 
+/* Accept one complete, unambiguous vector. A malformed or absent extension
+ * never prevents processing the standard metrics, including multi-BSS ones. */
+static const uint8_t *sta_caps_for_metrics(const struct zmesh_tlv_index *tlvs)
+{
+	const uint8_t *caps = NULL;
+	size_t count = 0U, len = 0U;
+	uint16_t i;
+
+	if (tlvs->truncated)
+		return NULL;
+	for (i = 0U; i < tlvs->count; ++i) {
+		const struct zmesh_tlv_span *t = &tlvs->items[i];
+
+		if (t->type == ZMESH_TLV_ASSOC_STA_LINK_METRIC) {
+			if (t->len != 26U || t->val[6] != 1U)
+				return NULL;
+			count++;
+		} else if (t->type == ZMESH_TLV_VENDOR_SPECIFIC && t->len >= ZMESH_EXT_HDR_LEN &&
+			   memcmp(t->val, ZMESH_EXT_OUI, 3U) == 0 && t->val[3] == ZMESH_EXT_MAGIC &&
+			   t->val[4] == ZMESH_EXT_VERSION && t->val[5] == ZMESH_EXT_SUB_STA_CAPS) {
+			if (caps || t->val[6] != 0U)
+				return NULL;
+			caps = t->val + ZMESH_EXT_HDR_LEN;
+			len = t->len - ZMESH_EXT_HDR_LEN;
+		}
+	}
+	if (!caps || len != count)
+		return NULL;
+	for (i = 0U; i < count; ++i) {
+		uint8_t gen = caps[i] & ZMESH_STA_GEN_MASK;
+
+		if ((gen && gen < 4U) || (caps[i] & ~(ZMESH_STA_GEN_MASK | ZMESH_STA_RRM | ZMESH_STA_BTM)))
+			return NULL;
+	}
+	return caps;
+}
+
 ZMESH_NOINLINE
 static void parse_sta_link_metrics_tlvs(struct zmeshd_state *st, int idx,
 					const struct zmesh_tlv_index *tlvs)
 {
+	const uint8_t *caps;
+	size_t row = 0U;
 	uint16_t ti;
 
 	if (!st || idx < 0 || (size_t)idx >= st->node_count || !tlvs)
 		return;
+	caps = sta_caps_for_metrics(tlvs);
 	for (ti = 0U; ti < tlvs->count; ++ti) {
 		const struct zmesh_tlv_span *t = &tlvs->items[ti];
 		struct zmesh_client_ir cli;
 		const char *bname;
 
 		if (t->type == ZMESH_TLV_ASSOC_STA_LINK_METRIC) {
+			uint8_t data = caps ? caps[row++] : 0U;
+
 			if (!zmesh_1905_parse_sta_link_metrics(t->val, t->len, &cli))
 				continue;
 			bname = resolve_band_for_bssid(&st->nodes[idx], cli.bssid);
 			if (bname[0])
 				(void)snprintf(cli.band, sizeof(cli.band), "%s", bname);
-			host_report_client(st, st->nodes[idx].al_mac, &cli);
+			zmeshd_report_client(st, st->nodes[idx].al_mac, &cli, data);
 		} else if (t->type == ZMESH_TLV_EXT_ASSOC_STA_METRIC) {
 			uint8_t smac[6], bmac[6];
 			uint16_t dlm = 0U, ulm = 0U;

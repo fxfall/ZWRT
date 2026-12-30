@@ -200,12 +200,28 @@ static void note_assoc_ms(struct zmesh_remote_sta *slot, const struct zmesh_clie
 	}
 }
 
-ZMESH_NOINLINE
-ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
-			       const struct zmesh_client_ir *cli)
+/* A guest or IoT AP is not a radio's main BSSID. Match both the node's
+ * operational BSS list and an existing association for display only. */
+static bool matches_extra_bss(const struct zmesh_node_ext *x, const struct zmesh_remote_sta *slot,
+			      const uint8_t bssid[6])
 {
-	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
+	uint8_t i;
+
+	if (!slot || !(slot->source_mask & ZMESH_CLI_SRC_1905_ASSOC) ||
+	    !zmesh_is_verified_unicast_bssid(bssid) || memcmp(slot->info.bssid, bssid, 6U) != 0)
+		return false;
+	for (i = 0U; i < x->bss_cnt && i < ZMESH_NODE_BSS; ++i)
+		if (memcmp(x->bss[i], bssid, 6U) == 0)
+			return true;
+	return false;
+}
+
+ZMESH_NOINLINE
+ZMESHD_FUNC void zmeshd_report_client(struct zmeshd_state *st, const uint8_t node_al[6],
+				 const struct zmesh_client_ir *cli, uint8_t metric_caps)
+{
 	struct zmesh_client_ir clean_cli;
+	const uint8_t *reported_bssid;
 	int idx;
 	size_t k;
 	uint8_t c, cnt;
@@ -225,6 +241,7 @@ ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 	if (idx < 0)
 		return;
 
+	reported_bssid = cli->bssid;
 	clean_cli = *cli;
 	cli = &clean_cli;
 	now_ms = zmesh_mono_ms();
@@ -336,6 +353,10 @@ ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 		}
 	}
 
+	if (metric_caps && (is_wired || (zmesh_mac_is_zero(cli->bssid) &&
+	    !matches_extra_bss(&st->node_ext[idx], slot, reported_bssid))))
+		metric_caps = 0U;
+
 	if (slot) {
 		struct zmesh_client_ir *dst = &slot->info;
 		struct zmesh_sta_track_entry *tr =
@@ -360,8 +381,14 @@ ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 			memcpy(old_bss_local, dst->bssid, 6U);
 
 		slot->last_seen_ms = now_ms;
-		if ((cli->source_bit & ZMESH_CLI_SRC_1905_METRICS) != 0U)
+		if ((cli->source_bit & ZMESH_CLI_SRC_1905_METRICS) != 0U) {
 			slot->metrics_ms = now_ms;
+			slot->metric_caps = metric_caps;
+		} else if (is_wired ||
+			   (!zmesh_mac_is_zero(cli->bssid) && memcmp(dst->bssid, cli->bssid, 6U) != 0) ||
+			   (cli->band[0] && dst->band[0] && strcmp(dst->band, cli->band) != 0)) {
+			slot->metric_caps = 0U;
+		}
 		slot->source_mask |= cli->source_bit;
 		dst->source_bit |= cli->source_bit;
 
@@ -467,8 +494,10 @@ ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 		copy_field(slot->info.ip, sizeof(slot->info.ip), prev_ip);
 	slot->last_seen_ms = now_ms;
 	slot->signal_ms = now_ms;
-	if ((cli->source_bit & ZMESH_CLI_SRC_1905_METRICS) != 0U)
+	if ((cli->source_bit & ZMESH_CLI_SRC_1905_METRICS) != 0U) {
 		slot->metrics_ms = now_ms;
+		slot->metric_caps = metric_caps;
+	}
 	slot->source_mask = cli->source_bit;
 	note_assoc_ms(slot, cli, now_ms);
 	(void)zmeshd_roam_observe_sta(&st->roam, node_al,
@@ -481,6 +510,12 @@ ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
 		handle_logical_sta_roam(st, cli->mac, prev_owner_al, prev_bssid,
 					node_al, slot->info.bssid, now_ms);
 	}
+}
+
+ZMESHD_FUNC void host_report_client(void *host_ctx, const uint8_t node_al[6],
+			       const struct zmesh_client_ir *cli)
+{
+	zmeshd_report_client(host_ctx, node_al, cli, 0U);
 }
 
 /*
@@ -520,6 +555,7 @@ static void host_update_client(void *host_ctx, const uint8_t node_al[6],
 		/* On another radio of the node now: signal and rates start again */
 		if ((!zmesh_mac_is_zero(upd.bssid) && memcmp(dst->bssid, upd.bssid, 6U) != 0) ||
 		    (upd.band[0] && dst->band[0] && strcmp(dst->band, upd.band) != 0)) {
+			st->node_clients[idx][c].metric_caps = 0U;
 			dst->signal_dbm = 0;
 			dst->tx_mbps = 0U;
 			dst->rx_mbps = 0U;

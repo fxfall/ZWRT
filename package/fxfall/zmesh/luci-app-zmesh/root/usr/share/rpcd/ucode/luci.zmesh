@@ -1976,16 +1976,17 @@ function power_level_label(lv) {
 }
 
 function infer_wifi_gen(phy_mode) {
-	const m = lc(trim('' + (phy_mode ?? '')));
+	const m = lc(phy_mode);
 	if (!length(m))
 		return 0;
-	if (index(m, 'be') >= 0 || index(m, 'eht') >= 0 || index(m, 'wifi7') >= 0 || index(m, '11be') >= 0)
+	/* OEM values include 802.11ax and HE80. "other" is not HE. */
+	if (match(m, /(^|[^a-z])(be|eht|wifi7)([^a-z]|$)/))
 		return 7;
-	if (index(m, 'ax') >= 0 || index(m, 'he') >= 0 || index(m, 'wifi6') >= 0 || index(m, '11ax') >= 0)
+	if (match(m, /(^|[^a-z])(ax|he|wifi6e?)([^a-z]|$)/))
 		return 6;
-	if (index(m, 'ac') >= 0 || index(m, 'vht') >= 0 || index(m, 'wifi5') >= 0 || index(m, '11ac') >= 0)
+	if (match(m, /(^|[^a-z])(ac|vht|wifi5)([^a-z]|$)/))
 		return 5;
-	if (index(m, '11n') >= 0 || index(m, 'ht') >= 0 || index(m, 'wifi4') >= 0)
+	if (match(m, /(^|[^a-z])(11n|ht|wifi4)([^a-z]|$)/))
 		return 4;
 	return 0;
 }
@@ -2303,14 +2304,16 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 			}
 			known_macs[cm_mac] = true;
 			const cm = client_meta[cm_mac] || {};
-			let ct = lc(trim('' + (rc.conn_type || '')));
+			const reported_ct = lc(trim('' + (rc.conn_type ?? '')));
+			let ct = reported_ct;
 			if (!(ct in [ 'wifi', 'wired', 'lan' ])) {
 				const rb_lc = lc(trim('' + (rc.band || '')));
 				ct = (rb_lc == 'lan' || rb_lc == 'wired') ? 'wired' : 'wifi';
 			}
 			const is_wired_c = (ct == 'wired' || ct == 'lan');
 			const norm_band = normalize_client_band(rc.band || band_by_bssid[lc(trim('' + (rc.bssid || '')))], ct);
-			const phy_mode = trim('' + (rc.phy_mode || ''));
+			const wireless = (!reported_ct || reported_ct == 'wifi') && norm_band != 'LAN';
+			const phy_mode = type(rc.phy_mode) == 'string' ? trim(rc.phy_mode) : '';
 			const sig_v = (rc.signal != null && +rc.signal < 0) ? +rc.signal : null;
 			const cli_radio = radio_by_bssid[lc(trim('' + (rc.bssid || '')))] || null;
 			const cli_noise = (rc.noise_dbm != null && +rc.noise_dbm <= -40 && +rc.noise_dbm >= -110) ? +rc.noise_dbm :
@@ -2318,7 +2321,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 			const r_snr = (rc.assoc_snr != null && +rc.assoc_snr >= 0 && +rc.assoc_snr <= 90) ? int(+rc.assoc_snr + 0.5) :
 				((rc.assoc_ie_snr != null && +rc.assoc_ie_snr >= 0 && +rc.assoc_ie_snr <= 90) ? int(+rc.assoc_ie_snr + 0.5) :
 				 calc_snr_db(sig_v, cli_noise));
-			push(r_clients, {
+			const client = {
 				mac: cm_mac,
 				ip: rc.ip || net_maps.ip_by_mac[cm_mac] || '',
 				hostname: rc.hostname || net_maps.host_by_mac[cm_mac] || '',
@@ -2332,7 +2335,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 				vap_role: rc.vap_role || (is_wired_c ? 'lan' : 'main'),
 				port_label: rc.port_label || (is_wired_c ? 'LAN' : ''),
 				phy_mode: phy_mode,
-				wifi_gen: +(rc.wifi_gen || infer_wifi_gen(phy_mode) || 0),
+				wifi_gen: wireless ? (rc.wifi_gen in [ 4, 5, 6, 7 ] ? rc.wifi_gen : infer_wifi_gen(phy_mode)) : 0,
 				signal: is_wired_c ? null : sig_v,
 				noise_dbm: is_wired_c ? null : cli_noise,
 				assoc_snr: is_wired_c ? null : r_snr,
@@ -2340,7 +2343,13 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 				tx_mbps: (+(rc.tx_mbps || 0) > 0) ? +rc.tx_mbps : null,
 				rx_mbps: (+(rc.rx_mbps || 0) > 0) ? +rc.rx_mbps : null,
 				online_sec: +(rc.online_sec || 0)
-			});
+			};
+			/* Legacy agents omit these measurements. Keep unknown distinct from false. */
+			if (wireless && type(rc.kv_11k) == 'bool')
+				client.kv_11k = rc.kv_11k;
+			if (wireless && type(rc.kv_11v) == 'bool')
+				client.kv_11v = rc.kv_11v;
+			push(r_clients, client);
 		}
 
 		push(remote_prep, {

@@ -81,6 +81,38 @@ function run_topo(fdb, net_maps, raw_nodes, opts) {
 	return by_mac;
 }
 
+/* Use reported station capabilities even if the node's backhaul is wired. */
+{
+	const remote = (data) => run_topo({ [NODE_A]: 'lan1' },
+		{ ip_by_mac: {}, host_by_mac: {}, arp_alive: {} },
+		[ { al_mac: NODE_A, online: true, backhaul_type: 'wired',
+		    clients: [ { mac: CLI1, conn_type: 'wifi', band: '5G', signal: -55, tx_mbps: 1201, ...data } ] } ]
+	)[NODE_A][0];
+	const no_caps = (c) => c.wifi_gen === 0 && !exists(c, 'kv_11k') && !exists(c, 'kv_11v');
+	const caps = { wifi_gen: 6, kv_11k: true, kv_11v: true };
+	const sta = remote({ ...caps, phy_mode: '11ac' });
+	check(sta.wifi_gen === 6 && sta.kv_11k === true && sta.kv_11v === true &&
+	      sta.band == '5G' && sta.signal == -55 && sta.tx_mbps == 1201, 'remote station reports take precedence');
+	const k = remote({ wifi_gen: 4, kv_11k: true, kv_11v: false });
+	const v = remote({ wifi_gen: 0, kv_11v: true });
+	check(k.wifi_gen === 4 && k.kv_11k === true && k.kv_11v === false &&
+	      v.wifi_gen === 0 && !exists(v, 'kv_11k') && v.kv_11v === true, 'generation and K/V are independent');
+	check(no_caps(remote({})), 'legacy station rate and band do not imply capabilities');
+	for (let gen in [ '6', 5.5, 8, 3 ])
+		check(no_caps(remote({ wifi_gen: gen, kv_11k: 'false', kv_11v: 1 })), 'reject malformed station fields ' + gen);
+	for (let ct in [ 'wired', 'lan' ])
+		check(no_caps(remote({ ...caps, conn_type: ct, phy_mode: '11be' })), 'no wireless badges on ' + ct);
+	check(no_caps(remote({ ...caps, band: 'LAN' })) && no_caps(remote({ ...caps, conn_type: false })),
+	      'ignore capabilities on conflicting or malformed connection types');
+	for (let mode, gen in { '11n': 4, 'VHT80': 5, '802.11ax': 6, 'EHT320': 7, other: 0 })
+		check(remote({ phy_mode: mode }).wifi_gen === gen, 'OEM PHY mode ' + mode);
+	const local = run_topo({}, { ip_by_mac: {}, host_by_mac: {}, arp_alive: {} },
+		[ { al_mac: NODE_A, online: true, clients: [ { mac: CLI1, ...caps } ] } ],
+		{ wifi_clients: [ { mac: CLI1, conn_type: 'wifi', wifi_gen: 5, kv_11k: false, kv_11v: true } ] });
+	check(!length(local[NODE_A]) && local.ctrl[0].wifi_gen === 5 && local.ctrl[0].kv_11k === false &&
+	      local.ctrl[0].kv_11v === true, 'local station takes precedence over a stale remote copy');
+}
+
 /* 1. Wired node on lan1 leaks controller direct-wired static client on lan2 */
 {
 	const m = run_topo(

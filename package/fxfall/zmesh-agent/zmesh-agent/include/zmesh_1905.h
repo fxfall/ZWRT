@@ -172,6 +172,10 @@ zmesh_err_t zmesh_1905_build_ap_metrics_resp(uint8_t *buf, size_t cap, size_t *o
 					     size_t radio_count,
 					     const struct zmesh_sta_metric_ir *stas,
 					     size_t sta_count);
+zmesh_err_t zmesh_1905_build_sta_metrics_resp(uint8_t *buf, size_t cap, size_t *out_len,
+					      uint16_t mid,
+					      const struct zmesh_sta_metric_ir *stas,
+					      size_t sta_count, const uint8_t filter[6]);
 /* Largest CMDU sent: one Ethernet frame, there is no fragmentation */
 #define ZMESH_1905_MTU 1500U
 zmesh_err_t zmesh_ext_put_radio_state(struct zmesh_cmdu_writer *w,

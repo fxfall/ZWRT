@@ -138,7 +138,8 @@ static const char g_fake_iw[] =
 	"case \"$*\" in\n"
 	"dev) cat $ZT/iwdev ;;\n"
 	"*\"survey dump\") cat $ZT/survey ;;\n"
-	"*\"station dump\") [ -e $ZT/sta.$2 ] && cat $ZT/sta.$2; exit 0 ;;\n"
+	"*\"station dump\") [ ! -e $ZT/iw_error ] || exit 1\n"
+	" [ -e $ZT/sta.$2 ] && cat $ZT/sta.$2; exit 0 ;;\n"
 	"phy*channels) cat $ZT/channels ;;\n"
 	"*) exit 1 ;;\n"
 	"esac\n";
@@ -148,6 +149,13 @@ static const char g_fake_ubus[] =
 	"case \"$*\" in\n"
 	"*\"call network.wireless status\") cat $ZT/status ;;\n"
 	"*get_status) cat $ZT/hapd ;;\n"
+	"*get_clients) echo x >> $ZT/client_calls\n"
+	" [ \"$1 $2 $3 $4\" = '-S -t 1 call' ] || exit 1\n"
+	" [ ! -e $ZT/hang ] || exec sleep 3\n"
+	" cat \"$ZT/$5\" || exit 1\n"
+	" [ ! -e $ZT/late ] || { exec 1>&-; exec sleep 3; }\n"
+	" [ ! -e $ZT/long ] || printf '  '\n"
+	" [ ! -e $ZT/fail ] ;;\n"
 	"esac\n";
 static const char g_fake_uci[] =
 	"#!/bin/sh\n"
@@ -373,6 +381,169 @@ static void check_live(void)
 	(void)zlines("sta.phy0.0-ap1");
 	(void)zlines("sta.phy0.1-ap0");
 	printf("[PASS] live state: netifd names, channel, width, power, load, CAC, off, clients\n");
+}
+
+static void sample_clients(struct zmesh_sta_metric_ir *st, size_t want)
+{
+	size_t n;
+
+	g_due.sta = 0ULL;
+	assert(zwrt_collect_stas(st, ZMESH_MAX_AGENT_STAS, &n) == ZMESH_OK && n == want);
+	if (n) {
+		assert(st[0].rssi_dbm == -58 && st[0].online_sec == 31U);
+		assert(st[0].tx_mbps == 1201U && st[0].rx_mbps == 864U);
+	}
+}
+
+/* Real collect_stas failure, through both standard query handlers. */
+static __attribute__((noinline)) void check_failed_sample(void)
+{
+	static struct zmesh_agent_ctx ag;
+	static struct zmesh_tlv_index tlvs;
+	static uint8_t reply[ZMESH_1905_MTU];
+	const uint8_t ctrl[6] = { 2, 0, 0, 0, 0, 1 };
+	uint8_t saved[2][26];
+	unsigned round;
+
+	zmesh_agent_init(&ag, "br-lan", g_zt);
+	assert(zmesh_agent_register_backend(&ag, zmesh_agent_backend_zwrt_ops()) == ZMESH_OK);
+	for (round = 0U; round < 4U; round++) {
+		const bool failed = round == 1U || round == 2U;
+		const uint16_t type = round < 2U ? ZMESH_CMDU_AP_METRICS_QUERY : ZMESH_CMDU_ASSOC_STA_METRICS_Q;
+		struct zmesh_cmdu_writer w;
+		struct zmesh_cmdu_hdr hdr;
+		const uint8_t *caps;
+		uint8_t query[32];
+		size_t qlen, len, plen, i, count = 0U;
+
+		if (round == 1U)
+			zput("iw_error", "");
+		if (round == 3U)
+			(void)zlines("iw_error");
+		g_due.sta = 0ULL;
+		zmesh_cmdu_init(&w, query, sizeof(query), type, 1U, ZMESH_1905_FLAG_LAST_FRAG);
+		assert(zmesh_cmdu_finish(&w, &qlen) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(&ag, ctrl, query, qlen, reply, sizeof(reply), &len) == ZMESH_OK);
+		assert(ag.sta_count == 2U && ag.stas[0].rssi_dbm == -58 && ag.stas[0].online_sec == 31U);
+		assert(zmesh_cmdu_parse(reply, len, &hdr, &tlvs) == ZMESH_OK);
+		assert(hdr.msg_type == (round < 2U ? ZMESH_CMDU_AP_METRICS_RESP : ZMESH_CMDU_ASSOC_STA_METRICS_R));
+		caps = zmesh_ext_find_sub(&tlvs, ZMESH_EXT_SUB_STA_CAPS, NULL, &plen);
+		if (failed)
+			assert(!caps);
+		else
+			assert(caps && plen == 2U && caps[0] == (6U | ZMESH_STA_RRM | ZMESH_STA_BTM) && caps[1] == 5U);
+		for (i = 0U; i < tlvs.count; i++) {
+			const struct zmesh_tlv_span *t = &tlvs.items[i];
+
+			if (t->type != ZMESH_TLV_ASSOC_STA_LINK_METRIC)
+				continue;
+			assert(count < 2U && t->len == sizeof(saved[0]));
+			if (!round)
+				memcpy(saved[count], t->val, t->len);
+			else
+				assert(memcmp(saved[count], t->val, t->len) == 0);
+			count++;
+		}
+		assert(count == 2U);
+	}
+	printf("[PASS] failed iw sample: keep standard metrics, drop display capabilities until recovery\n");
+}
+
+static __attribute__((noinline)) void check_client_caps(void)
+{
+	static struct zmesh_sta_metric_ir st[ZMESH_MAX_AGENT_STAS];
+	uint8_t addr[] = { 2, 0, 0, 0, 1, 12 };
+	static const char *const bad[] = {
+		"\"assoc\":false,\"he\":true", "\"authorized\":false,\"ht\":true",
+		"\"ht\":\"true\",\"vht\":1,\"he\":trueish,\"eht\":false",
+		"\"rrm\":[-1],\"extended_capabilities\":[0,0,264]",
+		"\"rrm\":[1.2],\"extended_capabilities\":[0,0,\"8\"]",
+		"\"rrm\":[0,1],\"extended_capabilities\":[8,8]", "\"signal\":-45"
+	};
+	static char rows[256], reply[384];
+	char mac[18], other[18];
+	uint64_t start;
+	size_t i, n;
+
+	(void)zlines("client_calls");
+	sample_clients(st, 0U);
+	assert(zlines("client_calls") == 0U);
+	zmesh_format_mac(addr, mac);
+	addr[5]++;
+	zmesh_format_mac(addr, other);
+	(void)snprintf(rows, sizeof(rows), "Station %s\n\tauthorized: yes\n\tassociated: yes\n"
+		       "\tsignal: -58 dBm\n\ttx bitrate: 1201.0 MBit/s HE-MCS 11\n"
+		       "\trx bitrate: 864.0 MBit/s\n\tconnected time: 31 seconds\n", mac);
+	zput("sta.phy0.0-ap0", rows);
+	zput("sta.phy0.0-ap1", rows);
+	(void)snprintf(reply, sizeof(reply), "{\"clients\":{\"%s\":{\"eht\":true},"
+		       "\"%s\":{\"assoc\":true,\"authorized\":true,\"ht\":true,\"vht\":true,"
+		       "\"he\":true,\"rrm\":[2,0],\"extended_capabilities\":[0,0,8]}}}", other, mac);
+	put_pretty("hostapd.phy0.0-ap0", reply);
+	(void)snprintf(reply, sizeof(reply), "{\"clients\":{\"%s\":{\"ht\":true,\"vht\":true,"
+		       "\"rrm\":[0],\"extended_capabilities\":[0,0,16]}}}", mac);
+	zput("hostapd.phy0.0-ap1", reply);
+	sample_clients(st, 2U);
+	assert(zlines("client_calls") == 2U);
+	assert(st[0].wifi_gen == 6U && st[0].rrm_capable && st[0].btm_capable);
+	assert(st[1].wifi_gen == 5U && !st[1].rrm_capable && !st[1].btm_capable);
+	assert(zwrt_collect_stas(st, ZMESH_MAX_AGENT_STAS, &n) == ZMESH_OK && n == 2U);
+	assert(zlines("client_calls") == 0U);
+	check_failed_sample();
+
+	/* Same client on two interfaces. Do not reuse the first one's flags. */
+	(void)snprintf(reply, sizeof(reply), "{\"clients\":{\"%s\":{\"ht\":true,\"rrm\":[1]}}}", mac);
+	zput("hostapd.phy0.0-ap0", reply);
+	(void)snprintf(reply, sizeof(reply), "{\"clients\":{\"%s\":{\"eht\":true,\"he\":true,"
+		       "\"extended_capabilities\":[0,1,40]}}}", mac);
+	zput("hostapd.phy0.0-ap1", reply);
+	sample_clients(st, 2U);
+	assert(st[0].wifi_gen == 4U && st[0].rrm_capable && !st[0].btm_capable);
+	assert(st[1].wifi_gen == 7U && !st[1].rrm_capable && st[1].btm_capable);
+	(void)zlines("sta.phy0.0-ap1");
+	(void)snprintf(reply, sizeof(reply), "{\"clients\":{\"%s\":{\"he\":true}}}", other);
+	zput("hostapd.phy0.0-ap0", reply);
+	sample_clients(st, 1U);
+	assert(!st[0].wifi_gen && !st[0].rrm_capable && !st[0].btm_capable);
+	for (i = 0U; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+		(void)snprintf(reply, sizeof(reply), "{\"clients\":{\"%s\":{%s}}}", mac, bad[i]);
+		zput("hostapd.phy0.0-ap0", reply);
+		sample_clients(st, 1U);
+		assert(!st[0].wifi_gen && !st[0].rrm_capable && !st[0].btm_capable);
+	}
+	(void)snprintf(reply, sizeof(reply), "{\"clients\":{\"%s\":{\"he\":true}}}", mac);
+	zput("hostapd.phy0.0-ap0", reply);
+	zput("fail", "");
+	sample_clients(st, 1U);
+	assert(!st[0].wifi_gen);
+	(void)zlines("fail");
+	zput("late", "");
+	start = zmesh_mono_ms();
+	sample_clients(st, 1U);
+	assert(!st[0].wifi_gen && zmesh_mono_ms() - start < 1500U);
+	(void)zlines("late");
+	/* The beginning is a valid reply, but it must not be accepted if cut off. */
+	memset(g_cmd_buf, ' ', sizeof(g_cmd_buf));
+	memcpy(g_cmd_buf, reply, strlen(reply));
+	g_cmd_buf[sizeof(g_cmd_buf) - 1U] = '\0';
+	zput("hostapd.phy0.0-ap0", g_cmd_buf);
+	sample_clients(st, 1U);
+	assert(st[0].wifi_gen == 6U);
+	zput("long", "");
+	sample_clients(st, 1U);
+	assert(!st[0].wifi_gen);
+	(void)zlines("long");
+	reply[strlen(reply) - 1U] = '\0';
+	zput("hostapd.phy0.0-ap0", reply);
+	sample_clients(st, 1U);
+	assert(!st[0].wifi_gen);
+	zput("hang", "");
+	start = zmesh_mono_ms();
+	sample_clients(st, 1U);
+	assert(!st[0].wifi_gen && zmesh_mono_ms() - start < 1500U);
+	(void)zlines("hang");
+	(void)zlines("sta.phy0.0-ap0");
+	printf("[PASS] client capabilities: per BSS, live association, missing and invalid reports\n");
 }
 
 static struct zmesh_radio_cfg_ir *set_radio(struct zmesh_intent_ir *in, uint8_t band, uint8_t set)
@@ -1101,6 +1272,7 @@ static void check_fakes(const char *dir)
 	zmesh_zwrt_set_root_prefix(g_zt);
 	g_root_commands = true;
 	check_live();
+	check_client_caps();
 	if (system("uci -q show wireless >/dev/null") == 0) {
 		check_settings();
 		check_acl();

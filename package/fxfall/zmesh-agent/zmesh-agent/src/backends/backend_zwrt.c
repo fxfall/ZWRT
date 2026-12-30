@@ -12,6 +12,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -713,6 +714,7 @@ static bool js_true(const char *v)
 #define LIVE_CAPS_MS     60000ULL
 #define LIVE_CAPS_WAIT_MS 10000ULL
 #define LIVE_STA_MS      800ULL
+#define STA_CAPS_MS      200ULL  /* shared by all optional get_clients calls per poll */
 #define LIVE_SETTLE_MS   60000ULL
 
 static struct {
@@ -1575,6 +1577,126 @@ static zmesh_err_t dump_stations(const struct zmesh_bss_ir *bss, uint8_t band,
 	return ZMESH_OK;
 }
 
+/* ubus -t takes whole seconds. Enforce a shorter shared deadline even if
+ * hostapd is busy, the pipe stalls or the child closes stdout before exit. */
+static bool sta_read_clients(const char *ifname, uint64_t deadline)
+{
+	char obj[32];
+	char *av[] = { "ubus", "-S", "-t", "1", "call", obj, "get_clients", NULL };
+	struct pollfd p = { .events = POLLIN };
+	size_t used = 0U;
+	pid_t pid;
+
+	if (no_commands() || zmesh_mono_ms() >= deadline)
+		return false;
+	(void)snprintf(obj, sizeof(obj), "hostapd.%.15s", ifname);
+	p.fd = spawn_reader(av, &pid);
+	if (p.fd < 0)
+		return false;
+	for (;;) {
+		uint64_t now = zmesh_mono_ms();
+		ssize_t nr;
+		int rc;
+
+		if (!now || now >= deadline)
+			break;
+		if (p.fd < 0) {
+			int st;
+			pid_t wr = waitpid(pid, &st, WNOHANG);
+
+			if (wr == pid)
+				return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+			if (wr < 0 && errno != EINTR)
+				return false;
+			(void)poll(NULL, 0, 1);
+			continue;
+		}
+		rc = poll(&p, 1, (int)(deadline - now));
+		if (rc < 0 && errno == EINTR)
+			continue;
+		if (rc <= 0 || !(p.revents & (POLLIN | POLLHUP)))
+			break;
+		nr = read(p.fd, g_cmd_buf + used, sizeof(g_cmd_buf) - used);
+		if (nr < 0 && errno == EINTR)
+			continue;
+		if (nr < 0 || (size_t)nr >= sizeof(g_cmd_buf) - used ||
+		    memchr(g_cmd_buf + used, '\0', (size_t)nr))
+			break;
+		if (nr == 0) {
+			g_cmd_buf[used] = '\0';
+			close(p.fd);
+			p.fd = -1;
+		}
+		used += (size_t)nr;
+	}
+	if (p.fd >= 0)
+		close(p.fd);
+	(void)kill(pid, SIGKILL);
+	(void)reap_exit(pid);
+	return false;
+}
+
+/* get_clients returns booleans and arrays of unsigned octets. */
+static bool sta_true(const char *v)
+{
+	return js_true(v) && (*js_ws(v + 4) == ',' || *js_ws(v + 4) == '}');
+}
+
+static unsigned sta_octet(const char *it, unsigned which)
+{
+	const char *v;
+	unsigned i = 0U, result = 0U;
+
+	while ((v = js_next(&it, i == 0U, NULL, 0U)) != NULL) {
+		unsigned long value;
+		char *end;
+
+		if (!isdigit((unsigned char)*v) || (*v == '0' && isdigit((unsigned char)v[1])))
+			return 0U;
+		value = strtoul(v, &end, 10);
+		if (end != it || value > 255U)
+			return 0U;
+		if (i++ == which)
+			result = (unsigned)value;
+	}
+	return it && *js_ws(it) == ']' ? result : 0U;
+}
+
+/* Only enrich the authorized iw rows of this BSS. The AP's PHY and the
+ * instantaneous bitrate do not establish a client's association capabilities. */
+static void sta_client_caps(const char *json, struct zmesh_sta_metric_ir *stas, size_t n)
+{
+	const char *end = js_skip(json), *it, *row;
+	char key[24];
+	bool first = true;
+
+	if (!end || *js_ws(json) != '{' || end[-1] != '}' || *js_ws(end))
+		return;
+	it = js_get(json, "clients");
+	for (; (row = js_next(&it, first, key, sizeof(key))) != NULL; first = false) {
+		const char *assoc, *auth;
+		uint8_t mac[6];
+		size_t i;
+
+		if (*row != '{' || strlen(key) != 17U || !zmesh_parse_mac(key, mac))
+			continue;
+		for (i = 0U; i < n && memcmp(stas[i].mac, mac, 6U) != 0; ++i)
+			;
+		if (i == n)
+			continue;
+		assoc = js_get(row, "assoc");
+		auth = js_get(row, "authorized");
+		if ((assoc && !sta_true(assoc)) || (auth && !sta_true(auth)))
+			continue;
+		stas[i].wifi_gen = sta_true(js_get(row, "eht")) ? 7U :
+				   sta_true(js_get(row, "he")) ? 6U :
+				   sta_true(js_get(row, "vht")) ? 5U :
+				   sta_true(js_get(row, "ht")) ? 4U : 0U;
+		stas[i].rrm_capable = sta_octet(js_get(row, "rrm"), 0U) != 0U;
+		stas[i].btm_capable = (sta_octet(js_get(row, "extended_capabilities"), 2U) & 8U) != 0U;
+	}
+}
+
 /* Clients of every running AP. An error means "ask again", not "nobody is here" */
 static zmesh_err_t zwrt_collect_stas(struct zmesh_sta_metric_ir *stas,
 				     size_t max_stas, size_t *count_out)
@@ -1593,10 +1715,14 @@ static zmesh_err_t zwrt_collect_stas(struct zmesh_sta_metric_ir *stas,
 
 			for (k = 0U; k < l->n_ap && l->channel; ++k) {
 				uint8_t mac[6];
+				size_t first = n;
 
 				if (dump_stations(&l->ap[k], g_radios[i].band, g_sta_cache,
-						  ZMESH_MAX_AGENT_STAS, &n) == ZMESH_OK)
+						  ZMESH_MAX_AGENT_STAS, &n) == ZMESH_OK) {
+					if (n > first && sta_read_clients(l->ap[k].ifname, now + STA_CAPS_MS))
+						sta_client_caps(g_cmd_buf, g_sta_cache + first, n - first);
 					continue;
+				}
 				/* Gone since the last look (a reload): so are its clients */
 				g_due.status = 0ULL;
 				if (netdev_mac(l->ap[k].ifname, mac))
