@@ -527,17 +527,20 @@ static void dynv6_fmt_err(char *err, size_t err_sz, const char *stage,
 	snprintf(err, err_sz, "Dynv6 %s network error: %.160s", stage, msg);
 }
 
-/*
- * Perform one Dynv6 HTTP request inside the overall sync budget.  Read-only
- * requests may retry once on transport errors / transient 5xx responses;
- * write requests pass retry=false and verify state explicitly on ambiguity.
- */
+/* /api/update is a GET but changes the zone. Only zone and record
+ * lookups may retry a transient HTTP response. */
+enum dynv6_retry {
+	DYNV6_NO_RETRY,
+	DYNV6_RETRY_TRANSPORT,
+	DYNV6_RETRY_READ
+};
+
 static int dynv6_request(lumen_http_req_t *req, lumen_http_resp_t *resp,
-                         time_t deadline, bool retry_transport)
+                         time_t deadline, enum dynv6_retry retry)
 {
 	if (!req || !resp)
 		return -1;
-	int attempts = retry_transport ? 2 : 1;
+	int attempts = retry == DYNV6_NO_RETRY ? 1 : 2;
 	for (int i = 0; i < attempts; i++) {
 		time_t now = time(NULL);
 		int remain = deadline ? (int)(deadline - now) : DYNV6_REQ_TIMEOUT;
@@ -555,17 +558,19 @@ static int dynv6_request(lumen_http_req_t *req, lumen_http_resp_t *resp,
 		r.timeout_sec = to;
 
 		int rc = lumen_http_perform(&r, resp);
-		if (rc == 0 && resp->status > 0)
-			return 0;
+		/* The HTTP client returns zero for every parsed status, including 5xx. */
+		bool retry_http = retry == DYNV6_RETRY_READ && dynv6_ambiguous_resp(resp);
+		if (i + 1 == attempts || (rc == 0 && resp->status > 0 && !retry_http))
+			return rc;
 
-		bool retry_this = retry_transport && i + 1 < attempts &&
-		                  (rc != 0 || resp->status == 0 || dynv6_ambiguous_resp(resp));
-		if (!retry_this)
+		/* Keep the server's error if there isn't time for another request. */
+		bool out_of_time = deadline && time(NULL) + 1 >= deadline;
+		if (resp->status > 0 && out_of_time)
 			return rc;
 
 		lumen_http_resp_free(resp);
 		memset(resp, 0, sizeof(*resp));
-		if (deadline && time(NULL) + 1 >= deadline) {
+		if (out_of_time) {
 			snprintf(resp->err, sizeof(resp->err), "request timed out within sync budget");
 			return -1;
 		}
@@ -585,7 +590,7 @@ static int dynv6_list_records(int64_t zid, const char *const *hdrs, time_t deadl
 		.timeout_sec = DYNV6_REQ_TIMEOUT
 	};
 	lumen_http_resp_t lresp;
-	int rc = dynv6_request(&lreq, &lresp, deadline, true);
+	int rc = dynv6_request(&lreq, &lresp, deadline, DYNV6_RETRY_READ);
 	if (rc != 0 || !lresp.ok || !lresp.json ||
 	    !json_object_is_type(lresp.json, json_type_array)) {
 		dynv6_fmt_err(err, err_sz, "list", &lresp);
@@ -656,7 +661,7 @@ static int dynv6_write_record(int64_t zid, const char *const *hdrs, const char *
 			.body = body, .timeout_sec = DYNV6_REQ_TIMEOUT
 		};
 		lumen_http_resp_t mresp;
-		int mrc = dynv6_request(&mreq, &mresp, deadline, false);
+		int mrc = dynv6_request(&mreq, &mresp, deadline, DYNV6_NO_RETRY);
 		if (mrc == 0 && mresp.ok) {
 			lumen_http_resp_free(&mresp);
 			result = 0;
@@ -746,7 +751,7 @@ static int dynv6_fast_update(const char *norm, const char *tok, const char *rtyp
 		.method = "GET", .url = uurl, .timeout_sec = DYNV6_REQ_TIMEOUT
 	};
 	lumen_http_resp_t uresp;
-	int urc = dynv6_request(&ureq, &uresp, deadline, true);
+	int urc = dynv6_request(&ureq, &uresp, deadline, DYNV6_RETRY_TRANSPORT);
 	if (urc == 0 && uresp.ok) {
 		lumen_http_resp_free(&uresp);
 		return 0;
@@ -797,7 +802,7 @@ static int dns_dynv6(bool is_del, const char *id, const char *ukey,
 		.timeout_sec = DYNV6_REQ_TIMEOUT
 	};
 	lumen_http_resp_t zresp;
-	int zrc = dynv6_request(&zreq, &zresp, deadline, true);
+	int zrc = dynv6_request(&zreq, &zresp, deadline, DYNV6_RETRY_READ);
 	if (zrc != 0 || !zresp.ok) {
 		dynv6_fmt_err(err, err_sz, "zones", &zresp);
 		lumen_http_resp_free(&zresp);
@@ -877,7 +882,7 @@ static int dns_dynv6(bool is_del, const char *id, const char *ukey,
 				.timeout_sec = DYNV6_REQ_TIMEOUT
 			};
 			lumen_http_resp_t dresp;
-			dynv6_request(&dreq, &dresp, deadline, true);
+			dynv6_request(&dreq, &dresp, deadline, DYNV6_RETRY_TRANSPORT);
 			lumen_http_resp_free(&dresp);
 		}
 		json_object_put(arr);
