@@ -931,6 +931,13 @@ static unsigned int wsc_band_intents(struct zmeshd_state *st, unsigned int band,
 	return hb->bss_count;
 }
 
+/* EasyMesh WDS is independent of the optional 802.11s profile. */
+static uint8_t primary_map_role(const struct zmeshd_state *st)
+{
+	return st->bh_policy == ZMESH_BH_MODE_WIRED ? ZMESH_MAP_FRONTHAUL :
+		(ZMESH_MAP_FRONTHAUL | ZMESH_MAP_BACKHAUL);
+}
+
 static bool wsc_m2_per_band(struct zmeshd_state *st, const uint8_t src_mac[6],
 			    const uint8_t ruid[6], uint16_t mid,
 			    const struct zmesh_tlv_index *tlvs)
@@ -962,8 +969,10 @@ static bool wsc_m2_per_band(struct zmeshd_state *st, const uint8_t src_mac[6],
 	rc = host_send_cmdu_frag(st, src_mac, ZMESH_CMDU_AP_AUTOCFG_WSC, mid, 0U,
 				 st->m2_tlv_buf, len);
 	zmesh_wipe_secret(st->m2_tlv_buf, len);
-	fprintf(stderr, "zmeshd: WSC M2 tx band=%s bss=%u len=%zu acd=%d rc=%d\n",
-		band_name((uint8_t)band), n, len, wsc_m2_manufacturer(st) != NULL, rc);
+	fprintf(stderr, "zmeshd: WSC M2 tx band=%s bss=%u len=%zu map=0x%02x acd=%d rc=%d\n",
+		band_name((uint8_t)band), n, len,
+		(unsigned)(st->wsc_sess.map_bss_flags ? st->wsc_sess.map_bss_flags : 0x20U),
+		wsc_m2_manufacturer(st) != NULL, rc);
 	return rc == (int)ZMESH_OK;
 }
 
@@ -1294,6 +1303,8 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 	if (nidx >= 0 && with_acl)
 		st->node_renew[nidx].acl = true;
 
+	st->wsc_sess.map_bss_flags = primary_map_role(st);
+
 	if (wsc_m2_per_band(st, src_mac, ruid, mid, tlvs)) {
 		wsc_m2_sent(st, src_mac, widx, bands);
 	} else if (wsc_m2_split(st, tlvs, st->m2_intents, rf)) {
@@ -1326,8 +1337,9 @@ static void handle_rx_wsc_m1(struct zmeshd_state *st, const uint8_t src_mac[6],
 					log_akm = st->intent.akm_mask_5g;
 			}
 		}
-		fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x\n",
-			txlen, log_ssid, (unsigned)log_akm);
+		fprintf(stderr, "zmeshd: WSC M2 tx len=%zu ssid=%s akm=0x%x map=0x%02x\n",
+			txlen, log_ssid, (unsigned)log_akm,
+			(unsigned)(st->wsc_sess.map_bss_flags ? st->wsc_sess.map_bss_flags : 0x20U));
 		(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905, txbuf, txlen);
 		wsc_m2_sent(st, src_mac, widx, bands);
 	}
@@ -1765,6 +1777,7 @@ ZMESHD_FUNC bool broadcast_autocfg_renew(struct zmeshd_state *st)
  */
 ZMESHD_FUNC void renew_profile_loaded(struct zmeshd_state *st)
 {
+	const uint8_t map_role = primary_map_role(st);
 	uint32_t crc = 0xFFFFFFFFU, crc_all, crc_bh, crc_acl, pol;
 	bool changed;
 	size_t i;
@@ -1777,6 +1790,8 @@ ZMESHD_FUNC void renew_profile_loaded(struct zmeshd_state *st)
 		crc = nr_crc32_step(crc, p->passphrase, sizeof(p->passphrase));
 		crc = nr_crc32_step(crc, &p->akm_mask, sizeof(p->akm_mask));
 	}
+	/* Every WSC agent gets this role, even without the 802.11s extension. */
+	crc = nr_crc32_step(crc, &map_role, sizeof(map_role));
 	crc_all = !st->fh_cfg.zte_acd ? crc :
 		  nr_crc32_step(0xFFFFFFFFU, &st->fh, sizeof(st->fh));
 	crc_bh = nr_crc32_step(0xFFFFFFFFU, &st->bh, sizeof(st->bh));

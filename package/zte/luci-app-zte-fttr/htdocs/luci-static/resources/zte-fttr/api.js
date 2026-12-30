@@ -198,9 +198,25 @@ function svgEl(tag, attrs, children) {
 	return el;
 }
 
-function fmtDbm(v) {
-	var n = (v === null || v === undefined || v === '') ? NaN : Number(v);
-	return (isFinite(n) && n > -39.5) ? (n.toFixed(2) + ' dBm') : '--';
+function dbmNumber(v) {
+	if (typeof v !== 'number' && !(typeof v === 'string' && v.trim()))
+		return null;
+	var n = Number(v);
+	return isFinite(n) ? n : null;
+}
+
+function validDbm(v) {
+	var n = dbmNumber(v);
+	return n !== null && n > -39.5;
+}
+
+function fmtDbm(v, online, noLight) {
+	var n = dbmNumber(v);
+	if (n !== null && n > -39.5)
+		return n.toFixed(2) + ' dBm';
+	if (!online)
+		return '--';
+	return (noLight || n !== null) ? '无光' : '暂无读数';
 }
 
 function fmtBytes(n) {
@@ -219,8 +235,9 @@ function offlineText(reason) {
 
 function opticalStroke(dbm, online, blocked) {
 	if (!online || blocked) return 'var(--zfttr-err)';
+	if (!validDbm(dbm)) return 'var(--zfttr-accent)';
 	var n = Number(dbm);
-	if (!isFinite(n)) return 'var(--zfttr-accent)';
+	if (n > -6.0) return 'var(--zfttr-err)';
 	if (n >= -25.0) return 'var(--zfttr-ok)';
 	if (n >= -28.0) return 'var(--zfttr-warn)';
 	return 'var(--zfttr-err)';
@@ -362,7 +379,7 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 	onus.forEach(function(o, idx) {
 		var cy = Math.round(46 + idx * ((height - 92) / Math.max(1, onus.length - 1)));
 		if (onus.length === 1) cy = midY;
-		var stroke = opticalStroke(o.onu_rx_dbm !== null ? o.onu_rx_dbm : o.olt_rx_dbm, o.online, o.blocked);
+		var stroke = opticalStroke(o.onu_rx_dbm, o.online, o.blocked);
 		var isSel = selectedSn && selectedSn === o.sn;
 
 		var pathD = 'M 623 ' + midY + ' C 675 ' + midY + ', 675 ' + cy + ', 725 ' + cy;
@@ -372,7 +389,7 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 		}));
 
 		var distTxt = (o.online && o.distance_m > 0) ? (o.distance_m.toFixed(1) + 'm | ') : '';
-		var pwrTxt = o.online ? (distTxt + fmtDbm(o.onu_rx_dbm !== null ? o.onu_rx_dbm : o.olt_rx_dbm)) : (o.blocked ? '已隔离' : offlineText(o.offline_reason));
+		var pwrTxt = o.online ? (distTxt + fmtDbm(o.onu_rx_dbm, true)) : (o.blocked ? '已隔离' : offlineText(o.offline_reason));
 		var titleName = o.display_name || o.alias || o.sn || 'ONU';
 		var subLabel = (o.model && o.model !== titleName) ? o.model : (o.sn || 'ONU');
 		var g = svgEl('g', { 'class': 'zfttr-node-box' }, [
@@ -466,6 +483,7 @@ return baseclass.extend({
 	saveOnu: callSaveOnu,
 	deleteOnu: callDeleteOnu,
 	oltAction: callOltAction,
+	validDbm: validDbm,
 	fmtDbm: fmtDbm,
 	fmtBytes: fmtBytes,
 	offlineText: offlineText,

@@ -92,6 +92,10 @@ struct zmesh_btm_report_ev {
 #define ZMESH_BH_MODE_AUTO     1U	/* wireless while there is no wired path */
 #define ZMESH_BH_MODE_WIRELESS 2U
 
+/* WFA Multi-AP roles in the BSS ConfigData of a WSC M2. */
+#define ZMESH_MAP_FRONTHAUL 0x20U
+#define ZMESH_MAP_BACKHAUL  0x40U
+
 struct zmesh_wsc_backhaul {
 	bool    present;
 	uint8_t mode;
@@ -184,6 +188,7 @@ struct zmesh_wsc_session {
 	struct zmesh_wsc_radio_cfg rcfg; /* M2: to send once, or received */
 	struct zmesh_wsc_acl acl; /* the same for the MAC list */
 	struct zmesh_wsc_m2_override m2_ov;
+	uint8_t map_bss_flags; /* WFA Multi-AP Extension in M2 ConfigData (0 -> 0x20 FH-only, 0x60 FH+BH) */
 	bool    active;
 };
 

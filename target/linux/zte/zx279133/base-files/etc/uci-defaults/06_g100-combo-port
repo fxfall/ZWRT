@@ -1,0 +1,49 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# G100 renamed the combo port from lan5 to eth0. Keep the old WAN assignment
+# on upgrades without touching the new br-lan default or guessing custom roles.
+
+. /lib/functions.sh
+[ "$(board_name)" = zte,g100 ] || exit 0
+
+nppt=/proc/device-tree/soc/ethernet@19000000
+[ -r "$nppt/label" ] && [ "$(tr -d '\0\r\n' < "$nppt/label")" = eth0 ] || exit 0
+[ ! -e /sys/class/net/lan5 ] || exit 0
+[ -d /sys/class/net/eth0 ] || exit 1
+
+ucode - <<'EOF'
+let uci = require('uci').cursor();
+let net = uci.get_all('network');
+if (!net)
+	exit(1);
+
+// A retry may only have the LED left to fix. Never split the WAN pair.
+let old = net.wan?.device;
+if (net.wan?.['.type'] != 'interface' || net.wan6?.['.type'] != 'interface' ||
+    (old !== 'lan5' && old !== 'eth0') || net.wan6.device !== old)
+	exit(0);
+
+// A bridge, tagged port, VLAN or other device reference makes this ambiguous.
+for (let id, section in net) {
+	for (let key in [ 'name', 'ifname', 'device', 'ports' ]) {
+		if (key == 'device' && (id == 'wan' || id == 'wan6'))
+			continue;
+		let value = section[key];
+		for (let dev in (type(value) == 'array' ? value : [ value ]))
+			if (type(dev) == 'string' && match(dev, /(^|[ \t])(eth0|lan5)([.: \t]|$)/))
+				exit(0);
+	}
+}
+
+// A failed LED write must not leave both WAN interfaces on a missing port.
+if (old == 'lan5' && (!uci.set('network', 'wan', 'device', 'eth0') ||
+    !uci.set('network', 'wan6', 'device', 'eth0') || !uci.commit('network')))
+	exit(1);
+
+let led = uci.get_all('system', 'led_g100_sfp');
+if (led?.['.type'] == 'led' && led.sysfs == 'g100:sfp' &&
+    led.trigger == 'netdev' && led.dev === 'lan5') {
+	if (!uci.set('system', 'led_g100_sfp', 'dev', 'eth0') || !uci.commit('system'))
+		exit(1);
+}
+EOF

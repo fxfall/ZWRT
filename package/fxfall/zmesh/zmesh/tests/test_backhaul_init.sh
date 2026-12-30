@@ -55,10 +55,11 @@ watcher() {
 	grep -c start "$T/procd" || true
 }
 
-# Not installed: wired only, and the log says why
+# Not installed: keep policy for EasyMesh WDS, clear 802.11s mesh_id/mesh_key, and log why
 [ "$(given wired)" = wired ] && [ ! -s "$T/log" ] || fail "wired"
-[ "$(given auto)" = wired ] || fail "auto without the package"
-grep -q 'needs the package zmesh-backhaul' "$T/log" || fail "no message of zmeshd"
+[ "$(given auto)" = auto ] || fail "auto without the package"
+grep -q '"mesh_id": ""' "$T/run/zmeshd.json" && grep -q '"mesh_key": ""' "$T/run/zmeshd.json" || fail "802.11s creds not cleared"
+grep -q 'using EasyMesh WDS only' "$T/log" || fail "no message of zmeshd"
 [ "$(watcher auto)" = 0 ] && grep -q 'zmesh-backhaul is not installed' "$T/log" || fail "watcher without the package"
 [ ! -e "$T/mark" ] || fail "mark"
 [ "$(watcher wired)" = 0 ] && [ ! -s "$T/log" ] || fail "message for wired"

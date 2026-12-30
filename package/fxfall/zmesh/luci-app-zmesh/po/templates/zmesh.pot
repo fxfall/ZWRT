@@ -14,6 +14,15 @@ msgstr ""
 msgid "Nodes"
 msgstr ""
 
+msgid "Optical overload"
+msgstr ""
+
+msgid "No light"
+msgstr ""
+
+msgid "No optical reading"
+msgstr ""
+
 msgid "Stock FTTR Slaves"
 msgstr ""
 
@@ -1709,9 +1718,6 @@ msgstr ""
 msgid "Target BSSID"
 msgstr ""
 
-msgid "Signal"
-msgstr ""
-
 msgid "No recent roaming or BTM steering events recorded yet."
 msgstr ""
 
@@ -2634,4 +2640,7 @@ msgid "local or PSE MAC (optional)"
 msgstr ""
 
 msgid "zmeshd daemon is offline; start Mesh service to compute live RRM channel plan."
+msgstr ""
+
+msgid "Operation failed. Please try again."
 msgstr ""

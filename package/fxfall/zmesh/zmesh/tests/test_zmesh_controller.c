@@ -11,6 +11,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* glibc unloads an unreferenced DSO on dlclose. Other loaders may keep it. */
+#if defined(__GLIBC__) && !defined(ZMESH_STATIC_ONLY) && !defined(ZMESH_BUILTIN_MOD_AIMESH)
+#define TEST_AIMESH_UNLOAD
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/socket.h>
+#endif
+
 static void test_wsc_m1_m2_roundtrip(void)
 {
 	struct zmesh_wsc_session *enrollee = calloc(1U, sizeof(*enrollee));
@@ -1203,6 +1213,34 @@ static void test_xxeasymesh_and_ext_compat(void)
 	printf("[PASS] Split-band EXT wire, xxeasymesh M2 hook, and legacy/v2 zmesh_ext compat\n");
 }
 
+#ifdef TEST_AIMESH_UNLOAD
+static void test_aimesh_unload(const char *mod_dir)
+{
+	struct zmeshd_ir_ctx ctx;
+	void (*attach)(int, int);
+	void *second;
+	char path[PATH_MAX];
+	int pair[2], n;
+
+	n = snprintf(path, sizeof(path), "%s/mod_aimesh.so", mod_dir);
+	assert(n > 0 && (size_t)n < sizeof(path));
+	zmeshd_ir_init(&ctx);
+	assert(zmeshd_ir_load_plugin_file(&ctx, path) == ZMESH_OK);
+	attach = dlsym(ctx.modules[0].dl_handle, "zmesh_aimesh_attach_test_sockets");
+	assert(attach);
+	second = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+	assert(second);
+	assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0);
+	attach(pair[0], pair[1]);
+	zmeshd_ir_destroy(&ctx);
+	assert(fcntl(pair[0], F_GETFD) >= 0 && fcntl(pair[1], F_GETFD) >= 0);
+	assert(dlclose(second) == 0);
+	assert(fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
+	assert(fcntl(pair[1], F_GETFD) == -1 && errno == EBADF);
+	printf("[PASS] AiMesh sockets released only on final module unload\n");
+}
+#endif
+
 int main(int argc, char **argv)
 {
 	const char *mod_dir = (argc > 1) ? argv[1] : "/tmp/zmesh-controller-build/modules";
@@ -1214,6 +1252,9 @@ int main(int argc, char **argv)
 	test_zmesh_ext_hmac_and_udp();
 	test_stateful_dispatch_and_1905_tlvs();
 	test_translator_routing(mod_dir, prof_dir);
+#ifdef TEST_AIMESH_UNLOAD
+	test_aimesh_unload(mod_dir);
+#endif
 	test_xxeasymesh_and_ext_compat();
 #ifdef ZMESH_BUILTIN_MOD_TPLINK_TPDS
 	test_tplink_cap_announce_not_adopted();

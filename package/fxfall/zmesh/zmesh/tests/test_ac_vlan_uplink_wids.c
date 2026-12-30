@@ -97,6 +97,14 @@ static void mock_on_wids(struct zmeshd_state *st, const uint8_t node_al[6],
 	g_cap.last_wids = *rpt;
 }
 
+static void mock_report_wids(void *ctx, const uint8_t node_al[6], const void *report)
+{
+	struct zmeshd_state *st = ctx;
+
+	assert(st && st->on_wids_report_fn);
+	st->on_wids_report_fn(st, node_al, report);
+}
+
 static void mock_build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_api *h)
 {
 	memset(h, 0, sizeof(*h));
@@ -111,7 +119,7 @@ static void mock_build_host_api(struct zmeshd_state *st, struct zmesh_mod_host_a
 	h->send_l2 = mock_host_send_l2;
 	h->send_cmdu_frag = mock_host_send_frag;
 	h->next_mid = mock_next_mid;
-	h->report_wids = (void (*)(void *, const uint8_t *, const void *))mock_on_wids;
+	h->report_wids = mock_report_wids;
 }
 
 static bool mock_renew_node(struct zmeshd_state *st, size_t idx)

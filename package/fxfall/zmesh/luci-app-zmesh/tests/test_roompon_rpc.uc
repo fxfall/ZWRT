@@ -107,8 +107,12 @@ for (let c in [ [ true, OFF, 'off' ], [ true, NOOPT, 'without the option' ], [ t
 s = service_calls(true, ON, false, apply);
 check(s.res.enabled == true && index(s.cmds, 'zmeshd enable ') >= 0 && index(s.cmds, 'zmeshd reload') >= 0,
 	'apply: RoomPON on, zmeshd not running: enabled and started');
-s = service_calls(true, ON, true, apply);
-check(s.res.enabled == true && s.cmds == '', 'apply: a running zmeshd is left to its trigger');
+for (let section in [ ON, OFF ]) {
+	s = service_calls(true, section, true, apply);
+	check(s.res.enabled === (section == ON) && s.cmds == '/etc/init.d/zmeshd reload >/dev/null 2>&1',
+		'apply: reload running zmeshd once without enabling or restarting it, RoomPON ' +
+		(section == ON ? 'on' : 'off'));
+}
 s = service_calls(true, OFF, false, apply);
 check(s.res.enabled == false && s.cmds == '', 'apply: RoomPON off: nothing started');
 

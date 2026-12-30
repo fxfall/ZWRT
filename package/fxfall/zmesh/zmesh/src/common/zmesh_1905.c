@@ -2219,7 +2219,7 @@ _Static_assert(sizeof(((struct zmesh_wsc_session *)0)->scratch) >= 2U * WSC_PLAI
 static zmesh_err_t wsc_build_m2_attrs(struct zmesh_wsc_session *sess,
 				      const uint8_t ruid[6],
 				      const struct zmesh_intent_ir *intent,
-				      uint8_t rf_bands, const char *manufacturer,
+				      uint8_t rf_bands, uint8_t map_role, const char *manufacturer,
 				      uint8_t *m2, size_t m2_cap, size_t *m2_len)
 {
 	static const uint8_t wfa_map_ext[6] = { 0x00, 0x37, 0x2A, 0x06, 0x01, 0x20 };
@@ -2343,12 +2343,16 @@ static zmesh_err_t wsc_build_m2_attrs(struct zmesh_wsc_session *sess,
 			auth_flags_m2 = sess->m2_ov.auth_flags;
 
 		/* WFA Multi-AP §17.2.2 Table 31: flat ConfigData inside Encrypted Settings + KWA */
+		uint8_t inner_map_ext[6] = {
+			0x00, 0x37, 0x2A, 0x06, 0x01,
+			map_role ? map_role : ZMESH_MAP_FRONTHAUL
+		};
 		if (!wsc_put_attr(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_SSID, eff_ssid, (uint16_t)slen) ||
 		    !wsc_put_u16(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_AUTH_TYPE, auth_type) ||
 		    !wsc_put_u16(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_ENCR_TYPE, encr_type) ||
 		    !wsc_put_attr(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_NETWORK_KEY, eff_pass, (uint16_t)plen) ||
 		    !wsc_put_attr(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_MAC_ADDR, sess->enrollee_mac, 6U) ||
-		    !wsc_put_attr(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_VENDOR_EXT, wfa_map_ext, sizeof(wfa_map_ext)))
+		    !wsc_put_attr(plain, WSC_CFG_MAX, &plain_off, WSC_ATTR_VENDOR_EXT, inner_map_ext, sizeof(inner_map_ext)))
 			return ZMESH_ERR_NOSPC;
 	}
 	/* After wfa_map_ext: agents look at the first vendor extension only */
@@ -2468,7 +2472,9 @@ zmesh_err_t zmesh_wsc_build_m2_tlvs(struct zmesh_wsc_session *sess,
 		room = cap - off - 3U - 3U;  /* keep room for the EOM TLV */
 		if (room > WSC_M2_MAX)
 			room = WSC_M2_MAX;
-		rc = wsc_build_m2_attrs(sess, ruid, &intents[i], rf_bands, manufacturer,
+		/* One band: only its primary BSS can carry the backhaul. */
+		rc = wsc_build_m2_attrs(sess, ruid, &intents[i], rf_bands,
+					i == 0U ? sess->map_bss_flags : ZMESH_MAP_FRONTHAUL, manufacturer,
 					buf + off + 3U, room, &m2_len);
 		if (rc != ZMESH_OK)
 			return rc;
@@ -2509,7 +2515,8 @@ zmesh_err_t zmesh_wsc_build_m2_multi_cmdu(struct zmesh_wsc_session *sess,
 		room = w.cap - w.len - 3U - 3U;  /* keep room for the EOM TLV */
 		if (room > WSC_M2_MAX)
 			room = WSC_M2_MAX;
-		rc = wsc_build_m2_attrs(sess, ruid, &intents[i], rf_bands[i], NULL,
+		/* One primary BSS per band. */
+		rc = wsc_build_m2_attrs(sess, ruid, &intents[i], rf_bands[i], sess->map_bss_flags, NULL,
 					w.buf + w.len + 3U, room, &m2_len);
 		if (rc != ZMESH_OK)
 			return rc;

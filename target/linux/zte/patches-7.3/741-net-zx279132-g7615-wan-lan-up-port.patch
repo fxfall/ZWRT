@@ -6976,7 +6976,27 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  		if (zx279133_host_path_owned(manager, dev) ||
  		    netif_is_bridge_master(dev) ||
-@@ -1363,10 +1547,15 @@
+@@ -1354,6 +1538,19 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++static bool zx279133_dev_has_vlan_upper_rcu(struct net_device *dev)
++{
++	struct net_device *upper;
++	struct list_head *iter;
++
++	netdev_for_each_upper_dev_rcu(dev, upper, iter) {
++		if (is_vlan_dev(upper))
++			return true;
++	}
++
++	return false;
++}
++
+ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
+ 				    unsigned long event, void *ptr)
+ {
+@@ -1363,10 +1560,15 @@
  	struct net_device *dev = switchdev_notifier_info_to_dev(&info->info);
  	struct net_device *master;
  	struct zte_nppt_host *host;
@@ -6993,7 +7013,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	int br_ifindex = 0;
  	unsigned int i;
  
-@@ -1384,32 +1573,57 @@
+@@ -1384,32 +1586,58 @@
  		rcu_read_lock();
  		master = netdev_master_upper_dev_get_rcu(dev);
  		if (master && netif_is_bridge_master(master)) {
@@ -7015,7 +7035,8 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +								dev,
 +								info->addr);
 +			vlan_mux = br_vlan_enabled(master) ||
-+				   is_vlan_dev(dev) || vlan_uses_dev(dev) ||
++				   is_vlan_dev(dev) ||
++				   zx279133_dev_has_vlan_upper_rcu(dev) ||
 +				   info->vid != 0;
  			/*
  			 * zfp-l2b / zfp-l2b-wifi forward unicast L2 frames entirely in PPU
@@ -7063,7 +7084,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  
  	spin_lock_bh(&manager->event_lock);
-@@ -1429,11 +1643,23 @@
+@@ -1429,11 +1657,23 @@
  						free_idx = (int)i;
  					continue;
  				}
@@ -7092,7 +7113,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  				}
  				if (r->aged_in_sw &&
  				    (aged_lru_idx < 0 ||
-@@ -1447,6 +1673,8 @@
+@@ -1447,6 +1687,8 @@
  					struct zx279133_l2_fdb_rec *r =
  						&manager->l2_fdb_cache[hit_idx];
  
@@ -7101,7 +7122,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					r->last_seen = now;
  					if (r->aged_in_sw) {
  						r->aged_in_sw = false;
-@@ -1463,12 +1691,9 @@
+@@ -1463,12 +1705,9 @@
  					if (l2_changed)
  						r->last_retry = now;
  				} else {
@@ -7117,7 +7138,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					struct zx279133_l2_fdb_rec *r =
  						&manager->l2_fdb_cache[idx];
  
-@@ -1493,6 +1718,7 @@
+@@ -1493,6 +1732,7 @@
  		} else if (event == SWITCHDEV_FDB_DEL_TO_DEVICE) {
  			unsigned int aged_cnt = 0;
  			int oldest_idx = -1, matched_idx = -1;
@@ -7125,7 +7146,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			unsigned long oldest = now;
  
  			for (i = 0; i < ZX279133_L2_FDB_CACHE_MAX; i++) {
-@@ -1500,24 +1726,30 @@
+@@ -1500,24 +1740,30 @@
  
  				if (!r->used)
  					continue;
@@ -7171,7 +7192,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					}
  				}
  				if (r->aged_in_sw) {
-@@ -1529,6 +1761,20 @@
+@@ -1529,6 +1775,20 @@
  					}
  				}
  			}
@@ -7192,7 +7213,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			if (aged_cnt > ZX279133_L2_FDB_AGED_MAX && oldest_idx >= 0) {
  				manager->l2_fdb_cache[oldest_idx].used = false;
  				manager->l2_fdb_cache[oldest_idx].aged_in_sw = false;
-@@ -1542,21 +1788,51 @@
+@@ -1542,21 +1802,51 @@
  
  	if (info->info.ctx != &manager->fdb_nb && (owned || l2_changed)) {
  		if (!pure_l2_domain && !sw_age_retained) {
@@ -7256,7 +7277,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  	}
  	spin_unlock_bh(&manager->event_lock);
-@@ -1620,14 +1896,22 @@
+@@ -1620,14 +1910,22 @@
  	}
  	manager->np = np;
  	manager->dev = dev;
@@ -7279,7 +7300,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	manager->netdev_nb.notifier_call = zx279133_hosts_netdev_event;
  	manager->fdb_nb.notifier_call = zx279133_hosts_fdb_event;
  	manager->bridge_nb.notifier_call = zx279133_hosts_bridge_event;
-@@ -1716,6 +2000,7 @@
+@@ -1716,6 +2014,7 @@
  	cancel_delayed_work_sync(&manager->age_work);
  	cancel_work_sync(&manager->sync_work);
  	cancel_work_sync(&manager->l2_sync_work);
@@ -7287,7 +7308,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	return ret;
  }
  
-@@ -1735,6 +2020,7 @@
+@@ -1735,6 +2034,7 @@
  	cancel_delayed_work_sync(&manager->age_work);
  	cancel_work_sync(&manager->sync_work);
  	cancel_work_sync(&manager->l2_sync_work);
@@ -7295,7 +7316,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  void zx279133_hosts_destroy(struct zx279133_host_manager *manager)
-@@ -1743,6 +2029,33 @@
+@@ -1743,6 +2043,33 @@
  		return;
  	kvfree(manager->l2_fdb_cache);
  	kfree(manager);
@@ -7329,7 +7350,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  struct zte_nppt_host *zx279133_host_lookup_get(struct zx279133_host_manager *manager,
-@@ -1778,15 +2091,46 @@
+@@ -1778,15 +2105,46 @@
  	 */
  	zx279133_host_entry_build_full(words, host->mac, host->port,
  				       host->l2_br_mask, slot, upload,

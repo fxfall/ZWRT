@@ -10,7 +10,10 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#ifdef __linux__
+/* The Linux host tests use the same blob validation as other hosts. Never
+ * send their synthetic calibration data to a real I2C bus. */
+#if defined(__linux__) && !defined(ZTE_CORE_UNIT_TEST)
+#define ZTE_CALIB_BIN_I2C
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
 
@@ -312,7 +315,7 @@ static unsigned int gn28l95_count_a2_writes(void)
 	return n;
 }
 
-#ifdef __linux__
+#ifdef ZTE_CALIB_BIN_I2C
 static int i2c_write_delay(int fd, uint16_t addr, uint8_t *buf, uint16_t len,
 			   useconds_t delay_us)
 {
@@ -538,7 +541,7 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 		snprintf(res_out->chip, sizeof(res_out->chip), "GN28L97");
 
 	if (!gn28l97_blob && is_gn25l95_blob(blob_path, blob)) {
-#ifdef __linux__
+#ifdef ZTE_CALIB_BIN_I2C
 		char i2c_dev[32];
 		int fd, ret = 0, r;
 		unsigned int wrote = 0;
@@ -909,7 +912,7 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 	}
 
 	if (!gn28l97_blob && is_gn28l95_blob(blob_path, blob)) {
-#ifdef __linux__
+#ifdef ZTE_CALIB_BIN_I2C
 		char i2c_dev[32];
 		int fd, ret = 0, r;
 		unsigned int wrote = 0;
@@ -1302,7 +1305,7 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 #endif
 	}
 
-#ifdef __linux__
+#ifdef ZTE_CALIB_BIN_I2C
 	{
 		static const uint8_t unlock_seq[5] = {
 			0x5dU, 0x2cU, 0x6aU, 0xc9U, 0x8bU,
