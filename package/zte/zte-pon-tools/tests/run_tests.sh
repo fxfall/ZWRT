@@ -139,6 +139,19 @@ fi
 	"$here/test_omci_redact.c" "$src/uci_cfg.c" "$src/pon_peers.c" -lm
 "$tmp/test_omci_redact"
 
+"$CC" -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
+	$host_extra_inc -I"$tmp/include" -I"$src" -o "$tmp/test_datapath" \
+	"$here/test_datapath.c" "$src/uci_cfg.c" "$src/pon_peers.c" -lm
+"$tmp/test_datapath"
+for cmd in datapath gemport; do
+	rc=0
+	out="$("$tmp/test_datapath" "$cmd" -s "$tmp/absent.sock" -d "$tmp/absent.dev")" || rc=$?
+	[ "$rc" = 1 ] && [ "$out" = '{"error":"datapath_unavailable","service_ready":null,"count":null,"candidates":[]}' ] || {
+		echo "FAIL: $cmd without a daemon or kernel snapshot ($rc, $out)" >&2
+		exit 1
+	}
+done
+
 core_src="$here/../../zte-core/src"
 "$CC" -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g \
 	-DZTE_CORE_MULTICALL -DZTE_CORE_UNIT_TEST \

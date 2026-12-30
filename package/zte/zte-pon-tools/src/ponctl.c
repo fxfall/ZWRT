@@ -903,11 +903,67 @@ static int cmd_l2br(const char *dev_path, bool as_json)
 	return 0;
 }
 
+static bool format_kernel_datapath_json(struct zte_strbuf *sb,
+					const struct zte_pon_diag_snap *snap,
+					bool ready)
+{
+	uint32_t i, cnt = snap->flow_count;
+	bool have_rows = false;
+
+	if (snap->version != ZTE_PON_DIAG_SNAP_VERSION || cnt > ZTE_PON_MAX_FLOWS)
+		return false;
+#ifdef ZTE_PON_DIAG_F_DATAPATH
+	have_rows = (snap->flags & ZTE_PON_DIAG_F_DATAPATH) != 0;
+	if (have_rows)
+		ready = (snap->flags & ZTE_PON_DIAG_F_SERVICE_READY) != 0;
+#endif
+	if (cnt && !have_rows) {
+		/* Older NNP drivers returned a count with a zero-filled array.
+		 * Keep accepting v1 drivers that populated the actual rows. */
+		static const struct zte_pon_diag_flow empty;
+
+		for (i = 0; i < cnt; i++)
+			if (!memcmp(&snap->flows[i], &empty, sizeof(empty)))
+				return false;
+	}
+
+	sb_appendf(sb, "{\"service_ready\":%s,\"source\":\"kernel\",\"count\":%u,\"candidates\":[",
+		   ready ? "true" : "false",
+		   (unsigned int)cnt);
+	for (i = 0; i < cnt; i++) {
+		const struct zte_pon_diag_flow *f = &snap->flows[i];
+		uint16_t compat_vid = (f->uni_vid >= 1U && f->uni_vid <= 4094U) ? f->uni_vid :
+				      ((f->ani_vid >= 1U && f->ani_vid <= 4094U) ? f->ani_vid : 4096U);
+
+		if (i > 0)
+			sb_puts(sb, ",");
+		sb_appendf(sb, "{\"alloc_id\":%u,\"gem_id\":%u,\"tcont\":",
+			   (unsigned int)f->alloc_id, (unsigned int)f->gem_id);
+		if (f->tcont_idx == 0xffU)
+			sb_puts(sb, "null");
+		else
+			sb_appendf(sb, "%u", (unsigned int)f->tcont_idx);
+		sb_appendf(sb,
+			   ",\"vlan_id\":%u,"
+			   "\"uni_vid\":%u,\"ani_vid\":%u,\"vlan_act\":%u,\"vlan_act_str\":",
+			   (unsigned int)compat_vid,
+			   (unsigned int)f->uni_vid,
+			   (unsigned int)f->ani_vid,
+			   (unsigned int)f->vlan_act);
+		sb_put_json_str(sb, l2br_vlan_act_str(f->vlan_act));
+		/* The v1 diagnostic flow does not include a P-bit mask. */
+		sb_appendf(sb, ",\"pbit_mask\":null,\"multicast\":%s,\"aes_enable\":%s}",
+			   f->multicast ? "true" : "false",
+			   f->aes_enable ? "true" : "false");
+	}
+	sb_puts(sb, "]}");
+	return !sb->oom && sb->buf != NULL;
+}
+
 static bool query_kernel_datapath_json(const char *dev_path, struct zte_strbuf *sb)
 {
 	struct zte_pon_info info;
 	struct zte_pon_diag_snap snap;
-	uint32_t i, cnt;
 	int fd;
 
 	fd = open_pon_rdonly(dev_path, &info);
@@ -919,38 +975,7 @@ static bool query_kernel_datapath_json(const char *dev_path, struct zte_strbuf *
 		return false;
 	}
 	close(fd);
-
-	cnt = snap.flow_count;
-	if (cnt > ZTE_PON_MAX_FLOWS)
-		cnt = ZTE_PON_MAX_FLOWS;
-
-	sb_appendf(sb, "{\"service_ready\":%s,\"source\":\"kernel\",\"count\":%u,\"candidates\":[",
-		   info.service_ready ? "true" : "false",
-		   (unsigned int)cnt);
-	for (i = 0; i < cnt; i++) {
-		const struct zte_pon_diag_flow *f = &snap.flows[i];
-		uint16_t compat_vid = (f->uni_vid >= 1U && f->uni_vid <= 4094U) ? f->uni_vid :
-				      ((f->ani_vid >= 1U && f->ani_vid <= 4094U) ? f->ani_vid : 4096U);
-
-		if (i > 0)
-			sb_puts(sb, ",");
-		sb_appendf(sb,
-			   "{\"alloc_id\":%u,\"gem_id\":%u,\"tcont\":%u,\"vlan_id\":%u,"
-			   "\"uni_vid\":%u,\"ani_vid\":%u,\"vlan_act\":%u,\"vlan_act_str\":",
-			   (unsigned int)f->alloc_id,
-			   (unsigned int)f->gem_id,
-			   (unsigned int)f->tcont_idx,
-			   (unsigned int)compat_vid,
-			   (unsigned int)f->uni_vid,
-			   (unsigned int)f->ani_vid,
-			   (unsigned int)f->vlan_act);
-		sb_put_json_str(sb, l2br_vlan_act_str(f->vlan_act));
-		sb_appendf(sb, ",\"pbit_mask\":255,\"multicast\":%s,\"aes_enable\":%s}",
-			   f->multicast ? "true" : "false",
-			   f->aes_enable ? "true" : "false");
-	}
-	sb_puts(sb, "]}");
-	return !sb->oom && sb->buf != NULL;
+	return format_kernel_datapath_json(sb, &snap, info.service_ready);
 }
 
 static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
@@ -3395,15 +3420,17 @@ int main(int argc, char **argv)
 		return cmd_calibrate_bin(arg1, arg2 ? atoi(arg2) : -1, reinit_flag);
 	if (!strcmp(sub, "datapath") || !strcmp(sub, "gemport")) {
 		struct zte_strbuf dp;
+		bool ok;
 
 		sb_init(&dp, 512);
-		if (query_pond_ipc(sock_path, "DATAPATH\n", &dp) ||
-		    query_kernel_datapath_json(dev_path, &dp))
+		ok = query_pond_ipc(sock_path, "DATAPATH\n", &dp) ||
+		     query_kernel_datapath_json(dev_path, &dp);
+		if (ok)
 			printf("%s\n", dp.buf);
 		else
-			printf("{\"service_ready\":false,\"count\":0,\"candidates\":[]}\n");
+			printf("{\"error\":\"datapath_unavailable\",\"service_ready\":null,\"count\":null,\"candidates\":[]}\n");
 		sb_free(&dp);
-		return 0;
+		return ok ? 0 : 1;
 	}
 	if (!strcmp(sub, "mib") || !strcmp(sub, "mib-dump")) {
 		struct zte_strbuf mb;
