@@ -467,6 +467,43 @@ static void check_managed_vap(void)
 	printf("[PASS] main SSID and FT leave the AC VAP alone (%s)\n", g_root_commands ? "uci" : "sandbox");
 }
 
+/* A new AC plan recreates the sections, even when the MAC list did not change. */
+static void check_rebuilt_acl(void)
+{
+	static struct zmesh_intent_ir in = {
+		.ssid = "Main", .akm_mask = ZMESH_AKM_OPEN, .band_mask = 0x01U, .tx_id = 400U,
+		.acl = {
+			.present = true, .policy = ZMESH_WSC_ACL_DENY, .count = 2U,
+			.macs = { { 0x10, 0, 0, 0, 0, 1 }, { 0x10, 0, 0, 0, 0, 2 } }
+		}
+	};
+	static struct zmesh_ext_ac_vap_plan_msg plan = {
+		.tx_id = 500U, .vap_count = 1U,
+		.vaps = { { .slot_idx = 1U, .band_mask = 0x03U, .akm_mask = ZMESH_AKM_PSK2,
+			    .ssid = "IoT", .passphrase = "OnlyForIoT" } }
+	};
+	char log[160];
+
+	zput("etc/config/wireless", g_wireless);
+	apply_cfg(&in, ZMESH_OK);
+	assert(cfg_is("ap0", "macfilter", "deny") && cfg_is("ap1", "macfilter", NULL));
+	assert(zwrt_apply_ac_vap_plan(&plan, log, sizeof(log)) == ZMESH_OK);
+	assert(zwrt_confirm_2pc(plan.tx_id, NULL, 0U) == ZMESH_OK);
+	assert(cfg_is("zmesh_ac_r0_s1", "ssid", "IoT"));
+	assert(cfg_is("zmesh_ac_r0_s1", "macfilter", "deny"));
+	assert(cfg_is("zmesh_ac_r0_s1", "maclist", "10:00:00:00:00:01 10:00:00:00:00:02"));
+	assert(cfg_is("zmesh_ac_r1_s1", "macfilter", NULL));
+	assert(zwrt_apply_intent(&in, log, sizeof(log)) == ZMESH_OK);
+	assert(strstr(log, "idempotent skip"));
+	memset(&in.acl, 0, sizeof(in.acl));
+	in.acl.present = true;
+	apply_cfg(&in, ZMESH_OK);
+	assert(cfg_is("zmesh_ac_r0_s1", "macfilter", NULL));
+	assert(cfg_is("zmesh_ac_r0_s1", "zmesh_acl", NULL));
+	assert(cfg_is("zmesh_ac_r0_s1", "key", "OnlyForIoT"));
+	printf("[PASS] new AC VAP takes the MAC list of its own radio\n");
+}
+
 static void check_settings(void)
 {
 	static struct zmesh_radio_ir r[ZMESH_MAX_RADIOS];
@@ -952,6 +989,7 @@ static void check_fakes(const char *dir)
 		check_waiting();
 		check_dual_5g();
 		check_managed_vap();
+		check_rebuilt_acl();
 	} else {
 		printf("[SKIP] radio settings: no uci on this host\n");
 	}

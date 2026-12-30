@@ -2052,26 +2052,26 @@ static void uci_rename_opt(const char *sec, const char *from, const char *to)
 }
 
 /* The MAC list on one AP; the user's own filter is kept as zmesh_acl_* */
-static void write_acl(const struct zwrt_iface_cfg *vi, const struct zmesh_wsc_acl *acl)
+static void write_acl(const char *sec, bool marked, const struct zmesh_wsc_acl *acl)
 {
 	char mode_k[64], list_k[64], mark_k[64], mark[20], mac[18];
 	uint8_t i;
 
-	(void)snprintf(mode_k, sizeof(mode_k), "wireless.%.31s.macfilter", vi->uci_name);
-	(void)snprintf(list_k, sizeof(list_k), "wireless.%.31s.maclist", vi->uci_name);
-	(void)snprintf(mark_k, sizeof(mark_k), "wireless.%.31s.zmesh_acl", vi->uci_name);
+	(void)snprintf(mode_k, sizeof(mode_k), "wireless.%.31s.macfilter", sec);
+	(void)snprintf(list_k, sizeof(list_k), "wireless.%.31s.maclist", sec);
+	(void)snprintf(mark_k, sizeof(mark_k), "wireless.%.31s.zmesh_acl", sec);
 	acl_mark(acl, mark);
-	if (vi->acl[0]) {
+	if (marked) {
 		uci_del_k(mode_k);
 		uci_del_k(list_k);
 	} else {
-		uci_rename_opt(vi->uci_name, "macfilter", "zmesh_acl_macfilter");
-		uci_rename_opt(vi->uci_name, "maclist", "zmesh_acl_maclist");
+		uci_rename_opt(sec, "macfilter", "zmesh_acl_macfilter");
+		uci_rename_opt(sec, "maclist", "zmesh_acl_maclist");
 	}
 	if (!mark[0]) {
 		uci_del_k(mark_k);
-		uci_rename_opt(vi->uci_name, "zmesh_acl_macfilter", "macfilter");
-		uci_rename_opt(vi->uci_name, "zmesh_acl_maclist", "maclist");
+		uci_rename_opt(sec, "zmesh_acl_macfilter", "macfilter");
+		uci_rename_opt(sec, "zmesh_acl_maclist", "maclist");
 		return;
 	}
 	uci_set_kv(mode_k, acl->policy == ZMESH_WSC_ACL_ALLOW ? "allow" : "deny");
@@ -2446,7 +2446,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				continue;
 
 			if (acl_changed && strcmp(vi->acl, acl) != 0)
-				write_acl(vi, &intent->acl);
+				write_acl(vi->uci_name, vi->acl[0] != 0, &intent->acl);
 			if (!changed || vi->ac_managed)
 				continue;
 
@@ -3483,10 +3483,72 @@ zwrt_apply_ac_port_vlan(const uint8_t ctrl_mac[6],
 	return ZMESH_OK;
 }
 
+/* AC_VAP_PLAN has no MAC list. A later plan replaces whole sections, so
+ * recover the active controller list before deleting them. Ignore unmarked
+ * (local) filters and never copy a list across radios or onto a tagged VLAN.
+ */
+static bool read_radio_acl(const char *dev, size_t n_if, struct zmesh_wsc_acl *acl)
+{
+	const struct zwrt_iface_cfg *src = NULL;
+	char key[80], mark[20], *token, *save;
+	char *argv[] = { "uci", "-q", "get", key, NULL };
+	size_t i;
+
+	memset(acl, 0, sizeof(*acl));
+	for (i = 0U; i < n_if; ++i) {
+		const struct zwrt_iface_cfg *vi = &g_ifaces[i];
+
+		if (!is_lan_ap(vi) || strcmp(dev, vi->device) != 0)
+			continue;
+		if (!vi->ac_managed) {
+			src = vi;
+			break;
+		}
+		if (!src && vi->acl[0])
+			src = vi;
+	}
+	if (!src || !src->acl[0])
+		return true;
+	(void)snprintf(key, sizeof(key), "wireless.%.31s.macfilter", src->uci_name);
+	if (run_exec_capture(argv, g_cmd_buf, sizeof(g_cmd_buf)) != 0)
+		return false;
+	g_cmd_buf[strcspn(g_cmd_buf, "\r\n")] = '\0';
+	if (strcmp(g_cmd_buf, "allow") == 0)
+		acl->policy = ZMESH_WSC_ACL_ALLOW;
+	else if (strcmp(g_cmd_buf, "deny") == 0)
+		acl->policy = ZMESH_WSC_ACL_DENY;
+	else
+		return false;
+
+	(void)snprintf(key, sizeof(key), "wireless.%.31s.maclist", src->uci_name);
+	if (run_exec_capture(argv, g_cmd_buf, sizeof(g_cmd_buf)) != 0)
+		return false;
+	for (token = strtok_r(g_cmd_buf, " \t\r\n", &save); token;
+	     token = strtok_r(NULL, " \t\r\n", &save)) {
+		if (acl->count == ZMESH_WSC_MAX_ACL || strlen(token) != 17U ||
+		    !zmesh_parse_mac(token, acl->macs[acl->count]))
+			return false;
+		acl->count++;
+	}
+	acl_mark(acl, mark);
+	acl->present = strcmp(src->acl, mark) == 0;
+	return acl->present;
+}
+
+static bool ac_vap_on_radio(const struct zmesh_wire_ac_vap *vp, size_t r, size_t n_rad)
+{
+	uint8_t mask = vp->band_mask;
+
+	if ((mask & 0x04U) != 0U)
+		mask |= 0x02U;
+	return radio_matches_band_mask(g_radios[r].uci_name, n_rad, mask);
+}
+
 static __attribute__((noinline)) zmesh_err_t
 zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 		       char *log_buf, size_t log_sz)
 {
+	static struct zmesh_wsc_acl saved_acl[ZMESH_MAX_RADIOS];
 	size_t n_rad = 0U, n_if = 0U, r, k;
 	uint16_t tagged_vids[ZMESH_WIRE_MAX_AC_VAPS];
 	size_t n_tvid = 0U, emitted = 0U;
@@ -3506,6 +3568,23 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 	}
 
 	parse_wireless_uci(&n_rad, &n_if);
+	if (!no_commands()) {
+		for (r = 0U; r < n_rad; ++r) {
+			for (k = 0U; k < (size_t)plan->vap_count; ++k) {
+				const struct zmesh_wire_ac_vap *vp = &plan->vaps[k];
+
+				if (vp->vlan_id || !ac_vap_on_radio(vp, r, n_rad))
+					continue;
+				if (!read_radio_acl(g_radios[r].uci_name, n_if, &saved_acl[r])) {
+					if (log_buf && log_sz)
+						(void)snprintf(log_buf, log_sz, "zwrt: cannot read MAC list for %s",
+							       g_radios[r].uci_name);
+					return ZMESH_ERR_IO;
+				}
+				break;
+			}
+		}
+	}
 	zwrt_arm_ac_2pc_snapshot(plan->tx_id, token);
 
 	if (no_commands()) {
@@ -3556,11 +3635,8 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 				char net_name[24], md_s[8], kh[33] = "";
 				uint16_t mdid;
 				bool can_ft, is_sae;
-				uint8_t eff_mask = vp->band_mask;
 
-				if ((eff_mask & 0x04U) != 0U)
-					eff_mask |= 0x02U;
-				if (!radio_matches_band_mask(g_radios[r].uci_name, n_rad, eff_mask))
+				if (!ac_vap_on_radio(vp, r, n_rad))
 					continue;
 				enc = zwrt_ac_akm_enc(vp->akm_mask, vp->passphrase);
 				if (vp->vlan_id >= 2U)
@@ -3675,11 +3751,8 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 				char sec[40], kbuf[80], vbuf[80], md_s[8], kh[33] = "";
 				uint16_t mdid;
 				bool can_ft, is_sae;
-				uint8_t eff_mask = vp->band_mask;
 
-				if ((eff_mask & 0x04U) != 0U)
-					eff_mask |= 0x02U;
-				if (!radio_matches_band_mask(g_radios[r].uci_name, n_rad, eff_mask))
+				if (!ac_vap_on_radio(vp, r, n_rad))
 					continue;
 				enc = zwrt_ac_akm_enc(vp->akm_mask, vp->passphrase);
 
@@ -3748,6 +3821,8 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 				}
 				(void)snprintf(kbuf, sizeof(kbuf), "wireless.%s.zmesh_managed", sec);
 				uci_set_kv(kbuf, "1");
+				if (!vp->vlan_id && saved_acl[r].present)
+					write_acl(sec, false, &saved_acl[r]);
 				emitted++;
 			}
 		}
