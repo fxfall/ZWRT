@@ -16,7 +16,8 @@ define Device/zte_g301
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
 	wpad-openssl \
-	zte-wlan-caldata
+	zte-wlan-caldata \
+	$(ZTE_WIFI_MESH_PACKAGES)
   IMAGES := sysupgrade.bin
   SUPPORTED_DEVICES := zte,g301 zte,zxhn-g301
 endef
