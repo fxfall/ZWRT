@@ -711,13 +711,7 @@
 			reg = <0x10000 0 0 0 0>;
 			qcom,ath12k-dualmac-fallback;
 			qcom,ath12k-2ghz-cca-threshold = <(-30)>;
-			/*
-			 * Kept disabled per-board until QCN9224 5G re-association
-			 * "ath12k: WOE TID group 6 set failed: -11" is fixed in
-			 * ath12k WOE teardown, avoiding a global woe_enable=false
-			 * regression on other ath12k boards (e.g. SR7420).
-			 */
-			/* zte,woe-offload; */
+			zte,woe-offload;
 		};
 	};
 };
