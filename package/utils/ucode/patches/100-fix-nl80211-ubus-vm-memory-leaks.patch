@@ -1,0 +1,116 @@
+From: Fall Fall <fallfx@outlook.com>
+Subject: [PATCH] nl80211, ubus, vm: fix memory and refcount leaks on error/split-dump paths
+
+Fix six concrete memory and reference-count leaks in long-running ucode
+daemons (such as zmesh-backhaul watch):
+
+1. lib/nl80211.c (cb_reply): release `o` with ucv_put(o) if a split wiphy
+   dump message lacks the "wiphy" attribute (i < 0).
+2. lib/nl80211.c (uc_nl_find_family_id): call genl_family_put(fam) after
+   genl_ctrl_search_by_name() to balance the nl_object_get() refcount.
+3. lib/nl80211.c (uc_nl_request_common): free `msg` when family lookup fails
+   (id < 0), and release partial multipart `st.res` via ucv_put(st.res) on
+   ret < 0 (e.g. -EINTR / NLM_F_DUMP_INTR during split_wiphy_dump) and on
+   interrupted reply (default:).
+4. lib/ubus.c (uc_ubus_call_cb): release extra reply `val` via ucv_put(val)
+   when !res->mret and res->res is already populated.
+5. lib/ubus.c (uc_ubus_call): release partial `res.res` via ucv_put(res.res)
+   when uc_ubus_call_common() returns rv != UBUS_STATUS_OK.
+6. vm.c (uc_vm_insn_mobj): release popped `src` via ucv_put(src) on the
+   non-iterable exception path.
+
+--- a/lib/nl80211.c
++++ b/lib/nl80211.c
+@@ -2284,6 +2284,9 @@ cb_reply(struct nl_msg *msg, void *arg)
+ 					else {
+ 						ucv_array_set(s->res, i, o);
+ 					}
++				}
++				else {
++					ucv_put(o);
+ 				}
+ 			}
+ 			else {
+@@ -2357,6 +2360,7 @@ static int
+ uc_nl_find_family_id(const char *name)
+ {
+ 	struct genl_family *fam;
++	int id;
+ 
+ 	if (!nl80211_conn.cache && genl_ctrl_alloc_cache(nl80211_conn.sock, &nl80211_conn.cache))
+ 		return -NLE_NOMEM;
+@@ -2366,7 +2370,10 @@ uc_nl_find_family_id(const char *name)
+ 	if (!fam)
+ 		return -NLE_OBJ_NOTFOUND;
+ 
+-	return genl_family_get_id(fam);
++	id = genl_family_get_id(fam);
++	genl_family_put(fam);
++
++	return id;
+ }
+ 
+ static int
+@@ -2818,8 +2825,10 @@ uc_nl_request_common(struct nl_sock *soc
+ 		st.spec = &nl80211_msg;
+ 	}
+ 
+-	if (id < 0)
++	if (id < 0) {
++		nlmsg_free(msg);
+ 		err_return(-id, NULL);
++	}
+ 
+ 	genlmsg_put(msg, 0, 0, id, 0, flagval, cid, 0);
+ 
+@@ -2858,8 +2867,10 @@ uc_nl_request_common(struct nl_sock *soc
+ 	nlmsg_free(msg);
+ 	nl_cb_put(cb);
+ 
+-	if (ret < 0)
++	if (ret < 0) {
++		ucv_put(st.res);
+ 		err_return(ret, NULL);
++	}
+ 
+ 	switch (st.state) {
+ 	case STATE_REPLIED:
+@@ -2869,6 +2880,7 @@ uc_nl_request_common(struct nl_sock *soc
+ 		return ucv_boolean_new(true);
+ 
+ 	default:
++		ucv_put(st.res);
+ 		set_error(NLE_FAILURE, "Interrupted reply");
+ 
+ 		return ucv_boolean_new(false);
+--- a/lib/ubus.c
++++ b/lib/ubus.c
+@@ -1096,6 +1096,9 @@ uc_ubus_call_cb(struct ubus_request *req
+ 	else if (!res->res) {
+ 		res->res = val;
+ 	}
++	else {
++		ucv_put(val);
++	}
+ }
+ 
+ static void
+@@ -1422,6 +1425,8 @@ uc_ubus_call(uc_vm_t *vm, size_t nargs)
+ 	rv = uc_ubus_call_common(vm, c, &res, id, funname, funargs, fd, fdcb, mret);
+ 
+ 	if (rv != UBUS_STATUS_OK) {
++		ucv_put(res.res);
++
+ 		if (ucv_type(obj) == UC_STRING)
+ 			err_return(rv, "Failed to invoke function '%s' on object '%s'",
+ 			           ucv_string_get(funname), ucv_string_get(obj));
+--- a/vm.c
++++ b/vm.c
+@@ -2098,6 +2098,7 @@ uc_vm_insn_mobj(uc_vm_t *vm, uc_chunk_t
+ 		s = ucv_to_string(vm, src);
+ 		uc_vm_raise_exception(vm, EXCEPTION_TYPE, "Value (%s) is not iterable", s);
+ 		free(s);
++		ucv_put(src);
+ 
+ 		break;
+ 	}
