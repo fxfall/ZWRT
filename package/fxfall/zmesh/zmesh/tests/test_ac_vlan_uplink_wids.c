@@ -776,6 +776,23 @@ static void test_m4_rrm_conflict_graph_bh_lock(void)
 	printf("[PASS] M4-A2: 17x17 RRM Lite locks 5G wireless-BH ch=36 while shifting 2.4G & wired 5G\n");
 }
 
+/* Count attempts before a backend can reject a malformed steering request. */
+static unsigned int steer_attempts;
+
+static zmesh_err_t count_steer(struct zmeshd_state *st, uint8_t src_slot,
+			       uint8_t src_band, const uint8_t dst_owner_al[6],
+			       const struct zmesh_roam_req_ir *req, uint64_t now_ms)
+{
+	(void)st;
+	(void)src_slot;
+	(void)src_band;
+	(void)dst_owner_al;
+	(void)req;
+	(void)now_ms;
+	steer_attempts++;
+	return ZMESH_OK;
+}
+
 /* M4-T1 / FG-AC-09: Neighbor-guarded Soft BTM load balancing (0 kicks without >= -70 dBm neighbor) */
 static void test_m4_neighbor_guarded_soft_lb(void)
 {
@@ -849,10 +866,25 @@ static void test_m4_neighbor_guarded_soft_lb(void)
 	assert(g_cap.l2_sends == 0U);
 	memset(&st->local_hapd.radios[0], 0, sizeof(st->local_hapd.radios[0]));
 
+	/* A strong report without a usable primary must not trigger a
+	 * steering attempt or a cooldown, even if a backend accepts it. */
+	steer_attempts = 0U;
+	st->steer_sta_fn = count_steer;
+	st->nodes[1].radios[0].channel = 0U;
+	assert(zmesh_rrm_balance_tick(st, 21300ULL) == 0U);
+	assert(steer_attempts == 0U && tr->cooldown_until_ms == 0ULL);
+	st->nodes[1].radios[0].channel = 37U;
+	assert(zmesh_rrm_balance_tick(st, 21400ULL) == 0U);
+	assert(steer_attempts == 0U && tr->cooldown_until_ms == 0ULL);
+	assert(g_cap.l2_sends == 0U);
+	st->steer_sta_fn = NULL;
+	st->nodes[1].radios[0].channel = 44U;
+
 	/* A strong legacy neighbor without live state still qualifies for soft BTM. */
 	st->nodes[1].radios[0].valid = 0U;
 	st->nodes[1].radios[0].up = false;
 	assert(zmesh_rrm_balance_tick(st, 22000ULL) == 1U);
+	assert(tr->cooldown_until_ms == 22000ULL + ZMESH_LB_COOLDOWN_MS);
 	assert(g_cap.l2_sends == 1U);
 	assert(zmesh_rrm_balance_tick(st, 50000ULL) == 0U); /* Inside 300s cooldown */
 
