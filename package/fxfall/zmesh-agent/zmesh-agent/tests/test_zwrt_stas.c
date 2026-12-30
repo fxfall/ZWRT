@@ -394,6 +394,79 @@ static void apply_cfg(struct zmesh_intent_ir *in, zmesh_err_t want)
 	(void)zwrt_confirm_2pc(in->tx_id, NULL, 0U);
 }
 
+/* WSC and FT share a radio and LAN with the AC's independent IoT profile. */
+static void check_managed_vap(void)
+{
+	static const char iot[] =
+		"config wifi-device 'radio0'\n\toption band '2g'\n"
+		"config wifi-iface 'zmesh_ac_r0_s1'\n\toption device 'radio0'\n"
+		"\toption mode 'ap'\n\toption network 'lan'\n\toption zmesh_managed '1'\n"
+		"\toption ssid 'IoT'\n\toption encryption 'psk2'\n\toption key 'OnlyForIoT'\n"
+		"\toption macfilter 'allow'\n\tlist maclist '10:00:00:00:00:99'\n"
+		"\toption ieee80211k '0'\n\toption bss_transition '0'\n\toption ieee80211r '0'\n";
+	static struct zmesh_intent_ir in = {
+		.ssid = "Main", .passphrase = "MainOnly", .akm_mask = ZMESH_AKM_PSK2_SAE,
+		.roam_11r = true, .band_mask = 0x01U, .tx_id = 300U,
+	};
+	static struct zmesh_intent_ir old;
+	char cfg[640], log[160];
+	size_t nr, ni;
+
+	(void)snprintf(cfg, sizeof(cfg), "%sconfig wifi-iface 'ap0'\n\toption device 'radio0'\n"
+		       "\toption mode 'ap'\n\toption network 'lan'\n\toption zmesh_managed '0'\n"
+		       "\toption ssid 'Old'\n", iot);
+	zput("etc/config/wireless", cfg);
+	apply_cfg(&in, ZMESH_OK);
+	parse_wireless_uci(&nr, &ni);
+	assert(nr == 1U && ni == 2U);
+	assert(strcmp(g_ifaces[1].ssid, "Main") == 0 && g_ifaces[1].ieee80211r);
+	assert(strcmp(g_ifaces[0].ssid, "IoT") == 0 && !g_ifaces[0].ieee80211r);
+	assert(strcmp(g_ifaces[0].encryption, "psk2") == 0 && strcmp(g_ifaces[0].key, "OnlyForIoT") == 0);
+	assert(!g_ifaces[0].mobility_domain[0] && !g_ifaces[0].r0kh[0]);
+	assert(zwrt_apply_intent(&in, log, sizeof(log)) == ZMESH_OK);
+	assert(strstr(log, "idempotent skip"));
+	/* After a restart the first M2 must recover the main AP's FT settings. */
+	assert(zwrt_load_roam(&old) && old.roam_11r && old.mdid == 0x5A4DU);
+
+	if (g_root_commands) {
+		/* Only the MAC list changed. It still applies to both LAN APs. */
+		in.acl.present = true;
+		in.acl.policy = ZMESH_WSC_ACL_DENY;
+		in.acl.count = 1U;
+		memcpy(in.acl.macs, "\x10\0\0\0\0\x01", 6U);
+		apply_cfg(&in, ZMESH_OK);
+		assert(cfg_is("ap0", "macfilter", "deny"));
+		assert(cfg_is("zmesh_ac_r0_s1", "macfilter", "deny"));
+		assert(cfg_is("zmesh_ac_r0_s1", "maclist", "10:00:00:00:00:01"));
+		assert(cfg_is("zmesh_ac_r0_s1", "ssid", "IoT") && cfg_is("zmesh_ac_r0_s1", "ieee80211r", "0"));
+		in.acl.present = false;
+		apply_cfg(&in, ZMESH_OK);
+		assert(cfg_is("zmesh_ac_r0_s1", "macfilter", "deny"));
+	}
+
+	/* An AC-only radio has no target for the main profile. */
+	zput("etc/config/wireless", iot);
+	apply_cfg(&in, ZMESH_ERR_NOENT);
+	assert(!zwrt_load_roam(&old));
+	if (g_root_commands) {
+		/* Even without a main AP, apply and revoke the controller's list. */
+		in.acl.present = true;
+		apply_cfg(&in, ZMESH_OK);
+		assert(cfg_is("zmesh_ac_r0_s1", "macfilter", "deny"));
+		assert(zwrt_apply_intent(&in, log, sizeof(log)) == ZMESH_OK);
+		assert(strstr(log, "idempotent skip"));
+		memset(&in.acl, 0, sizeof(in.acl));
+		in.acl.present = true;
+		apply_cfg(&in, ZMESH_OK);
+		assert(cfg_is("zmesh_ac_r0_s1", "macfilter", "allow"));
+		assert(cfg_is("zmesh_ac_r0_s1", "maclist", "10:00:00:00:00:99"));
+		assert(cfg_is("zmesh_ac_r0_s1", "zmesh_acl", NULL));
+		assert(cfg_is("zmesh_ac_r0_s1", "key", "OnlyForIoT") && cfg_is("zmesh_ac_r0_s1", "ieee80211r", "0"));
+		in.acl.present = false;
+	}
+	printf("[PASS] main SSID and FT leave the AC VAP alone (%s)\n", g_root_commands ? "uci" : "sandbox");
+}
+
 static void check_settings(void)
 {
 	static struct zmesh_radio_ir r[ZMESH_MAX_RADIOS];
@@ -878,10 +951,12 @@ static void check_fakes(const char *dir)
 		check_acl();
 		check_waiting();
 		check_dual_5g();
+		check_managed_vap();
 	} else {
 		printf("[SKIP] radio settings: no uci on this host\n");
 	}
 	g_root_commands = false;
+	check_managed_vap();
 	zmesh_zwrt_set_root_prefix("");
 	(void)snprintf(cmd, sizeof(cmd), "rm -rf %s", g_zt);
 	assert(system(cmd) == 0);

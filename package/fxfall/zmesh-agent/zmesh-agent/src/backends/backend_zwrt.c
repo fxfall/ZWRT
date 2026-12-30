@@ -106,6 +106,7 @@ struct zwrt_iface_cfg {
 	char ieee80211k[4];     /* "" when absent, as the next one */
 	char bss_transition[4];
 	char acl[20];           /* our zmesh_acl, see acl_mark() */
+	bool ac_managed;
 	bool disabled;
 };
 
@@ -362,6 +363,8 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 				(void)snprintf(vi->ft_psk_gen, sizeof(vi->ft_psk_gen), "%.3s", rest);
 			else if (strcmp(tok2, "zmesh_acl") == 0)
 				(void)snprintf(vi->acl, sizeof(vi->acl), "%.19s", rest);
+			else if (strcmp(tok2, "zmesh_managed") == 0)
+				vi->ac_managed = (strcmp(rest, "1") == 0);
 			else if (strcmp(tok2, "disabled") == 0)
 				vi->disabled = (strcmp(rest, "1") == 0);
 		}
@@ -1235,6 +1238,12 @@ static bool is_lan_ap(const struct zwrt_iface_cfg *vi)
 {
 	return vi->uci_name[0] && strcmp(vi->mode, "ap") == 0 &&
 	       (!vi->network[0] || strcmp(vi->network, "lan") == 0);
+}
+
+/* AC_VAP_PLAN owns each managed profile, even when it shares the main LAN. */
+static bool is_main_ap(const struct zwrt_iface_cfg *vi)
+{
+	return is_lan_ap(vi) && !vi->ac_managed;
 }
 
 #define CHANS_5GL 0xFFULL	/* zmesh_chan_bit() of channels 36-64 */
@@ -2159,12 +2168,8 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 			if (strcmp(tok2, "wifi-iface") == 0) {
 				(void)snprintf(cur_sec, sizeof(cur_sec), "%.31s", rest);
 				for (i = 0U; i < ZWRT_MAX_IFACES; ++i) {
-					if (!g_ifaces[i].uci_name[0])
-						continue;
-					if (strcmp(g_ifaces[i].uci_name, cur_sec) == 0 &&
-					    strcmp(g_ifaces[i].mode, "ap") == 0 &&
-					    (g_ifaces[i].network[0] == '\0' ||
-					     strcmp(g_ifaces[i].network, "lan") == 0) &&
+					if (is_main_ap(&g_ifaces[i]) &&
+					    strcmp(g_ifaces[i].uci_name, cur_sec) == 0 &&
 					    radio_matches_band_mask(g_ifaces[i].device, n_rad,
 								    intent->band_mask)) {
 						in_target_iface = true;
@@ -2325,7 +2330,8 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	char acl[20];
 	char src_path[256], bak_path[160], pend_path[160];
 	char token[64];
-	bool radio_write;
+	bool radio_write, acl_target = false;
+	size_t acl_changed = 0U;
 	uint16_t dm_sec;
 
 	if (!intent || !intent->ssid[0])
@@ -2355,6 +2361,14 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				continue;
 			if (!radio_matches_band_mask(vi->device, n_rad, intent->band_mask))
 				continue;
+			/* The MAC list is shared by LAN APs, including the AC's VAPs. */
+			if (intent->acl.present) {
+				acl_target = true;
+				if (strcmp(vi->acl, acl) != 0)
+					acl_changed++;
+			}
+			if (vi->ac_managed)
+				continue;
 			matched++;
 			if (strcmp(vi->ssid, intent->ssid) != 0 ||
 			    strcmp(vi->encryption, enc) != 0 ||
@@ -2365,7 +2379,6 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			    (want_ft && strcasecmp(vi->mobility_domain, want_md_s) != 0) ||
 			    (want_ft && want_sae && (strcmp(vi->ft_psk_gen, "0") != 0 || strcmp(vi->r0kh, want_r0) != 0)) ||
 			    (!want_ft && (vi->r0kh[0] != '\0' || vi->mobility_domain[0] != '\0')) ||
-			    (intent->acl.present && strcmp(vi->acl, acl) != 0) ||
 			    vi->disabled) {
 				changed++;
 			}
@@ -2376,12 +2389,12 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 		live_update(n_rad);
 	radios = plan_radios(&intent->radio_cfg, n_rad, &radio_write);
 
-	if (matched == 0U && !radio_write) {
+	if (matched == 0U && !acl_target && !radio_write) {
 		if (log_buf && log_sz > 0U)
 			(void)snprintf(log_buf, log_sz, "zwrt: no matching ap wifi-iface");
 		return ZMESH_ERR_NOENT;
 	}
-	if (changed == 0U && !radio_write) {
+	if (changed == 0U && !acl_changed && !radio_write) {
 		if (log_buf && log_sz > 0U)
 			(void)snprintf(log_buf, log_sz,
 				       "zwrt: idempotent skip (ssid=%s enc=%s matched=%zu)",
@@ -2410,7 +2423,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	}
 
 	if (g_root_prefix[0] != '\0' && !g_root_commands) {
-		if (!rewrite_sandbox_wireless(intent, n_rad, enc))
+		if (changed && !rewrite_sandbox_wireless(intent, n_rad, enc))
 			return ZMESH_ERR_IO;
 	} else if (!g_dry_run) {
 		uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
@@ -2424,12 +2437,17 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 
 		g_uci_failed = false;
 		write_radio_plan(n_rad);
-		for (i = 0U; i < n_if && changed > 0U; ++i) {
+		for (i = 0U; i < n_if && (changed || acl_changed); ++i) {
 			const struct zwrt_iface_cfg *vi = &g_ifaces[i];
 			char key_buf[80];
 			if (!is_lan_ap(vi))
 				continue;
 			if (!radio_matches_band_mask(vi->device, n_rad, intent->band_mask))
+				continue;
+
+			if (acl_changed && strcmp(vi->acl, acl) != 0)
+				write_acl(vi, &intent->acl);
+			if (!changed || vi->ac_managed)
 				continue;
 
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ssid", vi->uci_name);
@@ -2447,8 +2465,6 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			uci_set_kv(key_buf, intent->roam_11k ? "1" : "0");
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.bss_transition", vi->uci_name);
 			uci_set_kv(key_buf, intent->roam_11v ? "1" : "0");
-			if (intent->acl.present && strcmp(vi->acl, acl) != 0)
-				write_acl(vi, &intent->acl);
 
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.r0kh", vi->uci_name);
 			uci_del_k(key_buf);
@@ -2499,7 +2515,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				return ZMESH_ERR_IO;
 			}
 			/* Only markers of ours went away: nothing to reload for */
-			if (changed + radios > 0U) {
+			if (changed + acl_changed + radios > 0U) {
 				spawn_exec_detached(av_reload);
 				live_expire();
 			}
@@ -2512,9 +2528,9 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 
 	if (log_buf && log_sz > 0U) {
 		(void)snprintf(log_buf, log_sz,
-			       "zwrt: applied ssid=%s enc=%s band_mask=0x%x changed=%zu/%zu radios=%zu%s",
+			       "zwrt: applied ssid=%s enc=%s band_mask=0x%x changed=%zu/%zu radios=%zu acl=%zu%s",
 			       intent->ssid, enc, (unsigned)intent->band_mask,
-			       changed, matched, radios, g_dry_run ? " (dry-run)" : "");
+			       changed, matched, radios, acl_changed, g_dry_run ? " (dry-run)" : "");
 	}
 	return ZMESH_OK;
 }
@@ -3121,7 +3137,7 @@ static zmesh_err_t zwrt_sync_neighbors(const struct zmesh_nr_entry_ir *entries,
 	return (failed > 0U) ? ZMESH_ERR_IO : ZMESH_OK;
 }
 
-/* The roaming options as they are configured, once a controller has set them */
+/* After a restart, M2 needs the roaming options of the main profile. */
 static bool zwrt_load_roam(struct zmesh_intent_ir *out)
 {
 	size_t n_rad = 0U, n_if = 0U, i;
@@ -3130,7 +3146,7 @@ static bool zwrt_load_roam(struct zmesh_intent_ir *out)
 	for (i = 0U; i < n_if; ++i) {
 		const struct zwrt_iface_cfg *vi = &g_ifaces[i];
 
-		if (!is_lan_ap(vi) || !vi->ieee80211k[0] || !vi->bss_transition[0])
+		if (!is_main_ap(vi) || !vi->ieee80211k[0] || !vi->bss_transition[0])
 			continue;
 		out->roam_11k = vi->ieee80211k[0] == '1';
 		out->roam_11v = vi->bss_transition[0] == '1';
