@@ -244,6 +244,7 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 {
 	const struct zmesh_ac_store *ac;
 	const uint8_t *al_mac = nd ? nd->al_mac : (st ? st->net.local_mac : NULL);
+	const bool owrt = nd && !strcmp(nd->proto_id, "owrt_ubus");
 	char vlan_reason[40] = "";
 	bool can_vlan;
 	uint8_t gi;
@@ -302,21 +303,21 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 			ev->derived_mdid = p->derived_mdid;
 			/* sync-local-wifi owns the simple primary APs. Its two SSIDs
 			 * use one runtime domain, unlike explicit AC profiles. */
-			if (nd && ac->flat && p->bss_kind == ZMESH_HOST_BSS_PRIMARY &&
-			    !ev->vlan_id && !strcmp(nd->proto_id, "owrt_ubus"))
+			if (owrt && ac->flat && p->bss_kind == ZMESH_HOST_BSS_PRIMARY && !ev->vlan_id)
 				ev->derived_mdid = ac->base_mdid;
 			ev->ft_11r_en = node_supports_ft_11r(st, nd, p);
 		}
 	}
 
-	/* An all-disabled AC plan still has to retire stale local VAPs at boot. */
-	if (plan->vap_count > 0U || (!nd && !ac->flat && ac->profile_count)) {
+	/* An empty explicit group is a real plan, including after a forced
+	 * reconcile or reconnect cleared the node's pushed hashes. */
+	if (plan->vap_count > 0U || (!ac->flat && (owrt || (!nd && ac->profile_count)))) {
 		uint32_t crc = 0xFFFFFFFFU;
 		uint8_t k;
 		if (!nd) {
 			crc = crc32_u8(crc, ac->flat ? 1U : 0U);
 			crc = crc32_u8(crc, st->bh_policy);
-		} else if (!strcmp(nd->proto_id, "owrt_ubus")) {
+		} else if (owrt) {
 			/* Profile ownership may change without changing either SSID. */
 			crc = crc32_u8(crc, ac->flat ? 1U : 0U);
 		}
@@ -331,7 +332,7 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 			crc = crc32_u8(crc, p->akm_mask);
 			crc = crc32_u16(crc, ev->vlan_id);
 			crc = crc32_u8(crc, p->band_mask);
-			if (!nd || !strcmp(nd->proto_id, "owrt_ubus"))
+			if (!nd || owrt)
 				crc = crc32_u8(crc, p->bss_kind);
 			crc = crc32_u8(crc, (uint8_t)((p->hidden ? 1U : 0U) |
 						      (ev->l2_isolate ? 2U : 0U) |
@@ -727,6 +728,7 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 {
 	struct zmesh_dom_shadow *ds = &sh->dom[dom];
 	struct zmesh_action_ir *act = &st->ac_act_scratch;
+	const bool owrt = !strcmp(nd->proto_id, "owrt_ubus");
 	bool is_wsc_ext;
 	uint8_t i, r;
 
@@ -758,7 +760,7 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 	}
 
 	/* Degraded VAP plan where all profiles were VLAN >= 2 and excluded */
-	if (dom == ZMESH_DOM_VAP_PLAN && plan->vap_count == 0U && plan->vap_degraded) {
+	if (dom == ZMESH_DOM_VAP_PLAN && plan->vap_count == 0U && plan->vap_degraded && !owrt) {
 		ds->state = ZMESH_SYNC_DEGRADED;
 		(void)snprintf(ds->detail, sizeof(ds->detail), "%.39s", plan->vap_degrade_reason);
 		return ZMESH_OK;
@@ -788,11 +790,9 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 		}
 
 		/* 1. ZMesh-Ext v3.1 (0x14 AC_VAP_PLAN) & owrt_ubus multi-VAP 802.1Q lowering */
-		if (plan->vap_count > 0U &&
-		    ((strcmp(nd->proto_id, "zmesh_ext") == 0 &&
-		      ((st->node_ext[node_idx].caps & ZMESH_EXT_CAP_AC_VAP_VLAN) != 0U ||
-		       (nd->caps_mask & ZMESH_CAP_8021Q_VAP) != 0U)) ||
-		     strcmp(nd->proto_id, "owrt_ubus") == 0)) {
+		if (owrt || (plan->vap_count > 0U && !strcmp(nd->proto_id, "zmesh_ext") &&
+			     ((st->node_ext[node_idx].caps & ZMESH_EXT_CAP_AC_VAP_VLAN) != 0U ||
+			      (nd->caps_mask & ZMESH_CAP_8021Q_VAP) != 0U))) {
 			struct zmesh_ext_ac_vap_plan_msg *vmsg = &st->ac_vap_msg_scratch;
 			uint8_t k, cnt = (plan->vap_count > ZMESH_WIRE_MAX_AC_VAPS) ?
 					 ZMESH_WIRE_MAX_AC_VAPS : plan->vap_count;
@@ -802,14 +802,16 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 			vmsg->cfg_rev     = st->mgmt->active->generation;
 			vmsg->primary_vid = st->mgmt->active->mgmt_vlan;
 			vmsg->vap_count   = cnt;
+			/* Local module metadata for a group with no assigned AP. */
+			if (owrt && !cnt && !st->mgmt->active->flat)
+				vmsg->vaps[0].vap_flags = ZMESH_OWRT_VAP_F_AC;
 			for (k = 0U; k < cnt; ++k) {
 				const struct zmesh_effective_vap *ev = &plan->vaps[k];
 				const struct zmesh_wlan_profile *pr = ev->prof;
 				struct zmesh_wire_ac_vap *wv = &vmsg->vaps[k];
 
 				wv->slot_idx     = k;
-				fill_vap_ft(wv, ev, !strcmp(nd->proto_id, "owrt_ubus"),
-					    st->mgmt->active->flat);
+				fill_vap_ft(wv, ev, owrt, st->mgmt->active->flat);
 				wv->akm_mask     = pr->akm_mask;
 				wv->vap_flags   |= (uint8_t)(
 					(pr->hidden ? ZMESH_VAP_F_HIDDEN : 0U) |
@@ -824,16 +826,16 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 					       "%s", pr->passphrase);
 			}
 			act->kind       = ZMESH_ACT_APPLY_VAP_PLAN;
-			if (strcmp(nd->proto_id, "owrt_ubus") == 0)
+			if (owrt)
 				act->mdid = st->mgmt->active->base_mdid;
 			act->ac_payload = vmsg;
 			act->mgmt_vid   = st->mgmt->active->mgmt_vlan;
 			rc = zmeshd_ir_exec_action(&st->ir, hapi, nd, act);
-			if (rc == ZMESH_OK && strcmp(nd->proto_id, "owrt_ubus") == 0)
+			if (rc == ZMESH_OK && owrt)
 				sh->owrt_vap_tx_id = vmsg->tx_id;
 			zmesh_wipe_secret(vmsg, sizeof(*vmsg));
-			if (rc == ZMESH_OK)
-				return ZMESH_OK;
+			if (rc == ZMESH_OK || (owrt && !st->mgmt->active->flat))
+				return rc; /* Never fall back to another group's credentials. */
 		}
 
 		/* 2. Standard WFA EasyMesh R2: paired 0x8003 Policy Config (TLV 0xB5 + 0xB6, FG-AC-02) */
@@ -1048,13 +1050,15 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 	case ZMESH_DOM_FT_11R: {
 		bool want_ft = (plan->vap_count > 0U) ? plan->vaps[0].ft_11r_en : false;
 		uint16_t mdid = (plan->vap_count > 0U) ? plan->vaps[0].derived_mdid : 0x5A4DU;
-		if (strcmp(nd->proto_id, "owrt_ubus") == 0) {
+		if (owrt) {
 			struct zmesh_ext_ac_vap_plan_msg *msg = &st->ac_vap_msg_scratch;
 
 			/* A group may start with a 5 GHz or tagged VAP. Forward the
 			 * per-profile FT settings without replaying UCI add. */
 			if (sh->dom[ZMESH_DOM_VAP_PLAN].pushed_hash != plan->hashes[ZMESH_DOM_VAP_PLAN])
 				return ZMESH_ERR_NOT_READY;
+			if (!plan->vap_count)
+				return ZMESH_OK; /* The full plan already retired all slots. */
 			memset(msg, 0, sizeof(*msg));
 			msg->tx_id = sh->owrt_vap_tx_id;
 			msg->cfg_rev = st->mgmt->active->generation;

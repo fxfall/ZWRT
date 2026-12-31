@@ -853,7 +853,7 @@ static const struct zmesh_wire_ac_vap *owrt_main_vap(
 
 static bool owrt_explicit_ac(const struct owrt_peer *p)
 {
-	return p->ac_vap_plan.vap_count && (p->ac_vap_plan.vaps[0].vap_flags & ZMESH_OWRT_VAP_F_AC);
+	return (p->ac_vap_plan.vaps[0].vap_flags & ZMESH_OWRT_VAP_F_AC) != 0U;
 }
 
 static bool owrt_manages_main(const struct owrt_peer *p, uint8_t b)
@@ -1139,6 +1139,11 @@ static bool owrt_ft_plan(struct owrt_peer *p, const struct zmesh_ext_ac_vap_plan
 		p->pending_ac_vap = false;
 		p->ac_net_vid_cursor = p->ac_vap_cursor = 0U;
 		zmesh_wipe_secret(&p->ac_vap_plan, sizeof(p->ac_vap_plan));
+		if (act->kind == ZMESH_ACT_APPLY_VAP_PLAN) {
+			p->ac_vap_plan.tx_id = msg->tx_id;
+			p->ac_vap_plan.cfg_rev = msg->cfg_rev;
+			p->ac_vap_plan.vaps[0].vap_flags = msg->vaps[0].vap_flags & ZMESH_OWRT_VAP_F_AC;
+		}
 		if (p->resume_step == OWRT_STEP_UCI_AC_NET_VLAN ||
 		    p->resume_step == OWRT_STEP_UCI_AC_VAP_ADD)
 			p->resume_step = OWRT_STEP_IDLE;
