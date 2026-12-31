@@ -349,6 +349,9 @@ struct zmeshd_state {
 	void                      *reconcile_exec_ctx;
 };
 
+enum zmeshd_nr_ft zmesh_owrt_radio_ft(const struct zmeshd_state *st, size_t idx,
+				       const struct zmesh_radio_ir *rad);
+
 #ifdef ZMESHD_NO_MAIN
 #define ZMESHD_FUNC static
 #else
