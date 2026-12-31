@@ -160,6 +160,8 @@ struct owrt_peer {
 	bool               pending_ac_vap;
 	uint8_t            ac_net_vid_cursor;
 	uint8_t            ac_vap_cursor;
+	uint16_t           known_vaps;   /* One bit per generated slot and band */
+	uint16_t           staged_vaps;  /* New sections private to the current SID */
 	struct zmesh_ext_ac_vap_plan_msg  ac_vap_plan;
 	bool               pending_ac_pv;
 	uint8_t            ac_pv_vid_cursor;
@@ -861,6 +863,52 @@ static bool owrt_manages_main(const struct owrt_peer *p, uint8_t b)
 	return !owrt_explicit_ac(p) || owrt_main_vap(&p->ac_vap_plan, b);
 }
 
+static int owrt_vap_index(const char *sec)
+{
+	unsigned int slot, band;
+	char tail;
+
+	if (sscanf(sec, "zmesh_ac_%1u_%1u%c", &slot, &band, &tail) != 2 ||
+	    slot >= ZMESH_WIRE_MAX_AC_VAPS || band >= 2U)
+		return -1;
+	return (int)(slot * 2U + band);
+}
+
+/* UCI and wireless status may list an auxiliary AP before the main one. */
+static bool owrt_aux_section(struct owrt_peer *p, const char *sec, uint8_t b)
+{
+	int idx = owrt_vap_index(sec);
+
+	if (idx < 0)
+		return false;
+	if (!(p->staged_vaps & (1U << idx)))
+		p->known_vaps |= (uint16_t)(1U << idx);
+	return idx % 2 != b || owrt_main_vap(&p->ac_vap_plan, b) != &p->ac_vap_plan.vaps[idx / 2];
+}
+
+/* A missing main may have been created by a previous plan. Keep a generated
+ * section bound only while that slot still owns the primary on this band. */
+static void owrt_bind_vap_sections(struct owrt_peer *p)
+{
+	uint8_t b;
+
+	for (b = 0U; b < 2U; ++b) {
+		char *sec = b ? p->uci_sec_5g : p->uci_sec_2g;
+		const struct zmesh_wire_ac_vap *v;
+		unsigned int slot;
+
+		if (sec[0] && owrt_vap_index(sec) < 0)
+			continue;
+		sec[0] = '\0';
+		v = owrt_main_vap(&p->ac_vap_plan, b);
+		if (!v)
+			continue;
+		slot = (unsigned int)(v - p->ac_vap_plan.vaps);
+		if (p->known_vaps & (1U << (slot * 2U + b)))
+			(void)snprintf(sec, sizeof(p->uci_sec_2g), "zmesh_ac_%u_%u", slot, (unsigned)b);
+	}
+}
+
 static bool is_write_step(enum owrt_rpc_step s)
 {
 	return (s >= OWRT_STEP_UCI_SET_2G && s <= OWRT_STEP_UCI_APPLY) ||
@@ -879,6 +927,7 @@ static void owrt_forget_session(struct owrt_peer *p)
 	}
 	zmesh_wipe_secret(p->sid, sizeof(p->sid));
 	p->uci_staged = false;
+	p->staged_vaps = 0U;
 	p->ac_net_vid_cursor = p->ac_vap_cursor = p->ac_pv_vid_cursor = 0U;
 	if (is_write_step(p->resume_step) && !p->ap_applying)
 		p->resume_step = OWRT_STEP_IDLE;
@@ -1485,7 +1534,7 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		const struct zmesh_wire_ac_vap *wv = NULL;
 		uint8_t b = 0U, slot = 0U;
 		const char *enc, *net_s;
-		bool primary, ft;
+		bool primary, ft, exists;
 		/* Named sections keep omitted options on subsequent uci.add. */
 		char essid[136], ekey[144], edev[64], net_buf[24], ft_ext[256] = ",\"ieee80211r\":\"0\"";
 
@@ -1500,6 +1549,7 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		}
 		if (!wv)
 			return false;
+		exists = ((p->known_vaps | p->staged_vaps) & (1U << p->ac_vap_cursor)) != 0U;
 		enc = akm_to_uci_encryption(wv->akm_mask, wv->passphrase);
 		zmesh_json_escape(edev, sizeof(edev), p->uci_dev[b]);
 		zmesh_json_escape(essid, sizeof(essid), wv->ssid);
@@ -1534,17 +1584,21 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 					       (unsigned)mdid);
 			}
 		}
+		/* rpcd appends list options on add, even for a named section.
+		 * Use set to replace R0KH/R1KH on an existing BSS. */
 		blen = snprintf(body, sizeof(body),
 				"{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"call\","
-				"\"params\":[\"%s\",\"uci\",\"add\","
-				"{\"config\":\"wireless\",\"type\":\"wifi-iface\","
-				"\"name\":\"zmesh_ac_%u_%u\","
+				"\"params\":[\"%s\",\"uci\",\"%s\","
+				"{\"config\":\"wireless\",%s"
+				"\"%s\":\"zmesh_ac_%u_%u\","
 				"\"values\":{\"device\":\"%s\",\"mode\":\"ap\","
 				"\"network\":\"%s\",\"ssid\":\"%s\","
 				"\"encryption\":\"%s\",\"key\":\"%s\","
 				"\"hidden\":\"%u\",\"isolate\":\"%u\","
 				"\"ieee80211k\":\"%u\",\"bss_transition\":\"%u\"%s}}]}",
-				(unsigned)id, sid, (unsigned)slot, (unsigned)b,
+				(unsigned)id, sid, exists ? "set" : "add",
+				exists ? "" : "\"type\":\"wifi-iface\",",
+				exists ? "section" : "name", (unsigned)slot, (unsigned)b,
 				edev, net_s, essid, enc, ekey,
 				(wv->vap_flags & ZMESH_VAP_F_HIDDEN) ? 1U : 0U,
 				(wv->vap_flags & ZMESH_VAP_F_L2_ISOLATE) ? 1U : 0U,
@@ -2071,6 +2125,7 @@ static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 	}
 
 	/* Pass 2: wifi-iface mode='ap' sections */
+	p->known_vaps = 0U;
 	cur = NULL;
 	while (j_next_member(vb, ve, &cur, sec, sizeof(sec), &sb, &se)) {
 		char stype[24] = "", mode[16] = "", dev[32] = "", ifn[16] = "", ssid[33] = "";
@@ -2102,6 +2157,8 @@ static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 				b = infer_band_hint(NULL, 0, dev, eff_ifn);
 
 			if (b < 2U && p->uci_dev[b][0] && strcmp(p->uci_dev[b], dev) != 0)
+				continue;
+			if (owrt_aux_section(p, sec, b))
 				continue;
 			if (b == 0U && !p->uci_sec_2g[0]) {
 				(void)snprintf(p->uci_sec_2g, sizeof(p->uci_sec_2g), "%.31s", sec);
@@ -2184,6 +2241,8 @@ static void parse_wifi_status(struct owrt_peer *p, struct zmesh_node_ir *nd,
 				(void)j_get_str(icb, ice, "ssid", ssid, sizeof(ssid));
 			}
 			if (mode[0] && strcmp(mode, "ap") != 0)
+				continue;
+			if (owrt_aux_section(p, sec, b))
 				continue;
 			best = uci_sec && sec[0] && strcmp(sec, uci_sec) == 0;
 			if (!best && (best_if[0] || best_sec[0] || best_ssid[0]))
@@ -3071,6 +3130,9 @@ static void owrt_writes_applied(struct owrt_peer *p)
 	uint8_t b;
 
 	p->uci_staged = false;
+	p->known_vaps |= p->staged_vaps;
+	p->staged_vaps = 0U;
+	owrt_bind_vap_sections(p);
 	/* A request that came after the uci.set still waits */
 	if (!p->sync_superseded)
 		p->pending_sync = false;
@@ -3467,6 +3529,8 @@ static void handle_rpc_response(struct owrt_peer *p,
 		break;
 
 	case OWRT_STEP_UCI_AC_VAP_ADD:
+		if (p->ac_vap_cursor < 2U * ZMESH_WIRE_MAX_AC_VAPS)
+			p->staged_vaps |= (uint16_t)(1U << p->ac_vap_cursor);
 		p->ac_vap_cursor++;
 		break;
 
@@ -4125,6 +4189,7 @@ static zmesh_err_t owrt_ubus_exec_action(const struct zmesh_mod_host_api *host,
 		p->ac_net_vid_cursor = 0U;
 		p->ac_vap_cursor = 0U;
 		(void)owrt_ft_plan(p, vmsg, act);
+		owrt_bind_vap_sections(p);
 		owrt_queue_sync(p, true);
 		p->pending_ac_vap = true;
 		p->pending_ac_vap = owrt_has_more_ac_net_vlan(p) || owrt_has_more_ac_vaps(p);
