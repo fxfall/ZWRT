@@ -1517,7 +1517,10 @@ int nnp_wifi_sta_upsert(const struct nnp_wifi_sta_cfg *cfg)
 		    !pe->bridge_punt_cpu && !pe->ap_isolation) {
 			const u8 *dmac = pe->is_mlo ? pe->mld_mac : pe->sta_mac;
 
-			nnp_l2_fdb_evict_mac_locked(vpriv, dmac, pe->bss_vid12);
+			(void)nnp_l2_fdb_evict_mac_locked(vpriv, dmac,
+							  pe->bss_vid12);
+			(void)nnp_fttr_fdb_invalidate_mac_locked(
+				vpriv, dmac, pe->bss_vid12, false);
 		}
 		(void)nnp_wifi_write_sdt17_row_locked(vpriv, pe->pri_wcid12, pe,
 						      pe->pri_band2);

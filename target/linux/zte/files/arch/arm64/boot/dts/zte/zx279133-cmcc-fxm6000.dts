@@ -505,7 +505,7 @@
 				reg = <0x02200000 0x02000000>;
 			};
 
-			/* UpModeInfo/BootImageNum and ZXICVID (0x01080481). */
+			/* Dual-bank boot selector metadata and board VID (0x01080481). */
 			partition@4200000 {
 				label = "others";
 				reg = <0x04200000 0x00600000>;

@@ -379,10 +379,20 @@ int zte_nnp_wed_flow_fdb_touch(u16 wcid, const u8 mac[6],
 			       struct net_device *ndev)
 {
 	int ret = 0;
+	u16 sta_vid = 0U;
 
-	(void)wcid;
 	if (!mac || !is_valid_ether_addr(mac))
 		return -EINVAL;
+
+	if (wcid > 0U && wcid < NNP_WIFI_MAX_WCID) {
+		spin_lock_bh(&g_flow.lock);
+		if (g_flow.sta && g_flow.sta[wcid].valid &&
+		    (ether_addr_equal(g_flow.sta[wcid].mac, mac) ||
+		     (g_flow.sta[wcid].is_mlo &&
+		      ether_addr_equal(g_flow.sta[wcid].mld_mac, mac))))
+			sta_vid = g_flow.sta[wcid].bss_vid12 & 0x0fffU;
+		spin_unlock_bh(&g_flow.lock);
+	}
 
 	if (ndev && netif_is_bridge_port(ndev)) {
 		struct net_device *br;
@@ -393,11 +403,15 @@ int zte_nnp_wed_flow_fdb_touch(u16 wcid, const u8 mac[6],
 		br = netdev_master_upper_dev_get_rcu(ndev);
 		if (br && netif_is_bridge_master(br)) {
 			if (br_vlan_enabled(br)) {
-				u16 pvid = 0U;
+				if (sta_vid) {
+					vid = sta_vid;
+				} else {
+					u16 pvid = 0U;
 
-				if (br_vlan_get_pvid_rcu(ndev, &pvid) == 0 &&
-				    pvid)
-					vid = pvid;
+					if (br_vlan_get_pvid_rcu(ndev, &pvid) == 0 &&
+					    pvid)
+						vid = pvid;
+				}
 			}
 			br_ret = br_fdb_refresh_same_port_rcu(br, ndev,
 							      mac, vid);
