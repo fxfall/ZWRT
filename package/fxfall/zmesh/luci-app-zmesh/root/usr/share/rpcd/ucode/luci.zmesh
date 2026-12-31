@@ -240,6 +240,17 @@ function read_passphrase(g) {
 	return '';
 }
 
+/* The quick form may show a local AP before zmeshd has a profile to send.
+ * As in sync-local-wifi, even a disabled AC profile owns its named SSID. */
+function quick_wifi_source(uci, ssid, key, prefilled) {
+	let source = prefilled ? 'prefill' : (ssid == 'ZMesh' && !length(key) ? 'default' : 'mesh');
+	uci.foreach('zmesh', 'wlan_profile', (s) => {
+		if (length(trim('' + (s.ssid || ''))))
+			source = 'ac';
+	});
+	return source;
+}
+
 /* An ac_guard section goes before the list in global: keep both the same */
 function guard_acl(uci, mode, macs) {
 	uci.foreach('zmesh', 'ac_guard', (s) => {
@@ -307,6 +318,15 @@ function user_disabled_set(uci_z) {
 	return zu.load('zte_mesh') && zu.get('zte_mesh', 'global', 'user_disabled') == '1';
 }
 
+function clear_legacy_user_disabled() {
+	const cdir = getenv('ZMESH_UCI_CONFDIR');
+	const zu = cdir ? cursor(cdir) : cursor();
+	if (zu.load('zte_mesh') && zu.get('zte_mesh', 'global', 'user_disabled') != null) {
+		zu.delete('zte_mesh', 'global', 'user_disabled');
+		zu.commit('zte_mesh');
+	}
+}
+
 function clear_user_disabled(uci_z) {
 	const cdir = getenv('ZMESH_UCI_CONFDIR');
 	const uci = uci_z || (cdir ? cursor(cdir) : cursor());
@@ -317,11 +337,9 @@ function clear_user_disabled(uci_z) {
 		if (!uci_z)
 			uci.commit('zmesh');
 	}
-	const zu = cdir ? cursor(cdir) : cursor();
-	if (zu.load('zte_mesh') && zu.get('zte_mesh', 'global', 'user_disabled') != null) {
-		zu.delete('zte_mesh', 'global', 'user_disabled');
-		zu.commit('zte_mesh');
-	}
+	/* With a caller-owned cursor, defer the legacy write until its commit succeeds. */
+	if (!uci_z)
+		clear_legacy_user_disabled();
 }
 
 function woe_status() {
@@ -3369,6 +3387,7 @@ const methods = {
 			let key_val = read_passphrase(g);
 			let ssid_base = g.ssid || 'ZMesh';
 			let enc_base = g.encryption || 'sae-mixed';
+			let prefilled = false;
 			if (length(key_val) == 0 && (!g.ssid || g.ssid == 'ZMesh')) {
 				try {
 					uci.load('wireless');
@@ -3380,6 +3399,7 @@ const methods = {
 						}
 					});
 					if (found_ap) {
+						prefilled = true;
 						ssid_base = '' + found_ap.ssid;
 						if (found_ap.key && length('' + found_ap.key) >= 8)
 							key_val = '' + found_ap.key;
@@ -3445,6 +3465,7 @@ const methods = {
 				onboard_state: g.onboard_state || (g.enabled == '1' ? 'standalone' : 'unconfigured'),
 				fttr_cascade: g.fttr_cascade == '1',
 				wps_gate_1905: g.wps_gate_1905 != '0',
+				wifi_profile_source: quick_wifi_source(uci, ssid_base, key_val, prefilled),
 				ssid: ssid_base,
 				key: key_val,
 				encryption: enc_base,
@@ -3802,7 +3823,8 @@ const methods = {
 			}
 
 			uci.set('zmesh', 'global', 'enabled', want_en ? '1' : '0');
-			if (want_en && (!was_en || role == 'agent'))
+			const resume = want_en && (!was_en || role == 'agent');
+			if (resume)
 				clear_user_disabled(uci);
 			/*
 			 * Mesh switched off on an agent: enabled=0 role=agent alone is
@@ -3871,11 +3893,9 @@ const methods = {
 			if (p.guest_key != null)
 				uci.set('zmesh', 'global', 'guest_key', g_key);
 			/* Switched on, or another time chosen: it runs from now */
-			if (!guest_en || !guest_was || int(g_dur) != dur_was) {
+			const reset_guest = !guest_en || !guest_was || int(g_dur) != dur_was;
+			if (reset_guest)
 				uci.delete('zmesh', 'global', 'guest_until');
-				if (access('/var/run/zmesh/guest-end'))
-					unlink('/var/run/zmesh/guest-end');
-			}
 			uci.set('zmesh', 'global', 'guest_duration_hours', '' + int(g_dur));
 
 			if (type(p.extra_bss) == 'array') {
@@ -3914,7 +3934,12 @@ const methods = {
 				else
 					uci.delete('zmesh', 'global', 'band_5g_htmode');
 			}
-			uci.commit('zmesh');
+			if (!uci.commit('zmesh'))
+				return { ok: false, error: 'Mesh 设置保存失败' };
+			if (resume)
+				clear_legacy_user_disabled();
+			if (reset_guest && access('/var/run/zmesh/guest-end'))
+				unlink('/var/run/zmesh/guest-end');
 			if (want_en)
 				sync_local_wifi(true);
 			const running = ensure_zmeshd(want_en, want_en, ssid);
@@ -3931,7 +3956,8 @@ const methods = {
 			let warning = '';
 			if (want_en && role != 'agent' && length(bands_switched))
 				warning = join('；', switch_bands_direct(uci.get_all('zmesh', 'global'), bands_switched));
-			return { ok: true, enabled: want_en, service_running: running, warning };
+			return { ok: true, enabled: want_en, service_running: running, role, warning,
+			         wifi_profile_source: quick_wifi_source(uci, ssid, key, false) };
 		}
 	},
 
