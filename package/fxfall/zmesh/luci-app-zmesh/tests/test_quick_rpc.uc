@@ -42,6 +42,31 @@ function sent() {
 	return filter(split(trim(readfile(D + '/ctl.args') || ''), '\n'), (l) => index(l, 'node-action') == 0);
 }
 
+/* The native wireless page only receives the link decision. */
+function wifi_hint(extra, role, enabled) {
+	writefile(D + '/etc/zmesh', "config zmesh 'global'\n\toption enabled '" + (enabled ?? '1') +
+		"'\n\toption role '" + (role || 'controller') + "'\n\toption bridge 'test-hint'\n" + (extra || ''));
+	return m.get_wifi_hint.call({});
+}
+
+check(wifi_hint("option arch_mode 'zmesh_hybrid'\noption onboard_state 'standalone'\n"), { show: false }, 'wireless hint: untouched controller');
+check(wifi_hint("option arch_mode 'easymesh_std'\n"), { show: true }, 'wireless hint: EasyMesh selected');
+check(wifi_hint("option onboard_state 'configured'\n"), { show: true }, 'wireless hint: configured controller');
+check(wifi_hint("config node 'peer'\n"), { show: true }, 'wireless hint: adopted node');
+writefile(D + '/etc/zte_fttr', "config fttr 'global'\noption enabled '1'\n");
+check(wifi_hint(), { show: true }, 'wireless hint: FTTR master before profile setup');
+check(wifi_hint(null, 'main'), { show: true }, 'wireless hint: legacy controller');
+check(wifi_hint(null, 'controller', '0'), { show: false }, 'wireless hint: Mesh disabled');
+for (let role in [ 'master', 'auto', 'agent', 'slave', 'unknown' ])
+	check(wifi_hint(null, role), { show: false }, 'wireless hint: no controller link for ' + role);
+check(wifi_hint("option user_disabled '1'\n"), { show: false }, 'wireless hint: paused');
+check(wifi_hint("option fttr_slave '1'\n"), { show: false }, 'wireless hint: FTTR slave');
+check(wifi_hint("config wlan_profile 'ac'\noption enabled '0'\n"), { show: false }, 'wireless hint: AC owns Wi-Fi');
+writefile(D + '/etc/network', "config interface 'lan'\noption fttr_slave '1'\n");
+check(wifi_hint(), { show: false }, 'wireless hint: legacy FTTR slave');
+writefile(D + '/etc/network', '');
+writefile(D + '/etc/zte_fttr', '');
+
 /* 1. Guest Wi-Fi: only where the unit routes; the auto-off time starts again */
 conf();
 global.__router = false;

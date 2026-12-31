@@ -19,6 +19,12 @@ msgstr "网络拓扑"
 msgid "Wireless & Mesh"
 msgstr "无线与组网"
 
+msgid "Changes here apply to this device only. To change the Wi-Fi name or password for the whole Mesh, use Wireless & Mesh."
+msgstr "此处的修改只对本机生效。要修改整个 Mesh 的 Wi-Fi 名称或密码，请前往「Mesh 组网 → 无线与组网」。"
+
+msgid "Open Wireless & Mesh"
+msgstr "打开无线与组网"
+
 msgid "Nodes"
 msgstr "节点管理"
 

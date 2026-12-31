@@ -11,6 +11,12 @@ msgstr ""
 msgid "Wireless & Mesh"
 msgstr ""
 
+msgid "Changes here apply to this device only. To change the Wi-Fi name or password for the whole Mesh, use Wireless & Mesh."
+msgstr ""
+
+msgid "Open Wireless & Mesh"
+msgstr ""
+
 msgid "Nodes"
 msgstr ""
 

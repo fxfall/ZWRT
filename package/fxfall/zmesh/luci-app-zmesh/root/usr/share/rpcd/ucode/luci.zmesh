@@ -3200,6 +3200,26 @@ function read_roam_engine(g) {
 }
 
 const methods = {
+	/* Network → Wireless only needs a link decision, never the quick form.
+	 * A standalone controller is enabled even on an untouched installation.
+	 */
+	get_wifi_hint: {
+		call: function() {
+			const cdir = getenv('ZMESH_UCI_CONFDIR');
+			const uci = cdir ? cursor(cdir) : cursor();
+			if (uci.get('zmesh', 'global', 'enabled') != '1' ||
+			    !(uci.get('zmesh', 'global', 'role') in [ 'controller', 'main' ]) ||
+			    user_disabled_set(uci) || is_fttr_slave_local(uci) ||
+			    uci.get_first('zmesh', 'wlan_profile') != null)
+				return { show: false };
+
+			return { show: uci.get('zte_fttr', 'global', 'enabled') == '1' ||
+			              uci.get('zmesh', 'global', 'arch_mode') == 'easymesh_std' ||
+			              uci.get('zmesh', 'global', 'onboard_state') == 'configured' ||
+			              uci.get_first('zmesh', 'node') != null };
+		}
+	},
+
 	/*
 	 * High-frequency 5s polling endpoint:
 	 * Strictly redacts all Wi-Fi passphrases, extra BSS keys, and mesh_key/mesh_token.
