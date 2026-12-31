@@ -1863,16 +1863,18 @@ static long nnp_ctl_mesh_roam(struct nnp_ctl_state *ctl, void __user *argp)
 	fdb_spec.vid12 = req.vid & 0x0fffU;
 
 	mutex_lock(&priv->datapath_lock);
-	if (!flush_all)
+	if (!flush_all) {
 		nnp_l2_fdb_evict_mac_locked(vpriv, req.sta_mac,
 					    req.vid & 0x0fffU);
+		if (nnp_fttr_fdb_invalidate_mac_locked(vpriv, req.sta_mac,
+						       req.vid & 0x0fffU,
+						       req.vid == 0U))
+			flushed_fdb++;
+	}
 	if (vpriv->v2_drv && vpriv->v2_drv->fw_loaded) {
 		struct nnp_driver *drv = vpriv->v2_drv;
 
 		if (!flush_all) {
-			if (nnp_drv_fttr_node_del(drv, req.sta_mac,
-						  req.vid & 0x0fffU) == 0)
-				flushed_fdb++;
 			if (nnp_drv_l2_fdb_del(drv, &fdb_spec) == 0)
 				flushed_fdb++;
 		}

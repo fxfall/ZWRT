@@ -54,6 +54,9 @@ void nnp_wifi_notify_bridge_event(int primary_br_ifindex);
 void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv);
 void nnp_l2_fdb_evict_mac_locked(struct nnp_kmod_priv *vpriv,
 				 const u8 *dmac, u16 vid12);
+bool nnp_fttr_fdb_invalidate_mac_locked(struct nnp_kmod_priv *vpriv,
+					const u8 *mac, u16 vid12,
+					bool all_vids);
 void nnp_wifi_sync_l2_bridge_vports_locked(struct nnp_kmod_priv *vpriv,
 					   int primary_br_ifindex);
 void nnp_flow_offload_flush_wifi_peer_locked(struct nnp_kmod_priv *vpriv,
