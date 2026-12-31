@@ -13,7 +13,7 @@ src = parser.parse_args().source.resolve()
 kmod = (src / 'nnp_kmod.c').read_text(encoding='utf8')
 ctl = (src / 'nnp_ctl_cdev.c').read_text(encoding='utf8')
 state = (src / 'nnp_kmod.h').read_text(encoding='utf8')
-abi = (src / 'nnp_base_hw_abi.h').read_text(encoding='utf8')
+abi = (src / 'nnp_abi.h').read_text(encoding='utf8')
 uapi = (src / 'nnp_uapi.h').read_text(encoding='utf8')
 
 
