@@ -112,6 +112,47 @@ static void check_primary_slot(struct zmeshd_state *st, struct owrt_peer *p)
 	assert(!strstr(p->tx_buf, "SensorPass"));
 }
 
+/* The controller still has a main network, but it belongs to another
+ * group. Disabling the last assigned SSID must not push it to this node. */
+static void check_empty_group(struct zmeshd_state *st, struct owrt_peer *p,
+			      const char *flat, const char *grouped)
+{
+	static const char no_main[] =
+		"{\"profiles\":["
+		"{\"id\":\"other\",\"ssid\":\"Other\",\"passphrase\":\"OtherPass\"},"
+		"{\"id\":\"unused\",\"enabled\":false}],"
+		"\"groups\":[{\"id\":\"default\",\"profiles\":[\"unused\"]},"
+		"{\"id\":\"elsewhere\",\"profiles\":[\"other\"]}]}";
+	const struct zmesh_mod_host_api *h = &st->poll_host_api;
+	const struct zmesh_node_cred cred = { .host = "twin:ft" };
+	unsigned int mode;
+
+	for (mode = 0U; mode < 3U; ++mode) {
+		uint64_t now;
+
+		reload(st, grouped);
+		assert(p->pending_sync && p->pending_ac_vap);
+		assert(zmesh_mgmt_reload_json(st->mgmt, no_main, strlen(no_main)) == ZMESH_OK);
+		now = 10000ULL * st->mgmt->reload_count;
+		if (mode == 1U)
+			zmesh_reconcile_force(st, NULL, now);
+		else if (mode == 2U)
+			zmesh_mgmt_mark_node_reconnected(st->mgmt, st->nodes[0].al_mac);
+		zmesh_reconcile_tick(st, now);
+		assert(!p->pending_sync && !p->pending_ac_vap);
+		assert(!p->ac_vap_plan.vap_count);
+		assert(!p->ac_vap_plan.vaps[0].ssid[0] && !p->ac_vap_plan.vaps[1].passphrase[0]);
+		sync_ft(st, true, 0x1234);
+		assert(next_write_step(p, OWRT_STEP_IDLE) == OWRT_STEP_IDLE);
+		assert(!build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_SET_2G));
+		assert(!build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_SET_5G));
+		reload(st, flat);
+		assert(next_write_step(p, OWRT_STEP_IDLE) == OWRT_STEP_UCI_SET_2G);
+		assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_SET_5G));
+		assert(strstr(p->tx_buf, "\"ssid\":\"High\""));
+	}
+}
+
 /* If radio1 has no main wifi-iface yet, its primary network is an
  * outstanding UCI add. FT changes must not restart the guest/VLAN work. */
 static void check_pending_add(struct zmeshd_state *st, struct owrt_peer *p,
@@ -468,6 +509,7 @@ int main(void)
 	check_pair(p, h, 0x7777, 0x7777);
 	h->split_band = true;
 	check_primary_slot(st, p);
+	check_empty_group(st, p, flat, grouped);
 	check_pending_add(st, p, grouped, local);
 	check_inflight(st, p, flat, grouped);
 	wipe_peer(p);
