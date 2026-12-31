@@ -113,7 +113,7 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +obj-$(CONFIG_ZTE_ZX279132_FPGA_OLT) += zx279132-fpga-olt.o
 --- /dev/null
 +++ b/drivers/soc/zte/zx279132-fpga-olt.c
-@@ -0,0 +1,1020 @@
+@@ -0,0 +1,1246 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 Downstream FTTR SRAM FPGA Loader & 15-bit FPP SPI Interface
@@ -202,12 +202,26 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +};
 +static_assert(sizeof(struct zx132_fpga_kreq) == 16);
 +
++enum zx132_fpga_mode {
++	ZX132_MODE_OLT = 0,
++	ZX132_MODE_CRYPTO,
++	ZX132_MODE_STANDBY,
++};
++
++#define ZX132_CRYPTO_DEFAULT_FW		"zte/g7615_m4_dual.bin"
++#define ZX132_CRYPTO_EXP_SIZE		3825788U
++#define ZX132_XILINX_SYNC_WORD		0xaa995566U
++#define ZX132_XC7A100T_IDCODE_CMD	0x30018001U
++#define ZX132_XC7A100T_IDCODE_VAL	0x03631093U
++#define ZX132_CRYPTO_MAGIC_VER		0xa7e50004U
++
 +enum zx132_fpga_state {
 +	ZX132_FPGA_UNINITIALIZED = 0,
 +	ZX132_FPGA_MISSING_BITSTREAM,
 +	ZX132_FPGA_ABSENT_HW,
 +	ZX132_FPGA_LOAD_FAILED,
 +	ZX132_FPGA_READY,
++	ZX132_FPGA_STANDBY,
 +};
 +
 +struct zx132_fpga_fw_cand {
@@ -241,9 +255,11 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +	u8 tx_buf[8];
 +	u8 rx_buf[8];
 +
++	enum zx132_fpga_mode mode;
 +	enum zx132_fpga_state state;
 +	char vendor[16];
 +	char fw_name[48];
++	char crypto_fw_name[48];
 +	u32 version;
 +	u32 uid[3];
 +	int preferred_cand;
@@ -271,6 +287,8 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +		return "absent_hw";
 +	case ZX132_FPGA_LOAD_FAILED:
 +		return "load_failed";
++	case ZX132_FPGA_STANDBY:
++		return "standby";
 +	default:
 +		return "uninitialized";
 +	}
@@ -534,8 +552,115 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +	return ret;
 +}
 +
++static const char *zx132_fpga_mode_str(enum zx132_fpga_mode m)
++{
++	if (m == ZX132_MODE_CRYPTO)
++		return "crypto";
++	if (m == ZX132_MODE_STANDBY)
++		return "standby";
++	return "olt";
++}
++
++static int zx132_fpga_validate_crypto_fw(const struct firmware *fw)
++{
++	size_t lim, off, sync_off = (size_t)-1;
++
++	if (!fw || fw->size < 3820000U || fw->size > 3840000U || (fw->size & 3U))
++		return -EINVAL;
++	lim = min_t(size_t, fw->size, 512U);
++	for (off = 0U; off + 4U <= lim; off += 4U) {
++		if (get_unaligned_be32(&fw->data[off]) == ZX132_XILINX_SYNC_WORD) {
++			sync_off = off;
++			break;
++		}
++	}
++	if (sync_off == (size_t)-1)
++		return -EINVAL;
++	for (off = sync_off + 4U; off + 8U <= lim; off += 4U) {
++		if (get_unaligned_be32(&fw->data[off]) == ZX132_XC7A100T_IDCODE_CMD &&
++		    get_unaligned_be32(&fw->data[off + 4U]) == ZX132_XC7A100T_IDCODE_VAL)
++			return 0;
++	}
++	return -EINVAL;
++}
++
++static int zx132_fpga_load_crypto_locked(struct zx132_fpga_olt *priv)
++{
++	struct device *dev = &priv->spi->dev;
++	const char *fw_path = priv->crypto_fw_name[0] ?
++			      priv->crypto_fw_name : ZX132_CRYPTO_DEFAULT_FW;
++	const struct firmware *fw = NULL;
++	int ret;
++
++	priv->lease_armed = false;
++	priv->lease_expired = false;
++	priv->lease_owner = NULL;
++	priv->version = 0;
++	memset(priv->uid, 0, sizeof(priv->uid));
++
++	ret = request_firmware_direct(&fw, fw_path, dev);
++	if (ret) {
++		zx132_fpga_hold_reset_locked(priv);
++		strscpy(priv->vendor, "none", sizeof(priv->vendor));
++	strscpy(priv->crypto_fw_name, ZX132_CRYPTO_DEFAULT_FW,
++		sizeof(priv->crypto_fw_name));
++		priv->fw_name[0] = '\0';
++		priv->state = ZX132_FPGA_MISSING_BITSTREAM;
++		dev_warn(dev, "crypto bitstream %s not found (%d)\n", fw_path, ret);
++		return ret;
++	}
++
++	ret = zx132_fpga_validate_crypto_fw(fw);
++	if (ret) {
++		dev_err(dev, "rejecting crypto bitstream %s (size=%zu, bad XC7A100T header)\n",
++			fw_path, fw->size);
++		release_firmware(fw);
++		zx132_fpga_hold_reset_locked(priv);
++		priv->state = ZX132_FPGA_LOAD_FAILED;
++		return ret;
++	}
++
++	if (priv->reset)
++		gpiod_set_value_cansleep(priv->reset, 1);
++	gpiod_set_value_cansleep(priv->prog_b, 1);
++	usleep_range(10000, 12000);
++	if (priv->reset)
++		gpiod_set_value_cansleep(priv->reset, 0);
++	gpiod_set_value_cansleep(priv->prog_b, 0);
++	msleep(100);
++
++	ret = zx132_fpga_stream_bitstream_locked(priv, fw);
++	if (!ret) {
++		msleep(20);
++		strscpy(priv->vendor, "xilinx-xc7a100t", sizeof(priv->vendor));
++		strscpy(priv->fw_name, fw_path, sizeof(priv->fw_name));
++		priv->version = ZX132_CRYPTO_MAGIC_VER;
++		priv->uid[0] = ZX132_XC7A100T_IDCODE_VAL;
++		priv->state = ZX132_FPGA_READY;
++		dev_info(dev, "FPGA crypto accelerator ready (%s, %zu B, magic=0x%08x)\n",
++			 priv->fw_name, fw->size, priv->version);
++	} else {
++		zx132_fpga_hold_reset_locked(priv);
++		priv->state = ZX132_FPGA_LOAD_FAILED;
++	}
++
++	release_firmware(fw);
++	return ret;
++}
++
 +static int zx132_fpga_load_and_verify_locked(struct zx132_fpga_olt *priv)
 +{
++	if (priv->mode == ZX132_MODE_STANDBY) {
++		zx132_fpga_hold_reset_locked(priv);
++		strscpy(priv->vendor, "none", sizeof(priv->vendor));
++		priv->fw_name[0] = '\0';
++		priv->version = 0;
++		priv->state = ZX132_FPGA_STANDBY;
++		return 0;
++	}
++	if (priv->mode == ZX132_MODE_CRYPTO)
++		return zx132_fpga_load_crypto_locked(priv);
++
 +	bool found_any = false, saw_life = false;
 +	int n = ARRAY_SIZE(zx132_fpga_cands);
 +	int step, ret = -ENOENT;
@@ -563,6 +688,10 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +	priv->fw_name[0] = '\0';
 +
 +	if (!found_any) {
++		if (!zx132_fpga_load_crypto_locked(priv)) {
++			priv->mode = ZX132_MODE_CRYPTO;
++			return 0;
++		}
 +		priv->state = ZX132_FPGA_MISSING_BITSTREAM;
 +		dev_info(&priv->spi->dev,
 +			 "no FPGA bitstream in /lib/firmware/zte/, standing by\n");
@@ -648,6 +777,10 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +		return -EACCES;
 +
 +	mutex_lock(&priv->lock);
++	if (priv->mode != ZX132_MODE_OLT) {
++		mutex_unlock(&priv->lock);
++		return -EBUSY;
++	}
 +	if (priv->state != ZX132_FPGA_READY) {
 +		mutex_unlock(&priv->lock);
 +		return -ENODEV;
@@ -692,6 +825,10 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +		return -EINVAL;
 +
 +	mutex_lock(&priv->lock);
++	if (priv->mode != ZX132_MODE_OLT) {
++		mutex_unlock(&priv->lock);
++		return -EBUSY;
++	}
 +	if (priv->state != ZX132_FPGA_READY) {
 +		mutex_unlock(&priv->lock);
 +		return -ENODEV;
@@ -817,6 +954,10 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +	int ret;
 +
 +	mutex_lock(&priv->lock);
++	if (priv->mode != ZX132_MODE_OLT) {
++		mutex_unlock(&priv->lock);
++		return -EBUSY;
++	}
 +	if (priv->state != ZX132_FPGA_READY) {
 +		mutex_unlock(&priv->lock);
 +		return -ENODEV;
@@ -856,8 +997,93 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +}
 +static DEVICE_ATTR_WO(fpga_reload);
 +
++static ssize_t fpga_mode_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct zx132_fpga_olt *priv = dev_get_drvdata(dev);
++	enum zx132_fpga_mode m;
++
++	mutex_lock(&priv->lock);
++	m = priv->mode;
++	mutex_unlock(&priv->lock);
++	return sysfs_emit(buf, "%s\n", zx132_fpga_mode_str(m));
++}
++
++static ssize_t fpga_mode_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct zx132_fpga_olt *priv = dev_get_drvdata(dev);
++	enum zx132_fpga_mode target;
++	int ret;
++
++	if (sysfs_streq(buf, "olt"))
++		target = ZX132_MODE_OLT;
++	else if (sysfs_streq(buf, "crypto"))
++		target = ZX132_MODE_CRYPTO;
++	else if (sysfs_streq(buf, "standby"))
++		target = ZX132_MODE_STANDBY;
++	else
++		return -EINVAL;
++
++	cancel_delayed_work_sync(&priv->lease_work);
++	mutex_lock(&priv->lock);
++	if (priv->mode == ZX132_MODE_OLT && target != ZX132_MODE_OLT &&
++	    priv->state == ZX132_FPGA_READY)
++		(void)zx132_fpga_force_laser_off_locked(priv, NULL);
++	priv->mode = target;
++	ret = zx132_fpga_load_and_verify_locked(priv);
++	mutex_unlock(&priv->lock);
++	return ret ? ret : (ssize_t)count;
++}
++static DEVICE_ATTR_RW(fpga_mode);
++
++static ssize_t fpga_firmware_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct zx132_fpga_olt *priv = dev_get_drvdata(dev);
++	char fw[48];
++
++	mutex_lock(&priv->lock);
++	strscpy(fw, priv->fw_name[0] ? priv->fw_name : "none", sizeof(fw));
++	mutex_unlock(&priv->lock);
++	return sysfs_emit(buf, "%s\n", fw);
++}
++
++static ssize_t fpga_firmware_store(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct zx132_fpga_olt *priv = dev_get_drvdata(dev);
++	char clean[48];
++	size_t i, n = count;
++
++	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
++		n--;
++	if (n < 5 || n >= sizeof(clean) || strncmp(buf, "zte/", 4) != 0)
++		return -EINVAL;
++	for (i = 0; i < n; i++) {
++		char c = buf[i];
++		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++		      (c >= '0' && c <= '9') || c == '.' || c == '_' ||
++		      c == '-' || c == '/'))
++			return -EINVAL;
++	}
++	if (strstr(buf, ".."))
++		return -EINVAL;
++	memcpy(clean, buf, n);
++	clean[n] = '\0';
++	mutex_lock(&priv->lock);
++	strscpy(priv->crypto_fw_name, clean, sizeof(priv->crypto_fw_name));
++	mutex_unlock(&priv->lock);
++	return (ssize_t)count;
++}
++static DEVICE_ATTR_RW(fpga_firmware);
++
 +static struct attribute *zx132_fpga_attrs[] = {
 +	&dev_attr_olt_type.attr,
++	&dev_attr_fpga_mode.attr,
++	&dev_attr_fpga_firmware.attr,
 +	&dev_attr_fpga_state.attr,
 +	&dev_attr_fpga_vendor.attr,
 +	&dev_attr_fpga_version.attr,
@@ -1055,7 +1281,7 @@ HX5-FM1Pro, G100), completely decoupled from ZX279201:
 +	cancel_delayed_work_sync(&priv->lease_work);
 +
 +	mutex_lock(&priv->lock);
-+	if (priv->state == ZX132_FPGA_READY)
++	if (priv->mode == ZX132_MODE_OLT && priv->state == ZX132_FPGA_READY)
 +		(void)zx132_fpga_force_laser_off_locked(priv, NULL);
 +	priv->state = ZX132_FPGA_UNINITIALIZED;
 +	zx132_fpga_hold_reset_locked(priv);

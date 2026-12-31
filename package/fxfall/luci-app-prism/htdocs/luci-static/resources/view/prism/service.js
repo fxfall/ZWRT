@@ -35,6 +35,20 @@ function secStatus(st, sec, detail) {
 	return api.badge('notice', label);
 }
 
+function fpgaStatus(st, detail) {
+	var pol = (st && st.fpga_offload) || uci.get('prism', 'config', 'fpga_offload') || 'auto';
+	var ifc = (st && st.fpga_iface) || uci.get('prism', 'config', 'fpga_iface') || 'fpga0';
+	if (st.npu_offload === false || pol === '0' || pol === 'off' || pol === 'false' || pol === 'disabled')
+		return api.badge('neutral', _('FPGA 已关闭'));
+	if (st && st.fpga_ready) {
+		var tag = (pol === 'all' || pol === '2') ? _('FPGA 全量卸载') : _('FPGA 双擎协同');
+		return api.badge('success', detail ? (tag + ' (' + ifc + ')') : tag);
+	}
+	if (st && st.fpga_mode && st.fpga_mode !== 'unavailable')
+		return api.badge('neutral', 'FPGA: ' + st.fpga_mode);
+	return null;
+}
+
 function modeLabel(mode) {
 	if (mode === 'global')
 		return _('全局转发 (Global)');
@@ -273,6 +287,15 @@ return view.extend({
 			return ['0', 'off', 'false', 'no', 'disabled'].includes(value) ? '0' : '1';
 		};
 
+		var fpgaOffloadValue = function() {
+			var v = uci.get('prism', 'config', 'fpga_offload');
+			if (v === '0' || v === 'off' || v === 'false' || v === 'disabled')
+				return '0';
+			if (v === '2' || v === 'all' || v === 'prefer')
+				return 'all';
+			return 'auto';
+		};
+
 		var bindFlag = function(option) {
 			option.rmempty = false;
 			option.load = function() { return flagValue(option.option); };
@@ -289,6 +312,8 @@ return view.extend({
 				hw: {
 					npu_offload: npuWidget ? npuWidget.getValue() : flagValue('npu_offload'),
 					sec_offload: flagValue('sec_offload'),
+					fpga_offload: fpgaOffloadValue(),
+					fpga_iface: uci.get('prism', 'config', 'fpga_iface') || '',
 					ppu_dport: flagValue('ppu_dport'),
 					dl_direct: flagValue('dl_direct'),
 					sqm_tunnel_qos: flagValue('sqm_tunnel_qos'),
@@ -353,6 +378,7 @@ return view.extend({
 						E('span', {}, _('Direct-HT 条目: ') + (tv2.direct_ht_entries || 0) +
 							_(' (命中 ') + (tv2.rx_direct_ht_hits || 0) + _(') ｜ ')),
 						secStatus(st, sec, true),
+						fpgaStatus(st, true) || '',
 						flushBtn
 					])
 				])
@@ -370,6 +396,23 @@ return view.extend({
 				_('总开关开启时，可单独关闭 SEC 和 kTLS 发送加速，保留 NPU 分流与 TUN 快速路径。需要支持此选项的核心。'));
 			ho.rmempty = false;
 			ho.default = '1';
+
+			ho = hs.option(form.ListValue, 'fpga_offload', _('Artix-7 FPGA Mode B 密码协处理策略 (G7615v1)'),
+				_('协同模式下 ChaCha20-Poly1305 全程由 FPGA 硬件加速，AES-GCM 在 SEC 与 FPGA 双擎间自动协同；全卸载模式下 128..1840B 数据包优先走 FPGA。'));
+			ho.value('auto', _('智能双擎协同 (ChaCha20 走 FPGA + AES 双擎溢出)'));
+			ho.value('all', _('FPGA 优先全卸载 (ChaCha20 + AES-128/256 优先走 FPGA)'));
+			ho.value('0', _('关闭 FPGA 代理协处理'));
+			ho.default = 'auto';
+
+			ho = hs.option(form.Value, 'fpga_iface', _('FPGA Mode B 内部 2.5G 接口名称 (可选)'));
+			ho.placeholder = 'fpga0';
+			ho.optional = true;
+			ho.validate = function(section_id, value) {
+				var dev = String(value ?? '').trim();
+				return !dev || (dev !== '.' && dev !== '..' && /^[A-Za-z0-9._-]{1,15}$/.test(dev))
+					? true
+					: _('请输入有效的接口名（1-15 个字母、数字或 ._-，不能为 . 或 ..）');
+			};
 
 			ho = hs.option(form.Flag, 'ppu_dport', _('启用 PPU SDT 0x4e 双协议端口位图预筛 (16 KiB ERAM)'));
 			ho.rmempty = false;
@@ -433,6 +476,10 @@ return view.extend({
 							['npu_offload', 'sec_offload', 'ppu_dport', 'dl_direct', 'sqm_tunnel_qos', 'ktls_tx'].forEach(function(key) {
 								writeOption(key, d[key]);
 							});
+							var nextFpga = String(d.fpga_offload || 'auto').trim() || 'auto';
+							if (nextFpga !== fpgaOffloadValue() || (uci.get('prism', 'config', 'fpga_offload') != null && uci.get('prism', 'config', 'fpga_offload') !== nextFpga))
+								writeOption('fpga_offload', nextFpga);
+							writeOption('fpga_iface', String(d.fpga_iface || '').trim());
 							writeOption('xfrmi_dev', String(d.xfrmi_dev || '').trim());
 							writeOption('xfrmi_if_id', String(d.xfrmi_if_id || '').trim());
 							recordForm(hs, edited);
@@ -503,6 +550,7 @@ return view.extend({
 					: api.badge('neutral', _('软件标准转发')));
 
 			var secBadge = secStatus(st, sec, false);
+			var fpgaBadge = fpgaStatus(st, false);
 
 			var dashLink = E('a', {
 				'class': 'btn cbi-button cbi-button-action',
@@ -544,6 +592,7 @@ return view.extend({
 						dpBadge,
 						npuBadge,
 						secBadge,
+						fpgaBadge || '',
 						aclSummaryBadge(st)
 					])
 				]),

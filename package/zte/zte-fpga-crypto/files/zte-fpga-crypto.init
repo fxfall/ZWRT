@@ -1,0 +1,172 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: MIT
+
+START=93
+STOP=16
+USE_PROCD=1
+
+FPGA_SYSFS="/sys/class/misc/peripheral/device"
+RUN_DIR="/var/run/zte-fpga"
+MODEA_SCRIPT="/usr/libexec/zte-fpga-crypto/modea-npu-setup.sh"
+FPGACTL="/usr/sbin/fpgactl"
+
+short_sleep() {
+	sleep 0.2 2>/dev/null || sleep 1
+}
+
+fpga_hw_present() {
+	[ -d "$FPGA_SYSFS" ] && [ -e "$FPGA_SYSFS/fpga_mode" ] && return 0
+	[ -d /sys/class/net/fpga0 ] && return 0
+	return 1
+}
+
+
+enable_smp_rps_rfs() {
+	local ncpu mask rxq txq dev
+	ncpu="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+	[ -w /proc/sys/net/core/rmem_max ] && echo 4194304 > /proc/sys/net/core/rmem_max 2>/dev/null || true
+	[ -w /proc/sys/net/core/wmem_max ] && echo 4194304 > /proc/sys/net/core/wmem_max 2>/dev/null || true
+	[ -w /proc/sys/net/core/netdev_max_backlog ] && echo 8192 > /proc/sys/net/core/netdev_max_backlog 2>/dev/null || true
+	[ -w /proc/sys/net/ipv4/tcp_rmem ] && echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true
+	[ -w /proc/sys/net/ipv4/tcp_wmem ] && echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
+	if command -v ethtool >/dev/null 2>&1; then
+		for dev in lan1 lan2 lan3 lan4 br-lan; do
+			[ -d "/sys/class/net/$dev" ] || continue
+			ethtool -K "$dev" gro on gso on 2>/dev/null || true
+		done
+	fi
+	[ "$ncpu" -le 1 ] && return 0
+	mask="$(printf '%x' $(( (1 << ncpu) - 1 )))"
+	[ -w /proc/sys/net/core/rps_sock_flow_entries ] && echo 8192 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+	for rxq in /sys/class/net/*/queues/rx-*; do
+		[ -d "$rxq" ] || continue
+		case "$rxq" in */lo/*) continue ;; esac
+		[ -w "$rxq/rps_cpus" ] && echo "$mask" > "$rxq/rps_cpus" 2>/dev/null || true
+		[ -w "$rxq/rps_flow_cnt" ] && echo 1024 > "$rxq/rps_flow_cnt" 2>/dev/null || true
+	done
+	for txq in /sys/class/net/*/queues/tx-*; do
+		[ -d "$txq" ] || continue
+		case "$txq" in */lo/*) continue ;; esac
+		[ -w "$txq/xps_cpus" ] && echo "$mask" > "$txq/xps_cpus" 2>/dev/null || true
+	done
+}
+
+quiesce_fttr_if_needed() {
+	local fttr_en
+	fttr_en="$(uci -q get zte_fttr.global.enabled 2>/dev/null || echo 0)"
+	if [ "$fttr_en" = "1" ]; then
+		logger -t zte-fpga "stopping conflicting zte-fttrd before activating FPGA crypto mode"
+		uci -q set zte_fttr.global.enabled='0'
+		uci -q commit zte_fttr || true
+	fi
+	if [ -x /etc/init.d/zte-fttrd ]; then
+		/etc/init.d/zte-fttrd stop >/dev/null 2>&1 || true
+	fi
+}
+
+apply_fpga_runtime() {
+	local force_reload="${1:-0}"
+	local enabled iface mtu fpga_mac fw mode_a mode_b qos boot_kat cur_mode cur_st i ctrl_val
+
+	config_load zte_fpga
+	config_get_bool enabled main enabled 1
+	config_get iface main iface "fpga0"
+	config_get mtu main mtu "1966"
+	config_get fpga_mac main fpga_mac "02:a7:e5:00:00:01"
+	config_get fw main firmware "zte/g7615_m4_dual.bin"
+	config_get_bool mode_a main mode_a 1
+	config_get_bool mode_b main mode_b 1
+	config_get qos main qos "rr"
+	config_get_bool boot_kat main boot_kat 1
+
+	mkdir -p "$RUN_DIR"
+	if [ "$enabled" -ne 1 ]; then
+		[ -x "$MODEA_SCRIPT" ] && "$MODEA_SCRIPT" down >/dev/null 2>&1 || true
+		[ -d "/sys/class/net/$iface" ] && ip link set dev "$iface" down >/dev/null 2>&1 || true
+		if [ -w "$FPGA_SYSFS/fpga_mode" ]; then
+			cur_mode="$(cat "$FPGA_SYSFS/fpga_mode" 2>/dev/null || echo "")"
+			[ "$cur_mode" = "crypto" ] && printf 'standby\n' > "$FPGA_SYSFS/fpga_mode" 2>/dev/null || true
+		fi
+		return 0
+	fi
+
+	quiesce_fttr_if_needed
+	if [ -w "$FPGA_SYSFS/fpga_firmware" ] && [ -n "$fw" ]; then
+		printf '%s\n' "$fw" > "$FPGA_SYSFS/fpga_firmware" 2>/dev/null || true
+	fi
+	if [ -w "$FPGA_SYSFS/fpga_mode" ]; then
+		cur_mode="$(cat "$FPGA_SYSFS/fpga_mode" 2>/dev/null || echo "")"
+		cur_st="$(cat "$FPGA_SYSFS/fpga_state" 2>/dev/null || echo "")"
+		if [ "$force_reload" = "1" ] || [ "$cur_mode" != "crypto" ] || [ "$cur_st" != "ready" ]; then
+			[ -d "/sys/class/net/$iface" ] && ip link set dev "$iface" down >/dev/null 2>&1 || true
+			[ "$cur_mode" = "crypto" ] && printf 'standby\n' > "$FPGA_SYSFS/fpga_mode" 2>/dev/null || true
+			if ! printf 'crypto\n' > "$FPGA_SYSFS/fpga_mode" 2>/dev/null; then
+				logger -t zte-fpga -p daemon.err "failed to load FPGA crypto bitstream ($fw)"
+				return 1
+			fi
+		fi
+	fi
+
+	if [ ! -d "/sys/class/net/$iface" ]; then
+		logger -t zte-fpga -p daemon.err "netdev $iface not found"
+		return 1
+	fi
+	ip link set dev "$iface" mtu "$mtu" up >/dev/null 2>&1 || ip link set dev "$iface" up >/dev/null 2>&1
+
+	i=0
+	while [ "$i" -lt 20 ]; do
+		[ "$(cat "/sys/class/net/$iface/carrier" 2>/dev/null || echo 0)" = "1" ] && break
+		short_sleep
+		i=$((i + 1))
+	done
+
+	ctrl_val=3
+	[ "$mode_b" -eq 1 ] && ctrl_val=$((ctrl_val | 4))
+	[ "$mode_a" -eq 1 ] && ctrl_val=$((ctrl_val | 8))
+	[ "$qos" = "modea" ] && ctrl_val=$((ctrl_val | 16))
+	"$FPGACTL" --iface "$iface" --dst-mac "$fpga_mac" write 0x0004 "$(printf '0x%02x' "$ctrl_val")" >/dev/null 2>&1 || true
+
+	if [ "$boot_kat" -eq 1 ]; then
+		"$FPGACTL" --iface "$iface" --dst-mac "$fpga_mac" kat-json > "$RUN_DIR/last_kat.json" 2>/dev/null || true
+	fi
+
+	if [ -x "$MODEA_SCRIPT" ]; then
+		if [ "$mode_a" -eq 1 ]; then
+			"$MODEA_SCRIPT" sync >/dev/null 2>&1 || true
+		else
+			"$MODEA_SCRIPT" down >/dev/null 2>&1 || true
+		fi
+	fi
+	enable_smp_rps_rfs
+	logger -t zte-fpga "FPGA crypto accelerator active on $iface (mode_a=$mode_a mode_b=$mode_b qos=$qos)"
+	return 0
+}
+
+EXTRA_COMMANDS="reload_bitstream"
+EXTRA_HELP="	reload_bitstream	Force reload XC7A100T bitstream and re-apply peers"
+
+reload_bitstream() {
+	apply_fpga_runtime 1
+}
+
+start_service() {
+	fpga_hw_present || return 0
+	apply_fpga_runtime 0
+}
+
+stop_service() {
+	local iface
+	fpga_hw_present || return 0
+	[ -x "$MODEA_SCRIPT" ] && "$MODEA_SCRIPT" down >/dev/null 2>&1 || true
+	iface="$(uci -q get zte_fpga.main.iface 2>/dev/null || echo fpga0)"
+	[ -d "/sys/class/net/$iface" ] && ip link set dev "$iface" down >/dev/null 2>&1 || true
+}
+
+reload_service() {
+	fpga_hw_present || return 0
+	apply_fpga_runtime 0
+}
+
+service_triggers() {
+	procd_add_reload_trigger "zte_fpga"
+}

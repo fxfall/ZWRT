@@ -470,6 +470,7 @@ struct nnp_netdev_priv {
 	bool is_primary_xmac;
 	bool is_pon_port;
 	u16 companion_tpid; /* 0=normal, 0x0703=lan1, 0x0701=mini-olt, 0x0702=fttr0 */
+	bool is_comp_raw;   /* true for raw Ethernet fpga0 on dedicated comp_own_xmac */
 };
 
 enum nnp_combo_media {
@@ -515,6 +516,7 @@ struct nnp_priv {
 	phy_interface_t companion_lan_phy_mode;
 	struct net_device *companion_miniolt_ndev;
 	struct net_device *companion_fttr_ndev;
+	struct net_device *companion_fpga_ndev;
 
 	/* Primary XMAC0/1 + XPCS + Uni-SerDes + phylink (`lan1` on SG350H, `eth0` on G100) */
 	u32 primary_xmac_idx;

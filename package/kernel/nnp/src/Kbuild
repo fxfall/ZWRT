@@ -5,6 +5,7 @@ nnp-objs := \
 	nnp_kmod.o \
 	nnp_ext_hooks.o \
 	nnp_ctl_cdev.o \
+	nnp_fpga_accel.o \
 	nnp_wifi_accel.o \
 	nnp_flow_offload.o \
 	nnp_xlate_offload.o \
@@ -29,6 +30,7 @@ nnp-objs := \
 CFLAGS_nnp_kmod.o += -fstack-usage
 CFLAGS_nnp_ext_hooks.o += -fstack-usage
 CFLAGS_nnp_ctl_cdev.o += -fstack-usage
+CFLAGS_nnp_fpga_accel.o += -fstack-usage
 CFLAGS_nnp_wifi_accel.o += -fstack-usage
 CFLAGS_nnp_flow_offload.o += -fstack-usage
 CFLAGS_nnp_xlate_offload.o += -fstack-usage

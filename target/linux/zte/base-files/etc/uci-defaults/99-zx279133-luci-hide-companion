@@ -37,6 +37,8 @@ add_ignore_pattern() {
 # ZX279132 boards, parent is external lan1 (2.5G) or eth0 (G100 10G SFP+).
 if [ ! -e "$NPPT_DT/zte,companion-pcs-handle" ]; then
 	add_ignore_pattern "^${parent}\$"
+else
+	add_ignore_pattern "^fpga0\$"
 fi
 if [ -e "$NPPT_DT/zte,companion-miniolt" ]; then
 	add_ignore_pattern "^mini-olt\$"

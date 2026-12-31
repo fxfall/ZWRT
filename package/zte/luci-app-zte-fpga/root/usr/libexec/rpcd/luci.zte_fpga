@@ -1,0 +1,119 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# rpcd ubus backend for luci-app-zte-fpga
+
+umask 077
+
+if [ "$1" = "list" ]; then
+	cat <<'EOF'
+{
+	"status": {},
+	"kat": {},
+	"action": { "name": "str" },
+	"diag": {},
+	"logs": { "lines": 100 }
+}
+EOF
+	exit 0
+fi
+
+. /usr/share/libubox/jshn.sh
+
+FPGACTL="/usr/sbin/fpgactl"
+INITD="/etc/init.d/zte-fpga-crypto"
+MODEA_SH="/usr/libexec/zte-fpga-crypto/modea-npu-setup.sh"
+RUN_DIR="/var/run/zte-fpga"
+
+read_input_json() {
+	local tmp
+	tmp="$(mktemp /tmp/fpga_rpc.XXXXXX 2>/dev/null || true)"
+	[ -n "$tmp" ] || return 0
+	cat > "$tmp" 2>/dev/null || true
+	[ -s "$tmp" ] && json_load_file "$tmp" 2>/dev/null || true
+	rm -f "$tmp"
+}
+
+load_cfg() {
+	CFG_EN="$(uci -q get zte_fpga.main.enabled 2>/dev/null || echo 1)"
+	CFG_IF="$(uci -q get zte_fpga.main.iface 2>/dev/null || echo fpga0)"
+	CFG_MAC="$(uci -q get zte_fpga.main.fpga_mac 2>/dev/null || echo 02:a7:e5:00:00:01)"
+	FTTR_EN="$(uci -q get zte_fttr.global.enabled 2>/dev/null || echo 0)"
+}
+
+case "$1" in
+	call)
+		load_cfg
+		mkdir -p "$RUN_DIR"
+		case "$2" in
+			status)
+				hw_json="$("$FPGACTL" --iface "$CFG_IF" --dst-mac "$CFG_MAC" status-json 2>/dev/null || echo '{}')"
+				kat_json="null"
+				[ -s "$RUN_DIR/last_kat.json" ] && kat_json="$(cat "$RUN_DIR/last_kat.json" 2>/dev/null || echo 'null')"
+				ft_loaded="false"
+				nft list table inet fpga_modea >/dev/null 2>&1 && ft_loaded="true"
+				prism_up="false"
+				pgrep -f "/var/run/prism/config" >/dev/null 2>&1 && prism_up="true"
+				svc_en="false"
+				[ "$CFG_EN" = "1" ] && svc_en="true"
+				fttr_on="false"
+				[ "$FTTR_EN" = "1" ] && fttr_on="true"
+				printf '{"ok":true,"enabled":%s,"fttr_enabled":%s,"npu_flowtable_active":%s,"prism_running":%s,"hw":%s,"last_kat":%s}\n' \
+					"$svc_en" "$fttr_on" "$ft_loaded" "$prism_up" "$hw_json" "$kat_json"
+				;;
+			kat)
+				out="$("$FPGACTL" --iface "$CFG_IF" --dst-mac "$CFG_MAC" kat-json 2>/dev/null || echo '{"ok":false,"error":"kat failed"}')"
+				printf '%s\n' "$out" > "$RUN_DIR/last_kat.json"
+				printf '%s\n' "$out"
+				;;
+			action)
+				read_input_json
+				json_get_var act name
+				json_cleanup
+				rc=0
+				case "$act" in
+					start|restart)
+						uci -q set zte_fpga.main.enabled='1' && uci -q commit zte_fpga || true
+						"$INITD" restart >/dev/null 2>&1 || rc=1
+						;;
+					stop)
+						uci -q set zte_fpga.main.enabled='0' && uci -q commit zte_fpga || true
+						"$INITD" reload >/dev/null 2>&1 || rc=1
+						;;
+					reload_bitstream)
+						"$INITD" reload_bitstream >/dev/null 2>&1 || rc=1
+						;;
+					clear_stats)
+						"$FPGACTL" --iface "$CFG_IF" --dst-mac "$CFG_MAC" clear-stats >/dev/null 2>&1 || rc=1
+						;;
+					sync_modea)
+						"$MODEA_SH" sync >/dev/null 2>&1 || rc=1
+						;;
+					*)
+						printf '{"ok":false,"error":"unknown action"}\n'
+						exit 0
+						;;
+				esac
+				printf '{"ok":%s,"action":"%s"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )" "$act"
+				;;
+			diag)
+				dout="$(
+					echo '=== FPGA Sysfs State ==='
+					for a in olt_type fpga_mode fpga_state fpga_vendor fpga_firmware fpga_version; do
+						[ -r "/sys/class/misc/peripheral/device/$a" ] && printf '%-15s: %s\n' "$a" "$(cat "/sys/class/misc/peripheral/device/$a" 2>/dev/null)"
+					done
+					printf '\n=== Netdev Status ===\n'
+					ip -d -s link show "$CFG_IF" 2>&1 || true
+					printf '\n=== FPGA Control & Telemetry Registers ===\n'
+					"$FPGACTL" --iface "$CFG_IF" --dst-mac "$CFG_MAC" stats 2>&1 || echo '(FPGA management plane offline)'
+					printf '\n=== Mode A NPU Flowtable (inet fpga_modea) ===\n'
+					nft list table inet fpga_modea 2>&1 || echo '(table inet fpga_modea not active)'
+				)"
+				json_init; json_add_boolean ok 1; json_add_string diag "$dout"; json_dump; echo ""
+				;;
+			logs)
+				lout="$(logread 2>/dev/null | grep -Ei 'zte-fpga|fpga|xmac0|zx279132-fpga' | tail -n 120 || true)"
+				json_init; json_add_boolean ok 1; json_add_string logs "$lout"; json_dump; echo ""
+				;;
+		esac
+		;;
+esac

@@ -1,0 +1,24 @@
+{
+	"luci-app-zte-fpga": {
+		"description": "Grant access to ZX279132 Artix-7 FPGA Crypto Accelerator",
+		"read": {
+			"ubus": {
+				"luci.zte_fpga": [
+					"status",
+					"diag",
+					"logs"
+				]
+			},
+			"uci": [ "zte_fpga", "zte_fttr" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.zte_fpga": [
+					"action",
+					"kat"
+				]
+			},
+			"uci": [ "zte_fpga", "zte_fttr" ]
+		}
+	}
+}

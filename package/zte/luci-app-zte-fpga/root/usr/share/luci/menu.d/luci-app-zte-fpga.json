@@ -1,0 +1,37 @@
+{
+	"admin/services/zte-fpga": {
+		"title": "FPGA 硬件加速",
+		"order": 59,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-zte-fpga" ],
+			"uci": { "zte_fpga": true }
+		}
+	},
+	"admin/services/zte-fpga/overview": {
+		"title": "状态与基本设置",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "zte-fpga/overview"
+		}
+	},
+	"admin/services/zte-fpga/peers": {
+		"title": "极速硬件隧道",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "zte-fpga/peers"
+		}
+	},
+	"admin/services/zte-fpga/diag": {
+		"title": "硬件自检与诊断",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "zte-fpga/diag"
+		}
+	}
+}

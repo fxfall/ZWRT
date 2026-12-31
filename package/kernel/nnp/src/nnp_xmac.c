@@ -1608,6 +1608,17 @@ static int nnp_comp_xmac_hw_bringup_locked(struct nnp_priv *priv)
 		priv->comp_xpcs_runtime_held = true;
 	}
 
+	nnp_comp_xmac_set_enabled(priv, false);
+	gate = nnp_nppt_gate_get(priv, NNP_NPPT_GATE_SOPC);
+	writel(0U, priv->nppt_base + nnp_comp_xmac_sopc_send_reg(priv));
+
+	if (priv->comp_serdes && priv->comp_serdes_powered &&
+	    !(readl(priv->nppt_base + NNP_GLB_LINK_STATUS) &
+	      BIT(priv->comp_xmac_idx))) {
+		(void)phy_power_off(priv->comp_serdes);
+		priv->comp_serdes_powered = false;
+		usleep_range(2000, 2500);
+	}
 	if (priv->comp_serdes && !priv->comp_serdes_powered) {
 		ret = phy_set_mode_ext(priv->comp_serdes, PHY_MODE_ETHERNET,
 				       PHY_INTERFACE_MODE_2500BASEX);
@@ -1617,13 +1628,20 @@ static int nnp_comp_xmac_hw_bringup_locked(struct nnp_priv *priv)
 			priv->comp_serdes_powered = true;
 			usleep_range(2000, 2500);
 		} else if (ret != -ETIMEDOUT) {
-			return ret;
+			goto out_gate;
 		}
 	}
 
-	nnp_comp_xmac_set_enabled(priv, false);
-	gate = nnp_nppt_gate_get(priv, NNP_NPPT_GATE_SOPC);
-	writel(0U, priv->nppt_base + nnp_comp_xmac_sopc_send_reg(priv));
+	if (readl_poll_timeout_atomic(
+		    priv->nppt_base + nnp_comp_xmac_sopc_ready_reg(priv),
+		    val, val & BIT(0), 1, 80)) {
+		usleep_range(4300, 4450);
+		writel(1U, priv->nppt_base + nnp_comp_xmac_sopc_send_reg(priv));
+		(void)readl(priv->nppt_base + nnp_comp_xmac_sopc_send_reg(priv));
+		udelay(10);
+		writel(0U, priv->nppt_base + nnp_comp_xmac_sopc_send_reg(priv));
+		(void)readl(priv->nppt_base + nnp_comp_xmac_sopc_send_reg(priv));
+	}
 
 	val = readl(reset);
 	writel(val & ~mask, reset);
@@ -1651,6 +1669,24 @@ static int nnp_comp_xmac_hw_bringup_locked(struct nnp_priv *priv)
 	writel(readl(xmac + NNP_XMAC_RX_FLOW) & ~NNP_XMAC_RX_FLOW_EN,
 	       xmac + NNP_XMAC_RX_FLOW);
 
+	if (priv->comp_serdes && priv->comp_serdes_powered) {
+		u32 lbit = BIT(priv->comp_xmac_idx);
+
+		(void)readl_poll_timeout(priv->nppt_base + NNP_GLB_LINK_STATUS,
+					 val, val & lbit, 1000, 50000);
+		if (!(val & lbit)) {
+			(void)phy_power_off(priv->comp_serdes);
+			priv->comp_serdes_powered = false;
+			usleep_range(2000, 2500);
+			if (!phy_power_on(priv->comp_serdes)) {
+				priv->comp_serdes_powered = true;
+				(void)readl_poll_timeout(
+					priv->nppt_base + NNP_GLB_LINK_STATUS,
+					val, val & lbit, 1000, 150000);
+			}
+		}
+	}
+
 	val = readl(priv->nppt_base + NNP_SOPC_DUPLEX_REG);
 	writel(val & ~nnp_comp_xmac_sopc_duplex_bit(priv),
 	       priv->nppt_base + NNP_SOPC_DUPLEX_REG);
@@ -1673,7 +1709,7 @@ static void nnp_comp_xmac_link_work_fn(struct work_struct *work)
 	struct nnp_priv *priv =
 		container_of(to_delayed_work(work), struct nnp_priv,
 			     comp_link_work);
-	struct net_device *fdev;
+	struct net_device *fdev, *gdev;
 	u32 link_bit;
 	bool up, prev, flush = false;
 
@@ -1685,7 +1721,7 @@ static void nnp_comp_xmac_link_work_fn(struct work_struct *work)
 
 	link_bit = BIT(priv->comp_xmac_idx);
 	up = (readl(priv->nppt_base + NNP_GLB_LINK_STATUS) & link_bit) != 0U;
-	if (!up && priv->comp_serdes && !priv->comp_serdes_powered) {
+	if (!up && priv->comp_serdes) {
 		(void)nnp_comp_xmac_hw_bringup_locked(priv);
 		up = (readl(priv->nppt_base + NNP_GLB_LINK_STATUS) &
 		      link_bit) != 0U;
@@ -1701,6 +1737,13 @@ static void nnp_comp_xmac_link_work_fn(struct work_struct *work)
 			else
 				netif_carrier_off(fdev);
 		}
+		gdev = READ_ONCE(priv->companion_fpga_ndev);
+		if (gdev && netif_running(gdev)) {
+			if (up)
+				netif_carrier_on(gdev);
+			else
+				netif_carrier_off(gdev);
+		}
 		if (!up)
 			flush = true;
 	}
@@ -1709,8 +1752,10 @@ static void nnp_comp_xmac_link_work_fn(struct work_struct *work)
 				      msecs_to_jiffies(500));
 	mutex_unlock(&priv->comp_xmac_lock);
 
-	if (flush)
+	if (flush) {
 		nnp_flow_offload_flush_port(priv, NNP_NNP_FTTR_UNI_PORT);
+		nnp_flow_offload_flush_port(priv, nnp_effective_comp_hw_port(priv));
+	}
 }
 
 int nnp_comp_xmac_probe_init(struct nnp_priv *priv)
@@ -1816,6 +1861,10 @@ void nnp_comp_xmac_stop(struct nnp_priv *priv)
 		writel(0U,
 		       priv->nppt_base + nnp_comp_xmac_sopc_send_reg(priv));
 	}
+	if (priv->comp_serdes && priv->comp_serdes_powered) {
+		(void)phy_power_off(priv->comp_serdes);
+		priv->comp_serdes_powered = false;
+	}
 	if (priv->comp_xpcs_runtime_held && priv->comp_xpcs_mdiodev &&
 	    priv->comp_xpcs_mdiodev->bus &&
 	    priv->comp_xpcs_mdiodev->bus->parent) {
@@ -1824,6 +1873,7 @@ void nnp_comp_xmac_stop(struct nnp_priv *priv)
 	}
 	mutex_unlock(&priv->comp_xmac_lock);
 	nnp_flow_offload_flush_port(priv, NNP_NNP_FTTR_UNI_PORT);
+	nnp_flow_offload_flush_port(priv, nnp_effective_comp_hw_port(priv));
 }
 
 void nnp_comp_xmac_remove_cleanup(struct nnp_priv *priv)

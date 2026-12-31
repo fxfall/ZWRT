@@ -1998,6 +1998,11 @@ static int nnp_match_single_netdev_hw_port(const struct nnp_priv *priv,
 		*out_hw_port = nnp_effective_comp_hw_port(priv);
 		return 0;
 	}
+	if (priv->companion_port && priv->comp_own_xmac &&
+	    dev == READ_ONCE(priv->companion_fpga_ndev)) {
+		*out_hw_port = nnp_effective_comp_hw_port(priv);
+		return 0;
+	}
 	if (priv->companion_port &&
 	    dev == READ_ONCE(priv->companion_fttr_ndev)) {
 		const struct nnp_kmod_priv *vpriv =
@@ -2574,6 +2579,10 @@ static struct net_device *nnp_find_in_l3_dev_rcu(const struct nnp_priv *priv,
 	else if (priv->companion_port && priv->companion_lan_ndev &&
 		 nnp_effective_comp_hw_port(priv) == in_port)
 		ndev = priv->companion_lan_ndev;
+	else if (priv->companion_port && priv->comp_own_xmac &&
+		 priv->companion_fpga_ndev &&
+		 nnp_effective_comp_hw_port(priv) == in_port)
+		ndev = priv->companion_fpga_ndev;
 	else if (priv->has_lan_conduit && READ_ONCE(priv->lan_ndev) &&
 		 in_port == NNP_LAN_CONDUIT_HW_PORT)
 		ndev = READ_ONCE(priv->lan_ndev);

@@ -64,6 +64,7 @@
 
 #include "nnp_kmod.h"
 #include "nnp_ext_internal.h"
+#include "nnp_fpga_accel.h"
 
 static struct platform_driver nnp_platform_driver;
 static void nnp_kmod_seed_tnl_rss_locked(struct nnp_kmod_priv *vpriv);
@@ -815,6 +816,12 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 									rx_dev = nnp_ndev_for_hw_port(
 										priv, eff_port);
 							}
+							if (unlikely(priv->comp_own_xmac &&
+								     eff_port == nnp_effective_comp_hw_port(priv) &&
+								     nnp_fpga_fast_rx(vpriv, priv->rx_pool[found].virt, len))) {
+								gs->packets_ok++;
+								goto repost_rx_buf;
+							}
 							skb = napi_alloc_skb(napi,
 									     len + NET_IP_ALIGN);
 							if (skb) {
@@ -870,6 +877,14 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 													in_gem16);
 												rx_dev = cdev;
 											}
+										}
+									}
+									if (!cdev && priv->comp_own_xmac) {
+										struct net_device *fpga_dev =
+											READ_ONCE(priv->companion_fpga_ndev);
+										if (fpga_dev && (fpga_dev->flags & IFF_UP)) {
+											cdev = fpga_dev;
+											rx_dev = fpga_dev;
 										}
 									}
 									if (priv->comp_own_xmac && !cdev) {
@@ -1102,6 +1117,89 @@ netdev_features_t nnp_features_check(struct sk_buff *skb,
 	    (skb_is_nonlinear(skb) || skb_shinfo(skb)->nr_frags > 0))
 		features &= ~NETIF_F_GSO_MASK;
 	return features;
+}
+
+int nnp_fpga_xmit_raw_dma(struct nnp_priv *priv, dma_addr_t dma, u16 len,
+			  bool sync_tx_done)
+{
+	void __iomem *idm;
+	struct nnp_idm_desc *desc;
+	u32 addr0_le = 0U, body_le[7];
+	u16 prod;
+	int st_err;
+
+	if (unlikely(!priv || !priv->hw_ready || !priv->comp_own_xmac))
+		return -ENETDOWN;
+	if (unlikely(len < ETH_ZLEN || len > 1966U))
+		return -EINVAL;
+
+	idm = priv->nppt_base + NNP_IDM_BASE;
+	spin_lock_bh(&priv->tx_lock);
+	if (priv->tx_pending >= 16U)
+		nnp_tx_reclaim_locked(priv);
+	if (priv->tx_pending >= NNP_IDM_TX_DEPTH - 1U) {
+		nnp_tx_reclaim_locked(priv);
+		if (priv->tx_pending >= NNP_IDM_TX_DEPTH - 1U) {
+			spin_unlock_bh(&priv->tx_lock);
+			return -EBUSY;
+		}
+	}
+
+	st_err = nnp_idm_stage_tx_desc_csum(
+		(u64)dma, len, nnp_effective_comp_hw_port(priv),
+		false, 0x08000000U, false, 0U, 0U, &addr0_le, body_le);
+	if (unlikely(st_err != 0)) {
+		spin_unlock_bh(&priv->tx_lock);
+		return st_err;
+	}
+
+	prod = priv->tx_prod;
+	desc = &priv->tx_descs[NNP_IDM_CPU_TX_QUEUE * NNP_IDM_TX_DEPTH + prod];
+	WRITE_ONCE(desc->address, 0);
+	WRITE_ONCE(desc->length_flags, (__force __le32)body_le[0]);
+	memcpy(desc->metadata, &body_le[1], sizeof(desc->metadata));
+	dma_wmb();
+	WRITE_ONCE(desc->address, (__force __le32)addr0_le);
+
+	priv->tx_slots[prod].skb = NULL;
+	priv->tx_slots[prod].dma = 0;
+	priv->tx_slots[prod].len = 0;
+	priv->tx_prod = (prod + 1U) & (NNP_IDM_TX_DEPTH - 1U);
+	priv->tx_pending++;
+	priv->tx_xmit_calls++;
+	priv->tx_packets_ok++;
+	dma_wmb();
+	writel(1U << 17, idm + nnp_idm_tx_doorbell_reg(NNP_IDM_CPU_TX_QUEUE));
+	if (sync_tx_done) {
+		u16 target_done = priv->tx_done_hw + priv->tx_pending;
+		unsigned int spin;
+
+		for (spin = 0U; spin < 500U; ++spin) {
+			u16 cur_done = readl(idm +
+				nnp_idm_tx_done_reg(NNP_IDM_CPU_TX_QUEUE)) & 0xffffU;
+
+			if ((u16)(cur_done - target_done) < 0x8000U)
+				break;
+			udelay(1);
+		}
+		nnp_tx_reclaim_locked(priv);
+		udelay(6);
+	}
+	spin_unlock_bh(&priv->tx_lock);
+	return 0;
+}
+
+void nnp_fpga_kick_rx_poll(struct nnp_kmod_priv *vpriv)
+{
+	if (unlikely(!vpriv))
+		return;
+	local_bh_disable();
+	if (napi_schedule_prep(&vpriv->base.napi))
+		__napi_schedule(&vpriv->base.napi);
+	if (vpriv->local_napi_enabled &&
+	    napi_schedule_prep(&vpriv->local_napi))
+		__napi_schedule(&vpriv->local_napi);
+	local_bh_enable();
 }
 
 static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
@@ -3910,7 +4008,7 @@ static int nnp_netdev_open(struct net_device *ndev)
 	u32 i;
 	int ret;
 
-	if (np->companion_tpid != 0U && priv->comp_own_xmac) {
+	if ((np->companion_tpid != 0U || np->is_comp_raw) && priv->comp_own_xmac) {
 		if (priv->comp_open_refs == 0U) {
 			ret = nnp_comp_xmac_open(priv);
 			if (ret)
@@ -3922,7 +4020,7 @@ static int nnp_netdev_open(struct net_device *ndev)
 			netif_carrier_on(ndev);
 		else
 			netif_carrier_off(ndev);
-	} else if (np->is_primary_xmac || np->companion_tpid != 0U) {
+	} else if (np->is_primary_xmac || np->companion_tpid != 0U || np->is_comp_raw) {
 		if (priv->xmac_open_refs == 0U) {
 			ret = nnp_xmac_open(priv, priv->primary_ndev);
 			if (ret)
@@ -4001,10 +4099,10 @@ static int nnp_netdev_stop(struct net_device *ndev)
 	u32 i;
 
 	netif_stop_queue(ndev);
-	if (np->companion_tpid != 0U && priv->comp_own_xmac) {
+	if ((np->companion_tpid != 0U || np->is_comp_raw) && priv->comp_own_xmac) {
 		if (priv->comp_open_refs > 0U && --priv->comp_open_refs == 0U)
 			nnp_comp_xmac_stop(priv);
-	} else if (np->is_primary_xmac || np->companion_tpid != 0U) {
+	} else if (np->is_primary_xmac || np->companion_tpid != 0U || np->is_comp_raw) {
 		if (np->companion_tpid == 0x0703U && ndev->phydev) {
 			phy_stop(ndev->phydev);
 			phy_disconnect(ndev->phydev);
@@ -4220,6 +4318,18 @@ static struct net_device *nnp_alloc_companion_ndev(struct nnp_priv *priv,
 					    (u8)priv->primary_xmac_idx;
 	np->is_primary_xmac = false;
 	np->companion_tpid = tpid;
+	if (tpid == 0U && priv->comp_own_xmac) {
+		u8 fmac[ETH_ALEN];
+		np->is_comp_raw = true;
+		ndev->min_mtu = ETH_MIN_MTU;
+		ndev->max_mtu = ZX279133_LAN_USER_MAX_MTU;
+		if (priv->primary_ndev && is_valid_ether_addr(priv->primary_ndev->dev_addr)) {
+			ether_addr_copy(fmac, priv->primary_ndev->dev_addr);
+			fmac[0] = (u8)((fmac[0] & 0xfeU) | 0x02U);
+			fmac[5] ^= 0x5aU;
+			eth_hw_addr_set(ndev, fmac);
+		}
+	}
 	netif_carrier_off(ndev);
 	ret = register_netdev(ndev);
 	if (ret) {
@@ -4233,6 +4343,12 @@ static void nnp_unregister_companion_ports(struct nnp_priv *priv)
 {
 	struct net_device *ndev;
 
+	ndev = READ_ONCE(priv->companion_fpga_ndev);
+	WRITE_ONCE(priv->companion_fpga_ndev, NULL);
+	if (ndev) {
+		unregister_netdev(ndev);
+		free_netdev(ndev);
+	}
 	ndev = READ_ONCE(priv->companion_fttr_ndev);
 	WRITE_ONCE(priv->companion_fttr_ndev, NULL);
 	if (ndev) {
@@ -4299,6 +4415,14 @@ static int nnp_register_companion_ports(struct nnp_priv *priv)
 			return PTR_ERR(ndev);
 		}
 		WRITE_ONCE(priv->companion_fttr_ndev, ndev);
+	}
+	if (priv->comp_own_xmac) {
+		ndev = nnp_alloc_companion_ndev(priv, "fpga0", 0U, false);
+		if (IS_ERR(ndev)) {
+			nnp_unregister_companion_ports(priv);
+			return PTR_ERR(ndev);
+		}
+		WRITE_ONCE(priv->companion_fpga_ndev, ndev);
 	}
 	return 0;
 }
@@ -4507,7 +4631,7 @@ static void nnp_ethtool_get_pauseparam(struct net_device *ndev,
 		if (READ_ONCE(np->core->combo_switching))
 			return;
 	}
-	if (np->is_pon_port || np->companion_tpid != 0U || !ndev->phydev)
+	if (np->is_pon_port || np->companion_tpid != 0U || np->is_comp_raw || !ndev->phydev)
 		return;
 
 	pause->autoneg = ndev->phydev->autoneg;
@@ -4528,7 +4652,7 @@ static int nnp_ethtool_set_pauseparam(struct net_device *ndev,
 		if (READ_ONCE(np->core->combo_switching))
 			return -EBUSY;
 	}
-	if (np->is_pon_port || np->companion_tpid != 0U)
+	if (np->is_pon_port || np->companion_tpid != 0U || np->is_comp_raw)
 		return -EOPNOTSUPP;
 	if (!ndev->phydev)
 		return -ENODEV;
@@ -8040,6 +8164,10 @@ static int nnp_plat_probe(struct platform_device *pdev)
 	if (ret)
 		dev_warn(dev, "nnp: /dev/nnp registration failed: %d\n",
 			 ret);
+	ret = nnp_fpga_accel_init(vpriv);
+	if (ret)
+		dev_warn(dev, "nnp: /dev/zte-fpga-crypto init failed: %d\n",
+			 ret);
 
 	priv->oc_nb.notifier_call = nnp_p1376_notifier_cb;
 	if (zx279133_p1376_notifier_register(&priv->oc_nb) == 0) {
@@ -8188,6 +8316,7 @@ static void nnp_remove(struct platform_device *pdev)
 		vpriv->l2_fdb_q_len = 0U;
 		spin_unlock_irqrestore(&vpriv->l2_fdb_q_lock, flags);
 	}
+	nnp_fpga_accel_exit(vpriv);
 	nnp_ctl_cdev_exit(vpriv);
 #ifdef NNP_HAS_XLATE_OFFLOAD
 	nnp_xlate_offload_exit(vpriv);
