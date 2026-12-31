@@ -924,14 +924,14 @@ msgstr "硬件寄存器转储内容已复制到剪贴板。"
 msgid "Copy"
 msgstr "复制"
 
-msgid "Optical L2 Bridge Hardware Offload (D-13)"
-msgstr "纯二层光猫透明桥硬件加速 (D-13)"
+msgid "Optical L2 Bridge Status (D-13)"
+msgstr "光口二层透明桥状态 (D-13)"
 
 msgid "Zero-CPU PPU wire-speed bridging for PPPoE, IPv4, IPv6, IPTV & VLAN trunks"
 msgstr "PPU 微码零 CPU 线速转发 PPPoE、IPv4、IPv6、IPTV 与单线复用 VLAN Trunk"
 
-msgid "PPU Armed"
-msgstr "PPU 硬件加速已就绪"
+msgid "PPU firmware loaded"
+msgstr "PPU 微码已加载"
 
 msgid "Standby"
 msgstr "待机"
@@ -960,8 +960,8 @@ msgstr "硬件 FDB"
 msgid "HW GEM RX / TX"
 msgstr "硬件 GEM 收 / 发"
 
-msgid "No pure-L2 optical bridge active."
-msgstr "当前无活跃的纯二层光口透明网桥（可在上方业务流表点击「桥接到 LAN」一键创建 D-13 硬件线速桥接或单线复用 Trunk）。"
+msgid "No optical bridges configured or reported."
+msgstr "当前没有已配置或已上报的光口透明桥。"
 
 msgid "PUSH_ANI → ANI VID %d"
 msgstr "PUSH_ANI → 取 ANI VID %d"
@@ -1089,8 +1089,8 @@ msgstr "接口推导规则（对齐 420 驱动）：PASS 直接取 %s.<VID>；PU
 msgid "Actions"
 msgstr "操作"
 
-msgid "Pending O5 / Traffic"
-msgstr "等待 O5 / 流量激活"
+msgid "No matching bridge slot"
+msgstr "未上报该桥的槽位"
 
 msgid "Unbind & Restore"
 msgstr "解绑归还"
@@ -1098,8 +1098,8 @@ msgstr "解绑归还"
 msgid "External"
 msgstr "外部手动"
 
-msgid "Zero-CPU PPU wire-speed bridging for PPPoE, IPv4, IPv6, IPTV & VLAN trunks · br-lan management ports: %s"
-msgstr "PPU 微码零 CPU 线速转发 PPPoE、IPv4、IPv6、IPTV 与单线复用 VLAN Trunk · 当前 br-lan 管理口池: %s"
+msgid "FDB totals do not confirm traffic offload. Management ports on br-lan include %s."
+msgstr "仅凭 FDB 总数无法确认业务流量已由硬件转发。br-lan 管理端口为 %s。"
 
 msgid "e.g. 0755xxxxxxxx@163.gd"
 msgstr "例如 0755xxxxxxxx@163.gd"
