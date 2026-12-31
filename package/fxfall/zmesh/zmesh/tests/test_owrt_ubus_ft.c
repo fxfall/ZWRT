@@ -214,6 +214,46 @@ static void check_empty_group(struct zmeshd_state *st, struct owrt_peer *p,
 	}
 }
 
+/* The first plan can arrive before rpcd reports any wifi-device. There
+ * is no VLAN here to keep the untagged IoT and missing main AP queued. */
+static void check_initial_discovery(struct zmeshd_state *st, struct owrt_peer *p)
+{
+	static const char config[] =
+		"{\"profiles\":["
+		"{\"id\":\"main\",\"ssid\":\"Staff\",\"passphrase\":\"StaffPass\",\"bands\":\"5g\"},"
+		"{\"id\":\"iot\",\"kind\":\"iot\",\"ssid\":\"Sensor\",\"passphrase\":\"SensorPass\","
+		"\"bands\":\"5g\"}]}";
+	static const char wireless[] =
+		"{\"values\":{\"radio1\":{\".type\":\"wifi-device\",\"band\":\"5g\"}}}";
+	static const char status[] =
+		"{\"result\":[0,{\"radio1\":{\"config\":{\"band\":\"5g\"},\"interfaces\":[]}}]}";
+	const struct zmesh_node_cred cred = { 0 };
+	const struct zmesh_mod_host_api *h = &st->poll_host_api;
+	struct zmesh_node_ir *nd = &st->nodes[0];
+
+	p->uci_sec_2g[0] = p->uci_sec_5g[0] = '\0';
+	p->uci_dev[0][0] = p->uci_dev[1][0] = '\0';
+	reload(st, config);
+	assert(p->ac_vap_plan.vap_count == 2U);
+	assert(next_write_step(p, OWRT_STEP_IDLE) == OWRT_STEP_IDLE);
+	p->board_done = true;
+	strcpy(p->sid, "first-session");
+	parse_uci_wireless(p, nd, wireless, wireless + sizeof(wireless) - 1U);
+	p->step = OWRT_STEP_WIFI_STATUS;
+	handle_rpc_response(p, h, &cred, nd, status, sizeof(status) - 1U);
+	assert(!strcmp(p->uci_dev[1], "radio1"));
+	assert(p->pending_ac_vap && next_write_step(p, OWRT_STEP_IDLE) == OWRT_STEP_UCI_AC_VAP_ADD);
+	assert(strstr(p->tx_buf, "\"ssid\":\"Staff\"") && strstr(p->tx_buf, "\"key\":\"StaffPass\""));
+	p->ac_vap_cursor++;
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"ssid\":\"Sensor\"") && strstr(p->tx_buf, "\"key\":\"SensorPass\""));
+	strcpy(p->uci_sec_2g, "low");
+	strcpy(p->uci_sec_5g, "high");
+	strcpy(p->uci_dev[0], "radio0");
+	p->sid[0] = '\0';
+	p->board_done = false;
+}
+
 /* If radio1 has no main wifi-iface yet, its primary network is an
  * outstanding UCI add. FT changes must not restart the guest/VLAN work. */
 static void check_pending_add(struct zmeshd_state *st, struct owrt_peer *p,
@@ -572,6 +612,7 @@ int main(void)
 	check_primary_slot(st, p);
 	check_aux_ft(st, p);
 	check_empty_group(st, p, flat, grouped);
+	check_initial_discovery(st, p);
 	check_pending_add(st, p, grouped, local);
 	check_inflight(st, p, flat, grouped);
 	wipe_peer(p);
