@@ -785,11 +785,13 @@ static void test_m5_owrt_profile_gate(void)
 	static const char cfg[] =
 		"{\"profiles\":["
 		"{\"id\":\"corp_main\",\"ssid\":\"Low\",\"passphrase\":\"TestPass2\","
-		"\"bands\":\"2g\",\"roam_11r\":\"off\"},"
+		"\"bands\":\"2g\",\"encryption\":\"psk2\",\"roam_11r\":\"off\"},"
 		"{\"id\":\"corp_5g\",\"ssid\":\"High\",\"passphrase\":\"TestPass5\","
 		"\"bands\":\"5g\",\"roam_11r\":\"on\"}]}";
 	struct zmeshd_state *st = zmeshd_state_alloc();
 	struct zmesh_node_ir *n;
+	char path[] = "/tmp/zmesh-m5-ac-XXXXXX";
+	int fd;
 
 	assert(st && st->mgmt);
 	zmeshd_ir_register_builtins(&st->ir);
@@ -807,6 +809,20 @@ static void test_m5_owrt_profile_gate(void)
 	strcpy(n->profile_id, "mtwifi");
 	zmeshd_reconcile_ft_state(st, st->boot_ms + 3000ULL);
 	assert(st->node_ft_pushed[0] == 0);
+	n->profile_id[0] = '\0';
+	fd = mkstemp(path);
+	assert(fd >= 0 && dprintf(fd, "{\"roam_11r\":false,%s", cfg + 1) > 0);
+	assert(close(fd) == 0 && load_json_config(st, path));
+	st->mgmt->active->profiles[0].roam_11r_mode = ZMESH_11R_ON;
+	sync_state_from_v3_ac_store(st);
+	zmeshd_reconcile_ft_state(st, st->boot_ms + 4000ULL);
+	assert(st->node_ft_pushed[0] == 0);
+	fd = open(path, O_WRONLY | O_TRUNC);
+	assert(fd >= 0 && dprintf(fd, "%s", cfg) > 0);
+	assert(close(fd) == 0 && load_json_config(st, path));
+	assert(unlink(path) == 0);
+	zmeshd_reconcile_ft_state(st, st->boot_ms + 5000ULL);
+	assert(st->node_ft_pushed[0] == 1);
 	zmeshd_state_free(st);
 	printf("[PASS] M5: separate OpenWrt profile modes and peer FT gate\n");
 }

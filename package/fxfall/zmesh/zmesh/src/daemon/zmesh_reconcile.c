@@ -331,7 +331,7 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 			crc = crc32_u8(crc, p->akm_mask);
 			crc = crc32_u16(crc, ev->vlan_id);
 			crc = crc32_u8(crc, p->band_mask);
-			if (!nd)
+			if (!nd || !strcmp(nd->proto_id, "owrt_ubus"))
 				crc = crc32_u8(crc, p->bss_kind);
 			crc = crc32_u8(crc, (uint8_t)((p->hidden ? 1U : 0U) |
 						      (ev->l2_isolate ? 2U : 0U) |
@@ -701,12 +701,19 @@ static void reconcile_local_controller(struct zmeshd_state *st, uint64_t now_ms)
 	}
 }
 
-static void fill_vap_ft(struct zmesh_wire_ac_vap *wv, const struct zmesh_effective_vap *ev)
+static void fill_vap_ft(struct zmesh_wire_ac_vap *wv, const struct zmesh_effective_vap *ev,
+			bool owrt, bool flat)
 {
 	wv->band_mask = ev->prof->band_mask ? ev->prof->band_mask : 0x07U;
 	wv->vlan_id = ev->vlan_id;
 	wv->mdid = ev->derived_mdid;
 	wv->vap_flags = ev->ft_11r_en ? ZMESH_VAP_F_11R : 0U;
+	if (owrt) {
+		if (ev->prof->bss_kind != ZMESH_HOST_BSS_PRIMARY || ev->prof->vlan_id >= 2U)
+			wv->vap_flags |= ZMESH_OWRT_VAP_F_AUX;
+		if (!flat)
+			wv->vap_flags |= ZMESH_OWRT_VAP_F_AC;
+	}
 }
 
 ZMESH_NOINLINE
@@ -801,7 +808,8 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 				struct zmesh_wire_ac_vap *wv = &vmsg->vaps[k];
 
 				wv->slot_idx     = k;
-				fill_vap_ft(wv, ev);
+				fill_vap_ft(wv, ev, !strcmp(nd->proto_id, "owrt_ubus"),
+					    st->mgmt->active->flat);
 				wv->akm_mask     = pr->akm_mask;
 				wv->vap_flags   |= (uint8_t)(
 					(pr->hidden ? ZMESH_VAP_F_HIDDEN : 0U) |
@@ -1054,7 +1062,8 @@ static zmesh_err_t push_node_domain(struct zmeshd_state *st,
 					 ZMESH_WIRE_MAX_AC_VAPS : plan->vap_count;
 			for (i = 0U; i < msg->vap_count; ++i) {
 				msg->vaps[i].slot_idx = i;
-				fill_vap_ft(&msg->vaps[i], &plan->vaps[i]);
+				fill_vap_ft(&msg->vaps[i], &plan->vaps[i], true,
+					    st->mgmt->active->flat);
 			}
 			act->kind = ZMESH_ACT_SYNC_FT;
 			act->ft_enable = want_ft;

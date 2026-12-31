@@ -75,6 +75,43 @@ static void check_group_cred(struct owrt_peer *p, struct zmesh_mod_host_api *h,
 	h->akm_mask_5g = ZMESH_AKM_SAE;
 }
 
+static void check_primary_slot(struct zmeshd_state *st, struct owrt_peer *p)
+{
+	static const char cfg[] =
+		"{\"profiles\":["
+		"{\"id\":\"iot\",\"kind\":\"iot\",\"ssid\":\"IoT\",\"passphrase\":\"SensorPass\","
+		"\"bands\":\"5g\",\"roam_11r\":\"off\"},"
+		"{\"id\":\"high\",\"ssid\":\"Office\",\"passphrase\":\"StaffPass\","
+		"\"bands\":\"5g\",\"encryption\":\"psk2\",\"roam_11r\":\"on\"}]}";
+	const struct zmesh_mod_host_api *h = &st->poll_host_api;
+	const struct zmesh_node_cred cred = { .host = "twin:ft" };
+	struct zmesh_wlan_profile *pr;
+	uint64_t now;
+	uint32_t tx;
+
+	reload(st, cfg);
+	pr = st->mgmt->active->profiles;
+	now = 10000ULL * st->mgmt->reload_count;
+	assert(next_write_step(p, OWRT_STEP_IDLE) == OWRT_STEP_UCI_SET_5G);
+	assert(!build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_SET_2G));
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_SET_5G));
+	assert(strstr(p->tx_buf, "\"ssid\":\"Office\"") && strstr(p->tx_buf, "\"key\":\"StaffPass\""));
+	assert(strstr(p->tx_buf, "\"ft_psk_generate_local\":\"1\""));
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"ssid\":\"IoT\""));
+	tx = p->ac_vap_plan.tx_id;
+	pr[0].bss_kind = ZMESH_HOST_BSS_PRIMARY;
+	zmesh_reconcile_tick(st, now + 1000ULL);
+	assert(p->ac_vap_plan.tx_id != tx);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_SET_5G));
+	assert(strstr(p->tx_buf, "\"ssid\":\"IoT\"") && strstr(p->tx_buf, "\"ieee80211r\":\"0\""));
+	pr[0].akm_mask = ZMESH_AKM_OWE;
+	zmesh_reconcile_tick(st, now + 2000ULL);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_SET_5G));
+	assert(strstr(p->tx_buf, "\"encryption\":\"owe\"") && strstr(p->tx_buf, "\"key\":\"\""));
+	assert(!strstr(p->tx_buf, "SensorPass"));
+}
+
 /* If radio1 has no main wifi-iface yet, its primary network is an
  * outstanding UCI add. FT changes must not restart the guest/VLAN work. */
 static void check_pending_add(struct zmeshd_state *st, struct owrt_peer *p,
@@ -303,6 +340,7 @@ int main(void)
 	sync_ft(st, true, 0x7777);
 	check_pair(p, h, 0x7777, 0x7777);
 	h->split_band = true;
+	check_primary_slot(st, p);
 	check_pending_add(st, p, grouped, local);
 	wipe_peer(p);
 	zmesh_mgmt_destroy(st->mgmt);

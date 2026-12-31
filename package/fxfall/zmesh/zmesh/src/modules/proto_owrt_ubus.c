@@ -797,6 +797,8 @@ static int open_nonblock_ubus_conn(const struct zmesh_node_cred *cred, bool *con
 
 static const char *akm_to_uci_encryption(uint8_t akm_mask, const char *passphrase)
 {
+	if ((akm_mask & ZMESH_AKM_OWE) != 0U)
+		return "owe";
 	if (!passphrase || !passphrase[0] || (akm_mask & ZMESH_AKM_OPEN) != 0U)
 		return "none";
 	if ((akm_mask & ZMESH_AKM_PSK2_SAE) == ZMESH_AKM_PSK2_SAE)
@@ -827,6 +829,63 @@ static void owrt_ssid_to_hex(const char *ssid, char *hex_out, size_t hex_cap)
 	hex_out[n * 2U] = '\0';
 }
 
+/* Match apply-local-ac: only a primary, untagged SSID can reuse the
+ * existing AP. An untagged guest or IoT network still needs its own slot. */
+static const struct zmesh_wire_ac_vap *owrt_main_vap(
+	const struct zmesh_ext_ac_vap_plan_msg *plan, uint8_t band)
+{
+	uint8_t i;
+
+	if (band >= 2U)
+		return NULL;
+	for (i = 0U; i < plan->vap_count; ++i) {
+		const struct zmesh_wire_ac_vap *v = &plan->vaps[i];
+
+		if (v->vlan_id < 2U && !(v->vap_flags & ZMESH_OWRT_VAP_F_AUX) &&
+		    (!v->band_mask || (v->band_mask & (1U << band))))
+			return v;
+	}
+	return NULL;
+}
+
+static bool owrt_explicit_ac(const struct owrt_peer *p)
+{
+	return p->ac_vap_plan.vap_count && (p->ac_vap_plan.vaps[0].vap_flags & ZMESH_OWRT_VAP_F_AC);
+}
+
+static bool owrt_manages_main(const struct owrt_peer *p, uint8_t b)
+{
+	return !owrt_explicit_ac(p) || owrt_main_vap(&p->ac_vap_plan, b);
+}
+
+static const char *owrt_vap_key(const struct zmesh_wire_ac_vap *v)
+{
+	return (v->akm_mask & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) ? "" : v->passphrase;
+}
+
+/* The controller host API is shared by all nodes. It describes the simple
+ * wireless configuration, not an individual node's assigned AP group. */
+static bool owrt_band_cred(const struct owrt_peer *p, const struct zmesh_mod_host_api *host,
+			   uint8_t band, const char **ssid, const char **key, uint8_t *akm)
+{
+	const struct zmesh_wire_ac_vap *v;
+
+	if (!owrt_explicit_ac(p)) {
+		zmesh_host_band_cred(host, band, ssid, key, akm);
+		return true;
+	}
+	v = owrt_main_vap(&p->ac_vap_plan, band);
+	if (!v)
+		return false;
+	if (ssid)
+		*ssid = v->ssid;
+	if (key)
+		*key = owrt_vap_key(v);
+	if (akm)
+		*akm = v->akm_mask;
+	return true;
+}
+
 static bool owrt_entry_matches_band(const struct owrt_peer *p,
 				    const struct zmesh_mod_host_api *host,
 				    uint8_t band,
@@ -835,7 +894,8 @@ static bool owrt_entry_matches_band(const struct owrt_peer *p,
 	const char *band_ssid = "";
 	const char *want_ssid;
 
-	zmesh_host_band_cred(host, band, &band_ssid, NULL, NULL);
+	if (!owrt_band_cred(p, host, band, &band_ssid, NULL, NULL))
+		return false;
 	want_ssid = (band < 2U && p->nr_vap_ssid[band][0]) ? p->nr_vap_ssid[band] : band_ssid;
 	if (!e || !e->nr_hex26[0] || !e->ssid[0])
 		return false;
@@ -978,28 +1038,14 @@ static int owrt_format_hostapd_cli_set_nr_json(char *out, size_t out_cap,
 			(unsigned)id, sid, eif, bmac, hex_ssid, e->nr_hex26);
 }
 
-/* Both UCI set and add use the first untagged profile on each radio.
- * A second untagged SSID on that radio keeps its own FT domain. */
-static bool owrt_ac_vap_primary(const struct owrt_peer *p, uint8_t slot, uint8_t b)
-{
-	uint8_t i;
-
-	for (i = 0U; i <= slot; ++i) {
-		const struct zmesh_wire_ac_vap *v = &p->ac_vap_plan.vaps[i];
-
-		if (v->vlan_id < 2U && (v->band_mask & (1U << b)))
-			return i == slot;
-	}
-	return false;
-}
-
 static bool owrt_ac_vap_needs_add(const struct owrt_peer *p, uint8_t slot, uint8_t b)
 {
 	if (!p || b >= 2U || slot >= p->ac_vap_plan.vap_count || !p->uci_dev[b][0])
 		return false;
 	if (!(p->ac_vap_plan.vaps[slot].band_mask & (1U << b)))
 		return false;
-	return !(b ? p->uci_sec_5g[0] : p->uci_sec_2g[0]) || !owrt_ac_vap_primary(p, slot, b);
+	return !(b ? p->uci_sec_5g[0] : p->uci_sec_2g[0]) ||
+	       owrt_main_vap(&p->ac_vap_plan, b) != &p->ac_vap_plan.vaps[slot];
 }
 
 /* Keep the runtime FT gate separate from the first untagged VAP on each
@@ -1026,6 +1072,14 @@ static bool owrt_ft_plan(struct owrt_peer *p, const struct zmesh_ext_ac_vap_plan
 			    msg->vaps[i].vlan_id != q->vaps[i].vlan_id)
 				return false;
 		}
+		/* FT payloads omit credentials. Refresh only the two fields that
+		 * pending adds need, and only after validating the complete plan. */
+		for (i = 0U; i < msg->vap_count; ++i) {
+			struct zmesh_wire_ac_vap *v = &p->ac_vap_plan.vaps[i];
+			v->mdid = msg->vaps[i].mdid;
+			v->vap_flags = (v->vap_flags & ~ZMESH_VAP_F_11R) |
+				       (msg->vaps[i].vap_flags & ZMESH_VAP_F_11R);
+		}
 		p->ac_vap_plan.cfg_rev = msg->cfg_rev;
 	}
 
@@ -1038,16 +1092,13 @@ static bool owrt_ft_plan(struct owrt_peer *p, const struct zmesh_ext_ac_vap_plan
 		    p->resume_step == OWRT_STEP_UCI_AC_VAP_ADD)
 			p->resume_step = OWRT_STEP_IDLE;
 	}
-	for (i = 0U; i < msg->vap_count; ++i) {
-		const struct zmesh_wire_ac_vap *v = &msg->vaps[i];
-		if (v->vlan_id >= 2U)
+	for (b = 0U; b < 2U; ++b) {
+		const struct zmesh_wire_ac_vap *v = owrt_main_vap(msg, b);
+
+		if (!v)
 			continue;
-		for (b = 0U; b < 2U; ++b) {
-			if (md[b] || (v->band_mask && !(v->band_mask & (1U << b))))
-				continue;
-			md[b] = v->mdid ? v->mdid : 0x5A4DU;
-			off[b] = (v->vap_flags & ZMESH_VAP_F_11R) == 0U;
-		}
+		md[b] = v->mdid ? v->mdid : 0x5A4DU;
+		off[b] = (v->vap_flags & ZMESH_VAP_F_11R) == 0U;
 	}
 	for (b = 0U; b < 2U; ++b) {
 		if (!md[b]) {
@@ -1249,28 +1300,18 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 	case OWRT_STEP_UCI_SET_2G:
 	case OWRT_STEP_UCI_SET_5G: {
 		const char *sec = (step == OWRT_STEP_UCI_SET_2G) ? p->uci_sec_2g : p->uci_sec_5g;
-		const char *eff_ssid = host->ssid;
-		const char *eff_pass = host->passphrase;
-		uint8_t eff_akm = host->akm_mask;
+		const char *eff_ssid, *eff_pass;
+		uint8_t eff_akm, fb = (step == OWRT_STEP_UCI_SET_2G) ? 0U : 1U;
 		const char *enc;
 		char esec[64], essid[80], ekey[160], ft_ext[240] = "";
 
-		if (step == OWRT_STEP_UCI_SET_5G && host->split_band && host->ssid_5g[0]) {
-			eff_ssid = host->ssid_5g;
-			if (host->passphrase_5g[0])
-				eff_pass = host->passphrase_5g;
-			if (host->akm_mask_5g != 0U)
-				eff_akm = host->akm_mask_5g;
-			/* An open 5G never gets the 2.4G passphrase */
-			if ((eff_akm & ZMESH_AKM_OPEN) != 0U)
-				eff_pass = "";
-		}
+		if (!owrt_band_cred(p, host, fb, &eff_ssid, &eff_pass, &eff_akm))
+			return false;
 		enc = akm_to_uci_encryption(eff_akm, eff_pass);
 		zmesh_json_escape(esec, sizeof(esec), sec);
 		zmesh_json_escape(essid, sizeof(essid), eff_ssid);
 		zmesh_json_escape(ekey, sizeof(ekey), eff_pass);
 		if (p->ft_state_known) {
-			uint8_t fb = (step == OWRT_STEP_UCI_SET_2G) ? 0U : 1U;
 			bool can_ft = owrt_ft_enabled(p, fb) && strcmp(enc, "none") != 0 &&
 				      strlen(eff_pass) >= 8U;
 			bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
@@ -1315,7 +1356,8 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		uint8_t b = (step == OWRT_STEP_UCI_DEL_FT_2G) ? 0U : 1U;
 		char esec[64];
 
-		zmesh_host_band_cred(host, b, NULL, &b_key, &b_akm);
+		if (!owrt_band_cred(p, host, b, NULL, &b_key, &b_akm))
+			return false;
 		enc = akm_to_uci_encryption(b_akm, b_key);
 		keep_psk_gen = owrt_ft_enabled(p, b) && strcmp(enc, "none") != 0 &&
 			       strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0;
@@ -1404,7 +1446,7 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		enc = akm_to_uci_encryption(wv->akm_mask, wv->passphrase);
 		zmesh_json_escape(edev, sizeof(edev), p->uci_dev[b]);
 		zmesh_json_escape(essid, sizeof(essid), wv->ssid);
-		zmesh_json_escape(ekey, sizeof(ekey), wv->passphrase);
+		zmesh_json_escape(ekey, sizeof(ekey), owrt_vap_key(wv));
 		if (wv->vlan_id >= 2U) {
 			(void)snprintf(net_buf, sizeof(net_buf), "zmesh_vlan_%u", (unsigned)wv->vlan_id);
 			net_s = net_buf;
@@ -1412,10 +1454,10 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 			net_s = "lan";
 		}
 		/* The queued add may predate a per-band or global FT change. */
-		primary = owrt_ac_vap_primary(p, slot, b);
+		primary = owrt_main_vap(&p->ac_vap_plan, b) == wv;
 		ft = primary ? owrt_ft_enabled(p, b) :
 		     ((!p->ft_mdid || p->ft_enabled) && (wv->vap_flags & ZMESH_VAP_F_11R) != 0U);
-		if (ft && strcmp(enc, "none") != 0 && strlen(wv->passphrase) >= 8U) {
+		if (ft && strlen(owrt_vap_key(wv)) >= 8U) {
 			uint16_t mdid = primary ? owrt_ft_domain(p, b) : (wv->mdid ? wv->mdid : 0x5A4DU);
 			bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
 			if (is_sae) {
@@ -2542,17 +2584,17 @@ static enum owrt_rpc_step next_write_step(const struct owrt_peer *p, enum owrt_r
 
 		switch (order[i]) {
 		case OWRT_STEP_UCI_SET_2G:
-			due = p->pending_sync && p->uci_sec_2g[0];
+			due = p->pending_sync && p->uci_sec_2g[0] && owrt_manages_main(p, 0U);
 			break;
 		case OWRT_STEP_UCI_DEL_FT_2G:
-			due = p->pending_sync && p->uci_sec_2g[0] &&
+			due = p->pending_sync && p->uci_sec_2g[0] && owrt_manages_main(p, 0U) &&
 			      p->ft_state_known && !owrt_ft_enabled(p, 0U);
 			break;
 		case OWRT_STEP_UCI_SET_5G:
-			due = p->pending_sync && p->uci_sec_5g[0];
+			due = p->pending_sync && p->uci_sec_5g[0] && owrt_manages_main(p, 1U);
 			break;
 		case OWRT_STEP_UCI_DEL_FT_5G:
-			due = p->pending_sync && p->uci_sec_5g[0] &&
+			due = p->pending_sync && p->uci_sec_5g[0] && owrt_manages_main(p, 1U) &&
 			      p->ft_state_known && !owrt_ft_enabled(p, 1U);
 			break;
 		case OWRT_STEP_UCI_SET_RADIO_2G:
@@ -3216,7 +3258,7 @@ static void handle_rpc_response(struct owrt_peer *p,
 		if (v1b && !p->ap_if_2g[0] && !p->ap_if_5g[0] && host->prune_node_clients)
 			host->prune_node_clients(host->host_ctx, nd->al_mac,
 						 ZMESH_CLI_SRC_OEM_WIFI, zmesh_mono_ms());
-		if (p->used_default_pass && !p->auto_synced && host->ssid[0] &&
+		if (p->used_default_pass && !p->auto_synced && (host->ssid[0] || owrt_explicit_ac(p)) &&
 		    (p->uci_sec_2g[0] || p->uci_sec_5g[0])) {
 			bool need_sync = false;
 			size_t ri;
@@ -3226,7 +3268,8 @@ static void handle_rpc_response(struct owrt_peer *p,
 				/* 6G is only shown, not written */
 				if (nd->radios[ri].band > 1U)
 					continue;
-				zmesh_host_band_cred(host, nd->radios[ri].band, &want, NULL, NULL);
+				if (!owrt_band_cred(p, host, nd->radios[ri].band, &want, NULL, NULL))
+					continue;
 				if (strcmp(nd->radios[ri].ssid, want) != 0) {
 					need_sync = true;
 					break;
@@ -3291,7 +3334,7 @@ static void handle_rpc_response(struct owrt_peer *p,
 		     strcmp(nd->tx_status, "conn_failed") == 0 ||
 		     strcmp(nd->tx_status, "rpc_timeout") == 0 ||
 		     strcmp(nd->tx_status, "authenticated") == 0)) {
-			bool all_match = (host->ssid[0] != '\0' && nd->radio_count > 0U);
+			bool all_match = false;
 			size_t ri;
 			for (ri = 0U; ri < nd->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
 				const char *want = "";
@@ -3299,11 +3342,13 @@ static void handle_rpc_response(struct owrt_peer *p,
 				/* 6G is only shown, not written */
 				if (nd->radios[ri].band > 1U)
 					continue;
-				zmesh_host_band_cred(host, nd->radios[ri].band, &want, NULL, NULL);
-				if (strcmp(nd->radios[ri].ssid, want) != 0) {
+				if (!owrt_band_cred(p, host, nd->radios[ri].band, &want, NULL, NULL))
+					continue;
+				if (!want[0] || strcmp(nd->radios[ri].ssid, want) != 0) {
 					all_match = false;
 					break;
 				}
+				all_match = true;
 			}
 			(void)snprintf(nd->tx_status, sizeof(nd->tx_status), "%s",
 				       all_match ? "synced" : "authenticated");
@@ -3700,7 +3745,9 @@ static void drive_peer(const struct zmesh_mod_host_api *host, struct zmesh_node_
 
 	/* If idle, check if periodic poll or pending action is due */
 	if (p->fd < 0 && host->now_ms >= p->next_allowed_ms) {
-		bool explicit_action = p->pending_confirm || p->pending_sync ||
+		bool explicit_action = p->pending_confirm ||
+				       (p->pending_sync && (owrt_manages_main(p, 0U) ||
+							    owrt_manages_main(p, 1U))) ||
 				       p->pending_ac_vap || p->pending_ac_pv ||
 				       p->pending_radio[0].set != 0U ||
 				       p->pending_radio[1].set != 0U || p->pending_act || p->pending_reboot;

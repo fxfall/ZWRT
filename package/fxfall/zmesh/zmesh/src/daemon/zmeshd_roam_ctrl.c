@@ -1478,6 +1478,42 @@ static bool zte_ft_enc_ok(const struct zmeshd_state *st)
 	return true;
 }
 
+/* An OpenWrt node's scalar SYNC_FT is a gate, not its per-band setting.
+ * In explicit AC mode the legacy intent mirrors only the first profile.
+ * A different profile may force FT, including when the first has it off. */
+static bool owrt_ft_gate(const struct zmeshd_state *st, const struct zmesh_node_ir *nd)
+{
+	const struct zmesh_ac_store *ac = st->mgmt ? st->mgmt->active : NULL;
+	const struct zmesh_ap_group *group;
+	bool allow = st->effective_11r;
+	uint8_t i;
+
+	if (!ac || ac->flat)
+		return allow;
+	if (st->roam_cfg.global_11r_off)
+		return false;
+	group = zmesh_mgmt_group_for_node(ac, nd->al_mac);
+	if (!group)
+		return allow;
+	for (i = 0U; i < group->profile_count; ++i) {
+		uint8_t idx = group->profile_indices[i];
+		const struct zmesh_wlan_profile *pr;
+
+		if (idx >= ac->profile_count)
+			continue;
+		pr = &ac->profiles[idx];
+		if (!pr->enabled || !pr->ssid[0] ||
+		    !(pr->band_mask & (ZMESH_BAND_MASK_2G | ZMESH_BAND_MASK_5G)) ||
+		    (pr->akm_mask & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)))
+			continue;
+		if ((pr->akm_mask & ZMESH_AKM_SAE) && zmeshd_node_is_closed_mtwifi(st, nd))
+			return false;
+		if (pr->roam_11r_mode == ZMESH_11R_ON)
+			allow = true;
+	}
+	return allow;
+}
+
 ZMESH_NOINLINE
 ZMESHD_FUNC void zmeshd_reconcile_ft_state(struct zmeshd_state *st, uint64_t now_ms)
 {
@@ -1597,8 +1633,9 @@ ZMESHD_FUNC void zmeshd_reconcile_ft_state(struct zmeshd_state *st, uint64_t now
 			want_i8 = st->zte_ft ? 1 : 0;
 			if (zte_again)
 				st->node_ft_pushed[i] = -1;
-		} else if (strcmp(nd->proto_id, "zmesh_ext") != 0 &&
-		    strcmp(nd->proto_id, "owrt_ubus") != 0)
+		} else if (strcmp(nd->proto_id, "owrt_ubus") == 0) {
+			want_i8 = owrt_ft_gate(st, nd) ? 1 : 0;
+		} else if (strcmp(nd->proto_id, "zmesh_ext") != 0)
 			continue;
 		/* For closed-source mtwifi under SAE, force child FT=0 even if forced_on */
 		if ((nd->caps_mask & ZMESH_CAP_11R_FT) == 0U && !node_is_zte_oem(nd))

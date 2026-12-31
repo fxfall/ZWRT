@@ -81,6 +81,7 @@ struct zmeshd_roam_cfg {
 	bool             roam_11k;
 	bool             roam_11v;
 	zmesh_11r_mode_t roam_11r_mode;
+	bool             global_11r_off; /* Top-level switch, before mirroring a v3 profile */
 	uint16_t         mobility_domain;
 	int8_t           roam_rssi_2g;
 	int8_t           roam_rssi_5g;
