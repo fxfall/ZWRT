@@ -1196,6 +1196,45 @@ static void test_t5_fttr_hardening_and_slave_yield_fix(const char *root)
 	printf("[PASS] T5: FTTR hardening (#387) & #398 slave-yield regression fix verified\n");
 }
 
+static void test_fttr_disable_flags(const char *root)
+{
+	static struct zmesh_agent_ctx ag;
+	static struct zmesh_fttr_adopt_ctx fc;
+	char zm[256], zt[256], reason[96];
+	bool reopen = false;
+
+	(void)snprintf(zm, sizeof(zm), "%s/etc/config/zmesh", root);
+	(void)snprintf(zt, sizeof(zt), "%s/etc/config/zte_mesh", root);
+	zmesh_fttr_adopt_init(&fc, "br-lan", true, true, false);
+	zmesh_fttr_adopt_set_paths(&fc, root, NULL);
+	write_text(zt, "config mesh 'global'\n\toption enabled '0'\n");
+	write_text(zm, "config zmesh 'global'\n\toption role 'agent'\n\toption user_disabled 'Enabled'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	assert(strcmp(reason, "local zmesh user_disabled=1") == 0);
+
+	/* A running agent must yield even if it has already joined. */
+	write_text(zm, "config zmesh 'global'\n\toption role 'agent'\n\toption agent_disabled 'On'\n");
+	assert(zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	assert(strcmp(reason, "local zmesh agent_disabled=1") == 0);
+	zmesh_agent_init(&ag, "br-lan", root);
+	fc.state = ZMESH_FTTR_ST_ADOPTED;
+	zmesh_fttr_adopt_tick(&fc, &ag, 50000ULL, &reopen);
+	assert(fc.state == ZMESH_FTTR_ST_YIELDED && !reopen);
+	assert(strcmp(fc.last_reason, "local zmesh agent_disabled=1") == 0);
+
+	write_text(zt, "config mesh 'global'\n\toption agent_disabled 'yes'\n");
+	write_text(zm, "config zmesh 'global'\n\toption role 'agent'\n");
+	assert(!zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	assert(strcmp(reason, "local zmesh agent_disabled=1") == 0);
+	write_text(zm, "config zmesh 'global'\n\toption role 'agent'\n\toption agent_disabled 'off'\n");
+	assert(!zmesh_fttr_should_yield(&fc, reason, sizeof(reason)));
+	assert(zmesh_fttr_check_l2(&fc, reason, sizeof(reason)));
+	zmesh_fttr_adopt_close(&fc);
+	puts("[PASS] FTTR disable flags stop adoption and release an active agent");
+}
+
 /*
  * ISP-WAN guard: only a routed WAN on pon.<vid> blocks. The FTTR
  * management VLAN of a ZWRT master (zte-pon-mgmt pon_mgmt on pon.<vid>,
@@ -1377,6 +1416,7 @@ int main(void)
 	test_t3_l1_isp_pon_rejection_and_l2_guards(root);
 	test_t4_l3_scheme_a_handshake_adopt_confirm_and_rollback(root);
 	test_t5_fttr_hardening_and_slave_yield_fix(root);
+	test_fttr_disable_flags(root);
 	test_t6_isp_wan_guard_mgmt_vlan(root);
 
 	printf("[PASS] All ZWRT + FTTR Scheme A counter-proof tests passed!\n");
