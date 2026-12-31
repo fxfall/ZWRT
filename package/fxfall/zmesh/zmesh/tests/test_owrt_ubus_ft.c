@@ -114,6 +114,12 @@ static void check_primary_slot(struct zmeshd_state *st, struct owrt_peer *p)
 
 static void check_aux_ft(struct zmeshd_state *st, struct owrt_peer *p)
 {
+	static const char empty[] = "{\"values\":{}}";
+	static const char wireless[] =
+		"{\"values\":{\"radio1\":{\".type\":\"wifi-device\",\"band\":\"5g\"},"
+		"\"zmesh_ac_0_1\":{\".type\":\"wifi-iface\",\"device\":\"radio1\",\"mode\":\"ap\","
+		"\"ssid\":\"IoT\"},\"high\":{\".type\":\"wifi-iface\",\"device\":\"radio1\","
+		"\"mode\":\"ap\",\"ssid\":\"Office\"}}}";
 	static const char cfg[] =
 		"{\"profiles\":["
 		"{\"id\":\"iot\",\"kind\":\"iot\",\"ssid\":\"IoT\",\"passphrase\":\"SensorPass\","
@@ -133,6 +139,12 @@ static void check_aux_ft(struct zmeshd_state *st, struct owrt_peer *p)
 	tx = p->ac_vap_plan.tx_id;
 	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
 	assert(strstr(p->tx_buf, "\"ssid\":\"IoT\"") && strstr(p->tx_buf, "\"ieee80211r\":\"1\""));
+	assert(strstr(p->tx_buf, "\"name\":\"zmesh_ac_0_1\""));
+	/* On reconnect the generated section comes first. It must never be
+	 * reused for the primary or receive a second uci.add with list values. */
+	p->uci_sec_5g[0] = '\0';
+	parse_uci_wireless(p, &st->nodes[0], wireless, wireless + sizeof(wireless) - 1U);
+	assert(!strcmp(p->uci_sec_5g, "high"));
 	p->pending_ac_vap = false;
 	pr[1].roam_11r_mode = ZMESH_11R_OFF;
 	zmesh_reconcile_tick(st, now + 1000ULL);
@@ -148,6 +160,7 @@ static void check_aux_ft(struct zmeshd_state *st, struct owrt_peer *p)
 	assert(p->pending_ac_vap && p->ac_vap_plan.tx_id != tx);
 	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
 	assert(strstr(p->tx_buf, "\"ssid\":\"IoT\"") && strstr(p->tx_buf, "\"ieee80211r\":\"0\""));
+	assert(strstr(p->tx_buf, "\"section\":\"zmesh_ac_0_1\"") && strstr(p->tx_buf, "\"uci\",\"set\""));
 	tx = p->ac_vap_plan.tx_id;
 	p->pending_ac_vap = false;
 	st->roam_cfg.global_11r_off = false;
@@ -156,6 +169,8 @@ static void check_aux_ft(struct zmeshd_state *st, struct owrt_peer *p)
 	assert(p->pending_ac_vap && p->ac_vap_plan.tx_id != tx);
 	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
 	assert(strstr(p->tx_buf, "\"ssid\":\"IoT\"") && strstr(p->tx_buf, "\"ieee80211r\":\"1\""));
+	assert(strstr(p->tx_buf, "\"section\":\"zmesh_ac_0_1\"") && strstr(p->tx_buf, "\"r0kh\":["));
+	parse_uci_wireless(p, &st->nodes[0], empty, empty + sizeof(empty) - 1U);
 }
 
 /* The controller still has a main network, but it belongs to another
