@@ -37,6 +37,17 @@ def report_block(source, chip):
     return body
 
 
+def wake_block(source):
+    code = read_source(source, 'mt7915/mac.c')
+    start = code.index('void mt7915_plcr_wake_work(')
+    start = code.index('if (!test_bit(MT_WCID_FLAG_PS,', start)
+    end = code.index('\n\t}\n\tmutex_unlock(', start)
+    body = code[start:end]
+    if '/* next hunk */' in body or 'mt76_wed_sta_set_plcr(' not in body:
+        raise ValueError('incomplete mt7915 PLCR wake block')
+    return body
+
+
 PRELUDE = r'''
 #include <stdbool.h>
 #include <stdint.h>
@@ -70,11 +81,11 @@ struct station {
 #endif
     int avg_ack_signal;
     s8 ack_signal, woe_last_rssi;
-    u8 woe_last_link_flags;
+    u8 woe_last_link_flags, woe_awake_samples;
     u32 plcr_last_kbps;
     bool woe_rel_slow;
 };
-struct wcid { unsigned long flags; u16 idx; u32 rate; };
+struct wcid { unsigned long flags; u8 phy_idx; u16 idx; u32 rate; };
 struct band { u8 band_idx; };
 struct phy { struct band *mt76; };
 struct device { struct { int wed; } mmio; };
@@ -123,9 +134,22 @@ static void reset(void)
 {
     f = (struct fixture) {
         .sta = { .avg_ack_signal = 50, .woe_last_rssi = -50 },
-        .wcid = { .idx = 37, .rate = 1500 }
+        .wcid = { .idx = 37, .phy_idx = 1, .rate = 1500 }
     };
 }
+
+#if CHIP == 7915
+#define jiffies 23101UL
+static void wake_work(bool ps)
+{
+    struct station *msta = &f.sta;
+    struct device *mdev = &device;
+    struct wcid *wcid = &f.wcid;
+
+    wcid->flags = ps ? BIT(MT_WCID_FLAG_PS) : 0;
+    /* WAKE BLOCK */
+}
+#endif
 
 /* Kernel time and the raw counters are inputs, as of one station sweep. */
 static void sample(unsigned long now, bool ps, u64 air, bool hw_active)
@@ -184,10 +208,44 @@ static void fast_ps(bool hardware_only)
     }
     CHECK(f.updates < 6); /* metadata refresh, not a change per retry */
     unsigned before = f.updates;
-    sample(t += 50, false, air, false);
+    for (unsigned i = 0; i < 2; ++i) {
+        sample(t += 100, false, air, false);
+        CHECK(f.flags == PS && !f.sta.ps_since && f.updates == before);
+    }
+    sample(t += 100, false, air, false);
     CHECK(!f.flags && !f.sta.ps_since && f.updates == before + 1);
     sample(t + 50, false, air, false);
     CHECK(f.updates == before + 1);
+}
+
+/* Brief wakes between PS reports must not churn all active flow pairs. */
+static void brief_wakes(void)
+{
+    unsigned long t = 1000;
+
+    reset();
+    sample(t, true, t, false);
+    for (unsigned i = 0; i < 60; ++i) {
+        bool ps = i % 3 == 2;
+        t += 100;
+        sample(t, ps, t, false);
+        CHECK(f.flags == PS && !f.kbps);
+        if (!ps)
+            CHECK(!f.sta.ps_since);
+    }
+    CHECK(f.updates == 2); /* initial report and five-second refresh */
+    for (unsigned i = 0; i < 3; ++i) {
+        t += 100;
+        sample(t, false, t, false);
+        CHECK(f.flags == (i < 2 ? PS : 0));
+    }
+    sample(t + 100, true, t + 100, false);
+    sample(t + 200, false, t + 200, false);
+    CHECK(f.flags == PS && !f.kbps);
+    /* A new station must not inherit an in-progress wake. */
+    reset();
+    sample(t + 300, false, t + 300, false);
+    CHECK(!f.flags && f.tries == 1 && f.sta.woe_meta_last_ts == t + 300);
 }
 
 static void notify_retry(void)
@@ -199,12 +257,17 @@ static void notify_retry(void)
     f.fail = false;
     sample(1250, true, 2, false);
     CHECK(f.tries == 2 && f.flags == PS && f.sta.woe_meta_last_ts == 1250);
+    sample(1350, false, 3, false);
+    sample(1450, false, 4, false);
+    CHECK(f.tries == 2 && f.flags == PS);
     f.fail = true;
-    sample(1300, false, 3, false);
-    CHECK(f.tries == 3 && f.flags == PS && f.sta.woe_meta_last_ts == 1250);
+    for (unsigned i = 0; i < 260; ++i) {
+        sample(1550 + i * 100, false, 5, false);
+        CHECK(f.tries == 3 + i && f.flags == PS && f.sta.woe_meta_last_ts == 1250);
+    }
     f.fail = false;
-    sample(1350, false, 4, false);
-    CHECK(f.tries == 4 && !f.flags && f.sta.woe_meta_last_ts == 1350);
+    sample(27550, false, 6, false);
+    CHECK(f.tries == 263 && !f.flags && f.sta.woe_meta_last_ts == 27550);
 }
 
 static void idle_and_wake(void)
@@ -220,7 +283,17 @@ static void idle_and_wake(void)
     CHECK(f.flags == PS && f.kbps == 512 && f.burst == 128);
     sample(23000, true, 1, false);
     CHECK(f.flags == PS && f.kbps == 512);
-    sample(23050, false, 1, false);
+#if CHIP == 7915
+    wake_work(true);
+    CHECK(f.flags == PS && f.kbps == 512);
+    wake_work(false);
+    CHECK(f.flags == PS && !f.kbps && !f.burst && !f.sta.plcr_last_kbps);
+#endif
+    sample(23100, false, 1, false);
+    CHECK(f.flags == PS && !f.kbps && !f.burst && !f.sta.ps_since);
+    sample(23200, false, 1, false);
+    CHECK(f.flags == PS);
+    sample(23300, false, 1, false);
     CHECK(!f.flags && !f.kbps && !f.burst && !f.sta.ps_since);
 }
 
@@ -237,9 +310,11 @@ static void weak_link(void)
     sample(4050, true, 4, false);
     CHECK(f.flags == (PS | WEAK));
     sample(4100, false, 5, false);
-    CHECK(f.flags == WEAK);
+    CHECK(f.flags == (PS | WEAK));
     f.wcid.rate = 1200;
     sample(4200, false, 6, false);
+    CHECK(f.flags == PS);
+    sample(4300, false, 7, false);
     CHECK(!f.flags);
 }
 
@@ -265,6 +340,10 @@ static void twt(bool broadcast)
     CHECK(f.flags & PS);
     f.sta.twt.btwt_mask = f.sta.twt.flowid_mask = 0;
     sample(12100, false, 5, false);
+    CHECK(f.flags == PS && !f.kbps);
+    sample(12200, false, 6, false);
+    CHECK(f.flags == PS);
+    sample(12300, false, 7, false);
     CHECK(!f.flags && !f.kbps);
 }
 
@@ -273,6 +352,7 @@ int main(void)
     fast_ps(false);
     if (CHIP == 7915)
         fast_ps(true);
+    brief_wakes();
     notify_retry();
     idle_and_wake();
     weak_link();
@@ -297,6 +377,11 @@ def main():
         raise ValueError('WED station flags or metadata layout missing from mt76.h')
     prelude = PRELUDE.replace('struct station {', '\n'.join(flags) + '\n' +
                               meta.group() + '\nstruct station {')
+    helper = re.search(r'^static inline bool mt76_wed_report_ps\(.*?^\}', header,
+                       re.M | re.S)
+    if helper:  # Permit running the regression against the old driver too.
+        prelude = prelude.replace('struct station {', helper.group() + '\nstruct station {')
+    prelude = prelude.replace('/* WAKE BLOCK */', wake_block(args.source))
     cc = shlex.split(os.environ.get('CC', 'cc'))
     failures = 0
     with tempfile.TemporaryDirectory() as tmp:
