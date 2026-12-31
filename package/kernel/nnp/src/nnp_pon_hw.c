@@ -61,19 +61,26 @@ void nnp_pon_sync_carrier(struct nnp_pon_ctx *pon)
 
 void nnp_pon_read_ugem_tx_cnt(struct nnp_pon_ctx *pon, u32 *out_pkts)
 {
+	u8 mode;
+
 	if (!out_pkts)
 		return;
-	if (!pon || !pon->pon_base || !pon->mac_initialized) {
-		*out_pkts = 0U;
+	*out_pkts = 0U;
+	if (!pon || !pon->pon_base || !READ_ONCE(pon->mac_initialized))
 		return;
-	}
-	if (pon->pon_mode == NNP_PON_MODE_GPON) {
-		*out_pkts = readl(pon->pon_base + 0x9c0a4U);
-	} else {
-		u16 omcc = pon->onu_id < 0x3feU ? pon->onu_id : pon->omcc_gem_id;
 
-		if (omcc < 0x3feU &&
-		    (readl(pon->pon_base + 0x5a25cU) & 0xffffU) != omcc)
+	mode = READ_ONCE(pon->pon_mode);
+	if (mode == NNP_PON_MODE_GPON) {
+		*out_pkts = readl(pon->pon_base + 0x9c0a4U);
+	} else if (nnp_pon_mode_is_xgmac(mode)) {
+		u16 omcc = READ_ONCE(pon->onu_id);
+
+		/* An unassigned OMCC leaves the previous GEM in the monitor. */
+		if (omcc >= NNP_PON_ONU_ID_BROADCAST_XGS)
+			omcc = READ_ONCE(pon->omcc_gem_id);
+		if (omcc >= NNP_PON_ONU_ID_BROADCAST_XGS)
+			return;
+		if ((readl(pon->pon_base + 0x5a25cU) & 0xffffU) != omcc)
 			writel(omcc, pon->pon_base + 0x5a25cU);
 		*out_pkts = readl(pon->pon_base + 0x5a488U);
 	}
