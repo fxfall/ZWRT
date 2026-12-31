@@ -638,6 +638,82 @@ static void check_managed_vap(void)
 	printf("[PASS] main SSID and FT leave the AC VAP alone (%s)\n", g_root_commands ? "uci" : "sandbox");
 }
 
+/* Multiple active LAN APs, including a primary from an older installation.
+ * The global ACL still reaches each LAN AP. M2 and FT belong to just one. */
+static void check_primary_ap(void)
+{
+	static struct zmesh_intent_ir in = {
+		.tx_id = 760U, .ssid = "Updated", .passphrase = "test-wireless",
+		.akm_mask = ZMESH_AKM_PSK2, .band_mask = 0x01U, .roam_11r = true,
+		.acl = { .present = true, .policy = ZMESH_WSC_ACL_DENY, .count = 1U,
+			 .macs = { { 0x10, 0, 0, 0, 0, 1 } } }
+	};
+	static struct zmesh_intent_ir saved;
+	static const struct {
+		const char *section, *uci, *json;
+		bool with_default;
+		unsigned int main;
+	} cases[] = {
+		{ "zmesh_ap_radio0", "", "", true, 2U },
+		{ "zmesh_iot_radio0", "", "", true, 2U },
+		{ "zmesh_iot_radio0", "", "", false, 0U },
+		{ "zmesh_ap_radio0", "", "", false, 1U },
+		{ "zmesh_ap_radio0", "\toption zmesh_managed '1'\n", ",\"zmesh_managed\":\"1\"", false, 1U },
+		{ "zmesh_ap_radio1", "", "", false, 0U },
+		{ "zmesh_ap_radio0", "\toption isolate '1'\n", ",\"isolate\":true", false, 0U },
+		{ "zmesh_ap_radio0", "\toption disabled '1'\n", ",\"disabled\":\"1\"", false, 0U },
+		{ "zmesh_ap_radio0", "\toption mlo '1'\n", ",\"mlo\":1", false, 0U },
+		{ "zmesh_ap_radio0", "\tlist device 'radio1'\n", ",\"device\":[\"radio0\",\"radio1\"]", false, 0U }
+	};
+	static const char *const names[] = { "Spare", "Old", "Default" };
+	static const char *const ifnames[] = { "phy0.0-ap1", "phy0.0-ap0", "phy0.1-ap0" };
+	static char cfg[1536];
+	size_t nr, ni, i, j;
+
+	for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		(void)snprintf(cfg, sizeof(cfg),
+			"config wifi-device 'radio0'\n\toption band '2g'\n"
+			"config wifi-iface 'custom'\n\toption device 'radio0'\n\toption mode 'ap'\n"
+			"\toption network 'lan'\n\toption ssid 'Spare'\n"
+			"\toption ieee80211k '0'\n\toption bss_transition '0'\n"
+			"config wifi-iface '%s'\n\tlist device 'radio0'\n\toption mode 'ap'\n"
+			"\tlist network 'lan'\n\toption ssid 'Old'\n%s%s", cases[i].section, cases[i].uci,
+			cases[i].with_default ?
+			"config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n"
+			"\toption network 'lan'\n\toption ssid 'Default'\n" : "");
+		zput("etc/config/wireless", cfg);
+		parse_wireless_uci(&nr, &ni);
+		assert(nr == 1U && ni == (cases[i].with_default ? 3U : 2U));
+		if (g_root_commands) {
+			(void)snprintf(cfg, sizeof(cfg),
+				"{\"radio0\":{\"interfaces\":[{\"section\":\"custom\",\"ifname\":\"phy0.0-ap1\","
+				"\"config\":{\"mode\":\"ap\",\"network\":\"lan\",\"ssid\":\"Spare\"}},"
+				"{\"section\":\"%s\",\"ifname\":\"phy0.0-ap0\","
+				"\"config\":{\"mode\":\"ap\",\"network\":[\"lan\"],\"ssid\":\"Old\"%s}}%s]}}",
+				cases[i].section, cases[i].json, cases[i].with_default ?
+				",{\"section\":\"default_radio0\",\"ifname\":\"phy0.1-ap0\","
+				"\"config\":{\"mode\":\"ap\",\"network\":[\"lan\"],\"ssid\":\"Default\"}}" : "");
+			zput("status", cfg);
+			live_status(nr);
+			assert(g_live[0].n_ap == ni);
+			assert(!strcmp(g_live[0].ap[0].ifname, ifnames[cases[i].main]));
+		}
+		apply_cfg(&in, ZMESH_OK);
+		parse_wireless_uci(&nr, &ni);
+		for (j = 0U; j < ni; j++) {
+			assert(!strcmp(g_ifaces[j].ssid, j == cases[i].main ? "Updated" : names[j]));
+			assert(g_ifaces[j].ieee80211r == (j == cases[i].main));
+			assert(!strcmp(g_ifaces[j].key, j == cases[i].main ? in.passphrase : ""));
+			if (g_root_commands)
+				assert(cfg_is(g_ifaces[j].uci_name, "macfilter", "deny"));
+		}
+		assert(zwrt_load_roam(&saved) && saved.roam_11r && saved.mdid == 0x5a4dU);
+	}
+	live_reset();
+	printf("[PASS] primary BSSID, M2 and FT follow default, legacy, then other LAN AP (%s)\n",
+	       g_root_commands ? "uci" : "sandbox");
+}
+
 /* A new AC plan recreates the sections, even when the MAC list did not change. */
 static void check_rebuilt_acl(void)
 {
@@ -1287,6 +1363,7 @@ static void check_fakes(const char *dir)
 		check_waiting();
 		check_dual_5g();
 		check_managed_vap();
+		check_primary_ap();
 		check_rebuilt_acl();
 		check_full_ac_slots();
 		check_list_networks();
@@ -1295,6 +1372,7 @@ static void check_fakes(const char *dir)
 	}
 	g_root_commands = false;
 	check_managed_vap();
+	check_primary_ap();
 	zmesh_zwrt_set_root_prefix("");
 	(void)snprintf(cmd, sizeof(cmd), "rm -rf %s", g_zt);
 	assert(system(cmd) == 0);

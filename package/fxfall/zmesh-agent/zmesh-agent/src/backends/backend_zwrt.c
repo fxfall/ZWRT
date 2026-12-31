@@ -111,6 +111,9 @@ struct zwrt_iface_cfg {
 	char acl[20];           /* our zmesh_acl, see acl_mark() */
 	bool ac_managed;
 	bool disabled;
+	bool isolated;
+	bool mlo;
+	bool primary;
 };
 
 static char     g_work_dir[96]    = "/tmp/zmesh-agent";
@@ -255,6 +258,49 @@ static void parse_radio_opt(struct zwrt_radio_cfg *r, const char *name, const ch
 	}
 }
 
+static bool is_lan_ap(const struct zwrt_iface_cfg *vi)
+{
+	return vi->uci_name[0] && strcmp(vi->mode, "ap") == 0 && !vi->non_lan;
+}
+
+/* Match the controller's primary AP. A retained zmesh_ap_<radio> may
+ * carry the old managed flag. Other managed VAPs belong to AC_VAP_PLAN. */
+static unsigned int ap_priority(const char *name, const char *radio, bool managed)
+{
+	if (!strncmp(name, "zmesh_ap_", 9U) && !strcmp(name + 9U, radio))
+		return 2U;
+	if (managed || !strncmp(name, "zmesh_", 6U))
+		return 0U;
+	return !strncmp(name, "default_", 8U) && !strcmp(name + 8U, radio) ? 3U : 1U;
+}
+
+static void select_primary_aps(size_t n_rad, size_t n_if)
+{
+	size_t i, j;
+
+	for (i = 0U; i < n_rad; ++i) {
+		const char *dev = g_radios[i].uci_name;
+		unsigned int best = 0U;
+		struct zwrt_iface_cfg *primary = NULL;
+
+		for (j = 0U; j < n_if; ++j) {
+			struct zwrt_iface_cfg *vi = &g_ifaces[j];
+			unsigned int rank;
+
+			if (!is_lan_ap(vi) || vi->disabled || vi->isolated || vi->mlo ||
+			    strcmp(dev, vi->device))
+				continue;
+			rank = ap_priority(vi->uci_name, dev, vi->ac_managed);
+			if (rank > best) {
+				primary = vi;
+				best = rank;
+			}
+		}
+		if (primary)
+			primary->primary = true;
+	}
+}
+
 static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 {
 	char path[256];
@@ -319,6 +365,16 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 			vi->network_seen = true;
 			continue;
 		}
+		if (cur_kind == 2 && ic > 0U && strcmp(tok2, "device") == 0 &&
+		    (strcmp(tok1, "option") == 0 || strcmp(tok1, "list") == 0)) {
+			struct zwrt_iface_cfg *vi = &g_ifaces[ic - 1U];
+
+			if (vi->device[0])
+				vi->mlo = true;
+			else
+				(void)snprintf(vi->device, sizeof(vi->device), "%.23s", rest);
+			continue;
+		}
 		if (strcmp(tok1, "list") == 0) {
 			if (cur_kind == 2 && ic > 0U && strcmp(tok2, "r0kh") == 0) {
 				(void)snprintf(g_ifaces[ic - 1U].r0kh,
@@ -356,8 +412,10 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 			}
 		} else if (cur_kind == 2 && ic > 0U) {
 			struct zwrt_iface_cfg *vi = &g_ifaces[ic - 1U];
-			if (strcmp(tok2, "device") == 0)
-				(void)snprintf(vi->device, sizeof(vi->device), "%.23s", rest);
+			if (strcmp(tok2, "isolate") == 0)
+				vi->isolated = (strcmp(rest, "1") == 0);
+			else if (!strcmp(tok2, "mld") || (!strcmp(tok2, "mlo") && !strcmp(rest, "1")))
+				vi->mlo = true;
 			else if (strcmp(tok2, "mode") == 0)
 				(void)snprintf(vi->mode, sizeof(vi->mode), "%.15s", rest);
 			else if (strcmp(tok2, "ssid") == 0)
@@ -386,6 +444,7 @@ static void parse_wireless_uci(size_t *n_radios, size_t *n_ifaces)
 	}
 	fclose(fp);
 	*n_radios = rc;
+	select_primary_aps(rc, ic);
 	g_n_ifaces = ic;
 	*n_ifaces = ic;
 }
@@ -796,27 +855,40 @@ static bool netdev_phy(const char *ifname, char *phy, size_t cap)
 
 static bool net_is_lan(const char *v)
 {
-	const char *it = v, *e;
+	const char *it = v;
 	char s[24];
-	bool first = true;
 
 	if (!v)
-		return false;
-	if (*v != '[')
-		return js_str(v, s, sizeof(s)) && strcmp(s, "lan") == 0;
-	while ((e = js_next(&it, first, NULL, 0U)) != NULL) {
-		if (js_str(e, s, sizeof(s)) && strcmp(s, "lan") == 0)
-			return true;
-		first = false;
+		return true;
+	if (*v == '[') {
+		v = js_next(&it, true, NULL, 0U);
+		if (!v || js_next(&it, false, NULL, 0U))
+			return false;
 	}
-	return false;
+	return js_str(v, s, sizeof(s)) && strcmp(s, "lan") == 0;
 }
 
-/* Interfaces of a radio; the first AP on the lan network is the main one */
-static void live_parse_status(struct zwrt_live *l, const char *obj)
+static bool multiple_devices(const char *cfg)
+{
+	const char *v = js_get(cfg, "device");
+
+	return v && *v == '[' && js_next(&v, true, NULL, 0U) && js_next(&v, false, NULL, 0U);
+}
+
+static bool ap_option(const char *cfg, const char *key)
+{
+	char s[8];
+
+	return js_str(js_get(cfg, key), s, sizeof(s)) &&
+	       (!strcmp(s, "true") || !strcmp(s, "1"));
+}
+
+/* Keep the main BSSID first, even if a guest or AC VAP came up earlier. */
+static void live_parse_status(struct zwrt_live *l, const char *obj, const char *radio)
 {
 	const char *it = js_get(obj, "interfaces"), *v;
-	bool first = true, have_main = false;
+	bool first = true;
+	unsigned int best = 0U;
 	char s[48];
 
 	l->pending = js_true(js_get(obj, "pending"));
@@ -831,6 +903,7 @@ static void live_parse_status(struct zwrt_live *l, const char *obj)
 	for (; (v = js_next(&it, first, NULL, 0U)) != NULL; first = false) {
 		const char *cfg = js_get(v, "config");
 		struct zmesh_bss_ir b;
+		unsigned int rank = 0U;
 
 		memset(&b, 0, sizeof(b));
 		if (!js_str(js_get(v, "ifname"), b.ifname, sizeof(b.ifname)) || !b.ifname[0])
@@ -841,14 +914,20 @@ static void live_parse_status(struct zwrt_live *l, const char *obj)
 		if (strcmp(s, "ap") != 0 || !netdev_mac(b.ifname, b.bssid))
 			continue;
 		(void)js_str(js_get(cfg, "ssid"), b.ssid, sizeof(b.ssid));
-		if (l->n_ap >= ZWRT_MAX_BSS)
-			continue;
-		if (!have_main && net_is_lan(js_get(cfg, "network"))) {
-			have_main = true;
-			memmove(&l->ap[1], &l->ap[0], l->n_ap * sizeof(l->ap[0]));
+		if (net_is_lan(js_get(cfg, "network"))) {
+			rank = 1U;
+			if (js_str(js_get(v, "section"), s, sizeof(s)) &&
+			    !ap_option(cfg, "disabled") && !ap_option(cfg, "isolate") &&
+			    !ap_option(cfg, "mlo") && !js_get(cfg, "mld") && !multiple_devices(cfg))
+				rank += ap_priority(s, radio, ap_option(cfg, "zmesh_managed"));
+		}
+		if (rank > best) {
+			best = rank;
+			if (l->n_ap < ZWRT_MAX_BSS)
+				l->n_ap++;
+			memmove(&l->ap[1], &l->ap[0], (l->n_ap - 1U) * sizeof(l->ap[0]));
 			l->ap[0] = b;
-			l->n_ap++;
-		} else {
+		} else if (l->n_ap < ZWRT_MAX_BSS) {
 			l->ap[l->n_ap++] = b;
 		}
 	}
@@ -865,7 +944,7 @@ static void live_status(size_t n_rad)
 		const char *o = js_get(g_cmd_buf, g_radios[i].uci_name);
 
 		if (o)
-			live_parse_status(&g_live[i], o);
+			live_parse_status(&g_live[i], o, g_radios[i].uci_name);
 	}
 }
 
@@ -1251,17 +1330,6 @@ static bool lookup_phy_mac(size_t idx, const char *phy, uint8_t sub, uint8_t mac
 	return true;
 }
 
-static bool is_lan_ap(const struct zwrt_iface_cfg *vi)
-{
-	return vi->uci_name[0] && strcmp(vi->mode, "ap") == 0 && !vi->non_lan;
-}
-
-/* AC_VAP_PLAN owns each managed profile, even when it shares the main LAN. */
-static bool is_main_ap(const struct zwrt_iface_cfg *vi)
-{
-	return is_lan_ap(vi) && !vi->ac_managed;
-}
-
 #define CHANS_5GL 0xFFULL	/* zmesh_chan_bit() of channels 36-64 */
 
 /* The two 5 GHz radios of the unit, in the order of the config */
@@ -1336,7 +1404,8 @@ static void fill_radio(struct zmesh_radio_ir *dst, size_t i, size_t n_if)
 			continue;
 		aps++;
 		off += g_ifaces[j].disabled ? 1U : 0U;
-		if (main_if == n_if || (!is_lan_ap(&g_ifaces[main_if]) && is_lan_ap(&g_ifaces[j])))
+		if (main_if == n_if || g_ifaces[j].primary ||
+		    (!is_lan_ap(&g_ifaces[main_if]) && is_lan_ap(&g_ifaces[j])))
 			main_if = j;
 	}
 	dst->disabled = rc->disabled || (aps > 0U && off == aps);
@@ -2308,7 +2377,7 @@ static __attribute__((noinline)) bool rewrite_sandbox_wireless(
 			if (strcmp(tok2, "wifi-iface") == 0) {
 				(void)snprintf(cur_sec, sizeof(cur_sec), "%.31s", rest);
 				for (i = 0U; i < g_n_ifaces; ++i) {
-					if (is_main_ap(&g_ifaces[i]) &&
+					if (g_ifaces[i].primary &&
 					    strcmp(g_ifaces[i].uci_name, cur_sec) == 0 &&
 					    radio_matches_band_mask(g_ifaces[i].device, n_rad,
 								    intent->band_mask)) {
@@ -2507,7 +2576,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 				if (strcmp(vi->acl, acl) != 0)
 					acl_changed++;
 			}
-			if (vi->ac_managed)
+			if (!vi->primary)
 				continue;
 			matched++;
 			if (strcmp(vi->ssid, intent->ssid) != 0 ||
@@ -2518,8 +2587,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 			    strcmp(vi->bss_transition, intent->roam_11v ? "1" : "0") != 0 ||
 			    (want_ft && strcasecmp(vi->mobility_domain, want_md_s) != 0) ||
 			    (want_ft && want_sae && (strcmp(vi->ft_psk_gen, "0") != 0 || strcmp(vi->r0kh, want_r0) != 0)) ||
-			    (!want_ft && (vi->r0kh[0] != '\0' || vi->mobility_domain[0] != '\0')) ||
-			    vi->disabled) {
+			    (!want_ft && (vi->r0kh[0] != '\0' || vi->mobility_domain[0] != '\0'))) {
 				changed++;
 			}
 		}
@@ -2587,7 +2655,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 
 			if (acl_changed && strcmp(vi->acl, acl) != 0)
 				write_acl(vi->uci_name, vi->acl[0] != 0, &intent->acl);
-			if (!changed || vi->ac_managed)
+			if (!changed || !vi->primary)
 				continue;
 
 			(void)snprintf(key_buf, sizeof(key_buf), "wireless.%.31s.ssid", vi->uci_name);
@@ -3288,7 +3356,7 @@ static bool zwrt_load_roam(struct zmesh_intent_ir *out)
 	for (i = 0U; i < n_if; ++i) {
 		const struct zwrt_iface_cfg *vi = &g_ifaces[i];
 
-		if (!is_main_ap(vi) || !vi->ieee80211k[0] || !vi->bss_transition[0])
+		if (!vi->primary || !vi->ieee80211k[0] || !vi->bss_transition[0])
 			continue;
 		out->roam_11k = vi->ieee80211k[0] == '1';
 		out->roam_11v = vi->bss_transition[0] == '1';
@@ -3642,7 +3710,7 @@ static bool read_radio_acl(const char *dev, size_t n_if, struct zmesh_wsc_acl *a
 
 		if (!is_lan_ap(vi) || strcmp(dev, vi->device) != 0)
 			continue;
-		if (!vi->ac_managed) {
+		if (vi->primary) {
 			src = vi;
 			break;
 		}
