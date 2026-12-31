@@ -1,0 +1,18 @@
+{
+  "luci-theme-graphite": {
+    "description": "Grant telemetry and topology access for ZWRT Graphite theme",
+    "read": {
+      "ubus": {
+        "luci.zwrt-graphite": [ "toolbar", "overview", "topology_data" ],
+        "luci.zte-pon": [ "status_json", "l2br_json" ],
+        "network.interface": [ "dump" ],
+        "system": [ "board", "info" ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "luci.zwrt-graphite": [ "topology_save" ]
+      }
+    }
+  }
+}

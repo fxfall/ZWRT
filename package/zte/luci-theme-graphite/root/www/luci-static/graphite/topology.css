@@ -1,0 +1,81 @@
+/* ZWRT Graphite Editable Network Topology Styles */
+.zt-page { display: flex; flex-direction: column; gap: 14px; }
+.zt-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.zt-head h2 { margin: 0 0 2px; font-size: 22px; font-weight: 600; }
+
+.zt-card { background: var(--zg-card); border: 1px solid var(--zg-border); border-radius: 12px; padding: 14px 16px; }
+.zt-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.zt-btn-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.zt-save-state { font-size: 12px; opacity: 0.7; margin-left: 6px; }
+.zt-save-state.dirty { color: var(--zg-warn); opacity: 1; font-weight: 600; }
+
+.zt-stage-wrap {
+	width: 100%;
+	min-height: 96px;
+	max-height: 520px;
+}
+.zt-canvas {
+	position: relative;
+	min-width: 100%;
+	min-height: 96px;
+	transform-origin: 0 0;
+}
+.zt-wires {
+	position: absolute;
+	left: 0;
+	top: 0;
+	width: 100%;
+	height: 100%;
+	pointer-events: none;
+	overflow: visible;
+	z-index: 1;
+}
+.zt-wire { fill: none; stroke: rgba(148, 163, 184, 0.45); stroke-width: 2; stroke-dasharray: 6 5; }
+.zt-wire.manual { stroke: var(--zg-ok); opacity: 0.8; animation: zg-dash 1.8s linear infinite; }
+.zt-wire.active { stroke: var(--zg-ok); opacity: 0.78; animation: zg-dash 1.8s linear infinite; }
+
+.zt-node {
+	position: absolute;
+	z-index: 2;
+	width: 210px;
+	min-height: 76px;
+	padding: 10px 12px;
+	border-radius: 10px;
+	background: var(--zg-box);
+	border: 1px solid var(--zg-border);
+	box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+	cursor: grab;
+	user-select: none;
+	transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.zt-node:hover { border-color: var(--zg-border-strong); }
+.zt-node.dragging { cursor: grabbing; z-index: 20; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45); border-color: var(--zg-info); }
+.zt-node.drop-target { border-color: var(--zg-ok); box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.35); }
+.zt-node.selected { border-color: var(--zg-info); }
+.zt-node.port { width: 200px; min-height: 72px; cursor: default; }
+
+.zt-node-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
+.zt-node-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zt-node-badge { font-size: 11px; opacity: 0.72; white-space: nowrap; }
+.zt-node-sub { font-size: 11.5px; opacity: 0.65; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zt-node-stats { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; font-size: 11px; font-variant-numeric: tabular-nums; }
+.zt-dot { width: 7px; height: 7px; border-radius: 50%; background: rgba(148, 163, 184, 0.5); display: inline-block; }
+.zt-dot.up { background: var(--zg-ok); }
+
+.zt-hint { margin-top: 10px; font-size: 12px; opacity: 0.7; line-height: 1.6; }
+.zt-status-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.zt-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; margin-top: 10px; }
+.zt-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.zt-table th, .zt-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--zg-border); white-space: nowrap; }
+.zt-table th { opacity: 0.7; font-weight: 600; }
+.zt-search { max-width: 240px; }
+.zt-zoom-val { min-width: 44px; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; opacity: 0.8; }
+
+@media (max-width: 640px) {
+	.zt-search { width: 100%; max-width: none; box-sizing: border-box; }
+	.zt-toolbar,
+	.zt-stage-wrap { display: none !important; }
+	.zt-status-chips { margin-top: 6px; }
+	.zt-table { font-size: 11.5px; }
+	.zt-table th, .zt-table td { padding: 7px 8px; }
+}

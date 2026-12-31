@@ -1,0 +1,48 @@
+{#
+ Native auth fields and POST from LuCI Bootstrap.
+ Copyright 2022 Jo-Philipp Wich <jo@mein.io>
+ Licensed under Apache License 2.0.
+ Graphite login screen adapted for ZWRT.
+-#}
+{% const boardinfo = ubus.call('system', 'board') ?? {}; -%}
+{% include('header', { blank_page: true }) %}
+<main class="pg-login-screen">
+ <section class="pg-login-card" aria-labelledby="pg-login-heading">
+  <div class="pg-login-brand"><span class="pg-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="13" width="20" height="7" rx="2"/><path d="M6 16.5h.01M10 16.5h.01M14 16.5h.01M7 13V7m10 6V7M5 5l2 2m12-2-2 2"/></svg></span><span><strong>{{ striptags(boardinfo.model ?? 'ZWRT') }}</strong><small>Linux {{ striptags(boardinfo.kernel ?? '') }}</small></span></div>
+  <h1 id="pg-login-heading">{{ _('Authorization Required') }}</h1>
+  <p class="pg-login-sub">{{ _('Please enter your username and password.') }}</p>
+  <form method="post" class="pg-login-form" id="pg-login-form">
+   <div class="pg-login-field"><label class="pg-login-label" for="luci_username">{{ _('Username') }}</label><input name="luci_username" id="luci_username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" value="{{ entityencode(duser, true) }}"></div>
+   <div class="pg-login-field"><label class="pg-login-label" for="luci_password">{{ _('Password') }}</label><input name="luci_password" id="luci_password" type="password" autocomplete="current-password" autofocus></div>
+   {% if (auth_fields): %}
+     {% for (let field in auth_fields): %}
+       <div class="pg-login-field">
+         <label class="pg-login-label" for="{{ field.name }}">{{ _(field.label ?? field.name) }}</label>
+         <div class="pg-login-control">
+           <input name="{{ field.name }}" id="{{ field.name }}" type="{{ field.type ?? 'text' }}"
+             {% if (field.placeholder): %}placeholder="{{ field.placeholder }}"{% endif %}
+             {% if (field.required): %}required{% endif %}>
+         </div>
+       </div>
+     {% endfor %}
+   {% endif %}
+   {% if (auth_html): %}
+     <div class="pg-login-field">{{ auth_html }}</div>
+   {% endif %}
+   {% if (auth_assets): %}
+     {% for (let asset in auth_assets): %}
+       {% if (asset.type == 'script'): %}<script src="{{ asset.src }}"></script>{% endif %}
+     {% endfor %}
+   {% endif %}
+   {% if (auth_message): %}
+     <div class="pg-login-feedback alert-message{% if (auth_plugin): %} warning{% endif %}" role="alert">{{ auth_message }}</div>
+   {% elif (fuser): %}
+     <div class="pg-login-feedback alert-message error" role="alert">{{ _('Invalid username and/or password! Please try again.') }}</div>
+   {% endif %}
+   <button type="submit" class="btn cbi-button cbi-button-action pg-login-submit">{{ _('Log in') }}</button>
+  </form>
+  <script>try{var f=document.getElementById('pg-login-form');if(f)f.addEventListener('submit',function(){try{sessionStorage.setItem('graphite.just_logged_in','1');}catch(e){}});}catch(e){}</script>
+ </section>
+ <div class="pg-login-footer">ZWRT · Graphite</div>
+</main>
+{% include('footer', { blank_page: true }) %}

@@ -1,0 +1,9 @@
+#!/bin/sh
+
+uci batch <<-EOF
+	set luci.themes.Graphite=/luci-static/graphite
+	set luci.main.mediaurlbase=/luci-static/graphite
+	commit luci
+EOF
+
+exit 0

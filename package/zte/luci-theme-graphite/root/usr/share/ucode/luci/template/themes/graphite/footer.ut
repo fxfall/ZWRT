@@ -1,0 +1,8 @@
+{# Based on native LuCI Bootstrap footer & PonWrt Graphite, Apache License 2.0. #}
+{% if (!blank_page): %}
+</div>
+<footer class="pg-footer"><span>ZWRT · Graphite <span class="pg-muted"> / LuCI backend {{ version.luciversion }}</span>{% if (lua_active): %} / {{ _('Lua compatibility mode active') }}{% endif %}</span><ul id="modemenu" class="breadcrumb" style="display:none"></ul></footer>
+</div></div>
+<script>L.require('menu-graphite').catch(function(){var n=document.getElementById('pg-navigation');if(n)n.textContent='Navigation could not load.';})</script>
+{% endif %}
+</body></html>
