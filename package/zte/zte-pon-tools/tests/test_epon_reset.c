@@ -1,16 +1,30 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Host test of the CTC ResetONU handling, from the OAM frame to the
- * REREGISTER ioctl. The kernel is replaced by __wrap_ioctl().
+ * Host tests of CTC ResetONU and churning events, from the OAM frame
+ * to the ioctl. The kernel is replaced by __wrap_ioctl().
  * Built by run_tests.sh.
  */
 #include <assert.h>
 #include <stdarg.h>
+#include <syslog.h>
+
+/* Keep simulated daemon events out of the host's system log. */
+static unsigned int log_count[LOG_DEBUG + 1];
+
+static void __attribute__((format(printf, 2, 3)))
+test_syslog(int priority, const char *fmt, ...)
+{
+	(void)fmt;
+	log_count[LOG_PRI(priority)]++;
+}
 
 int zte_pond_main(int argc, char **argv);
+#undef syslog
+#define syslog test_syslog
 #define main zte_pond_main
 #include "../src/main.c"
 #undef main
+#undef syslog
 
 #define FULL	0x80U	/* "no parameter" width of a CTC action */
 
@@ -18,6 +32,8 @@ static struct zte_pon_info k_info;
 static struct zte_pon_epon_info k_epon;
 static unsigned int k_rereg;
 static bool k_info_fails;
+static unsigned int k_churning;
+static bool k_churning_fails;
 
 int __wrap_ioctl(int fd, unsigned long req, ...);
 int __wrap_ioctl(int fd, unsigned long req, ...)
@@ -40,6 +56,14 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
 	}
 	if (req == ZTE_PON_IOC_GET_EPON_INFO) {
 		memcpy(arg, &k_epon, sizeof(k_epon));
+		return 0;
+	}
+	if (req == ZTE_PON_IOC_SET_EPON_CHURNING) {
+		k_churning++;
+		if (k_churning_fails) {
+			errno = EIO;
+			return -1;
+		}
 		return 0;
 	}
 	if (req == ZTE_PON_IOC_SET_CONFIG) {
@@ -87,6 +111,54 @@ static uint8_t ctc_set(struct zte_pond_ctx *ctx, uint8_t branch, uint16_t leaf,
 	assert(r[17] == 0xfeU && r[21] == 0x04U);
 	assert(r[22] == branch && r[23] == p[5] && r[24] == p[6]);
 	return r[25];
+}
+
+static void test_churning_events(int fd, uint8_t mode)
+{
+	struct zte_pond_ctx *ctx = calloc(1, sizeof(*ctx));
+	uint8_t req[] = { 0x11, 0x11, 0x11, 0x09, 0, 0 };
+	uint8_t reply[64];
+
+	assert(ctx);
+	ctx->pon_fd = fd;
+	ctx->oam_fd = -1;
+	ctx->cfg.pon_mode = mode;
+	ctx->auth_status = -1;
+	k_churning = 0;
+	memset(log_count, 0, sizeof(log_count));
+
+	/* Ordinary requests must not fill the event ring or lose replies. */
+	for (unsigned int i = 1; i <= 200U; i++) {
+		req[5] ^= 1U;
+		olt_frame(ctx, 0x0050U, 0xfeU, req, sizeof(req));
+		assert(k_churning == i && ctx->oam_churning_cnt == i);
+		assert(ctx->tx_messages == i);
+		assert(read(k_out, reply, sizeof(reply)) == 64);
+		assert(ctx->event_seq == (i < 3U ? i : 3U + i / 100U));
+		assert(log_count[LOG_INFO] == ctx->event_seq);
+	}
+	assert(log_count[LOG_ERR] == 0U);
+	assert(strstr(ctx->events[0].detail, "total=1)"));
+	assert(strstr(ctx->events[3].detail, "total=100)"));
+	assert(strstr(ctx->events[4].detail, "total=200)"));
+
+	/* Service transitions and failures between samples are still visible. */
+	ctx->oam_discovery_complete = true;
+	olt_frame(ctx, 0x0050U, 0xfeU, req, sizeof(req));
+	assert(ctx->tx_messages == 201U);
+	assert(read(k_out, reply, sizeof(reply)) == 64);
+	assert(ctx->service_ready && ctx->event_seq == 6U);
+	assert(log_count[LOG_NOTICE] == 1U && log_count[LOG_ERR] == 0U);
+	assert(strstr(ctx->events[5].detail, "EPON service ready"));
+	k_churning_fails = true;
+	olt_frame(ctx, 0x0050U, 0xfeU, req, sizeof(req));
+	k_churning_fails = false;
+	assert(ctx->tx_messages == 202U);
+	assert(read(k_out, reply, sizeof(reply)) == 64);
+	assert(ctx->event_seq == 7U && ctx->oam_churning_cnt == 202U);
+	assert(log_count[LOG_INFO] == 5U && log_count[LOG_ERR] == 1U);
+	assert(strstr(ctx->events[6].detail, "EPON churning ioctl failed"));
+	free(ctx);
 }
 
 static void link_up(struct zte_pond_ctx *ctx, uint8_t mode)
@@ -225,5 +297,8 @@ int main(void)
 
 	free(ctx);
 	puts("epon reset: ok");
+	for (unsigned int i = 0; i < 3; i++)
+		test_churning_events(fds[1], modes[i]);
+	puts("epon churning events: ok");
 	return 0;
 }
