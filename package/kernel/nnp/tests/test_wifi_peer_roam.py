@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise WED station updates and NNP flow gates during WCID replacement."""
+"""Exercise WED station updates, FDB ownership and NNP gates during roaming."""
 import argparse
 import os
 from pathlib import Path
@@ -11,6 +11,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('source', type=Path, help='path to package/kernel/nnp/src')
 src = parser.parse_args().source.resolve()
 wed = src.parents[1] / 'zte-nnp-wed' / 'src'
+abi = (src / 'nnp_gen_hw_abi.h').read_text(encoding='utf8')
 api = (src / 'nnp_ext_api.h').read_text(encoding='utf8')
 wifi = (src / 'nnp_wifi_accel.c').read_text(encoding='utf8')
 core = (wed / 'zte_nnp_woe_core.h').read_text(encoding='utf8')
@@ -63,7 +64,12 @@ typedef int spinlock_t;
 harness += defines(api, 'NNP_WIFI_VPORT_BAND0')
 harness += defines(api, 'NNP_WIFI_FB_PS')
 harness += section(api, 'struct nnp_wifi_sta_cfg {', '\n};')
+harness += section(api, 'struct nnp_wifi_mlo_links {', '\n};')
 harness += defines(wifi, 'NNP_WIFI_MAX_PEERS')
+for define in ('NNP_FLOW_W0_SW_VALID', 'NNP_ZCAM_W0_HIT_SAFE_MASK', 'NNP_SDT12_WOE_STA_SDT_NO'):
+    harness += section(abi, '#define ' + define, '\n')
+for word in ('key', 'val'):
+    harness += section(abi, 'struct nnp_sdt12_woe_sta_' + word + ' {', '\n};')
 harness += section(wifi, 'struct nnp_wifi_peer_entry {', '\n};')
 harness += r'''
 struct nnp_wifi_accel_state {
@@ -74,14 +80,16 @@ struct nnp_wifi_accel_state {
     u64 gate_ctrl_udp_cnt, gate_eagain_cnt, gate_eopnotsupp_cnt;
     u64 ps_demote_events, ps_demote_flows;
 };
+struct nnp_driver { bool fw_loaded; };
+static struct nnp_driver driver = { .fw_loaded = true };
 struct nnp_kmod_priv {
     struct { int is_zx279132, datapath_lock; } base;
     struct nnp_wifi_accel_state *wifi_accel;
-    struct { bool fw_loaded; } *v2_drv;
+    struct nnp_driver *v2_drv;
 };
 static int g_wifi_bind_lock, syncs, resyncs;
 static struct nnp_wifi_accel_state table;
-static struct nnp_kmod_priv device = { .wifi_accel = &table }, *g_active_vpriv = &device;
+static struct nnp_kmod_priv device = { .wifi_accel = &table, .v2_drv = &driver }, *g_active_vpriv = &device;
 static void sync_hw(int *counter)
 {
     assert(!g_wifi_bind_lock && !device.base.datapath_lock && !table.peer_lock);
@@ -92,7 +100,30 @@ static void sync_hw(int *counter)
 #define nnp_flow_offload_demote_wifi_peer_locked(...) 2U
 #define nnp_wifi_flush_peer_flows_locked(...) ((void)0)
 #define nnp_wifi_write_sdt17_row_locked(...) 0
-#define nnp_wifi_upsert_sdt12_peer_locked(...) 0
+#define put_unaligned_le16(n,p) (*(p) = (n))
+#define put_unaligned_le32(n,p) (*(p) = (n))
+static bool bound = true;
+#define nnp_wifi_sdt_is_bound(d,t) bound
+#define nnp_zcam_pack_key_rw(k,n,v,b) (memcpy(b,k,n), 0)
+#define nnp_zcam5120_upsert(...) model_upsert()
+static unsigned writes, evictions;
+static int write_error;
+static u8 learned[6];
+static u16 learned_vid;
+static bool wired;
+static int model_upsert(void)
+{
+    assert(device.base.datapath_lock && !table.peer_lock);
+    ++writes;
+    return write_error;
+}
+static void nnp_l2_fdb_evict_mac_locked(struct nnp_kmod_priv *v, const u8 *mac, u16 vid)
+{
+    assert(v == &device && v->base.datapath_lock && !table.peer_lock);
+    ++evictions;
+    if (vid == learned_vid && ether_addr_equal(mac, learned))
+        wired = false;
+}
 #define nnp_wifi_sync_sdt4_nhs_for_peer_locked(...) ((void)0)
 #define nnp_wifi_sync_l2_bridge_vports_locked(...) ((void)0)
 #define nnp_wifi_bind_vap_locked(...) ((void)0)
@@ -101,11 +132,14 @@ static void sync_hw(int *counter)
 #define nnp_drv_plcr_meter_set(...) 0
 #define nnp_zcam5120_delete(...) 0
 '''
-for name in ('static void nnp_wifi_unbind_peer_wcids(',
+for name in ('static int nnp_wifi_upsert_sdt12_peer_locked(',
+             'int nnp_wifi_tx_ba_set(',
+             'static void nnp_wifi_unbind_peer_wcids(',
              'static void nnp_wifi_teardown_peer_locked(',
              'static bool nnp_wifi_peer_matches_cfg_mac(',
              'static bool nnp_wifi_peer_owns_wcid(',
              'int nnp_wifi_sta_upsert(',
+             'int nnp_wifi_sta_mlo_update(',
              'static inline bool nnp_wifi_is_ctrl_udp_port(',
              'int nnp_wifi_check_flow_gate(',
              'void nnp_wifi_sta_set_fallback('):
@@ -167,6 +201,9 @@ static void reset(void)
     g_flow = (struct zte_flow_ctx){ .sta = sta, .w = &provider };
     provider.bands[0].attached = provider.bands[1].attached = 1;
     syncs = resyncs = 0;
+    writes = evictions = learned_vid = 0;
+    wired = false;
+    write_error = 0;
 }
 
 static void event(const u8 *mac, u16 id, bool authorize, bool remove, bool mlo)
@@ -187,6 +224,17 @@ static void event(const u8 *mac, u16 id, bool authorize, bool remove, bool mlo)
         zte_nnp_wed_flow_sta_meta(&meta);
     }
     assert(!zte_nnp_wed_sta_update(NULL, &info));
+    if (!remove) {
+        /* mt7996 sends this after sta_update even for a legacy STA. */
+        struct nnp_wifi_mlo_links links = {
+            .pri_wcid12 = id, .pri_band2 = band,
+            .sec_valid = mlo, .sec_band2 = !band, .sec_wcid12 = info.link_wcids[!band],
+        };
+        assert(!nnp_wifi_sta_mlo_update(mac, &links));
+        assert(table.wcid_to_peer[id] < NNP_WIFI_MAX_PEERS);
+        struct nnp_wifi_peer_entry *pe = &table.peers[table.wcid_to_peer[id]];
+        assert(pe->is_mlo == mlo && pe->sec_valid == mlo);
+    }
 }
 
 static void update(u16 id, u8 flags)
@@ -222,8 +270,96 @@ static void asleep(u8 reason)
     gate(phone, OLD, -EAGAIN);
 }
 
+static void test_fdb_ownership(void)
+{
+    struct nnp_wifi_sta_cfg cfg = { .wcid12 = OLD, .authorized = 1 };
+    ether_addr_copy(cfg.sta_mac, phone);
+    ether_addr_copy(learned, phone);
+
+    reset();
+    wired = true;
+    event(phone, OLD, true, false, false);
+    assert(!wired && writes == 1 && evictions == 1);
+    assert(!nnp_wifi_tx_ba_set(OLD, 3, true));
+
+    /* The bridge relearned the client on fttr0, before the old AP
+     * stopped TX BA and removed its peer. No more bridge ADD is due.
+     */
+    wired = true;
+    assert(!nnp_wifi_tx_ba_set(OLD, 3, false));
+    assert(wired && writes == 3 && evictions == 1);
+    event(phone, OLD, true, false, false);
+    assert(wired && writes == 4 && evictions == 1);
+    event(phone, OLD, false, true, false);
+    assert(wired && table.wcid_to_peer[OLD] == NNP_WIFI_PEER_NONE);
+    event(phone, OLD, true, false, false);
+    assert(!wired && evictions == 2);
+
+    /* Same key, real handoff. New link and authorization still take
+     * precedence over a stale wired entry, but a deauth never does.
+     */
+    wired = true;
+    event(phone, NEW, false, false, false);
+    assert(!wired);
+    wired = true;
+    event(phone, NEW, true, false, false);
+    assert(!wired);
+    wired = true;
+    event(phone, NEW, false, false, false);
+    assert(wired);
+    event(phone, OLD, false, true, false);
+    assert(wired);
+
+    reset();
+    learned_vid = cfg.bss_vid12 = 17;
+    wired = true;
+    write_error = -EIO;
+    assert(nnp_wifi_sta_upsert(&cfg) == -EIO && wired && !evictions);
+    write_error = 0;
+    assert(!nnp_wifi_tx_ba_set(OLD, 3, false) && wired);
+    assert(!nnp_wifi_sta_upsert(&cfg) && !wired && evictions == 1);
+    wired = true;
+    assert(!nnp_wifi_tx_ba_set(OLD, 0, true) && wired);
+    cfg.bss_vid12 = 19;
+    assert(!nnp_wifi_sta_upsert(&cfg) && wired);
+    cfg.bss_vid12 = 17;
+    assert(!nnp_wifi_sta_upsert(&cfg) && !wired);
+    /* The old SDT12 key stays installed across a failed handoff.
+     * A late BA update cannot consume the pending claim.
+     */
+    wired = true;
+    cfg.wcid12 = NEW;
+    write_error = -EIO;
+    assert(nnp_wifi_sta_upsert(&cfg) == -EIO && wired);
+    write_error = 0;
+    assert(!nnp_wifi_tx_ba_set(NEW, 3, false) && wired);
+    assert(!nnp_wifi_sta_upsert(&cfg) && !wired);
+    wired = true;
+    cfg.authorized = 0;
+    assert(!nnp_wifi_sta_upsert(&cfg) && wired);
+    cfg.authorized = 1;
+    write_error = -EIO;
+    assert(nnp_wifi_sta_upsert(&cfg) == -EIO && wired);
+    write_error = 0;
+    assert(!nnp_wifi_sta_upsert(&cfg) && !wired);
+    wired = true;
+    cfg.wcid12 = OLD;
+    write_error = -EIO;
+    assert(nnp_wifi_sta_upsert(&cfg) == -EIO && wired);
+    write_error = 0;
+    cfg.authorized = 0;
+    assert(!nnp_wifi_sta_upsert(&cfg) && wired);
+    cfg.authorized = 1;
+    bound = false;
+    assert(!nnp_wifi_sta_upsert(&cfg) && wired);
+    bound = true;
+    assert(!nnp_wifi_sta_upsert(&cfg) && !wired);
+    puts("PASS FTTR relearn before TX BA teardown, link takeover, VID and write failure");
+}
+
 int main(void)
 {
+    test_fdb_ownership();
     const u8 reasons[] = { ZTE_WED_STA_FLAG_PS, ZTE_WED_STA_FLAG_TWT,
                            ZTE_WED_STA_FLAG_WEAK_LINK, ZTE_WED_STA_FLAG_PS | ZTE_WED_STA_FLAG_TWT };
     reset();
@@ -260,6 +396,10 @@ int main(void)
     gate(phone, NEW, -EAGAIN);
     update(OLD, 0);
     gate(phone, NEW, 0);
+    struct nnp_wifi_mlo_links primary = { .pri_wcid12 = NEW, .pri_band2 = 1 };
+    assert(!nnp_wifi_sta_mlo_update(phone, &primary)); /* MLD with one active link */
+    struct nnp_wifi_peer_entry *pe = &table.peers[table.wcid_to_peer[NEW]];
+    assert(pe->is_mlo && !pe->sec_valid);
     puts("PASS same WCID, conventional disconnect, WCID reuse, MLO primary change");
     fflush(stdout);
 
