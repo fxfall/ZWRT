@@ -192,6 +192,56 @@ static void check_pending_add(struct zmeshd_state *st, struct owrt_peer *p,
 	assert(strstr(p->tx_buf, "\"mobility_domain\"") && !strstr(p->tx_buf, "\"mobility_domain\":\"7777\""));
 }
 
+/* Build an RPC, reload before the reply and let the actual scheduler
+ * construct the next request. An empty host prevents opening a socket. */
+static void check_inflight(struct zmeshd_state *st, struct owrt_peer *p,
+			   const char *flat, const char *grouped)
+{
+	const struct zmesh_node_cred cred = { 0 };
+	struct zmesh_mod_host_api *h = &st->poll_host_api;
+	struct zmesh_node_ir *nd = &st->nodes[0];
+	const char ok[] = "{\"result\":[0,{}]}";
+	uint8_t slot;
+
+	strcpy(p->uci_sec_5g, "high");
+	strcpy(p->sid, "test-session");
+	p->board_done = true;
+	reload(st, flat);
+	strcpy(h->ssid, "Flat-2");
+	h->akm_mask = ZMESH_AKM_OPEN;
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_SET_2G));
+	assert(strstr(p->tx_buf, "\"ssid\":\"Flat-2\"") && strstr(p->tx_buf, "\"key\":\"\""));
+	assert(!strstr(p->tx_buf, "TestPass2") && !strstr(p->tx_buf, "\"mobility_domain\""));
+	p->step = OWRT_STEP_UCI_SET_2G;
+	reload(st, grouped);
+	handle_rpc_response(p, h, &cred, nd, ok, sizeof(ok) - 1U);
+	assert(strstr(p->tx_buf, "\"ssid\":\"Low\"") && strstr(p->tx_buf, "\"key\":\"TestPass2\""));
+
+	/* An FT-only sync must not replay the guest addition just accepted. */
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	slot = p->ac_vap_cursor;
+	p->step = OWRT_STEP_UCI_AC_VAP_ADD;
+	sync_ft(st, false, 0x1234);
+	handle_rpc_response(p, h, &cred, nd, ok, sizeof(ok) - 1U);
+	assert(p->ac_vap_cursor == slot + 1U);
+	assert(strstr(p->tx_buf, "\"ssid\":\"Low\"") && strstr(p->tx_buf, "\"ieee80211r\":\"0\""));
+
+	/* A replacement plan starts with fresh VLAN and guest cursors. */
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	p->step = OWRT_STEP_UCI_AC_VAP_ADD;
+	reload(st, flat);
+	handle_rpc_response(p, h, &cred, nd, ok, sizeof(ok) - 1U);
+	assert(!p->ac_vap_cursor && !p->ac_net_vid_cursor);
+
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_APPLY));
+	p->step = OWRT_STEP_UCI_APPLY;
+	reload(st, grouped);
+	handle_rpc_response(p, h, &cred, nd, ok, sizeof(ok) - 1U);
+	assert(p->pending_confirm && p->pending_sync && p->pending_ac_vap);
+	assert(pick_next_step(p, OWRT_STEP_IDLE) == OWRT_STEP_UCI_CONFIRM);
+	assert(pick_next_step(p, OWRT_STEP_UCI_CONFIRM) == OWRT_STEP_UCI_SET_2G);
+}
+
 int main(void)
 {
 	static const char grouped[] =
@@ -342,6 +392,7 @@ int main(void)
 	h->split_band = true;
 	check_primary_slot(st, p);
 	check_pending_add(st, p, grouped, local);
+	check_inflight(st, p, flat, grouped);
 	wipe_peer(p);
 	zmesh_mgmt_destroy(st->mgmt);
 	zmeshd_ir_destroy(&st->ir);

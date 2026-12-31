@@ -145,6 +145,8 @@ struct owrt_peer {
 	char               ap_if_5g[16];
 
 	bool               pending_sync;
+	bool               sync_superseded; /* Main settings changed during the current RPC */
+	bool               plan_replaced;   /* Queued VLAN/VAP cursors belong to a newer plan */
 	struct owrt_radio_set pending_radio[2];
 	uint8_t            write_tries;
 	uint64_t           denied_steps;   /* refused with a fresh login, bit = step */
@@ -858,6 +860,23 @@ static bool owrt_manages_main(const struct owrt_peer *p, uint8_t b)
 	return !owrt_explicit_ac(p) || owrt_main_vap(&p->ac_vap_plan, b);
 }
 
+static bool is_write_step(enum owrt_rpc_step s)
+{
+	return (s >= OWRT_STEP_UCI_SET_2G && s <= OWRT_STEP_UCI_APPLY) ||
+	       (s >= OWRT_STEP_UCI_SET_RADIO_2G && s <= OWRT_STEP_UCI_AC_PVLAN_ADD);
+}
+
+/* At most one RPC is outstanding. A scalar FT action may already have
+ * started a write when reconciliation supplies a replacement AP group. */
+static void owrt_queue_sync(struct owrt_peer *p, bool replace_plan)
+{
+	p->pending_sync = owrt_manages_main(p, 0U) || owrt_manages_main(p, 1U);
+	if (is_write_step(p->step)) {
+		p->sync_superseded = true;
+		p->plan_replaced |= replace_plan;
+	}
+}
+
 static const char *owrt_vap_key(const struct zmesh_wire_ac_vap *v)
 {
 	return (v->akm_mask & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) ? "" : v->passphrase;
@@ -871,7 +890,13 @@ static bool owrt_band_cred(const struct owrt_peer *p, const struct zmesh_mod_hos
 	const struct zmesh_wire_ac_vap *v;
 
 	if (!owrt_explicit_ac(p)) {
-		zmesh_host_band_cred(host, band, ssid, key, akm);
+		uint8_t mask;
+
+		zmesh_host_band_cred(host, band, ssid, key, &mask);
+		if (akm)
+			*akm = mask;
+		if (key && (mask & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)))
+			*key = "";
 		return true;
 	}
 	v = owrt_main_vap(&p->ac_vap_plan, band);
@@ -1757,6 +1782,7 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 	p->tx_len = (size_t)hlen;
 	p->tx_off = 0U;
 	p->rx_len = 0U;
+	p->sync_superseded = p->plan_replaced = false;
 	return true;
 }
 
@@ -2565,6 +2591,12 @@ static enum owrt_rpc_step next_write_step(const struct owrt_peer *p, enum owrt_r
 
 	if (finished == OWRT_STEP_UCI_APPLY)
 		return OWRT_STEP_IDLE;
+	if (p->sync_superseded && is_write_step(finished)) {
+		/* Restage both main APs before committing. Leave completed
+		 * VLAN/VAP cursor positions alone on an FT-only change. */
+		started = true;
+		finished = OWRT_STEP_IDLE;
+	}
 	if (finished == OWRT_STEP_UCI_AC_NET_VLAN && owrt_has_more_ac_net_vlan(p))
 		return OWRT_STEP_UCI_AC_NET_VLAN;
 	if (finished == OWRT_STEP_UCI_AC_VAP_ADD && owrt_has_more_ac_vaps(p))
@@ -2940,12 +2972,6 @@ static int check_http_complete(char *buf, size_t len, bool eof_seen,
 	return 1;
 }
 
-static bool is_write_step(enum owrt_rpc_step s)
-{
-	return (s >= OWRT_STEP_UCI_SET_2G && s <= OWRT_STEP_UCI_APPLY) ||
-	       (s >= OWRT_STEP_UCI_SET_RADIO_2G && s <= OWRT_STEP_UCI_AC_PVLAN_ADD);
-}
-
 static void drop_writes(struct owrt_peer *p, struct zmesh_node_ir *nd, const char *status)
 {
 	p->pending_sync = false;
@@ -3001,11 +3027,15 @@ static void start_next_step(struct owrt_peer *p, const struct zmesh_mod_host_api
 		p->last_poll_ms = host->now_ms;
 }
 
-static void owrt_radio_applied(struct owrt_peer *p)
+static void owrt_writes_applied(struct owrt_peer *p)
 {
 	uint8_t b;
 
 	/* A request that came after the uci.set still waits */
+	if (!p->sync_superseded)
+		p->pending_sync = false;
+	if (!p->plan_replaced)
+		p->pending_ac_vap = false;
 	for (b = 0U; b < 2U; ++b) {
 		if (p->pending_radio[b].sent_rev == p->pending_radio[b].rev)
 			p->pending_radio[b].set = 0U;
@@ -3096,10 +3126,8 @@ static void step_failed(struct owrt_peer *p,
 	case OWRT_STEP_UCI_APPLY:
 		if (ubus_rc == 5) {
 			/* UBUS_STATUS_NO_DATA: the settings were there already */
-			p->pending_sync = false;
-			p->pending_ac_vap = false;
 			p->pending_ac_pv = false;
-			owrt_radio_applied(p);
+			owrt_writes_applied(p);
 			p->pending_ap_mode = false;
 			p->ap_applying = false;
 			(void)snprintf(nd->tx_status, sizeof(nd->tx_status), "synced");
@@ -3277,7 +3305,7 @@ static void handle_rpc_response(struct owrt_peer *p,
 			}
 			p->auto_synced = true;
 			if (need_sync)
-				p->pending_sync = true;
+				owrt_queue_sync(p, false);
 		}
 		break;
 
@@ -3390,11 +3418,13 @@ static void handle_rpc_response(struct owrt_peer *p,
 		break;
 
 	case OWRT_STEP_UCI_AC_NET_VLAN:
-		p->ac_net_vid_cursor++;
+		if (!p->plan_replaced)
+			p->ac_net_vid_cursor++;
 		break;
 
 	case OWRT_STEP_UCI_AC_VAP_ADD:
-		p->ac_vap_cursor++;
+		if (!p->plan_replaced)
+			p->ac_vap_cursor++;
 		break;
 
 	case OWRT_STEP_UCI_AC_PVLAN_ADD:
@@ -3406,9 +3436,7 @@ static void handle_rpc_response(struct owrt_peer *p,
 		if (p->pending_radio[0].set != 0U || p->pending_radio[1].set != 0U ||
 		    p->pending_ac_pv)
 			p->next_allowed_ms = host->now_ms + 2500ULL;
-		owrt_radio_applied(p);
-		p->pending_sync = false;
-		p->pending_ac_vap = false;
+		owrt_writes_applied(p);
 		p->pending_ac_pv = false;
 		p->pending_ap_mode = false;
 		p->pending_confirm = true;
@@ -3745,9 +3773,7 @@ static void drive_peer(const struct zmesh_mod_host_api *host, struct zmesh_node_
 
 	/* If idle, check if periodic poll or pending action is due */
 	if (p->fd < 0 && host->now_ms >= p->next_allowed_ms) {
-		bool explicit_action = p->pending_confirm ||
-				       (p->pending_sync && (owrt_manages_main(p, 0U) ||
-							    owrt_manages_main(p, 1U))) ||
+		bool explicit_action = p->pending_confirm || p->pending_sync ||
 				       p->pending_ac_vap || p->pending_ac_pv ||
 				       p->pending_radio[0].set != 0U ||
 				       p->pending_radio[1].set != 0U || p->pending_act || p->pending_reboot;
@@ -3953,9 +3979,10 @@ static zmesh_err_t owrt_ubus_exec_action(const struct zmesh_mod_host_api *host,
 		return ZMESH_OK;
 
 	case ZMESH_ACT_WIRELESS_SYNC:
-		p->pending_sync = true;
+		owrt_queue_sync(p, false);
 		p->write_tries = 0U;
-		p->next_allowed_ms = 0ULL;
+		if (!p->pending_confirm)
+			p->next_allowed_ms = 0ULL;
 		drive_peer(host, target);
 		return ZMESH_OK;
 
@@ -4038,9 +4065,10 @@ static zmesh_err_t owrt_ubus_exec_action(const struct zmesh_mod_host_api *host,
 			p->ft_enabled = act->ft_enable;
 			p->ft_mdid = act->mdid ? act->mdid : 0x5A4DU;
 		}
-		p->pending_sync = true;
+		owrt_queue_sync(p, act->ac_payload && !p->ac_vap_plan.vap_count);
 		p->write_tries = 0U;
-		p->next_allowed_ms = 0ULL;
+		if (!p->pending_confirm)
+			p->next_allowed_ms = 0ULL;
 		drive_peer(host, target);
 		return ZMESH_OK;
 	}
@@ -4053,8 +4081,8 @@ static zmesh_err_t owrt_ubus_exec_action(const struct zmesh_mod_host_api *host,
 		p->ac_vap_plan = *vmsg;
 		p->ac_net_vid_cursor = 0U;
 		p->ac_vap_cursor = 0U;
-		if (owrt_ft_plan(p, vmsg, act) || p->ft_profile_mdid[0])
-			p->pending_sync = true;
+		(void)owrt_ft_plan(p, vmsg, act);
+		owrt_queue_sync(p, true);
 		p->pending_ac_vap = true;
 		p->pending_ac_vap = owrt_has_more_ac_net_vlan(p) || owrt_has_more_ac_vaps(p);
 		p->write_tries = 0U;
