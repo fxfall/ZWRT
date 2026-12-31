@@ -1184,6 +1184,7 @@ static uint32_t compute_cluster_nr_topo_sig(const struct zmeshd_state *st)
 	}
 	for (i = 0U; i < st->node_count && i < ZMESH_MAX_NODES; ++i) {
 		const struct zmesh_node_ir *nd = &st->nodes[i];
+		uint8_t ft;
 		uint8_t on = nd->online ? 1U : 0U;
 		crc = nr_crc32_step(crc, nd->al_mac, 6U);
 		crc = nr_crc32_step(crc, &on, 1U);
@@ -1191,8 +1192,6 @@ static uint32_t compute_cluster_nr_topo_sig(const struct zmeshd_state *st)
 			continue;
 		for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
 			const struct zmesh_radio_ir *rad = &nd->radios[r];
-			uint8_t ft;
-
 			if (!rad->present || rad->disabled || !rad->bssid_verified)
 				continue;
 			ft = (uint8_t)zmesh_owrt_radio_ft(st, i, rad);
