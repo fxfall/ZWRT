@@ -11,7 +11,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('source', type=Path, help='path to package/kernel/nnp/src')
 src = parser.parse_args().source.resolve()
 wed = src.parents[1] / 'zte-nnp-wed' / 'src'
-abi = (src / 'nnp_gen_hw_abi.h').read_text(encoding='utf8')
+abi = (src / 'nnp_abi.h').read_text(encoding='utf8')
 api = (src / 'nnp_ext_api.h').read_text(encoding='utf8')
 wifi = (src / 'nnp_wifi_accel.c').read_text(encoding='utf8')
 core = (wed / 'zte_nnp_woe_core.h').read_text(encoding='utf8')
