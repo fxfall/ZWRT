@@ -112,6 +112,52 @@ static void check_primary_slot(struct zmeshd_state *st, struct owrt_peer *p)
 	assert(!strstr(p->tx_buf, "SensorPass"));
 }
 
+static void check_aux_ft(struct zmeshd_state *st, struct owrt_peer *p)
+{
+	static const char cfg[] =
+		"{\"profiles\":["
+		"{\"id\":\"iot\",\"kind\":\"iot\",\"ssid\":\"IoT\",\"passphrase\":\"SensorPass\","
+		"\"bands\":\"5g\",\"roam_11r\":\"on\"},"
+		"{\"id\":\"main\",\"ssid\":\"Office\",\"passphrase\":\"StaffPass\","
+		"\"bands\":\"5g\",\"roam_11r\":\"on\"}]}";
+	const struct zmesh_mod_host_api *h = &st->poll_host_api;
+	const struct zmesh_node_cred cred = { .host = "twin:ft" };
+	struct zmesh_wlan_profile *pr;
+	uint32_t tx;
+	uint64_t now;
+
+	sync_ft(st, true, 0x1234);
+	reload(st, cfg);
+	now = 10000ULL * st->mgmt->reload_count;
+	pr = st->mgmt->active->profiles;
+	tx = p->ac_vap_plan.tx_id;
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"ssid\":\"IoT\"") && strstr(p->tx_buf, "\"ieee80211r\":\"1\""));
+	p->pending_ac_vap = false;
+	pr[1].roam_11r_mode = ZMESH_11R_OFF;
+	zmesh_reconcile_tick(st, now + 1000ULL);
+	assert(!p->pending_ac_vap && p->ac_vap_plan.tx_id == tx);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_SET_5G));
+	assert(strstr(p->tx_buf, "\"ssid\":\"Office\"") && strstr(p->tx_buf, "\"ieee80211r\":\"0\""));
+
+	/* The primary is already off. A manual global toggle must still update
+	 * the existing named IoT section, even when it precedes the primary. */
+	st->roam_cfg.global_11r_off = true;
+	sync_ft(st, false, 0x1234);
+	zmesh_reconcile_tick(st, now + 2000ULL);
+	assert(p->pending_ac_vap && p->ac_vap_plan.tx_id != tx);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"ssid\":\"IoT\"") && strstr(p->tx_buf, "\"ieee80211r\":\"0\""));
+	tx = p->ac_vap_plan.tx_id;
+	p->pending_ac_vap = false;
+	st->roam_cfg.global_11r_off = false;
+	sync_ft(st, true, 0x1234);
+	zmesh_reconcile_tick(st, now + 3000ULL);
+	assert(p->pending_ac_vap && p->ac_vap_plan.tx_id != tx);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
+	assert(strstr(p->tx_buf, "\"ssid\":\"IoT\"") && strstr(p->tx_buf, "\"ieee80211r\":\"1\""));
+}
+
 /* The controller still has a main network, but it belongs to another
  * group. Disabling the last assigned SSID must not push it to this node. */
 static void check_empty_group(struct zmeshd_state *st, struct owrt_peer *p,
@@ -509,6 +555,7 @@ int main(void)
 	check_pair(p, h, 0x7777, 0x7777);
 	h->split_band = true;
 	check_primary_slot(st, p);
+	check_aux_ft(st, p);
 	check_empty_group(st, p, flat, grouped);
 	check_pending_add(st, p, grouped, local);
 	check_inflight(st, p, flat, grouped);
