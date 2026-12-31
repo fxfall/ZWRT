@@ -2669,6 +2669,15 @@ static bool owrt_has_more_ac_vaps(const struct owrt_peer *p)
 	return false;
 }
 
+/* Before the first discovery an untagged group has no known wifi-device
+ * for its adds. Filter a newly queued plan only once radios are known or
+ * the status request has completed. Never rearm an applied plan. */
+static void owrt_filter_pending_vaps(struct owrt_peer *p)
+{
+	if (p->pending_ac_vap && !p->ac_net_vid_cursor && !p->ac_vap_cursor)
+		p->pending_ac_vap = owrt_has_more_ac_net_vlan(p) || owrt_has_more_ac_vaps(p);
+}
+
 static enum owrt_rpc_step next_write_step(const struct owrt_peer *p, enum owrt_rpc_step finished)
 {
 	static const enum owrt_rpc_step order[] = {
@@ -3381,6 +3390,7 @@ static void handle_rpc_response(struct owrt_peer *p,
 	case OWRT_STEP_WIFI_STATUS:
 		if (v1b)
 			parse_wifi_status(p, nd, v1b, v1e);
+		owrt_filter_pending_vaps(p);
 		for (b = 0U; b < 2U; ++b) {
 			/* iwinfo has the channels of the phy, not which of its radios has them */
 			if (!p->uci_dev[b][0] || p->uci_shared[b] ||
@@ -4191,8 +4201,9 @@ static zmesh_err_t owrt_ubus_exec_action(const struct zmesh_mod_host_api *host,
 		(void)owrt_ft_plan(p, vmsg, act);
 		owrt_bind_vap_sections(p);
 		owrt_queue_sync(p, true);
-		p->pending_ac_vap = true;
-		p->pending_ac_vap = owrt_has_more_ac_net_vlan(p) || owrt_has_more_ac_vaps(p);
+		p->pending_ac_vap = vmsg->vap_count != 0U;
+		if (!owrt_explicit_ac(p) || p->uci_dev[0][0] || p->uci_dev[1][0])
+			owrt_filter_pending_vaps(p);
 		p->write_tries = 0U;
 		if (!p->pending_confirm)
 			p->next_allowed_ms = 0ULL;
