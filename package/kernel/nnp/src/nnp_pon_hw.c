@@ -7,6 +7,7 @@
  */
 #include <linux/clk/zx279133-pll.h>
 #include <linux/delay.h>
+#include <linux/etherdevice.h>
 #include <linux/hex.h>
 #include <linux/if_bridge.h>
 #include <linux/if_ether.h>
@@ -3735,7 +3736,8 @@ void nnp_pon_record_bcast_tx(struct nnp_priv *priv, const struct sk_buff *skb)
 
 	if (!pon || !pon->ndev || !skb || skb->len < ETH_HLEN ||
 	    !netif_is_bridge_port(pon->ndev) ||
-	    !is_multicast_ether_addr(skb->data))
+	    !is_multicast_ether_addr(skb->data) ||
+	    is_link_local_ether_addr(skb->data))
 		return;
 
 	digest32 = nnp_pon_bcast_digest32(skb, &vid);
@@ -3775,7 +3777,8 @@ bool nnp_pon_should_drop_bcast_echo(struct nnp_priv *priv,
 
 	if (!pon || !pon->ndev || !skb || skb->len < ETH_HLEN ||
 	    !netif_is_bridge_port(pon->ndev) ||
-	    !is_multicast_ether_addr(skb->data))
+	    !is_multicast_ether_addr(skb->data) ||
+	    is_link_local_ether_addr(skb->data))
 		return false;
 
 	digest32 = nnp_pon_bcast_digest32(skb, &vid);

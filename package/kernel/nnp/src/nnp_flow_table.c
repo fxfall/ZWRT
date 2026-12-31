@@ -8,6 +8,7 @@
  * `nnp.ko`.
  */
 #include "nnp_flow_table.h"
+#include "nnp_abi.h"
 #include "nnp_fw_hal.h"
 
 #ifdef __KERNEL__
@@ -112,8 +113,19 @@ int nnp_ft_compile_l2_encap_actions(const struct nnp_ft_l2_action_acc *acc,
 	uint32_t l2_off, push_bytes = 0U, pop_bytes = 0U;
 	bool need;
 
-	if (!acc || !out_nh_spec || !out_needs_nh ||
-	    (dst_hw_port > 6U && !(dst_hw_port >= 49U && dst_hw_port <= 51U)))
+	if (!acc || !out_nh_spec || !out_needs_nh)
+		return -EINVAL;
+	/*
+	 * The FTTR UNI is a valid bridge destination, but this routed
+	 * next-hop path cannot track the downstream ONU/GEM mapping.
+	 * Tell flowtable to keep the flow in software instead of retrying
+	 * and rolling back the other direction on every attempt.
+	 */
+	if (dst_hw_port == NNP_NNP_FTTR_UNI_PORT)
+		return -EOPNOTSUPP;
+	if (dst_hw_port > NNP_FW_PON_UPLINK_HW_PORT &&
+	    !(dst_hw_port >= NNP_FW_WOE_VPORT_2G4 &&
+	      dst_hw_port <= NNP_FW_WOE_VPORT_6G))
 		return -EINVAL;
 
 	/*
