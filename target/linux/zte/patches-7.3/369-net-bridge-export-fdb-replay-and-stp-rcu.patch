@@ -1,8 +1,10 @@
 From: ZWRT Maintainers <zwrt@local>
-Subject: [PATCH] net: bridge: export br_fdb_replay and br_port_get_stp_state_rcu
+Subject: [PATCH] net: bridge: export FDB replay, port refresh and STP state
 
 Export RCU-safe STP port state lookup and RTNL-guarded switchdev FDB replay
 so hardware offload hosts can resynchronize bridge unicast entries safely.
+Allow WED to refresh activity without moving an address back to a previous
+port. Keep the normal switchdev learning path for actual learning events.
 
 --- a/include/linux/if_bridge.h
 +++ b/include/linux/if_bridge.h
@@ -37,10 +39,12 @@ so hardware offload hosts can resynchronize bridge unicast entries safely.
  }
  
  static inline bool br_multicast_enabled(const struct net_device *dev)
-@@ -202,14 +219,57 @@
+@@ -202,14 +219,65 @@
  #endif
  
  #if IS_ENABLED(CONFIG_BRIDGE)
++int br_fdb_refresh_port_rcu(struct net_device *dev, const unsigned char *addr,
++			    u16 vid);
 +struct notifier_block;
 +#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
 +int br_fdb_replay(const struct net_device *br_dev, struct notifier_block *nb);
@@ -87,6 +91,12 @@ so hardware offload hosts can resynchronize bridge unicast entries safely.
 +}
 +#endif
 +#else
++static inline int br_fdb_refresh_port_rcu(struct net_device *dev,
++					  const unsigned char *addr, u16 vid)
++{
++	return -EOPNOTSUPP;
++}
++
 +struct notifier_block;
 +static inline int br_fdb_replay(const struct net_device *br_dev,
 +				struct notifier_block *nb)
@@ -96,7 +106,7 @@ so hardware offload hosts can resynchronize bridge unicast entries safely.
  static inline struct net_device *
  br_fdb_find_port(const struct net_device *br_dev,
  		 const unsigned char *addr,
-@@ -233,10 +293,35 @@
+@@ -233,10 +301,35 @@
  	return BR_STATE_DISABLED;
  }
  
@@ -135,6 +145,59 @@ so hardware offload hosts can resynchronize bridge unicast entries safely.
 +#endif
 +
 +#endif
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -1504,6 +1504,50 @@
+ 	rcu_read_unlock();
+ }
+ 
++/* The caller holds RCU. A periodic activity sample may predate a roam.
++ * Keep an active entry alive and retain first learning on an empty port,
++ * but only actual traffic or an explicit move may change its destination.
++ */
++int br_fdb_refresh_port_rcu(struct net_device *dev, const unsigned char *addr,
++			    u16 vid)
++{
++	struct net_bridge_port *p = br_port_get_check_rcu(dev);
++	struct net_bridge_fdb_entry *fdb;
++	struct net_bridge *br;
++	int err = 0;
++
++	if (!p)
++		return -ENODEV;
++
++	br = p->br;
++	spin_lock_bh(&br->hash_lock);
++	fdb = br_fdb_find(br, addr, vid);
++	if (!fdb) {
++		fdb = fdb_create(br, p, addr, vid, BIT(BR_FDB_ADDED_BY_EXT_LEARN));
++		if (fdb)
++			fdb_notify(br, fdb, RTM_NEWNEIGH, false);
++		else
++			err = -ENOMEM;
++	} else if (READ_ONCE(fdb->dst) != p) {
++		err = -EXDEV;
++	} else if (test_bit(BR_FDB_LOCAL, &fdb->flags) ||
++		   test_bit(BR_FDB_STATIC, &fdb->flags) ||
++		   test_bit(BR_FDB_STICKY, &fdb->flags) ||
++		   test_bit(BR_FDB_ADDED_BY_USER, &fdb->flags) ||
++		   test_bit(BR_FDB_LOCKED, &fdb->flags)) {
++		err = -EPERM;
++	} else {
++		/* br_fdb_update() may move dst without taking hash_lock. */
++		WRITE_ONCE(fdb->updated, jiffies);
++		if (test_bit(BR_FDB_ADDED_BY_EXT_LEARN, &fdb->flags))
++			WRITE_ONCE(fdb->used, jiffies);
++	}
++	spin_unlock_bh(&br->hash_lock);
++
++	return err;
++}
++EXPORT_SYMBOL_GPL(br_fdb_refresh_port_rcu);
++
+ int br_fdb_external_learn_add(struct net_bridge *br, struct net_bridge_port *p,
+ 			      const unsigned char *addr, u16 vid, bool locked,
+ 			      bool swdev_notify)
 --- a/net/bridge/br_stp.c
 +++ b/net/bridge/br_stp.c
 @@ -83,6 +83,14 @@

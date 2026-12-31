@@ -556,6 +556,8 @@ static int zte_nnp_wed_msg_update(struct mtk_wed_device *dev, int cmd_id,
 						 req->ndev);
 		if (!ret)
 			w->fdb_touches++;
+		else if (ret == -EXDEV)
+			atomic64_inc(&w->fdb_touch_moved);
 		return ret;
 	}
 

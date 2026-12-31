@@ -33,7 +33,6 @@
 #include <linux/netdevice.h>
 #include <linux/seq_file.h>
 #include <linux/vmalloc.h>
-#include <net/switchdev.h>
 
 #include "zte_nnp_woe_core.h"
 
@@ -402,18 +401,11 @@ int zte_nnp_wed_flow_fdb_touch(u16 wcid, const u8 mac[6],
 					vid = pvid;
 			}
 		}
-		{
-			struct switchdev_notifier_fdb_info info = {
-				.addr = mac,
-				.vid = vid,
-				.added_by_user = false,
-				.offloaded = false,
-			};
-
-			call_switchdev_notifiers(SWITCHDEV_FDB_ADD_TO_BRIDGE,
-						 ndev, &info.info, NULL);
-		}
+		/* The last activity window may belong to the old AP. */
+		ret = br_fdb_refresh_port_rcu(ndev, mac, vid);
 		rcu_read_unlock();
+		if (ret)
+			return ret;
 	}
 
 	ret = nnp_wifi_l2_fdb_touch(mac);
