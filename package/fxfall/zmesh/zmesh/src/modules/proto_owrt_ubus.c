@@ -146,7 +146,8 @@ struct owrt_peer {
 
 	bool               pending_sync;
 	bool               sync_superseded; /* Main settings changed during the current RPC */
-	bool               plan_replaced;   /* Queued VLAN/VAP cursors belong to a newer plan */
+	bool               plan_replaced;   /* New plan queued while awaiting uci.apply */
+	bool               uci_staged;      /* This SID may own uncommitted UCI changes */
 	struct owrt_radio_set pending_radio[2];
 	uint8_t            write_tries;
 	uint64_t           denied_steps;   /* refused with a fresh login, bit = step */
@@ -866,11 +867,36 @@ static bool is_write_step(enum owrt_rpc_step s)
 	       (s >= OWRT_STEP_UCI_SET_RADIO_2G && s <= OWRT_STEP_UCI_AC_PVLAN_ADD);
 }
 
+/* rpcd stages UCI deltas per session. No cursor can survive a lost
+ * session, but the radio/port requests themselves still need applying. */
+static void owrt_forget_session(struct owrt_peer *p)
+{
+	/* Stop reading the superseded request, including any late error. */
+	if (is_write_step(p->step) && p->step != OWRT_STEP_UCI_APPLY) {
+		close_peer_fd(p);
+		zmesh_wipe_secret(p->tx_buf, sizeof(p->tx_buf));
+		p->step = OWRT_STEP_IDLE;
+	}
+	zmesh_wipe_secret(p->sid, sizeof(p->sid));
+	p->uci_staged = false;
+	p->ac_net_vid_cursor = p->ac_vap_cursor = p->ac_pv_vid_cursor = 0U;
+	if (is_write_step(p->resume_step) && !p->ap_applying)
+		p->resume_step = OWRT_STEP_IDLE;
+}
+
 /* At most one RPC is outstanding. A scalar FT action may already have
  * started a write when reconciliation supplies a replacement AP group. */
 static void owrt_queue_sync(struct owrt_peer *p, bool replace_plan)
 {
 	p->pending_sync = owrt_manages_main(p, 0U) || owrt_manages_main(p, 1U);
+	if (replace_plan && (is_write_step(p->step) || p->uci_staged) &&
+	    p->step != OWRT_STEP_UCI_APPLY && !p->pending_confirm && !p->ap_applying) {
+		/* A removed band or guest will not be overwritten. Discard this
+		 * private session before APPLY and let rpcd expire its savedir. */
+		owrt_forget_session(p);
+		p->sync_superseded = p->plan_replaced = false;
+		return;
+	}
 	if (is_write_step(p->step)) {
 		p->sync_superseded = true;
 		p->plan_replaced |= replace_plan;
@@ -1803,6 +1829,8 @@ static bool start_rpc_step(struct owrt_peer *p,
 	p->fd = fd;
 	p->connecting = connecting;
 	p->step = step;
+	if (is_write_step(step) && step != OWRT_STEP_UCI_APPLY)
+		p->uci_staged = true;
 	p->req_start_ms = host->now_ms;
 	return true;
 }
@@ -2667,6 +2695,11 @@ static enum owrt_rpc_step next_chans_step(struct owrt_peer *p)
 
 static enum owrt_rpc_step pick_next_step(struct owrt_peer *p, enum owrt_rpc_step finished)
 {
+	/* A transport failure may have lost the old APPLY reply. Never
+	 * combine its unconfirmed staging area with a replacement plan. */
+	if (p->plan_replaced && p->uci_staged && p->step == OWRT_STEP_IDLE &&
+	    !p->pending_confirm && !p->ap_applying)
+		owrt_forget_session(p);
 	if (!p->sid[0])
 		return OWRT_STEP_LOGIN;
 
@@ -3031,6 +3064,7 @@ static void owrt_writes_applied(struct owrt_peer *p)
 {
 	uint8_t b;
 
+	p->uci_staged = false;
 	/* A request that came after the uci.set still waits */
 	if (!p->sync_superseded)
 		p->pending_sync = false;
@@ -3133,6 +3167,11 @@ static void step_failed(struct owrt_peer *p,
 			(void)snprintf(nd->tx_status, sizeof(nd->tx_status), "synced");
 			break;
 		}
+		if (p->plan_replaced && !p->ap_applying) {
+			owrt_forget_session(p);
+			p->next_allowed_ms = host->now_ms + OWRT_RETRY_BACKOFF_MS;
+			return;
+		}
 		write_failed(p, host, nd);
 		return;
 
@@ -3211,7 +3250,7 @@ static void handle_rpc_response(struct owrt_peer *p,
 			return;
 		}
 		if (!p->relogin_tried && (p->denied_steps & (1ULL << done_step)) == 0ULL) {
-			p->sid[0] = '\0';
+			owrt_forget_session(p);
 			p->relogin_tried = true;
 			/* What was set is lost with the session: set it again */
 			p->resume_step = (is_write_step(done_step) && !p->ap_applying) ?
@@ -3418,13 +3457,11 @@ static void handle_rpc_response(struct owrt_peer *p,
 		break;
 
 	case OWRT_STEP_UCI_AC_NET_VLAN:
-		if (!p->plan_replaced)
-			p->ac_net_vid_cursor++;
+		p->ac_net_vid_cursor++;
 		break;
 
 	case OWRT_STEP_UCI_AC_VAP_ADD:
-		if (!p->plan_replaced)
-			p->ac_vap_cursor++;
+		p->ac_vap_cursor++;
 		break;
 
 	case OWRT_STEP_UCI_AC_PVLAN_ADD:
@@ -3761,7 +3798,7 @@ static void drive_peer(const struct zmesh_mod_host_api *host, struct zmesh_node_
 		p->has_cred_hash = true;
 		p->auth_locked = false;
 		p->denied_steps = 0ULL;
-		p->sid[0] = '\0';
+		owrt_forget_session(p);
 		nd->need_re_pair = false;
 	}
 	zmesh_wipe_secret(chash, sizeof(chash));
