@@ -613,6 +613,7 @@ struct nnp_kmod_priv {
 	struct list_head l2_fdb_q;
 	u32 l2_fdb_q_len;
 	bool l2_fdb_work_busy;
+	bool fttr_stopping;
 	struct {
 		bool active;
 		bool has_stat;
