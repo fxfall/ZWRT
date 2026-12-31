@@ -192,15 +192,33 @@ static void check_pending_add(struct zmeshd_state *st, struct owrt_peer *p,
 	assert(strstr(p->tx_buf, "\"mobility_domain\"") && !strstr(p->tx_buf, "\"mobility_domain\":\"7777\""));
 }
 
+static void login_again(struct owrt_peer *p, const struct zmesh_mod_host_api *h,
+			const struct zmesh_node_cred *cred, struct zmesh_node_ir *nd)
+{
+	const char login[] = "{\"result\":[0,{\"ubus_rpc_session\":\"fresh-session-id\"}]}";
+
+	assert(!p->sid[0] && !p->auth_locked && p->fd < 0 && p->step == OWRT_STEP_IDLE);
+	assert(pick_next_step(p, OWRT_STEP_IDLE) == OWRT_STEP_LOGIN);
+	p->step = OWRT_STEP_LOGIN;
+	handle_rpc_response(p, h, cred, nd, login, sizeof(login) - 1U);
+	assert(strstr(p->tx_buf, "\"fresh-session-id\"") && !strstr(p->tx_buf, "test-session"));
+}
+
 /* Build an RPC, reload before the reply and let the actual scheduler
- * construct the next request. An empty host prevents opening a socket. */
+ * construct the next request. An empty host prevents dialing out. */
 static void check_inflight(struct zmeshd_state *st, struct owrt_peer *p,
 			   const char *flat, const char *grouped)
 {
+	static const char high_only[] =
+		"{\"profiles\":[{\"id\":\"high\",\"ssid\":\"OnlyHigh\",\"bands\":\"5g\","
+		"\"passphrase\":\"HighPass\",\"roam_11r\":\"on\"}]}";
 	const struct zmesh_node_cred cred = { 0 };
 	struct zmesh_mod_host_api *h = &st->poll_host_api;
 	struct zmesh_node_ir *nd = &st->nodes[0];
 	const char ok[] = "{\"result\":[0,{}]}";
+	const char denied[] = "{\"result\":[6]}";
+	const char no_data[] = "{\"result\":[5]}";
+	int fds[2];
 	uint8_t slot;
 
 	strcpy(p->uci_sec_5g, "high");
@@ -213,8 +231,13 @@ static void check_inflight(struct zmeshd_state *st, struct owrt_peer *p,
 	assert(strstr(p->tx_buf, "\"ssid\":\"Flat-2\"") && strstr(p->tx_buf, "\"key\":\"\""));
 	assert(!strstr(p->tx_buf, "TestPass2") && !strstr(p->tx_buf, "\"mobility_domain\""));
 	p->step = OWRT_STEP_UCI_SET_2G;
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+	p->fd = fds[0];
+	assert(write(fds[1], denied, sizeof(denied)) == (ssize_t)sizeof(denied));
 	reload(st, grouped);
-	handle_rpc_response(p, h, &cred, nd, ok, sizeof(ok) - 1U);
+	assert(p->fd < 0 && !p->tx_len && !p->rx_len && !p->auth_locked);
+	close(fds[1]);
+	login_again(p, h, &cred, nd);
 	assert(strstr(p->tx_buf, "\"ssid\":\"Low\"") && strstr(p->tx_buf, "\"key\":\"TestPass2\""));
 
 	/* An FT-only sync must not replay the guest addition just accepted. */
@@ -224,22 +247,76 @@ static void check_inflight(struct zmeshd_state *st, struct owrt_peer *p,
 	sync_ft(st, false, 0x1234);
 	handle_rpc_response(p, h, &cred, nd, ok, sizeof(ok) - 1U);
 	assert(p->ac_vap_cursor == slot + 1U);
+	assert(!strcmp(p->sid, "fresh-session-id"));
 	assert(strstr(p->tx_buf, "\"ssid\":\"Low\"") && strstr(p->tx_buf, "\"ieee80211r\":\"0\""));
 
-	/* A replacement plan starts with fresh VLAN and guest cursors. */
+	/* A retired guest may have reached the old rpcd savedir already. */
+	strcpy(p->sid, "test-session");
 	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_VAP_ADD));
 	p->step = OWRT_STEP_UCI_AC_VAP_ADD;
 	reload(st, flat);
-	handle_rpc_response(p, h, &cred, nd, ok, sizeof(ok) - 1U);
+	login_again(p, h, &cred, nd);
 	assert(!p->ac_vap_cursor && !p->ac_net_vid_cursor);
+	assert(!strstr(p->tx_buf, "Guest") && !p->pending_ac_vap);
 
+	/* No SET can overwrite the discarded low band. The new session must
+	 * also replay any radio and port changes staged in the old session. */
+	strcpy(p->sid, "test-session");
+	p->pending_radio[1].set = ZMESH_SET_CHANNEL;
+	p->pending_radio[1].channel = 36U;
+	p->pending_ac_pv = true;
+	p->ac_pv_vid_count = 2U;
+	p->ac_pv_vid_cursor = 1U;
+	p->ac_pv_vids[0] = 1U;
+	p->ac_pv_vids[1] = 19U;
+	p->step = OWRT_STEP_UCI_SET_2G;
+	reload(st, high_only);
+	login_again(p, h, &cred, nd);
+	assert(strstr(p->tx_buf, "\"ssid\":\"OnlyHigh\"") && !strstr(p->tx_buf, "Flat-2"));
+	assert(!p->ac_pv_vid_cursor && p->pending_ac_pv);
+	assert(next_write_step(p, OWRT_STEP_IDLE) == OWRT_STEP_UCI_SET_5G);
+	assert(next_write_step(p, OWRT_STEP_UCI_DEL_FT_5G) == OWRT_STEP_UCI_SET_RADIO_5G);
+	assert(next_write_step(p, OWRT_STEP_UCI_SET_RADIO_5G) == OWRT_STEP_UCI_AC_PVLAN_ADD);
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_AC_PVLAN_ADD));
+	assert(strstr(p->tx_buf, "\"zmesh_bv_1\""));
+
+	/* Losing the session mid-batch also invalidates completed adds. */
+	reload(st, grouped);
+	p->ac_pv_vid_cursor = p->ac_net_vid_cursor = p->ac_vap_cursor = 1U;
+	p->step = OWRT_STEP_UCI_AC_PVLAN_ADD;
+	handle_rpc_response(p, h, &cred, nd, denied, sizeof(denied) - 1U);
+	assert(!p->ac_pv_vid_cursor && !p->ac_net_vid_cursor && !p->ac_vap_cursor);
+	assert(p->pending_ac_vap && p->pending_ac_pv && p->pending_radio[1].set);
+	login_again(p, h, &cred, nd);
+	assert(strstr(p->tx_buf, "\"ssid\":\"Low\""));
+
+	/* An already dispatched APPLY keeps its SID. NO_DATA and an actual
+	 * 2PC apply both leave any later plan queued. */
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_APPLY));
+	p->step = OWRT_STEP_UCI_APPLY;
+	reload(st, flat);
+	handle_rpc_response(p, h, &cred, nd, no_data, sizeof(no_data) - 1U);
+	assert(!p->pending_confirm && p->pending_sync && !p->pending_ac_vap);
+	assert(!strcmp(p->sid, "fresh-session-id"));
 	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_APPLY));
 	p->step = OWRT_STEP_UCI_APPLY;
 	reload(st, grouped);
 	handle_rpc_response(p, h, &cred, nd, ok, sizeof(ok) - 1U);
 	assert(p->pending_confirm && p->pending_sync && p->pending_ac_vap);
+	assert(!strcmp(p->sid, "fresh-session-id"));
 	assert(pick_next_step(p, OWRT_STEP_IDLE) == OWRT_STEP_UCI_CONFIRM);
 	assert(pick_next_step(p, OWRT_STEP_UCI_CONFIRM) == OWRT_STEP_UCI_SET_2G);
+	p->step = OWRT_STEP_UCI_CONFIRM;
+	handle_rpc_response(p, h, &cred, nd, ok, sizeof(ok) - 1U);
+	assert(!p->pending_confirm && strstr(p->tx_buf, "\"ssid\":\"Low\""));
+
+	/* A rejected replacement login locks the peer, never reuses its SID. */
+	p->step = OWRT_STEP_UCI_AC_NET_VLAN;
+	reload(st, flat);
+	assert(!p->sid[0]);
+	p->step = OWRT_STEP_LOGIN;
+	handle_rpc_response(p, h, &cred, nd, denied, sizeof(denied) - 1U);
+	assert(p->auth_locked && !p->sid[0] && p->pending_sync && nd->need_re_pair);
 }
 
 int main(void)
