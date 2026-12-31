@@ -68,6 +68,8 @@ ifdef CONFIG_CLEAN_IPKG
   endef
 endif
 
+# apk's scripts tar can end in a short record. Stream the deletion once:
+# GNU tar can duplicate or lose trailing hooks when rewriting it in place.
 define prepare_rootfs
 	$(if $(2),@if [ -d '$(2)' ]; then \
 		$(call file_copy,$(2)/.,$(1)); \
@@ -77,9 +79,11 @@ define prepare_rootfs
 	@( \
 		cd $(1); \
 		if [ -n "$(CONFIG_USE_APK)" ]; then \
-			IPKG_POSTINST_PATH=./lib/apk/db/*.post-install; \
-			$(STAGING_DIR_HOST)/bin/gzip -d ./lib/apk/db/scripts.tar; \
-			$(STAGING_DIR_HOST)/bin/tar -C ./lib/apk/db/ -xf ./lib/apk/db/scripts.tar --wildcards "*.post-install"; \
+			apk_db=./lib/apk/db; \
+			IPKG_POSTINST_PATH=$$apk_db/*.post-install; \
+			trap 'rm -f "$$apk_db/scripts.source.tar" "$$apk_db/scripts.filtered.tar" "$$apk_db/scripts.tar.gz.tmp" "$$apk_db"/*.post-install' EXIT; \
+			$(STAGING_DIR_HOST)/bin/gzip -dc "$$apk_db/scripts.tar.gz" > "$$apk_db/scripts.source.tar" || exit 1; \
+			$(STAGING_DIR_HOST)/bin/tar -C "$$apk_db" -xf "$$apk_db/scripts.source.tar" --wildcards "*.post-install" || exit 1; \
 		else \
 			IPKG_POSTINST_PATH=./usr/lib/opkg/info/*.postinst; \
 		fi; \
@@ -90,11 +94,14 @@ define prepare_rootfs
 				echo "postinst script $$script has failed with exit code $$ret" >&2; \
 				exit 1; \
 			fi; \
-			[ -n "$(CONFIG_USE_APK)" ] && $(STAGING_DIR_HOST)/bin/tar --delete -f ./lib/apk/db/scripts.tar $$(basename $$script); \
 		done; \
-		[ -n "$(CONFIG_USE_APK)" ] && $(STAGING_DIR_HOST)/bin/gzip -f -9n -S ".gz" ./lib/apk/db/scripts.tar; \
-		if [ -z "$(CONFIG_USE_APK)" ]; then \
-			$(if $(IB),,awk -i inplace \
+		if [ -n "$(CONFIG_USE_APK)" ]; then \
+			$(STAGING_DIR_HOST)/bin/tar --delete -f - --wildcards "*.post-install" \
+				< "$$apk_db/scripts.source.tar" > "$$apk_db/scripts.filtered.tar" || exit 1; \
+			$(STAGING_DIR_HOST)/bin/gzip -9nc "$$apk_db/scripts.filtered.tar" > "$$apk_db/scripts.tar.gz.tmp" || exit 1; \
+			mv -f "$$apk_db/scripts.tar.gz.tmp" "$$apk_db/scripts.tar.gz" || exit 1; \
+		else \
+			$(if $(IB),:,awk -i inplace \
 				'/^Status:/ { \
 					if ($$3 == "user") { $$3 = "ok" } \
 					else { sub(/,\<user\>|\<user\>,/, "", $$3) } \
