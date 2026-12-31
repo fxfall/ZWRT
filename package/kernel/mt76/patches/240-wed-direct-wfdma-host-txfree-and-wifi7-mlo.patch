@@ -2693,17 +2693,17 @@ index c74ce7b..9754a5e 100644
 +		/* Always sample so ps_prev_hw_air stays synced before PS entry */
 +		hw_act = mt7915_mac_sta_hw_rx_air_active(dev, msta);
 +
-+		/* 1) PS/TWT idle tracker: 3s -> 512kbps PLCR clamp, 10s -> CPU fallback */
++		/* Idle timers protect PLCR (3s) and negotiated TWT (10s). */
 +		{
 +			bool ps_deep_sleep = false;
 +			bool weak_link = false;
 +			int avg_sig = (int)ewma_avg_signal_read(&msta->avg_ack_signal);
 +
 +			/*
-+			 * Modern smartphones enter 802.11 Fast-PS within 20-100ms
-+			 * and pause 1-3s between browsing/HLS bursts. Require 3s
-+			 * of true HW RX silence before non-destructive 512kbps
-+			 * PLCR protection and 10s before tearing down HW flows.
++			 * RX activity can reset the idle timer even while the
++			 * PS bit stays set. Report that bit on the first sweep
++			 * so TCP retries cannot keep a sleeping STA offloaded.
++			 * A TWT agreement alone does not imply a sleeping STA.
 +			 */
 +			if (in_ps || in_twt) {
 +				unsigned long ps_since = READ_ONCE(msta->ps_since);
@@ -2757,8 +2757,8 @@ index c74ce7b..9754a5e 100644
 +				msta->weak_since = 0;
 +			}
 +
-+			/* 0) V2-1: Debounced RSSI/PS/TWT LINK_UPDATE -> CPU fallback */
-+			link_flags = ((ps_deep_sleep && in_ps) ?
++			/* Report PS independently of RX activity and TWT agreements. */
++			link_flags = (in_ps ?
 +				      MT76_WED_STA_FLAG_PS : 0) |
 +				     ((ps_deep_sleep && in_twt) ?
 +				      MT76_WED_STA_FLAG_TWT : 0) |
@@ -4287,7 +4287,7 @@ index cc6fc36..832f115 100644
 +		weak_phy_100k = cfg80211_calculate_bitrate(&wcid->rate);
 +		rcu_read_unlock();
 +
-+		/* 1) PS/TWT idle tracker: 3s -> 512kbps PLCR, 10s -> CPU fallback */
++		/* Idle timers protect PLCR (3s) and negotiated TWT (10s). */
 +		{
 +			bool ps_deep_sleep = false;
 +			bool weak_link = false;
@@ -4338,8 +4338,8 @@ index cc6fc36..832f115 100644
 +				slink->weak_since = 0;
 +			}
 +
-+			/* 0) V2-1: Debounced RSSI/PS/TWT LINK_UPDATE -> CPU fallback */
-+			link_flags = ((ps_deep_sleep && in_ps) ?
++			/* Report PS independently of RX activity and TWT agreements. */
++			link_flags = (in_ps ?
 +				      MT76_WED_STA_FLAG_PS : 0) |
 +				     ((ps_deep_sleep && in_twt) ?
 +				      MT76_WED_STA_FLAG_TWT : 0) |
