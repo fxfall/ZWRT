@@ -883,11 +883,12 @@ static bool owrt_aux_section(struct owrt_peer *p, const char *sec, uint8_t b)
 		return false;
 	if (!(p->staged_vaps & (1U << idx)))
 		p->known_vaps |= (uint16_t)(1U << idx);
-	return idx % 2 != b || owrt_main_vap(&p->ac_vap_plan, b) != &p->ac_vap_plan.vaps[idx / 2];
+	return idx % 2 != b || strcmp(b ? p->uci_sec_5g : p->uci_sec_2g, sec) != 0;
 }
 
-/* A missing main may have been created by a previous plan. Keep a generated
- * section bound only while that slot still owns the primary on this band. */
+/* A previous plan may have used this slot for a tagged guest. Bind a
+ * generated main for FT-only SETs only after its full network/isolation
+ * settings have been written and applied for the current plan. */
 static void owrt_bind_vap_sections(struct owrt_peer *p)
 {
 	uint8_t b;
@@ -897,14 +898,13 @@ static void owrt_bind_vap_sections(struct owrt_peer *p)
 		const struct zmesh_wire_ac_vap *v;
 		unsigned int slot;
 
-		if (sec[0] && owrt_vap_index(sec) < 0)
+		if (sec[0])
 			continue;
-		sec[0] = '\0';
 		v = owrt_main_vap(&p->ac_vap_plan, b);
 		if (!v)
 			continue;
 		slot = (unsigned int)(v - p->ac_vap_plan.vaps);
-		if (p->known_vaps & (1U << (slot * 2U + b)))
+		if (p->staged_vaps & (1U << (slot * 2U + b)))
 			(void)snprintf(sec, sizeof(p->uci_sec_2g), "zmesh_ac_%u_%u", slot, (unsigned)b);
 	}
 }
@@ -937,6 +937,12 @@ static void owrt_forget_session(struct owrt_peer *p)
  * started a write when reconciliation supplies a replacement AP group. */
 static void owrt_queue_sync(struct owrt_peer *p, bool replace_plan)
 {
+	if (replace_plan) {
+		if (owrt_vap_index(p->uci_sec_2g) >= 0)
+			p->uci_sec_2g[0] = '\0';
+		if (owrt_vap_index(p->uci_sec_5g) >= 0)
+			p->uci_sec_5g[0] = '\0';
+	}
 	p->pending_sync = owrt_manages_main(p, 0U) || owrt_manages_main(p, 1U);
 	if (replace_plan && (is_write_step(p->step) || p->uci_staged) &&
 	    p->step != OWRT_STEP_UCI_APPLY && !p->pending_confirm && !p->ap_applying) {
@@ -2160,11 +2166,11 @@ static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 				continue;
 			if (owrt_aux_section(p, sec, b))
 				continue;
-			if (b == 0U && !p->uci_sec_2g[0]) {
+			if (b == 0U && (!p->uci_sec_2g[0] || owrt_vap_index(p->uci_sec_2g) >= 0)) {
 				(void)snprintf(p->uci_sec_2g, sizeof(p->uci_sec_2g), "%.31s", sec);
 				if (eff_ifn[0])
 					(void)snprintf(p->ap_if_2g, sizeof(p->ap_if_2g), "%.15s", eff_ifn);
-			} else if (b == 1U && !p->uci_sec_5g[0]) {
+			} else if (b == 1U && (!p->uci_sec_5g[0] || owrt_vap_index(p->uci_sec_5g) >= 0)) {
 				(void)snprintf(p->uci_sec_5g, sizeof(p->uci_sec_5g), "%.31s", sec);
 				if (eff_ifn[0])
 					(void)snprintf(p->ap_if_5g, sizeof(p->ap_if_5g), "%.15s", eff_ifn);
@@ -3140,13 +3146,17 @@ static void owrt_writes_applied(struct owrt_peer *p)
 
 	p->uci_staged = false;
 	p->known_vaps |= p->staged_vaps;
+	if (!p->plan_replaced)
+		owrt_bind_vap_sections(p);
 	p->staged_vaps = 0U;
-	owrt_bind_vap_sections(p);
 	/* A request that came after the uci.set still waits */
 	if (!p->sync_superseded)
 		p->pending_sync = false;
 	if (!p->plan_replaced)
 		p->pending_ac_vap = false;
+	/* A port plan queued during APPLY starts at cursor zero. */
+	if (p->ac_pv_vid_cursor >= p->ac_pv_vid_count)
+		p->pending_ac_pv = false;
 	for (b = 0U; b < 2U; ++b) {
 		if (p->pending_radio[b].sent_rev == p->pending_radio[b].rev)
 			p->pending_radio[b].set = 0U;
@@ -3237,7 +3247,6 @@ static void step_failed(struct owrt_peer *p,
 	case OWRT_STEP_UCI_APPLY:
 		if (ubus_rc == 5) {
 			/* UBUS_STATUS_NO_DATA: the settings were there already */
-			p->pending_ac_pv = false;
 			owrt_writes_applied(p);
 			p->pending_ap_mode = false;
 			p->ap_applying = false;
@@ -3554,7 +3563,6 @@ static void handle_rpc_response(struct owrt_peer *p,
 		    p->pending_ac_pv)
 			p->next_allowed_ms = host->now_ms + 2500ULL;
 		owrt_writes_applied(p);
-		p->pending_ac_pv = false;
 		p->pending_ap_mode = false;
 		p->pending_confirm = true;
 		if (p->ap_applying)
@@ -4199,7 +4207,6 @@ static zmesh_err_t owrt_ubus_exec_action(const struct zmesh_mod_host_api *host,
 		p->ac_net_vid_cursor = 0U;
 		p->ac_vap_cursor = 0U;
 		(void)owrt_ft_plan(p, vmsg, act);
-		owrt_bind_vap_sections(p);
 		owrt_queue_sync(p, true);
 		p->pending_ac_vap = vmsg->vap_count != 0U;
 		if (!owrt_explicit_ac(p) || p->uci_dev[0][0] || p->uci_dev[1][0])
