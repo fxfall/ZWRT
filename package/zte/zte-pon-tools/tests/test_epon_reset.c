@@ -14,6 +14,7 @@ int zte_pond_main(int argc, char **argv);
 
 #define FULL	0x80U	/* "no parameter" width of a CTC action */
 
+static struct zte_pon_datapath *capture_dp;
 static struct zte_pon_info k_info;
 static struct zte_pon_epon_info k_epon;
 static unsigned int k_rereg;
@@ -49,6 +50,10 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
 		k_rereg++;
 		k_info.onu_state = 1;
 		k_info.state_seq++;
+		return 0;
+	}
+	if (req == ZTE_PON_IOC_SET_DATAPATH && capture_dp) {
+		memcpy(capture_dp, arg, sizeof(*capture_dp));
 		return 0;
 	}
 	errno = EINVAL;
@@ -105,6 +110,157 @@ static void link_up(struct zte_pond_ctx *ctx, uint8_t mode)
 	}
 }
 
+/* CTC Port VLAN on one UNI or the all-ports selector. A Get echoes the
+ * saved value, while a Set returns its result indication in the same byte.
+ */
+static uint8_t ctc_vlan(struct zte_pond_ctx *ctx, uint8_t port, bool set,
+			const uint8_t *val, size_t width)
+{
+	uint8_t p[46] = { 0x11, 0x11, 0x11, set ? 0x03 : 0x01,
+			  0x36, 0, 1, 1, port, 0xc7, 0, 0x21 };
+	uint8_t r[256];
+	ssize_t n;
+
+	assert(13U + width <= sizeof(p));
+	if (set) {
+		p[12] = (uint8_t)width;
+		memcpy(&p[13], val, width);
+	}
+	olt_frame(ctx, 0x0050U, 0xfeU, p, set ? 13U + width : 12U);
+	n = read(k_out, r, sizeof(r));
+	assert(n >= 64 && r[17] == 0xfeU && r[21] == (set ? 0x04 : 0x02));
+	assert(!memcmp(&r[22], &p[4], 8));
+	if (!set && val) {
+		assert(r[30] == width && (size_t)n >= 31U + width);
+		assert(!memcmp(&r[31], val, width));
+	}
+	return r[30];
+}
+
+static void test_port_vlan(int fd, uint8_t mode)
+{
+	static const uint8_t tag4092[] = { 1, 0x81, 0, 0x0f, 0xfc };
+	static const uint8_t tag100[] = { 1, 0x81, 0, 0, 100 };
+	static const uint8_t transparent[] = { 0 };
+	static const uint8_t translate[] = { 2, 0x81, 0, 0, 1,
+					    0x81, 0, 0, 30, 0x81, 0, 0, 40 };
+	static const uint8_t translate2[] = { 2, 0x81, 0, 0, 1,
+					     0x81, 0, 0, 50, 0x81, 0, 0, 60 };
+	static const uint8_t opaque[] = { 3, 0x81, 0, 0, 1 };
+	uint8_t trunk[5 + 5 * 4] = { 4, 0x81, 0, 0, 1 };
+	struct zte_pond_ctx *ctx = calloc(1, sizeof(*ctx));
+	struct zte_strbuf sb;
+	struct zte_pon_datapath k_dp = { 0 };
+
+	assert(ctx);
+	capture_dp = &k_dp;
+	ctx->pon_fd = fd;
+	ctx->oam_fd = -1;
+	ctx->cfg.pon_mode = mode;
+	ctx->channel_available = true;
+	ctx->oam_discovery_complete = true;
+	ctx->auth_status = -1;
+
+	/* A Set replaces this port's previous value in both views. */
+	assert(ctc_vlan(ctx, 1, true, tag4092, sizeof(tag4092)) == 0x80);
+	assert(ctx->flow_count == 1 && ctx->flows[0].uni_vid == 4092);
+	assert(ctc_vlan(ctx, 1, true, tag100, sizeof(tag100)) == 0x80);
+	ctc_vlan(ctx, 1, false, tag100, sizeof(tag100));
+	assert(ctx->flow_count == 1 && ctx->flows[0].uni_vid == 100);
+	assert(ctx->unicast_vid_cnt == 1 && ctx->unicast_vids[0] == 100);
+	assert(ctx->vlan_rule_count == 1 && ctx->datapath_dirty);
+	sb_init(&sb, 512);
+	zte_pond_format_datapath_json(ctx, &sb);
+	assert(strstr(sb.buf, "\"uni_vid\":100,") && !strstr(sb.buf, "4092"));
+	assert(strstr(sb.buf, "\"held\":false"));
+	sb_free(&sb);
+	push_datapath_to_kernel(ctx);
+	assert(k_dp.service_ready && k_dp.count == 1);
+	assert(k_dp.flows[0].ani_vid == 100 &&
+	       k_dp.flows[0].vlan_act == ZTE_PON_VLAN_PASS);
+
+	/* A shared rule lives until the last port goes transparent. */
+	assert(ctc_vlan(ctx, 2, true, tag100, sizeof(tag100)) == 0x80);
+	assert(ctx->flow_count == 1);
+	assert(ctc_vlan(ctx, 1, true, transparent, 1) == 0x80);
+	assert(ctx->flow_count == 1 && ctx->flows[0].uni_vid == 100);
+	assert(ctc_vlan(ctx, 2, true, transparent, 1) == 0x80);
+	assert(!ctx->flow_count && !ctx->unicast_vid_cnt && !ctx->vlan_rule_count);
+	push_datapath_to_kernel(ctx);
+	assert(k_dp.service_ready && !k_dp.count);
+
+	/* A partial translation pair must not overwrite the old mapping. */
+	assert(ctc_vlan(ctx, 1, true, translate, sizeof(translate)) == 0x80);
+	push_datapath_to_kernel(ctx);
+	assert(k_dp.count == 1 && k_dp.flows[0].vlan_act == ZTE_PON_VLAN_TRANSLATE);
+	assert(k_dp.flows[0].uni_vid == 30 && k_dp.flows[0].ani_vid == 40);
+	assert(ctc_vlan(ctx, 1, true, translate, sizeof(translate) - 1) > 0x80);
+	ctc_vlan(ctx, 1, false, translate, sizeof(translate));
+	assert(!ctx->datapath_dirty && ctx->flow_count == 1);
+	assert(!memcmp(ctx->flows, k_dp.flows, sizeof(ctx->flows[0])));
+
+	assert(ctc_vlan(ctx, 1, true, translate, 5) == 0x86);
+	ctc_vlan(ctx, 1, false, translate, sizeof(translate));
+	assert(!ctx->datapath_dirty);
+
+	/* The first translation wins. Replacing another port must not
+	 * change the priority of a surviving rule.
+	 */
+	assert(ctc_vlan(ctx, 1, true, transparent, 1) == 0x80);
+	assert(ctc_vlan(ctx, 2, true, translate, sizeof(translate)) == 0x80);
+	assert(ctc_vlan(ctx, 1, true, translate2, sizeof(translate2)) == 0x80);
+	assert(ctc_vlan(ctx, 1, true, translate2, sizeof(translate2)) == 0x80);
+	push_datapath_to_kernel(ctx);
+	assert(k_dp.count == 2 && k_dp.flows[0].uni_vid == 30 &&
+	       k_dp.flows[1].uni_vid == 50);
+	assert(ctc_vlan(ctx, 2, true, transparent, 1) == 0x80);
+	push_datapath_to_kernel(ctx);
+	assert(k_dp.count == 1 && k_dp.flows[0].uni_vid == 50);
+	assert(ctc_vlan(ctx, 1, true, opaque, sizeof(opaque)) == 0x80);
+	ctc_vlan(ctx, 1, false, opaque, sizeof(opaque));
+	assert(!ctx->flow_count);
+
+	/* Default is four GE ports. A wildcard must not create four more. */
+	assert(ctc_vlan(ctx, 0xff, true, tag4092, sizeof(tag4092)) == 0x80);
+	for (uint8_t port = 1; port <= 4; port++)
+		assert(ctc_vlan(ctx, port, true, tag100, sizeof(tag100)) == 0x80);
+	assert(ctx->flow_count == 1 && ctx->flows[0].uni_vid == 100);
+	assert(ctc_vlan(ctx, 5, true, tag4092, sizeof(tag4092)) == 0x86);
+	assert(ctc_vlan(ctx, 5, false, NULL, 0) == 0x86);
+	assert(ctc_vlan(ctx, 0xff, true, transparent, 1) == 0x80);
+	assert(!ctx->flow_count);
+	ctx->cfg.ge_ports = 8;
+	ctc_vlan(ctx, 5, false, transparent, 1);
+
+	/* Eight four-tag trunks fill the flow table. The fifth tag on
+	 * port 8 fits only when another port already supplies that VID.
+	 */
+	for (uint8_t port = 1; port <= 8; port++) {
+		for (size_t i = 0; i < 5; i++) {
+			trunk[5 + 4 * i] = 0x81;
+			trunk[8 + 4 * i] = (uint8_t)(4 * port + i);
+		}
+		assert(ctc_vlan(ctx, port, true, trunk, sizeof(trunk) - 4) == 0x80);
+		assert(ctx->flow_count == 4U * port);
+	}
+	push_datapath_to_kernel(ctx);
+	assert(k_dp.count == ZTE_PON_MAX_FLOWS);
+	for (size_t i = 0; i < k_dp.count; i++)
+		assert(k_dp.flows[i].vlan_act == ZTE_PON_VLAN_PASS);
+	assert(ctc_vlan(ctx, 8, true, trunk, sizeof(trunk)) > 0x80);
+	ctc_vlan(ctx, 8, false, trunk, sizeof(trunk) - 4);
+	assert(!ctx->datapath_dirty && ctx->flow_count == k_dp.count);
+	assert(!memcmp(ctx->flows, k_dp.flows, sizeof(k_dp.flows)));
+	trunk[sizeof(trunk) - 1] = 4;
+	assert(ctc_vlan(ctx, 8, true, trunk, sizeof(trunk)) == 0x80);
+	ctc_vlan(ctx, 8, false, trunk, sizeof(trunk));
+	assert(ctx->flow_count == ZTE_PON_MAX_FLOWS);
+	assert(ctc_vlan(ctx, 0xff, true, transparent, 1) == 0x80);
+	assert(!ctx->flow_count && !ctx->unicast_vid_cnt && !ctx->vlan_rule_count);
+	capture_dp = NULL;
+	free(ctx);
+}
+
 int main(void)
 {
 	static const uint8_t modes[] = { ZTE_PON_MODE_EPON,
@@ -121,6 +277,10 @@ int main(void)
 	ctx->pon_fd = fds[1];
 	ctx->oam_fd = -1;
 	ctx->auth_status = -1;
+
+	for (unsigned int i = 0; i < 3; i++)
+		test_port_vlan(fds[1], modes[i]);
+	puts("epon port VLAN replacement: ok");
 
 	/* Every EPON mode: answered with Set_OK, registered again once */
 	for (unsigned int i = 0; i < 3; i++) {
