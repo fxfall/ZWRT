@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include "zmesh_agent.h"
 #include "zmesh_backend_zwrt.h"
+#include "zmesh_onboard_fsm.h"
 #include "zmesh_fttr_adopt.h"
 #include "zmesh_crypto.h"
 
@@ -431,6 +432,73 @@ static void start_wsc(struct zmesh_agent_ctx *ag, const uint8_t ctrl[6],
 				       &rep_len) == ZMESH_OK);
 	wsc = m2_wsc(reply, rep_len, &tlvs);
 	assert(wsc && zmesh_wsc_parse_m1_tlv(wsc->val, wsc->len, reg) == ZMESH_OK);
+}
+
+/* Take the S02 OpenWrt 25.12 onboarding fixture through an actual M1/M2. */
+static void test_s02_factory_m2(const char *root)
+{
+	static const char base[] =
+		"config wifi-device 'radio0'\n\toption band '5g'\n\toption disabled '0'\n"
+		"config wifi-iface 'default_radio0'\n\toption device 'radio0'\n"
+		"\toption disabled '1'\n\toption mode 'ap'\n";
+	static const char *const protected[] = {
+		"\toption ssid 'Private'\n",
+		"\toption ssid 'ImmortalWrt-Custom'\n",
+		"\toption ssid 'ImmortalWrt'\n\toption key 'existing-key'\n",
+		"\toption ssid 'ImmortalWrt'\n\toption encryption 'psk2'\n"
+	};
+	static struct zmesh_agent_ctx ag;
+	static struct zmesh_wsc_session reg;
+	static uint8_t cmdu[1536], reply[1536];
+	static struct zmesh_intent_ir in = {
+		.ssid = "Enrolled", .passphrase = "controller-test", .akm_mask = ZMESH_AKM_PSK2
+	};
+	static char cfg[512];
+	const uint8_t ctrl[6] = { 0x02, 0, 0, 0, 0, 1 };
+	struct zmesh_onboard_verdict v;
+	char p[192], work[192], wifi[192];
+	size_t len = 0U, rep_len = 0U, i;
+
+	(void)snprintf(p, sizeof(p), "%s/rom/etc", root);
+	mkdir_p(p);
+	(void)snprintf(p, sizeof(p), "%s/rom/etc/shadow", root);
+	write_text(p, "root:::0:99999:7:::\n");
+	(void)snprintf(p, sizeof(p), "%s/etc/shadow", root);
+	write_text(p, "root:::0:99999:7:::\n");
+	(void)snprintf(p, sizeof(p), "%s/etc/config/network", root);
+	write_text(p, "config interface 'lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n");
+	(void)snprintf(work, sizeof(work), "%s/work-s02", root);
+	mkdir_p(work);
+	(void)snprintf(wifi, sizeof(wifi), "%s/etc/config/wireless", root);
+	zmesh_zwrt_set_root_prefix(root);
+	zmesh_zwrt_set_work_dir(work);
+	zmesh_zwrt_set_options(false, 60U, "br-lan");
+	for (i = 0U; i < sizeof(protected) / sizeof(protected[0]); ++i) {
+		(void)snprintf(cfg, sizeof(cfg), "%s%s", base, protected[i]);
+		write_text(wifi, cfg);
+		assert(zmesh_agent_backend_zwrt_ops()->apply_intent(&in, NULL, 0U) == ZMESH_ERR_NOENT);
+		assert(file_contains(wifi, cfg));
+	}
+	(void)snprintf(cfg, sizeof(cfg), "%s\toption ssid 'ImmortalWrt'\n", base);
+	write_text(wifi, cfg);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/zmesh", root);
+	write_text(p, "config zmesh 'global'\n\toption user_disabled '1'\n");
+	assert(zmesh_agent_backend_zwrt_ops()->apply_intent(&in, NULL, 0U) == ZMESH_ERR_NOENT);
+	assert(file_contains(wifi, cfg));
+	assert(unlink(p) == 0);
+	zmesh_onboard_evaluate(root, "/work-s02", "br-lan", false, zmesh_mono_ms(), &v);
+	assert(v.state == ZMESH_ONBOARD_FACTORY_UNCONFIGURED && v.adopt_allowed);
+	zmesh_agent_init(&ag, "br-lan", work);
+	zmesh_agent_register_builtins(&ag);
+	assert(zmesh_agent_select_backend(&ag, "zwrt") == ZMESH_OK);
+	assert(zmesh_agent_refresh_telemetry(&ag) == ZMESH_OK);
+	start_wsc(&ag, ctrl, &reg);
+	assert(zmesh_wsc_build_m2_cmdu(&reg, ctrl, &in, 31U, NULL, cmdu, sizeof(cmdu), &len) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(&ag, ctrl, cmdu, len, reply, sizeof(reply), &rep_len) == ZMESH_OK);
+	assert(ag.configured && !ag.pending_2pc_armed && count_pending(work) == 0U);
+	assert(file_contains(wifi, "option ssid 'Enrolled'") && file_contains(wifi, "option key 'controller-test'"));
+	assert(!file_contains(wifi, "option disabled '1'"));
+	puts("[PASS] S02: M2 activates only the eligible disabled factory AP");
 }
 
 /*
@@ -1302,6 +1370,7 @@ int main(void)
 	test_t1_ieee1905_standard_tlvs_and_wsc();
 	test_t2_zwrt_backend_probe_apply_rollback(root);
 #ifndef ZMESH_NO_WSC
+	test_s02_factory_m2(root);
 	test_t2c_m2_radio_cfg(root);
 	test_t2d_radio_state_and_metrics();
 #endif

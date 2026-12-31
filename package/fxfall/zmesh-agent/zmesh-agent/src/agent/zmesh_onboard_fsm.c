@@ -372,7 +372,7 @@ check_active_wan_default_route(const char *root_prefix, const char *bridge)
 	return false;
 }
 
-static bool is_factory_ssid_prefix(const char *ssid)
+static bool factory_ssid_matches(const char *ssid, bool allow_suffix)
 {
 	static const char *const k_pfx[] = {
 		"ZWRT", "OpenWrt", "ImmortalWrt", "QWRT", "LEDE", "ZMesh", "Xiaomi", "Redmi"
@@ -380,16 +380,21 @@ static bool is_factory_ssid_prefix(const char *ssid)
 	size_t i;
 
 	if (!ssid || !ssid[0])
-		return true;
+		return allow_suffix;
 	for (i = 0U; i < sizeof(k_pfx) / sizeof(k_pfx[0]); ++i) {
 		size_t plen = strlen(k_pfx[i]);
 		if (strncasecmp(ssid, k_pfx[i], plen) == 0) {
 			char next = ssid[plen];
-			if (next == '\0' || next == '-' || next == '_' || next == ' ')
+			if (next == '\0' || (allow_suffix && (next == '-' || next == '_' || next == ' ')))
 				return true;
 		}
 	}
 	return false;
+}
+
+bool zmesh_onboard_default_ssid(const char *ssid)
+{
+	return factory_ssid_matches(ssid, false);
 }
 
 /*
@@ -473,14 +478,14 @@ has_custom_openwrt_wireless(const char *root_prefix, char *reason, size_t rsz)
 								       "normal mode: custom wireless key");
 							return true;
 						}
-						if (ssid[0] != '\0' && !is_factory_ssid_prefix(ssid)) {
+						if (ssid[0] != '\0' && !factory_ssid_matches(ssid, true)) {
 							fclose(fp);
 							(void)snprintf(reason, rsz,
 								       "normal mode: custom wireless ssid");
 							return true;
 						}
 					} else if (key[0] != '\0' && ssid[0] != '\0' &&
-						   !is_factory_ssid_prefix(ssid)) {
+						   !factory_ssid_matches(ssid, true)) {
 						/* User configured custom SSID+Key then disabled Wi-Fi */
 						fclose(fp);
 						(void)snprintf(reason, rsz,

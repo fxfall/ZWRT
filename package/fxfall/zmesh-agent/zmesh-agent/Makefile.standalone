@@ -128,7 +128,7 @@ test: test-ft-sae
 	$(BUILD_DIR)/tests/test_zwrt_fttr
 	$(CC) $(CFLAGS) $(SAN_FLAGS) -DZMESH_AGENT_MOD_ZWRT \
 		src/common/zmesh_common.c src/common/zmesh_crypto.c src/common/zmesh_1905.c \
-		src/backends/backend_zwrt.c tests/test_zwrt_ac_m3.c \
+		src/agent/zmesh_onboard_fsm.c src/backends/backend_zwrt.c tests/test_zwrt_ac_m3.c \
 		-o $(BUILD_DIR)/tests/test_zwrt_ac_m3
 	$(BUILD_DIR)/tests/test_zwrt_ac_m3
 	# 8. ZWRT Wi-Fi clients: iw station dump in the daemon, radio netdev names
