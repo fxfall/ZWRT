@@ -567,6 +567,59 @@ static void apply_cfg(struct zmesh_intent_ir *in, zmesh_err_t want)
 	(void)zwrt_confirm_2pc(in->tx_id, NULL, 0U);
 }
 
+/* AC has a separate 5 GHz High bit. WSC uses the same bit for 6 GHz. */
+static void check_ac_vap_bands(void)
+{
+	static const char dual[] =
+		"config wifi-device 'radio0'\n\toption band '2g'\n"
+		"config wifi-device 'radio1'\n\toption band '5g'\n";
+	static const struct zmesh_ext_ac_vap_plan_msg plan = {
+		.tx_id = 810U, .vap_count = 4U, .vaps = {
+			{ .slot_idx = 0U, .band_mask = 1U, .akm_mask = ZMESH_AKM_OPEN, .ssid = "Only2" },
+			{ .slot_idx = 1U, .band_mask = 2U, .akm_mask = ZMESH_AKM_OPEN, .ssid = "Both5" },
+			{ .slot_idx = 2U, .band_mask = 4U, .akm_mask = ZMESH_AKM_OPEN, .ssid = "Only5High" },
+			{ .slot_idx = 3U, .band_mask = 8U, .akm_mask = ZMESH_AKM_SAE,
+			  .ssid = "Only6", .passphrase = "OnlyFor6GHz" }
+		}
+	};
+	struct zmesh_wire_ac_vap vp = { 0 };
+	char cfg[320];
+	size_t nr, ni;
+
+	live_reset();
+	zput("etc/config/wireless", dual);
+	assert(zwrt_apply_ac_vap_plan(&plan, NULL, 0U) == ZMESH_OK);
+	assert(zwrt_confirm_2pc(plan.tx_id, NULL, 0U) == ZMESH_OK);
+	parse_wireless_uci(&nr, &ni);
+	assert(nr == 2U && ni == 2U);
+	assert(strcmp(g_ifaces[0].ssid, "Only2") == 0 && strcmp(g_ifaces[1].ssid, "Both5") == 0);
+
+	/* On a shared wiphy the high radio may come first in the config. */
+	(void)snprintf(cfg, sizeof(cfg), "%sconfig wifi-device 'radio2'\n\toption band '5g'\n"
+		       "config wifi-device 'radio3'\n\toption band '6g'\n", dual);
+	zput("etc/config/wireless", cfg);
+	g_live[1].chans = 1ULL << 20;
+	g_live[2].chans = 1ULL;
+	assert(zwrt_apply_ac_vap_plan(&plan, NULL, 0U) == ZMESH_OK);
+	assert(zwrt_confirm_2pc(plan.tx_id, NULL, 0U) == ZMESH_OK);
+	parse_wireless_uci(&nr, &ni);
+	assert(nr == 4U && ni == 5U);
+	assert(strcmp(g_ifaces[1].ssid, "Both5") == 0 && strcmp(g_ifaces[3].ssid, "Both5") == 0);
+	assert(strcmp(g_ifaces[2].ssid, "Only5High") == 0 && strcmp(g_ifaces[2].device, "radio1") == 0);
+	assert(strcmp(g_ifaces[4].ssid, "Only6") == 0 && strcmp(g_ifaces[4].device, "radio3") == 0);
+	assert(ac_vap_on_radio(&vp, 3U, nr) && !ac_vap_on_radio(&vp, nr, nr));
+	vp.band_mask = 0x07U;
+	assert(ac_vap_on_radio(&vp, 1U, nr) && !ac_vap_on_radio(&vp, 3U, nr));
+	assert(radio_matches_band_mask("radio3", nr, 4U) && !radio_matches_band_mask("radio1", nr, 4U));
+	if (g_root_commands) {
+		assert(cfg_is("zmesh_ac_r2_s2", "ssid", NULL) && cfg_is("zmesh_ac_r3_s2", "ssid", NULL));
+		assert(cfg_is("zmesh_ac_r1_s2", "ssid", "Only5High") && cfg_is("zmesh_ac_r3_s3", "ssid", "Only6"));
+		(void)reloads();
+	}
+	live_reset();
+	printf("[PASS] AC profiles select 2G, 5G, 5G High and 6G (%s)\n", g_root_commands ? "uci" : "sandbox");
+}
+
 /* WSC and FT share a radio and LAN with the AC's independent IoT profile. */
 static void check_managed_vap(void)
 {
@@ -1418,6 +1471,7 @@ static void check_fakes(const char *dir)
 		check_acl();
 		check_waiting();
 		check_dual_5g();
+		check_ac_vap_bands();
 		check_managed_vap();
 		check_primary_ap();
 		check_rebuilt_acl();
@@ -1428,6 +1482,7 @@ static void check_fakes(const char *dir)
 		printf("[SKIP] radio settings: no uci on this host\n");
 	}
 	g_root_commands = false;
+	check_ac_vap_bands();
 	check_managed_vap();
 	check_primary_ap();
 	zmesh_zwrt_set_root_prefix("");

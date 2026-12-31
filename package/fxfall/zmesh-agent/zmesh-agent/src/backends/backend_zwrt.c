@@ -3904,11 +3904,25 @@ restore_vap_filter(const char *old, const char *sec, const char *dev,
 
 static bool ac_vap_on_radio(const struct zmesh_wire_ac_vap *vp, size_t r, size_t n_rad)
 {
-	uint8_t mask = vp->band_mask;
+	const uint8_t mask = vp->band_mask;
 
-	if ((mask & 0x04U) != 0U)
-		mask |= 0x02U;
-	return radio_matches_band_mask(g_radios[r].uci_name, n_rad, mask);
+	/* AC uses four bits. Its 5G bit covers both radios and 5GH only
+	 * the high one. WSC uses the same bit as 5GH for 6 GHz. */
+	if (r >= n_rad)
+		return false;
+	if (!mask)
+		return true;
+	switch (g_radios[r].band) {
+	case 0U:
+		return (mask & ZMESH_SUBBAND_2G) != 0U;
+	case 1U:
+		return (mask & ZMESH_SUBBAND_5GL) != 0U ||
+		       ((mask & ZMESH_SUBBAND_5GH) != 0U && radio_subband(r) != 0U);
+	case 2U:
+		return (mask & ZMESH_SUBBAND_6G) != 0U;
+	default:
+		return false;
+	}
 }
 
 static __attribute__((noinline)) zmesh_err_t
