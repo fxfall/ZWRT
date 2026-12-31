@@ -1486,7 +1486,8 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 		uint8_t b = 0U, slot = 0U;
 		const char *enc, *net_s;
 		bool primary, ft;
-		char essid[136], ekey[144], edev[64], net_buf[24], ft_ext[256] = "";
+		/* Named sections keep omitted options on subsequent uci.add. */
+		char essid[136], ekey[144], edev[64], net_buf[24], ft_ext[256] = ",\"ieee80211r\":\"0\"";
 
 		while (p->ac_vap_cursor < total) {
 			slot = (uint8_t)(p->ac_vap_cursor / 2U);

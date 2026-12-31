@@ -236,6 +236,12 @@ static void build_effective_rcfg(const struct zmeshd_state *st,
 	}
 }
 
+/* A downgraded VLAN or an untagged guest cannot own the main AP. */
+static bool owrt_primary_candidate(const struct zmesh_wlan_profile *pr)
+{
+	return pr->bss_kind == ZMESH_HOST_BSS_PRIMARY && pr->vlan_id < 2U;
+}
+
 ZMESH_NOINLINE
 void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 				     const struct zmesh_node_ir *nd,
@@ -305,7 +311,8 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 			 * use one runtime domain, unlike explicit AC profiles. */
 			if (owrt && ac->flat && p->bss_kind == ZMESH_HOST_BSS_PRIMARY && !ev->vlan_id)
 				ev->derived_mdid = ac->base_mdid;
-			ev->ft_11r_en = node_supports_ft_11r(st, nd, p);
+			ev->ft_11r_en = !(owrt && !ac->flat && st->roam_cfg.global_11r_off) &&
+					node_supports_ft_11r(st, nd, p);
 		}
 	}
 
@@ -313,7 +320,7 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 	 * reconcile or reconnect cleared the node's pushed hashes. */
 	if (plan->vap_count > 0U || (!ac->flat && (owrt || (!nd && ac->profile_count)))) {
 		uint32_t crc = 0xFFFFFFFFU;
-		uint8_t k;
+		uint8_t k, primary_bands = 0U;
 		if (!nd) {
 			crc = crc32_u8(crc, ac->flat ? 1U : 0U);
 			crc = crc32_u8(crc, st->bh_policy);
@@ -338,6 +345,19 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 						      (ev->l2_isolate ? 2U : 0U) |
 						      (p->roam_11k ? 4U : 0U) |
 						      (p->roam_11v ? 8U : 0U)));
+			if (owrt && !ac->flat) {
+				uint8_t bands = (p->band_mask ? p->band_mask : 0x07U) & 3U;
+				bool primary = owrt_primary_candidate(p);
+
+				/* SYNC_FT covers the first primary of each band. Other
+				 * sections also need refreshing when only FT changes. */
+				if (!primary || (primary_bands & bands)) {
+					crc = crc32_u8(crc, ev->ft_11r_en ? 1U : 0U);
+					crc = crc32_u16(crc, ev->derived_mdid);
+				}
+				if (primary)
+					primary_bands |= bands;
+			}
 		}
 		plan->hashes[ZMESH_DOM_VAP_PLAN] = crc32_finish_nonzero(crc);
 	} else if (plan->vap_degraded) {
@@ -710,7 +730,7 @@ static void fill_vap_ft(struct zmesh_wire_ac_vap *wv, const struct zmesh_effecti
 	wv->mdid = ev->derived_mdid;
 	wv->vap_flags = ev->ft_11r_en ? ZMESH_VAP_F_11R : 0U;
 	if (owrt) {
-		if (ev->prof->bss_kind != ZMESH_HOST_BSS_PRIMARY || ev->prof->vlan_id >= 2U)
+		if (!owrt_primary_candidate(ev->prof))
 			wv->vap_flags |= ZMESH_OWRT_VAP_F_AUX;
 		if (!flat)
 			wv->vap_flags |= ZMESH_OWRT_VAP_F_AC;
