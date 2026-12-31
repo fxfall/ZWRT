@@ -33,6 +33,9 @@
 #ifndef ZWRT_WIFI_CMD
 #define ZWRT_WIFI_CMD "/sbin/wifi"
 #endif
+#ifndef ZWRT_NETWORK_CMD
+#define ZWRT_NETWORK_CMD "/etc/init.d/network"
+#endif
 
 /* Options of a wifi-device that the controller can set */
 enum { OPT_CHANNEL, OPT_HTMODE, OPT_TXPOWER, OPT_DISABLED, OPT_MAX };
@@ -208,10 +211,40 @@ static bool copy_file_raw(const char *src, const char *dst)
 			return false;
 		}
 	}
-	fclose(in);
-	if (fclose(out) != 0)
+	if (ferror(in)) {
+		fclose(in);
+		fclose(out);
 		return false;
-	return true;
+	}
+	fclose(in);
+	return fclose(out) == 0;
+}
+
+/* 1 restored, 0 not part of the transaction, -1 keep the backup for retry. */
+static __attribute__((noinline)) int restore_tx_file(const char *bak, const char *dst)
+{
+	char tmp[280];
+	struct stat st;
+	int fd;
+
+	if (access(bak, F_OK) != 0)
+		return errno == ENOENT ? 0 : -1;
+	(void)snprintf(tmp, sizeof(tmp), "%.255s.rollback.XXXXXX", dst);
+	fd = mkstemp(tmp);
+	if (fd < 0)
+		return -1;
+	if (lstat(dst, &st) == 0 && (!S_ISREG(st.st_mode) || fchmod(fd, st.st_mode & 0777) != 0)) {
+		close(fd);
+		(void)unlink(tmp);
+		return -1;
+	}
+	close(fd);
+	if (!copy_file_raw(bak, tmp) || rename(tmp, dst) != 0) {
+		(void)unlink(tmp);
+		return -1;
+	}
+	(void)unlink(bak);
+	return 1;
 }
 
 static void strip_quotes(char *s)
@@ -2499,23 +2532,22 @@ static __attribute__((noinline)) void spawn_2pc_deadman(uint32_t tx_id, uint16_t
 		(void)sleep(timeout_sec);
 		if (read_small_file(pend_path, now_tok, sizeof(now_tok)) &&
 		    strcmp(now_tok, token) == 0) {
-			bool had_wifi = copy_file_raw(bak_path, dst_path);
-			bool had_net  = copy_file_raw(net_bak_path, net_dst_path);
-			(void)unlink(pend_path);
-			(void)unlink(bak_path);
-			(void)unlink(net_bak_path);
+			int had_wifi = restore_tx_file(bak_path, dst_path);
+			int had_net  = restore_tx_file(net_bak_path, net_dst_path);
+			if (had_wifi >= 0 && had_net >= 0)
+				(void)unlink(pend_path);
 			if (g_root_prefix[0] == '\0') {
-				if (had_net) {
+				if (had_net > 0) {
 					pid_t np = fork();
 					if (np == 0) {
-						char *nav[3] = { "/etc/init.d/network", "reload", NULL };
+						char *nav[3] = { ZWRT_NETWORK_CMD, "reload", NULL };
 						execvp(nav[0], nav);
 						_exit(127);
 					}
 					if (np > 0)
 						(void)waitpid(np, NULL, 0);
 				}
-				if (had_wifi) {
+				if (had_wifi > 0) {
 					char *av[3] = { ZWRT_WIFI_CMD, "reload", NULL };
 					execvp(av[0], av);
 				}
@@ -2743,9 +2775,24 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	return ZMESH_OK;
 }
 
-static zmesh_err_t zwrt_confirm_2pc(uint32_t tx_id, char *log_buf, size_t log_sz)
+static void zwrt_drop_tx(uint32_t tx_id)
 {
 	char pend_path[160], bak_path[160], net_bak_path[160];
+
+	(void)snprintf(pend_path, sizeof(pend_path), "%.95s/zwrt-tx-pending.%u",
+		       g_work_dir, (unsigned)tx_id);
+	(void)snprintf(bak_path, sizeof(bak_path), "%.95s/zwrt-wireless.bak.%u",
+		       g_work_dir, (unsigned)tx_id);
+	(void)snprintf(net_bak_path, sizeof(net_bak_path), "%.95s/zwrt-network.bak.%u",
+		       g_work_dir, (unsigned)tx_id);
+	(void)unlink(pend_path);
+	(void)unlink(bak_path);
+	(void)unlink(net_bak_path);
+}
+
+static zmesh_err_t zwrt_confirm_2pc(uint32_t tx_id, char *log_buf, size_t log_sz)
+{
+	char pend_path[160];
 
 	if (tx_id == 0U) {
 		/* Whatever is still pending, from before a restart of the agent */
@@ -2765,15 +2812,7 @@ static zmesh_err_t zwrt_confirm_2pc(uint32_t tx_id, char *log_buf, size_t log_sz
 			(void)closedir(d);
 		return ZMESH_OK;
 	}
-	(void)snprintf(pend_path, sizeof(pend_path), "%.95s/zwrt-tx-pending.%u",
-		       g_work_dir, (unsigned)tx_id);
-	(void)snprintf(bak_path, sizeof(bak_path), "%.95s/zwrt-wireless.bak.%u",
-		       g_work_dir, (unsigned)tx_id);
-	(void)snprintf(net_bak_path, sizeof(net_bak_path), "%.95s/zwrt-network.bak.%u",
-		       g_work_dir, (unsigned)tx_id);
-	(void)unlink(pend_path);
-	(void)unlink(bak_path);
-	(void)unlink(net_bak_path);
+	zwrt_drop_tx(tx_id);
 	if (log_buf && log_sz > 0U)
 		(void)snprintf(log_buf, log_sz, "zwrt: 2pc confirmed tx=%u", (unsigned)tx_id);
 	return ZMESH_OK;
@@ -2783,7 +2822,7 @@ static zmesh_err_t zwrt_rollback(uint32_t tx_id, char *log_buf, size_t log_sz)
 {
 	char pend_path[160], bak_path[160], net_bak_path[160];
 	char dst_path[256], net_dst_path[256];
-	bool ok_wifi, ok_net;
+	int ok_wifi, ok_net;
 
 	(void)snprintf(pend_path, sizeof(pend_path), "%.95s/zwrt-tx-pending.%u",
 		       g_work_dir, (unsigned)tx_id);
@@ -2794,22 +2833,25 @@ static zmesh_err_t zwrt_rollback(uint32_t tx_id, char *log_buf, size_t log_sz)
 	build_path(dst_path, sizeof(dst_path), "/etc/config/wireless");
 	build_path(net_dst_path, sizeof(net_dst_path), "/etc/config/network");
 
-	ok_wifi = copy_file_raw(bak_path, dst_path);
-	ok_net  = copy_file_raw(net_bak_path, net_dst_path);
+	ok_wifi = restore_tx_file(bak_path, dst_path);
+	ok_net  = restore_tx_file(net_bak_path, net_dst_path);
 	if (!ok_wifi && !ok_net)
 		return ZMESH_ERR_NOENT;
-	(void)unlink(pend_path);
-	(void)unlink(bak_path);
-	(void)unlink(net_bak_path);
-	if (ok_net) {
-		char *av_net[3] = { "/etc/init.d/network", "reload", NULL };
+	if (ok_net > 0) {
+		char *av_net[3] = { ZWRT_NETWORK_CMD, "reload", NULL };
 		spawn_exec_detached(av_net);
 	}
-	if (ok_wifi) {
+	if (ok_wifi > 0) {
 		char *av_reload[3] = { ZWRT_WIFI_CMD, "reload", NULL };
 		spawn_exec_detached(av_reload);
 		live_expire();
 	}
+	if (ok_net < 0 || ok_wifi < 0) {
+		if (log_buf && log_sz)
+			(void)snprintf(log_buf, log_sz, "zwrt: rollback incomplete tx=%u", (unsigned)tx_id);
+		return ZMESH_ERR_IO;
+	}
+	(void)unlink(pend_path);
 	if (log_buf && log_sz > 0U)
 		(void)snprintf(log_buf, log_sz, "zwrt: rolled back tx=%u", (unsigned)tx_id);
 	return ZMESH_OK;
@@ -3392,16 +3434,16 @@ static bool zwrt_is_safe_ifname(const char *s)
 	return true;
 }
 
-static __attribute__((noinline)) void zwrt_arm_ac_2pc_snapshot(uint32_t tx_id,
-							       char token_out[64])
+static __attribute__((noinline)) bool zwrt_arm_ac_2pc_snapshot(uint32_t tx_id,
+							       char token_out[64], bool wifi, bool net)
 {
 	static uint32_t ac_tok_seq;
 	char w_src[256], n_src[256], w_bak[160], n_bak[160], pend[160];
 	FILE *pf;
 
 	token_out[0] = '\0';
-	if (tx_id == 0U || g_dry_run)
-		return;
+	if (g_dry_run)
+		return true;
 	(void)mkdir(g_work_dir, 0755);
 	build_path(w_src, sizeof(w_src), "/etc/config/wireless");
 	build_path(n_src, sizeof(n_src), "/etc/config/network");
@@ -3411,17 +3453,28 @@ static __attribute__((noinline)) void zwrt_arm_ac_2pc_snapshot(uint32_t tx_id,
 		       g_work_dir, (unsigned)tx_id);
 	(void)snprintf(pend, sizeof(pend), "%.95s/zwrt-tx-pending.%u",
 		       g_work_dir, (unsigned)tx_id);
-	(void)copy_file_raw(w_src, w_bak);
-	(void)copy_file_raw(n_src, n_bak);
+	if ((wifi && !copy_file_raw(w_src, w_bak)) || (net && !copy_file_raw(n_src, n_bak)))
+		goto fail;
+	if (!wifi)
+		(void)unlink(w_bak);
+	if (!net)
+		(void)unlink(n_bak);
+	if (!tx_id)
+		return true;
 	(void)snprintf(token_out, 64U, "ac_tx=%u %u.%llu.%u",
 		       (unsigned)tx_id, (unsigned)getpid(),
 		       (unsigned long long)zmesh_mono_ms(),
 		       (unsigned)++ac_tok_seq);
 	pf = fopen(pend, "wb");
 	if (pf) {
-		fprintf(pf, "%s\n", token_out);
-		fclose(pf);
+		bool ok = fprintf(pf, "%s\n", token_out) > 0;
+
+		if (fclose(pf) == 0 && ok)
+			return true;
 	}
+fail:
+	zwrt_drop_tx(tx_id);
+	return false;
 }
 
 static const char *zwrt_ac_akm_enc(uint8_t akm_mask, const char *pass)
@@ -3561,7 +3614,8 @@ zwrt_apply_ac_port_vlan(const uint8_t ctrl_mac[6],
 		}
 	}
 
-	zwrt_arm_ac_2pc_snapshot(pv->tx_id, token);
+	if (pv->tx_id && !zwrt_arm_ac_2pc_snapshot(pv->tx_id, token, false, true))
+		return ZMESH_ERR_IO;
 
 	if (no_commands()) {
 		char net_path[256];
@@ -3836,6 +3890,7 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 	size_t n_rad = 0U, n_if = 0U, r, k;
 	uint16_t tagged_vids[ZMESH_WIRE_MAX_AC_VAPS];
 	size_t n_tvid = 0U, emitted = 0U;
+	bool net_changed, net_committed = false;
 	uint16_t dm_sec;
 	char token[64];
 
@@ -3876,7 +3931,16 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 		if (run_exec_capture(av, g_cmd_buf, sizeof(g_cmd_buf)) != 0)
 			return ZMESH_ERR_IO;
 	}
-	zwrt_arm_ac_2pc_snapshot(plan->tx_id, token);
+	net_changed = n_tvid != 0U;
+	if (!net_changed && no_commands()) {
+		char net_path[256];
+
+		/* The sandbox also removes previously generated VLAN sections. */
+		build_path(net_path, sizeof(net_path), "/etc/config/network");
+		net_changed = access(net_path, F_OK) == 0;
+	}
+	if (!zwrt_arm_ac_2pc_snapshot(plan->tx_id, token, true, net_changed))
+		return ZMESH_ERR_IO;
 
 	if (no_commands()) {
 		char net_path[256], wifi_path[256];
@@ -3888,6 +3952,8 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 		build_path(net_path, sizeof(net_path), "/etc/config/network");
 		noff = zwrt_strip_uci_prefix_sections(net_path, "zmesh_vlan_", "zmesh_vapbv_",
 						      g_zwrt_ac_net_buf, sizeof(g_zwrt_ac_net_buf));
+		if (noff + 256U * n_tvid >= sizeof(g_zwrt_ac_net_buf))
+			goto restore;
 		for (k = 0U; k < n_tvid; ++k) {
 			uint16_t vid = tagged_vids[k];
 			noff += (size_t)snprintf(g_zwrt_ac_net_buf + noff,
@@ -3907,13 +3973,13 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 						 "\toption device '%s.%u'\n",
 						 (unsigned)vid, g_bridge, (unsigned)vid);
 		}
-		if (n_tvid > 0U || access(net_path, F_OK) == 0) {
+		if (net_changed) {
 			fp = fopen(net_path, "wb");
 			if (!fp)
-				return ZMESH_ERR_IO;
-			(void)fwrite(g_zwrt_ac_net_buf, 1U, noff, fp);
-			if (fclose(fp) != 0)
-				return ZMESH_ERR_IO;
+				goto restore;
+			size_t written = fwrite(g_zwrt_ac_net_buf, 1U, noff, fp);
+			if (fclose(fp) != 0 || written != noff)
+				goto restore;
 		}
 
 		build_path(wifi_path, sizeof(wifi_path), "/etc/config/wireless");
@@ -3944,6 +4010,8 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 				if (can_ft && is_sae)
 					(void)zmesh_derive_ft_kh_key(vp->passphrase, mdid, vp->ssid, kh);
 
+				if (woff + 1024U >= sizeof(g_zwrt_ac_wifi_buf))
+					goto restore;
 				woff += (size_t)snprintf(
 					g_zwrt_ac_wifi_buf + woff, sizeof(g_zwrt_ac_wifi_buf) - woff,
 					"\nconfig wifi-iface 'zmesh_ac_r%zu_s%u'\n"
@@ -3995,10 +4063,10 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 		}
 		fp = fopen(wifi_path, "wb");
 		if (!fp)
-			return ZMESH_ERR_IO;
-		(void)fwrite(g_zwrt_ac_wifi_buf, 1U, woff, fp);
-		if (fclose(fp) != 0)
-			return ZMESH_ERR_IO;
+			goto restore;
+		size_t written = fwrite(g_zwrt_ac_wifi_buf, 1U, woff, fp);
+		if (fclose(fp) != 0 || written != woff)
+			goto restore;
 	} else {
 		g_uci_failed = false;
 		for (k = 0U; k < n_tvid; ++k) {
@@ -4034,7 +4102,6 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 				uci_del_k(kbuf);
 			}
 		}
-		g_uci_failed = false;
 		for (r = 0U; r < n_rad; ++r) {
 			for (k = 0U; k < (size_t)plan->vap_count; ++k) {
 				const struct zmesh_wire_ac_vap *vp = &plan->vaps[k];
@@ -4120,14 +4187,38 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 				emitted++;
 			}
 		}
-		if (n_tvid > 0U) {
-			char *av_nc[4] = { "/sbin/uci", "commit", "network", NULL };
-			char *av_nr[3] = { "/etc/init.d/network", "reload", NULL };
-			uci_run(av_nc);
+		if (net_changed && !g_uci_failed) {
+			char *commit[] = { "uci", "commit", "network", NULL };
+
+			uci_run(commit);
+			net_committed = !g_uci_failed;
+		}
+		if (!uci_commit_wireless()) {
+			if (net_changed) {
+				char *revert[] = { "uci", "-q", "revert", "network", NULL };
+
+				(void)run_exec_sync(revert);
+			}
+			if (net_committed) {
+				char bak[160], dst[256];
+
+				(void)snprintf(bak, sizeof(bak), "%.95s/zwrt-network.bak.%u",
+					       g_work_dir, (unsigned)plan->tx_id);
+				build_path(dst, sizeof(dst), "/etc/config/network");
+				if (restore_tx_file(bak, dst) != 1) {
+					if (log_buf && log_sz)
+						(void)snprintf(log_buf, log_sz, "zwrt: cannot restore network from %s", bak);
+					return ZMESH_ERR_IO;
+				}
+			}
+			zwrt_drop_tx(plan->tx_id);
+			return ZMESH_ERR_IO;
+		}
+		if (net_changed) {
+			char *av_nr[] = { ZWRT_NETWORK_CMD, "reload", NULL };
+
 			spawn_exec_detached(av_nr);
 		}
-		if (!uci_commit_wireless() || g_uci_failed)
-			return ZMESH_ERR_IO;
 		{
 			char *av_wr[3] = { ZWRT_WIFI_CMD, "reload", NULL };
 			spawn_exec_detached(av_wr);
@@ -4135,6 +4226,8 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 		}
 	}
 
+	if (!plan->tx_id)
+		zwrt_drop_tx(0U);
 	dm_sec = g_deadman_override ? g_deadman_override : 60U;
 	if (!g_dry_run && plan->tx_id != 0U)
 		spawn_2pc_deadman(plan->tx_id, dm_sec, token);
@@ -4143,6 +4236,9 @@ zwrt_apply_ac_vap_plan(const struct zmesh_ext_ac_vap_plan_msg *plan,
 			       "zwrt: applied ac_vap_plan vaps=%u emitted=%zu tagged_vids=%zu",
 			       (unsigned)plan->vap_count, emitted, n_tvid);
 	return ZMESH_OK;
+restore:
+	(void)zwrt_rollback(plan->tx_id, NULL, 0U);
+	return ZMESH_ERR_IO;
 }
 
 static __attribute__((noinline)) zmesh_err_t

@@ -5,6 +5,7 @@
  * and wifi commands and the real uci on a config of its own.
  */
 #define ZWRT_WIFI_CMD "zt-wifi"
+#define ZWRT_NETWORK_CMD "zt-network"
 #include "../src/backends/backend_zwrt.c"
 
 #include <assert.h>
@@ -159,7 +160,8 @@ static const char g_fake_ubus[] =
 	"esac\n";
 static const char g_fake_uci[] =
 	"#!/bin/sh\n"
-	"[ \"$1\" = commit ] && [ -e $ZT/full ] && exit 1\n"
+	"[ \"$1\" = commit ] && { [ -e $ZT/full ] || [ -e $ZT/full.$2 ]; } && exit 1\n"
+	"[ \"$1\" = set ] && [ \"$2\" = network.zmesh_vlan_20.proto=none ] && [ -e $ZT/fail_proto ] && exit 1\n"
 	"PATH=${PATH#*:}\n"	/* not this one again */
 	"exec uci -c $ZT/etc/config -t $ZT/uci \"$@\"\n";
 static const char g_fake_wifi[] = "#!/bin/sh\necho x >> $ZT/reloads\n";
@@ -803,6 +805,59 @@ static void check_rebuilt_acl(void)
 	printf("[PASS] AC rebuild keeps local filters on the original profile only\n");
 }
 
+/* A failed prepare gets no 2PC timer. Neither file may change or reload. */
+static void check_vap_failures(void)
+{
+	static const char *const faults[] = { NULL, "fail_proto", "full.network", "full.wireless" };
+	static const char *const paths[] = { "zwrt-tx-pending", "zwrt-wireless.bak", "zwrt-network.bak" };
+	static struct zmesh_ext_ac_vap_plan_msg plan = {
+		.tx_id = 610U, .vap_count = 1U,
+		.vaps = { { .slot_idx = 1U, .band_mask = 1U, .ssid = "IoT", .vlan_id = 20U } }
+	};
+	static const char old[] =
+		"config wifi-device 'radio0'\n\toption band '2g'\n"
+		"config wifi-iface 'zmesh_ac_r0_s1'\n\toption device 'radio0'\n"
+		"\toption mode 'ap'\n\toption network 'zmesh_vlan_20'\n"
+		"\toption ssid 'IoT'\n\toption zmesh_managed '1'\n\toption macfilter 'allow'\n";
+	static char cfg[640];
+	size_t i, j;
+	char path[192];
+
+	zput("etc/config/network", "config interface 'lan'\n\toption proto 'static'\n");
+	(void)reloads();
+	for (i = 0U; i < sizeof(faults) / sizeof(faults[0]); i++) {
+		/* A long scalar cannot go through the normal 90-byte option writer. */
+		(void)snprintf(cfg, sizeof(cfg), "%s\toption maclist '%s'\n", old,
+			       faults[i] ? "10:00:00:00:00:01" :
+			       "10:00:00:00:00:01 10:00:00:00:00:02 10:00:00:00:00:03 "
+			       "10:00:00:00:00:04 10:00:00:00:00:05 10:00:00:00:00:06");
+		zput("etc/config/wireless", cfg);
+		assert(system("cp $ZT/etc/config/wireless $ZT/old_wifi && cp $ZT/etc/config/network $ZT/old_net") == 0);
+		if (faults[i])
+			zput(faults[i], "");
+		assert(zwrt_apply_ac_vap_plan(&plan, NULL, 0U) == ZMESH_ERR_IO);
+		if (faults[i]) {
+			(void)snprintf(path, sizeof(path), "%s/%s", g_zt, faults[i]);
+			assert(unlink(path) == 0);
+		}
+		assert(system("cmp $ZT/old_wifi $ZT/etc/config/wireless && cmp $ZT/old_net $ZT/etc/config/network && "
+			      "uci changes wireless >$ZT/changes && uci changes network >>$ZT/changes && [ ! -s $ZT/changes ]") == 0);
+		for (j = 0U; j < sizeof(paths) / sizeof(paths[0]); j++) {
+			(void)snprintf(path, sizeof(path), "%s/%s.%u", g_work_dir, paths[j], (unsigned)plan.tx_id);
+			assert(access(path, F_OK) != 0 && errno == ENOENT);
+		}
+		plan.tx_id++;
+	}
+	assert(!reloads() && !zlines("net_reload"));
+	assert(zwrt_apply_ac_vap_plan(&plan, NULL, 0U) == ZMESH_OK);
+	assert(zwrt_confirm_2pc(plan.tx_id, NULL, 0U) == ZMESH_OK);
+	assert(reloads() == 1U && zlines("net_reload") == 1U);
+	assert(cfg_is("zmesh_ac_r0_s1", "macfilter", "allow"));
+	assert(cfg_is("zmesh_ac_r0_s1", "maclist", "10:00:00:00:00:01"));
+	assert(system("[ \"$(uci get network.zmesh_vlan_20.device)\" = br-lan.20 ]") == 0);
+	printf("[PASS] tagged AC failures preserve network and wireless, then retry once\n");
+}
+
 /* Two default APs plus eight AC slots per radio exceed the old 16 entries. */
 static void check_full_ac_slots(void)
 {
@@ -1336,6 +1391,7 @@ static void check_fakes(const char *dir)
 	zput("bin/ubus", g_fake_ubus);
 	zput("bin/uci", g_fake_uci);
 	zput("bin/zt-wifi", g_fake_wifi);
+	zput("bin/zt-network", "#!/bin/sh\necho x >> $ZT/net_reload\n");
 	put_pretty("status", g_status);
 	zput("iwdev", g_iwdev);
 	zput("channels", g_channels);
@@ -1365,6 +1421,7 @@ static void check_fakes(const char *dir)
 		check_managed_vap();
 		check_primary_ap();
 		check_rebuilt_acl();
+		check_vap_failures();
 		check_full_ac_slots();
 		check_list_networks();
 	} else {
