@@ -15,10 +15,8 @@
  *   - `CP-M7-01`: `zte_nnp_woe_rx_band_quiesce()` syncs `DMA_DONE == 1` WFDMA
  *     descriptors to `IN_PPU_BA` FIRST so frames already DMA'd into PPU/Reorder
  *     are never prematurely pushed back onto `rx_free_stack`.
- *   - `CP-M7-02`: `zte_nnp_woe_rx_enter_ser_quarantine()` isolates every `256 KiB`
- *     chunk holding `IN_PPU_BA` slots (evicting sibling `FREE_POOL` slots of that
- *     chunk into `QUARANTINED`), and `zte_nnp_woe_ser_quar_gc_work_fn()` drains
- *     `FREE_RING2/3/4` + releases all chunks within `<= 500 ms` idle (`AC-15`).
+ *   - `CP-M7-02`: Quarantine chunks with outstanding PPU slots from stopped
+ *     bands. A successful global BA flush permits bounded timeout recovery.
  *
  * Zero C bitfields (`FG-030`). Every function `< 512 B` AArch64 stack frame.
  */
@@ -34,7 +32,7 @@
 #define ZTE_WFDMA_RING_CIDX_OFF		0x08U
 #define ZTE_WFDMA_RING_DIDX_OFF		0x0cU
 #define ZTE_RX_RECYCLE_BATCH		32U  /* 128 B on stack (< 512 B .su gate) */
-#define ZTE_SER_QUAR_TIMEOUT_MS		450U /* Guarantees <= 500 ms full idle drain */
+#define ZTE_SER_QUAR_TIMEOUT_MS		450U
 
 void zte_nnp_woe_rx_slab_init(struct zte_nnp_woe_dev *w)
 {
@@ -94,7 +92,7 @@ static void zte_rx_release_chunk_locked(struct zte_nnp_woe_dev *w,
 				w->rx_quarantined_slots--;
 			w->rx_free_stack[w->rx_free_top++] = (u16)sid;
 		} else if (reclaim_stranded_ppu &&
-			   st == ZTE_RX_SLOT_IN_PPU_BA) {
+			   st == ZTE_RX_SLOT_SER_PENDING) {
 			w->rx_slot_state[sid] = ZTE_RX_SLOT_FREE_POOL;
 			w->rx_slot_band[sid] = ZTE_NNP_WOE_UNMAPPED_BAND;
 			if (w->rx_in_ppu_ba > 0U)
@@ -481,11 +479,11 @@ void zte_nnp_woe_rx_band_quiesce(struct zte_nnp_woe_band_ctx *bc)
 
 /*
  * `M7` `31 x 256 KiB` (+ `128 KiB` tail) Chunk Quarantine Entry (`CP-M7-02`):
- * Marks every `256 KiB` chunk holding `IN_PPU_BA` slots as `draining = 1` and
- * evicts sibling `FREE_POOL` slots of draining chunks into `ZTE_RX_SLOT_QUARANTINED`
- * so post-SER `rx_band_seed()` never allocates from a chunk with in-flight DMA.
+ * Keep earlier pending slots across repeated resets. An active HIF can still
+ * move other slots in the very same chunk from WFDMA to PPU after this scan.
  */
-void zte_nnp_woe_rx_enter_ser_quarantine(struct zte_nnp_woe_dev *w)
+void zte_nnp_woe_rx_enter_ser_quarantine(struct zte_nnp_woe_dev *w,
+					 u32 stopped_bands, bool flush_ok)
 {
 	unsigned long flags;
 	u32 total, i, c, new_top = 0U;
@@ -496,11 +494,17 @@ void zte_nnp_woe_rx_enter_ser_quarantine(struct zte_nnp_woe_dev *w)
 	total = min_t(u32, w->ledger.rx_slab_slots, ZTE_NNP_WOE_RX_SLAB_SLOTS);
 
 	spin_lock_irqsave(&w->rx_slab_lock, flags);
+	w->ser_quar_flush_ok = flush_ok;
 	for (c = 0U; c < ZTE_NNP_WOE_QUAR_TOTAL_CHUNKS; ++c)
 		w->quar_chunks[c].in_flight_slots = 0U;
 
 	for (i = 0U; i < total; ++i) {
-		if (w->rx_slot_state[i] == ZTE_RX_SLOT_IN_PPU_BA) {
+		u8 owner = w->rx_slot_band[i];
+
+		if (w->rx_slot_state[i] == ZTE_RX_SLOT_IN_PPU_BA &&
+		    owner < ZTE_NNP_WOE_MAX_BANDS && (stopped_bands & BIT(owner)))
+			w->rx_slot_state[i] = ZTE_RX_SLOT_SER_PENDING;
+		if (w->rx_slot_state[i] == ZTE_RX_SLOT_SER_PENDING) {
 			c = i / ZTE_NNP_WOE_QUAR_CHUNK_SLOTS;
 			if (c < ZTE_NNP_WOE_QUAR_TOTAL_CHUNKS) {
 				w->quar_chunks[c].draining = 1U;
@@ -562,20 +566,32 @@ int zte_nnp_woe_rx_ingest_free_pa_locked(struct zte_nnp_woe_dev *w,
 		return -EALREADY;
 	}
 
+	/* A return ring may serve more than one band. Refresh the actual
+	 * owner's consumer index before accepting a late or duplicate PA.
+	 * Never put a buffer still referenced by WFDMA on the refill stack.
+	 */
 	if (st == ZTE_RX_SLOT_IN_WFDMA) {
-		if (w->rx_in_wfdma > 0U)
-			w->rx_in_wfdma--;
-	} else if (st == ZTE_RX_SLOT_IN_PPU_BA) {
-		if (w->rx_in_ppu_ba > 0U)
-			w->rx_in_ppu_ba--;
+		u8 owner = w->rx_slot_band[slot_id];
+
+		if (w->regs && owner < w->max_bands &&
+		    owner < ZTE_NNP_WOE_MAX_BANDS && w->bands[owner].parent == w)
+			zte_rx_sync_hw_consumed_locked(&w->bands[owner], false);
+		st = w->rx_slot_state[slot_id];
 	}
+	if (st != ZTE_RX_SLOT_IN_PPU_BA && st != ZTE_RX_SLOT_SER_PENDING) {
+		w->rx_bad_pa_drops++;
+		return -EALREADY;
+	}
+	if (w->rx_in_ppu_ba > 0U)
+		w->rx_in_ppu_ba--;
 
 	chunk_id = slot_id / ZTE_NNP_WOE_QUAR_CHUNK_SLOTS;
 	if (chunk_id < ZTE_NNP_WOE_QUAR_TOTAL_CHUNKS &&
 	    w->quar_chunks[chunk_id].draining) {
 		w->rx_slot_state[slot_id] = ZTE_RX_SLOT_QUARANTINED;
 		w->rx_quarantined_slots++;
-		if (w->quar_chunks[chunk_id].in_flight_slots > 0U)
+		if (st == ZTE_RX_SLOT_SER_PENDING &&
+		    w->quar_chunks[chunk_id].in_flight_slots > 0U)
 			w->quar_chunks[chunk_id].in_flight_slots--;
 		if (w->quar_chunks[chunk_id].in_flight_slots == 0U)
 			zte_rx_release_chunk_locked(w, total, chunk_id, false);
@@ -1040,9 +1056,8 @@ void zte_nnp_woe_rx_didx_timer_stop(struct zte_nnp_woe_dev *w)
 
 /*
  * Asynchronous `256 KiB` Quarantine Garbage Collector (`AC-15` / `EQ3`):
- * Polls `IDM FREE_RING2/3/4` across all bands even while rings are quiescent
- * after SER, and enforces bounded `<= 450 ms` completion so `Quarantine_Held`
- * strictly reaches `0` within `500 ms` idle.
+ * Poll even when rings are quiescent. If the global flush failed, leave
+ * unresolved slots for real returns or a later successful reset.
  */
 void zte_nnp_woe_ser_quar_gc_work_fn(struct work_struct *work)
 {
@@ -1057,15 +1072,18 @@ void zte_nnp_woe_ser_quar_gc_work_fn(struct work_struct *work)
 	for (b = 0U; b < w->max_bands; ++b)
 		(void)zte_nnp_woe_rx_poll_band(&w->bands[b], 512U);
 
-	expired = time_after_eq(jiffies, READ_ONCE(w->ser_quar_deadline));
 	spin_lock_irqsave(&w->rx_slab_lock, flags);
+	/* Read the deadline and flush result from the same reset as the slots. */
+	expired = time_after_eq(jiffies, w->ser_quar_deadline);
 	for (c = 0U; c < ZTE_NNP_WOE_QUAR_TOTAL_CHUNKS; ++c) {
 		if (!w->quar_chunks[c].draining)
 			continue;
-		if (w->quar_chunks[c].in_flight_slots == 0U || expired)
-			zte_rx_release_chunk_locked(w, total, c, expired);
-		else
+		if (!w->quar_chunks[c].in_flight_slots)
+			zte_rx_release_chunk_locked(w, total, c, false);
+		else if (!expired)
 			still_draining = true;
+		else if (w->ser_quar_flush_ok && !READ_ONCE(w->ser_in_progress))
+			zte_rx_release_chunk_locked(w, total, c, true);
 	}
 	spin_unlock_irqrestore(&w->rx_slab_lock, flags);
 

@@ -2202,9 +2202,9 @@ static int zte_nnp_wed_rx_ba_session_cmd(struct mtk_wed_device *dev,
 
 	/*
 	 * `HAL-12 / FG-NNP-WED-19`: Clamp Wi-Fi 7 EHT 512/1024 windows to <= 256
-	 * in-place so `ADDBA Resp` negotiates `<= 256` (`364 KiB` BA slot).
+	 * in-place so `ADDBA Resp` negotiates `<= 256` (one pair of BA slots).
 	 * When `eht_rx_win_clamp_en` is toggled off via debugfs and `win_size > 256`,
-	 * refuse hardware BA setup (`-EOPNOTSUPP`) to avoid `364 KiB` DDR overflow!
+	 * refuse hardware BA setup (`-EOPNOTSUPP`) to avoid overflowing the pair.
 	 */
 	if (args->cmd == MTK_WED_RX_BA_START && args->win_size > 256U) {
 		if (!READ_ONCE(w->eht_rx_win_clamp_en)) {
@@ -2236,14 +2236,12 @@ static int zte_nnp_wed_rx_ba_session_cmd(struct mtk_wed_device *dev,
 		goto out_clear_busy;
 	}
 	ret = ops->rx_ba_cmd(&req);
-	if (!ret && req.op == NNP_WIFI_RX_BA_SETUP) {
-		if (args->win_size == 0U)
+	if (req.op == NNP_WIFI_RX_BA_SETUP) {
+		if (!ret && args->win_size == 0U)
 			args->win_size = 64U;
 		/*
-		 * V2-4: `nnp_wifi_rx_ba_cmd` already flushed & deleted the
-		 * evicted HW BAID synchronously under lock; purge any stale
-		 * queued BAR for the evicted key and notify `mt76` after
-		 * releasing `ba_session_lock`.
+		 * The old session lost its SDT18 mapping. Purge stale BARs
+		 * and notify mt76 after unlocking, even if the new setup failed.
 		 */
 		if (req.evicted && req.evicted_wcid12 > 0U &&
 		    req.evicted_wcid12 < NNP_WIFI_MAX_WCID) {

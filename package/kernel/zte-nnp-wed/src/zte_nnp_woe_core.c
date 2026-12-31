@@ -268,6 +268,7 @@ int zte_nnp_woe_slice_ddr_ledger(phys_addr_t ddr_phys, size_t ddr_size,
 		out->tkpla_bytes    = ZTE_NNP_WOE_TKPLA_RING_BYTES;
 		out->tkpla_va       = ddr_va ? (ddr_va + ZTE_NNP_WOE_TKPLA_OFF) : NULL;
 		out->reorder_pa     = base32 + ZTE_NNP_WOE_REORDER_OFF;
+		out->reorder_va     = ddr_va ? (ddr_va + ZTE_NNP_WOE_REORDER_OFF) : NULL;
 		out->reorder_stride = ZTE_NNP_WOE_REORDER_STRIDE_133;
 		out->reorder_bytes  = ZTE_NNP_WOE_REORDER_TOTAL_133;
 		out->rx_slab_pa     = base32 + ZTE_NNP_WOE_RX_SLAB_OFF;
@@ -1386,10 +1387,14 @@ void zte_nnp_woe_ser_reset_exec(struct zte_nnp_woe_dev *w,
 {
 	unsigned long flags;
 	unsigned int b;
+	u32 stopped_bands = 0U;
+	int ret;
 	bool reset_all;
 
 	if (!w)
 		return;
+	/* Serialize overlapping HIF resets and keep their band ownership stable. */
+	mutex_lock(&w->lease_lock);
 	reset_all = is_l05 || !wed || !w->hif2_wed;
 	WRITE_ONCE(w->ser_in_progress, true);
 
@@ -1482,12 +1487,16 @@ void zte_nnp_woe_ser_reset_exec(struct zte_nnp_woe_dev *w,
 			(void)nnp_wifi_hw_tx_band_drop(bc->band_idx, true);
 		zte_nnp_woe_tx_band_enter_ser(bc);
 		zte_nnp_woe_rx_band_quiesce(bc);
+		stopped_bands |= BIT(bc->band_idx);
 		(void)nnp_wifi_hw_bp_reset_band(bc->band_idx, 0U, 0U);
 	}
 
 	/* Flush `NPPT + 0x18000` BA reorder & isolate draining `256 KiB` chunks */
-	(void)nnp_wifi_hw_reorder_flush_all();
-	zte_nnp_woe_rx_enter_ser_quarantine(w);
+	ret = nnp_wifi_hw_reorder_flush_all();
+	if (ret)
+		dev_warn_ratelimited(w->dev,
+				     "SER: BA flush failed (%d), disabling timed RX reclaim\n", ret);
+	zte_nnp_woe_rx_enter_ser_quarantine(w, stopped_bands, !ret);
 
 	if (is_l05)
 		w->ser_l05_resets++;
@@ -1496,6 +1505,7 @@ void zte_nnp_woe_ser_reset_exec(struct zte_nnp_woe_dev *w,
 
 	WRITE_ONCE(w->ser_in_progress, false);
 	schedule_delayed_work(&w->ser_quar_gc_work, 1);
+	mutex_unlock(&w->lease_lock);
 }
 
 static void zte_nnp_woe_remove(struct platform_device *pdev)

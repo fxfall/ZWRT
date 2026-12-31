@@ -17,7 +17,7 @@
  *        - `0x18004` enable RMW strictly preserves `0x3e` ECO bits (`HAL-10`)
  *        - `0x18008 = 0xff`, `0x18010 = reorder_ddr_phys`, `0x1805c` `30 TU` / `100 TU` MLO
  *        - `0x18038` `BA_CMD`: `cmd2` (`0=SETUP, 1=BAR_SSN, 2=DELETE, 3=FLUSH`),
- *          `win_size` clamped `<= 256` (`win_code 0..5`, `364 KiB` stride), teardown
+ *          `win_size` clamped `<= 256` (`win_code 0..5`, paired BAIDs for 256), teardown
  *          strictly unbinds `SDT 18` -> `FLUSH(3)` -> `DELETE(2)` (`EQ3`).
  *   5. Silicon-verified `IDM WOE Backpressure` (`IDM+0x0440..0x04dc`) &
  *      `IDM FREE_RING2/3/4` (`0x1a8000 / 0x1e8000 / 0x228000`, `65536` `__be32` entries).
@@ -194,7 +194,7 @@ struct nnp_wifi_ba_slot {
 	u8  tid3;
 	u8  win_code3;
 	u8  num_links;
-	u8  pad0;
+	u8  retiring;	/* Reserved until DELETE completes, no active mapping */
 	u16 primary_wcid12;
 	u16 ssn12;
 	u16 win_size;
@@ -259,7 +259,7 @@ static inline u8 nnp_wifi_win_size_to_code(u16 win_size, u16 *out_clamped)
 		*out_clamped = 128U;
 		return 4U;
 	}
-	/* HAL-12 / FG-NNP-WED-19: Clamp Wi-Fi 7 EHT 512/1024 windows to 256 (364 KiB) */
+	/* HAL-12 / FG-NNP-WED-19: Clamp Wi-Fi 7 EHT 512/1024 windows to 256 (two BAIDs) */
 	*out_clamped = 256U;
 	return 5U;
 }
@@ -386,9 +386,9 @@ static int nnp_wifi_write_sdt18_row_locked(struct nnp_kmod_priv *vpriv,
 
 	if (!st || !drv || !drv->hw_ops.eram_write_row16 ||
 	    wcid12 >= NNP_WIFI_MAX_WCID)
-		return 0;
+		return -ENODEV;
 	if (!nnp_wifi_sdt_is_bound(drv, NNP_WIFI_SDT18_NO))
-		return 0;
+		return -ENODEV;
 
 	for (t = 0U; t < 8U; ++t)
 		put_unaligned_le16(st->sdt18_shadow[wcid12][t], &row16[2U * t]);
@@ -603,54 +603,65 @@ static int nnp_reorder_write_baid_ddr_locked(struct nnp_priv *priv, u8 baid,
 					 1, 2000);
 }
 
-/* Caller holds `priv->np_ind_lock` */
+/* Caller holds np_ind_lock and has the reorder clock enabled. */
+static int nnp_reorder_issue_ba_locked(struct nnp_priv *priv, u8 baid, u8 cmd,
+					u32 params)
+{
+	void __iomem *reg = priv->nppt_base + NNP_REORDER_BA_CMD_REG;
+	u32 st;
+	int ret;
+
+	ret = readl_poll_timeout_atomic(reg, st, !(st & NNP_REORDER_CMD_BUSY),
+					1, 1000);
+	if (ret)
+		return ret;
+	writel(NNP_REORDER_CMD_BUSY | ((u32)baid << 25) |
+	       ((u32)cmd << 23) | params, reg);
+	ret = readl_poll_timeout_atomic(reg, st, !(st & NNP_REORDER_CMD_BUSY),
+					1, 1000);
+	if (ret || cmd != NNP_REORDER_CMD_DELETE)
+		return ret;
+	return readl_poll_timeout_atomic(priv->nppt_base + NNP_REORDER_STA_31_0_REG,
+					 st, !(st & BIT(baid)), 1, 1000);
+}
+
+/* Caller holds np_ind_lock. */
 static int nnp_reorder_exec_ba_cmd_locked(struct nnp_priv *priv, u8 baid,
 					  u8 cmd2, u8 max_amsdu8,
 					  u8 win_code3, u16 ssn12)
 {
-	u32 agclk, st, word;
+	u32 agclk, params;
 	int ret;
 
+	if (baid >= NNP_WIFI_MAX_HW_BAIDS || cmd2 > 3U)
+		return -EINVAL;
 	agclk = nnp_pps_agclk_get(priv, NNP_PPS_AGCLK_PPU_REORDER);
-	/*
-	 * `FG-NNP-WED-14`: Before `SETUP`, inspect hardware `STA_31_0 (0x1803c)`
-	 * and force `FLUSH(3) + DELETE(2)` if the BAID slot is still active!
-	 */
-	if (cmd2 == NNP_REORDER_CMD_SETUP &&
-	    (readl(priv->nppt_base + NNP_REORDER_STA_31_0_REG) &
-	     BIT(baid & 0x1fU)) != 0U) {
-		(void)readl_poll_timeout_atomic(
-			priv->nppt_base + NNP_REORDER_BA_CMD_REG,
-			st, !(st & NNP_REORDER_CMD_BUSY), 1, 1000);
-		writel(NNP_REORDER_CMD_BUSY | (((u32)baid & 0x1fU) << 25) |
-		       (NNP_REORDER_CMD_FLUSH << 23),
-		       priv->nppt_base + NNP_REORDER_BA_CMD_REG);
-		(void)readl_poll_timeout_atomic(
-			priv->nppt_base + NNP_REORDER_BA_CMD_REG,
-			st, !(st & NNP_REORDER_CMD_BUSY), 1, 1000);
-		writel(NNP_REORDER_CMD_BUSY | (((u32)baid & 0x1fU) << 25) |
-		       (NNP_REORDER_CMD_DELETE << 23),
-		       priv->nppt_base + NNP_REORDER_BA_CMD_REG);
+	if (cmd2 == NNP_REORDER_CMD_SETUP) {
+		unsigned int count = win_code3 == 5U ? 2U : 1U;
+		unsigned int id;
+
+		if (count == 2U && (baid & 1U)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		/* An old session must stop using either half before SETUP. */
+		for (id = baid; id < baid + count; ++id) {
+			if (!(readl(priv->nppt_base + NNP_REORDER_STA_31_0_REG) & BIT(id)))
+				continue;
+			ret = nnp_reorder_issue_ba_locked(priv, (u8)id,
+							  NNP_REORDER_CMD_FLUSH, 0U);
+			if (ret)
+				goto out;
+			ret = nnp_reorder_issue_ba_locked(priv, (u8)id,
+							  NNP_REORDER_CMD_DELETE, 0U);
+			if (ret)
+				goto out;
+		}
 	}
-	ret = readl_poll_timeout_atomic(priv->nppt_base + NNP_REORDER_BA_CMD_REG,
-					st, !(st & NNP_REORDER_CMD_BUSY),
-					1, 1000);
-	if (!ret) {
-		word = NNP_REORDER_CMD_BUSY |
-		       (((u32)baid & 0x1fU) << 25) |
-		       (((u32)cmd2 & 0x3U) << 23) |
-		       (((u32)max_amsdu8 & 0xffU) << 15) |
-		       (((u32)win_code3 & 0x7U) << 12) |
-		       ((u32)ssn12 & 0x0fffU);
-		writel(word, priv->nppt_base + NNP_REORDER_BA_CMD_REG);
-		ret = readl_poll_timeout_atomic(
-			priv->nppt_base + NNP_REORDER_BA_CMD_REG,
-			st, !(st & NNP_REORDER_CMD_BUSY), 1, 1000);
-		if (!ret && cmd2 == NNP_REORDER_CMD_DELETE)
-			(void)readl_poll_timeout_atomic(
-				priv->nppt_base + NNP_REORDER_STA_31_0_REG,
-				st, !(st & BIT(baid & 0x1fU)), 1, 1000);
-	}
+	params = ((u32)max_amsdu8 << 15) | ((u32)(win_code3 & 7U) << 12) |
+		 (ssn12 & 0x0fffU);
+	ret = nnp_reorder_issue_ba_locked(priv, baid, cmd2, params);
+out:
 	nnp_pps_agclk_put(priv, agclk);
 	return ret;
 }
@@ -667,7 +678,8 @@ static void nnp_reorder_sync_tu_aging_locked(struct nnp_kmod_priv *vpriv)
 	if (!st || !st->hw_datapath_active)
 		return;
 	for (i = 0U; i < NNP_WIFI_MAX_HW_BAIDS; ++i) {
-		if (st->ba_slots[i].in_use && st->ba_slots[i].is_mlo_shared) {
+		if (st->ba_slots[i].in_use && !st->ba_slots[i].retiring &&
+		    st->ba_slots[i].is_mlo_shared) {
 			any_mlo = true;
 			break;
 		}
@@ -1840,26 +1852,154 @@ static int nnp_find_ba_slot_locked(const struct nnp_wifi_accel_state *st,
 				   const struct nnp_wifi_rx_ba_req *req)
 {
 	unsigned int i, j, k;
+	int match = -1;
 
 	for (i = 0U; i < NNP_WIFI_MAX_HW_BAIDS; ++i) {
 		const struct nnp_wifi_ba_slot *bs = &st->ba_slots[i];
+		bool hit;
 
 		if (!bs->in_use || bs->tid3 != req->tid3)
 			continue;
-		if (bs->primary_wcid12 == req->primary_wcid12)
+		hit = bs->primary_wcid12 == req->primary_wcid12;
+		for (j = 0U; !hit && j < bs->num_links; ++j) {
+			u16 wcid = bs->link_wcids12[j];
+
+			hit = wcid == req->primary_wcid12;
+			/* STOP can carry the whole peer link list. Only SETUP
+			 * needs to check for overlap with the other links.
+			 */
+			if (req->op != NNP_WIFI_RX_BA_SETUP)
+				continue;
+			for (k = 0U; !hit && k < req->num_links &&
+				     k < NNP_WIFI_MAX_MLO_LINKS; ++k)
+				hit = wcid && wcid == req->link_wcids12[k];
+		}
+		if (!hit)
+			continue;
+		if (req->op != NNP_WIFI_RX_BA_SETUP)
 			return (int)i;
-		for (j = 0U; j < bs->num_links; ++j) {
-			if (bs->link_wcids12[j] == req->primary_wcid12)
+		/* Never overwrite a second live session's SDT18 binding. */
+		if (match >= 0)
+			return -EBUSY;
+		match = (int)i;
+	}
+	return match;
+}
+
+/*
+ * A 256-frame BA writes two consecutive DDR regions starting at an even
+ * BAID. Only the first is a session. Derive the reservation from that live
+ * session so teardown, failed setup and flush-all cannot leave orphan slots.
+ * datapath_lock protects the table throughout selection and programming.
+ */
+static int nnp_select_ba_slot_locked(const struct nnp_wifi_accel_state *st,
+				     u16 win, int old, int *victim)
+{
+	const struct nnp_wifi_ba_slot *slots = st->ba_slots;
+	unsigned int cap = min_t(unsigned int, st->max_hw_baids,
+				 NNP_WIFI_MAX_HW_BAIDS);
+	bool pair = win >= 256U;
+	int spare = -1, lru = -1, oldest = -1;
+	unsigned int i;
+
+	*victim = -1;
+	if (old >= 0 && (unsigned int)old < cap &&
+	    (!pair || (!(old & 1) && old + 1U < cap && !slots[old + 1].in_use)))
+		return old;
+
+	for (i = 0; i < cap; i += pair ? 2U : 1U) {
+		unsigned int owner = i;
+
+		if (pair) {
+			/* A request can notify mt76 of at most one eviction. */
+			if (i + 1U >= cap)
+				break;
+			if (slots[i + 1U].in_use) {
+				if (slots[i].in_use)
+					continue;
+				owner++;
+			}
+		} else if ((i & 1U) && slots[i - 1U].in_use &&
+			   slots[i - 1U].win_size >= 256U) {
+			continue;
+		}
+		if (!slots[owner].in_use) {
+			/* Pack small windows together, preserving intact pairs. */
+			if (pair || (i ^ 1U) >= cap || slots[i ^ 1U].in_use)
 				return (int)i;
-			for (k = 0U; k < req->num_links &&
-				     k < NNP_WIFI_MAX_MLO_LINKS; ++k) {
-				if (req->link_wcids12[k] > 0U &&
-				    bs->link_wcids12[j] == req->link_wcids12[k])
-					return (int)i;
+			if (spare < 0)
+				spare = (int)i;
+			continue;
+		}
+		if (lru < 0 || time_before(slots[owner].last_used_jiffies,
+					  slots[oldest].last_used_jiffies)) {
+			lru = (int)i;
+			oldest = (int)owner;
+		}
+	}
+	if (spare >= 0)
+		return spare;
+	*victim = oldest;
+	return lru;
+}
+
+static int nnp_release_ba_slot_locked(struct nnp_kmod_priv *vpriv, u8 baid,
+				      struct nnp_wifi_rx_ba_req *replacement)
+{
+	struct nnp_wifi_accel_state *st = vpriv->wifi_accel;
+	struct nnp_wifi_ba_slot *bs = &st->ba_slots[baid];
+	u16 saved[NNP_WIFI_MAX_MLO_LINKS] = {};
+	unsigned int i;
+	int ret;
+
+	/* Stop SDT18 steering before FLUSH/DELETE. Keep the reservation on
+	 * failure, including the companion if either half can still be live.
+	 */
+	for (i = 0; i < bs->num_links; ++i) {
+		u16 lw = bs->link_wcids12[i];
+
+		if (lw > 0U && lw < NNP_WIFI_MAX_WCID) {
+			saved[i] = st->sdt18_shadow[lw][bs->tid3];
+			st->sdt18_shadow[lw][bs->tid3] = 0U;
+			ret = nnp_wifi_write_sdt18_row_locked(vpriv, lw);
+			if (ret) {
+				/* Keep the session reserved. Restore prior MLO
+				 * links if a later row failed. A failed SETUP
+				 * already cleared the desired shadow to zero.
+				 */
+				st->sdt18_shadow[lw][bs->tid3] = saved[i];
+				while (i > 0U) {
+					lw = bs->link_wcids12[--i];
+					if (!saved[i])
+						continue;
+					st->sdt18_shadow[lw][bs->tid3] = saved[i];
+					(void)nnp_wifi_write_sdt18_row_locked(vpriv, lw);
+				}
+				return ret;
 			}
 		}
 	}
-	return -1;
+	/* mt76 must take over as soon as the old mapping is gone, even
+	 * if the engine times out or installing the new session fails.
+	 */
+	if (replacement && !bs->retiring) {
+		replacement->evicted = 1U;
+		replacement->evicted_wcid12 = bs->primary_wcid12;
+		replacement->evicted_tid3 = bs->tid3;
+	}
+	bs->retiring = 1U;
+	mutex_lock(&vpriv->base.np_ind_lock);
+	ret = nnp_reorder_exec_ba_cmd_locked(&vpriv->base, baid,
+					     NNP_REORDER_CMD_FLUSH, 0U, 0U, 0U);
+	if (!ret)
+		ret = nnp_reorder_exec_ba_cmd_locked(&vpriv->base, baid,
+						     NNP_REORDER_CMD_DELETE, 0U, 0U, 0U);
+	mutex_unlock(&vpriv->base.np_ind_lock);
+	if (!ret) {
+		memset(bs, 0, sizeof(*bs));
+		nnp_reorder_sync_tu_aging_locked(vpriv);
+	}
+	return ret;
 }
 
 int nnp_wifi_rx_ba_cmd(struct nnp_wifi_rx_ba_req *req)
@@ -1888,83 +2028,37 @@ int nnp_wifi_rx_ba_cmd(struct nnp_wifi_rx_ba_req *req)
 	req->evicted_tid3 = 0U;
 	req->evicted_wcid12 = 0U;
 	baid = nnp_find_ba_slot_locked(st, req);
+	if (baid == -EBUSY) {
+		ret = baid;
+		goto out_unlock;
+	}
 
 	if (req->op == NNP_WIFI_RX_BA_SETUP) {
 		u16 clamped_win = 64U;
 		u8 win_code = nnp_wifi_win_size_to_code(req->win_size,
 							&clamped_win);
 		u16 slot_val;
+		int victim;
 
-		if (baid < 0) {
-			u32 max_baids = st->max_hw_baids ?
-					min_t(u32, st->max_hw_baids,
-					      NNP_WIFI_MAX_HW_BAIDS) :
-					NNP_WIFI_MAX_HW_BAIDS;
-
-			for (i = 0U; i < max_baids; ++i) {
-				if (!st->ba_slots[i].in_use) {
-					baid = (int)i;
-					break;
-				}
-			}
-			/* V2-4: 32 HW BAID 30s LRU eviction (downgrade oldest idle) */
-			if (baid < 0 && max_baids > 0U) {
-				int lru_stale = -1, lru_any = -1;
-				unsigned long stale_ts = 0UL, any_ts = 0UL;
-				unsigned long now = jiffies;
-
-				for (i = 0U; i < max_baids; ++i) {
-					unsigned long ts =
-						st->ba_slots[i].last_used_jiffies;
-
-					if (lru_any < 0 || time_before(ts, any_ts)) {
-						lru_any = (int)i;
-						any_ts = ts;
-					}
-					if (time_after_eq(now, ts + 30UL * HZ) &&
-					    (lru_stale < 0 ||
-					     time_before(ts, stale_ts))) {
-						lru_stale = (int)i;
-						stale_ts = ts;
-					}
-				}
-				baid = (lru_stale >= 0) ? lru_stale : lru_any;
-				if (baid >= 0) {
-					req->evicted = 1U;
-					req->evicted_wcid12 =
-						st->ba_slots[baid].primary_wcid12;
-					req->evicted_tid3 =
-						st->ba_slots[baid].tid3;
-				}
-			}
+		/* A new ADDBA may resize a session or change its MLO links. */
+		if (baid >= 0) {
+			ret = nnp_release_ba_slot_locked(vpriv, (u8)baid, NULL);
+			if (ret)
+				goto out_unlock;
 		}
+		baid = nnp_select_ba_slot_locked(st, clamped_win, baid, &victim);
 		if (baid < 0) {
 			ret = -ENOSPC;
 			goto out_unlock;
 		}
-		bs = &st->ba_slots[baid];
-		if (bs->in_use) {
-			for (i = 0U; i < bs->num_links; ++i) {
-				u16 ow = bs->link_wcids12[i];
-
-				if (ow > 0U && ow < NNP_WIFI_MAX_WCID) {
-					st->sdt18_shadow[ow][bs->tid3] = 0U;
-					(void)nnp_wifi_write_sdt18_row_locked(
-						vpriv, ow);
-				}
-			}
-			mutex_lock(&vpriv->base.np_ind_lock);
-			(void)nnp_reorder_exec_ba_cmd_locked(
-				&vpriv->base, (u8)baid, NNP_REORDER_CMD_FLUSH,
-				0U, 0U, 0U);
-			(void)nnp_reorder_exec_ba_cmd_locked(
-				&vpriv->base, (u8)baid, NNP_REORDER_CMD_DELETE,
-				0U, 0U, 0U);
-			mutex_unlock(&vpriv->base.np_ind_lock);
+		if (victim >= 0) {
+			ret = nnp_release_ba_slot_locked(vpriv, (u8)victim, req);
+			if (ret)
+				goto out_unlock;
 		}
-
-		memset(bs, 0, sizeof(*bs));
+		bs = &st->ba_slots[baid];
 		bs->in_use = 1U;
+		bs->retiring = 1U;
 		bs->is_mlo_shared = req->is_mlo_shared ? 1U : 0U;
 		bs->tid3 = req->tid3;
 		bs->primary_wcid12 = req->primary_wcid12;
@@ -1988,7 +2082,7 @@ int nnp_wifi_rx_ba_cmd(struct nnp_wifi_rx_ba_req *req)
 			NNP_REORDER_DEF_MAX_AMSDU, win_code, bs->ssn12);
 		mutex_unlock(&vpriv->base.np_ind_lock);
 		if (ret) {
-			memset(bs, 0, sizeof(*bs));
+			(void)nnp_release_ba_slot_locked(vpriv, (u8)baid, NULL);
 			goto out_unlock;
 		}
 
@@ -2001,13 +2095,29 @@ int nnp_wifi_rx_ba_cmd(struct nnp_wifi_rx_ba_req *req)
 
 			if (lw > 0U && lw < NNP_WIFI_MAX_WCID) {
 				st->sdt18_shadow[lw][bs->tid3] = slot_val;
-				(void)nnp_wifi_write_sdt18_row_locked(vpriv, lw);
+				ret = nnp_wifi_write_sdt18_row_locked(vpriv, lw);
+				if (ret) {
+					unsigned int j;
+
+					/* A later full-row update must not resurrect a
+					 * failed SETUP, even if cleanup also times out.
+					 */
+					for (j = 0; j <= i; ++j) {
+						u16 link = bs->link_wcids12[j];
+
+						if (link && link < NNP_WIFI_MAX_WCID)
+							st->sdt18_shadow[link][bs->tid3] = 0U;
+					}
+					(void)nnp_release_ba_slot_locked(vpriv, (u8)baid, NULL);
+					goto out_unlock;
+				}
 			}
 		}
+		bs->retiring = 0U;
 		nnp_reorder_sync_tu_aging_locked(vpriv);
 		req->out_baid = (u8)baid;
 	} else if (req->op == NNP_WIFI_RX_BA_BAR_SSN) {
-		if (baid < 0) {
+		if (baid < 0 || st->ba_slots[baid].retiring) {
 			ret = -ENOENT;
 			goto out_unlock;
 		}
@@ -2025,28 +2135,7 @@ int nnp_wifi_rx_ba_cmd(struct nnp_wifi_rx_ba_req *req)
 			ret = 0;
 			goto out_unlock;
 		}
-		bs = &st->ba_slots[baid];
-		/* 1. Unbind `SDT 18` FIRST so PPU stops steering frames into `baid` */
-		for (i = 0U; i < bs->num_links; ++i) {
-			u16 lw = bs->link_wcids12[i];
-
-			if (lw > 0U && lw < NNP_WIFI_MAX_WCID) {
-				st->sdt18_shadow[lw][bs->tid3] = 0U;
-				(void)nnp_wifi_write_sdt18_row_locked(vpriv, lw);
-			}
-		}
-		/* 2. Execute hardware `FLUSH(3)` -> `DELETE(2)` sequence (`Catch #4` / `EQ3`) */
-		mutex_lock(&vpriv->base.np_ind_lock);
-		ret = nnp_reorder_exec_ba_cmd_locked(
-			&vpriv->base, (u8)baid, NNP_REORDER_CMD_FLUSH,
-			0U, 0U, 0U);
-		if (!ret)
-			ret = nnp_reorder_exec_ba_cmd_locked(
-				&vpriv->base, (u8)baid, NNP_REORDER_CMD_DELETE,
-				0U, 0U, 0U);
-		mutex_unlock(&vpriv->base.np_ind_lock);
-		memset(bs, 0, sizeof(*bs));
-		nnp_reorder_sync_tu_aging_locked(vpriv);
+		ret = nnp_release_ba_slot_locked(vpriv, (u8)baid, NULL);
 		req->out_baid = (u8)baid;
 	} else {
 		ret = -EINVAL;
@@ -2287,7 +2376,9 @@ int nnp_wifi_hw_datapath_config(const struct nnp_wifi_hw_cfg *cfg, bool enable)
 		 *   4. RMW `EN_REG (0x18004)` strictly preserving `0x3e` ECO bits!
 		 */
 		agclk = nnp_pps_agclk_get(priv, NNP_PPS_AGCLK_PPU_REORDER);
+		st->max_hw_baids = 0U;
 		if (cfg->rx_offload_en && cfg->reorder_ddr_phys) {
+			int err;
 			u32 ram_done = 0U, i;
 			u32 def_stride = priv->is_zx279132 ? 0x5a800U : 0x5b000U;
 			u32 def_tu = priv->is_zx279132 ? 0x400U : 30U;
@@ -2302,14 +2393,18 @@ int nnp_wifi_hw_datapath_config(const struct nnp_wifi_hw_cfg *cfg, bool enable)
 			writel(en_reg, priv->nppt_base + NNP_REORDER_EN_REG);
 
 			writel(0xffU, priv->nppt_base + NNP_REORDER_RAM_INIT_REG);
-			(void)readl_poll_timeout_atomic(
+			err = readl_poll_timeout_atomic(
 				priv->nppt_base + NNP_REORDER_RAM_DONE_REG,
 				ram_done, (ram_done & 0xffU) == 0xffU,
 				1, 20000);
-			for (i = 0U; i < nb; ++i) {
-				(void)nnp_reorder_write_baid_ddr_locked(
+			for (i = 0U; !err && i < nb; ++i)
+				err = nnp_reorder_write_baid_ddr_locked(
 					priv, (u8)i,
 					cfg->reorder_ddr_phys + i * stride);
+			if (err) {
+				dev_warn(priv->dev, "RX BA init failed (%d), using software reorder\n",
+					 err);
+				goto reorder_done;
 			}
 			st->max_hw_baids = (u8)nb;
 			writel(10U, priv->nppt_base + NNP_REORDER_LPKT_MISS_REG);
@@ -2325,6 +2420,7 @@ int nnp_wifi_hw_datapath_config(const struct nnp_wifi_hw_cfg *cfg, bool enable)
 				 NNP_REORDER_EN_ECO_MASK | NNP_REORDER_EN_BIT;
 			writel(en_reg, priv->nppt_base + NNP_REORDER_EN_REG);
 		}
+reorder_done:
 		nnp_pps_agclk_put(priv, agclk);
 		mutex_unlock(&priv->np_ind_lock);
 		if (cfg->rx_offload_en)
@@ -2338,6 +2434,7 @@ int nnp_wifi_hw_datapath_config(const struct nnp_wifi_hw_cfg *cfg, bool enable)
 		nnp_pps_agclk_put(priv, agclk);
 		memset(st->vports, 0, sizeof(st->vports));
 		memset(st->vaps, 0, sizeof(st->vaps));
+		st->max_hw_baids = 0U;
 		st->hw_datapath_active = false;
 		mutex_unlock(&priv->np_ind_lock);
 		nnp_wifi_sync_l2_bridge_vports_locked(vpriv, 0);
@@ -2677,7 +2774,8 @@ int nnp_wifi_hw_reorder_flush_all(void)
 {
 	struct nnp_kmod_priv *vpriv;
 	struct nnp_wifi_accel_state *st;
-	unsigned int i, j;
+	unsigned int i;
+	int first_err = 0;
 
 	mutex_lock(&g_wifi_bind_lock);
 	vpriv = g_active_vpriv;
@@ -2689,31 +2787,17 @@ int nnp_wifi_hw_reorder_flush_all(void)
 	mutex_lock(&vpriv->base.datapath_lock);
 	st = vpriv->wifi_accel;
 	for (i = 0U; i < NNP_WIFI_MAX_HW_BAIDS; ++i) {
-		struct nnp_wifi_ba_slot *bs = &st->ba_slots[i];
+		int ret;
 
-		if (!bs->in_use)
+		if (!st->ba_slots[i].in_use)
 			continue;
-		for (j = 0U; j < bs->num_links; ++j) {
-			u16 lw = bs->link_wcids12[j];
-
-			if (lw > 0U && lw < NNP_WIFI_MAX_WCID) {
-				st->sdt18_shadow[lw][bs->tid3] = 0U;
-				(void)nnp_wifi_write_sdt18_row_locked(vpriv, lw);
-			}
-		}
-		mutex_lock(&vpriv->base.np_ind_lock);
-		(void)nnp_reorder_exec_ba_cmd_locked(
-			&vpriv->base, (u8)i, NNP_REORDER_CMD_FLUSH,
-			0U, 0U, 0U);
-		(void)nnp_reorder_exec_ba_cmd_locked(
-			&vpriv->base, (u8)i, NNP_REORDER_CMD_DELETE,
-			0U, 0U, 0U);
-		mutex_unlock(&vpriv->base.np_ind_lock);
-		memset(bs, 0, sizeof(*bs));
+		ret = nnp_release_ba_slot_locked(vpriv, (u8)i, NULL);
+		if (ret && !first_err)
+			first_err = ret;
 	}
 	mutex_unlock(&vpriv->base.datapath_lock);
 	mutex_unlock(&g_wifi_bind_lock);
-	return 0;
+	return first_err;
 }
 EXPORT_SYMBOL_GPL(nnp_wifi_hw_reorder_flush_all);
 
@@ -2768,7 +2852,7 @@ int nnp_wifi_dump_ba_table(struct nnp_wifi_ba_dump_entry *out, u32 max_entries,
 		const struct nnp_wifi_ba_slot *bs = &st->ba_slots[i];
 
 		out[i].baid = (u8)i;
-		out[i].in_use = bs->in_use;
+		out[i].in_use = bs->in_use && !bs->retiring;
 		out[i].is_mlo_shared = bs->is_mlo_shared;
 		out[i].tid3 = bs->tid3;
 		out[i].win_code3 = bs->win_code3;
@@ -3018,7 +3102,7 @@ void nnp_wifi_accel_on_fw_reload(struct nnp_kmod_priv *vpriv)
 	for (i = 0U; i < NNP_WIFI_MAX_HW_BAIDS; ++i) {
 		const struct nnp_wifi_ba_slot *bs = &st->ba_slots[i];
 
-		if (!bs->in_use)
+		if (!bs->in_use || bs->retiring)
 			continue;
 		for (j = 0U; j < bs->num_links; ++j) {
 			u16 lw = bs->link_wcids12[j];

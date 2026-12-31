@@ -44,12 +44,13 @@ enum zte_nnp_tok_state {
 	ZTE_TOK_QUARANTINED     = 3, /* Isolated during SER recovery */
 };
 
-/* 4-State per-RX-slab-slot lifecycle (`EQ3`: in_ring + in_ppu_or_ba + free == 4032) */
+/* SER_PENDING is still counted in rx_in_ppu_ba until returned or reclaimed. */
 enum zte_nnp_rx_slot_state {
 	ZTE_RX_SLOT_FREE_POOL   = 0, /* Held in software free stack ready to seed WFDMA */
 	ZTE_RX_SLOT_IN_WFDMA    = 1, /* Seeded into WFDMA RX4/RX5 ring */
 	ZTE_RX_SLOT_IN_PPU_BA   = 2, /* Consumed by WOE -> PPU / 0x18000 BA reorder */
 	ZTE_RX_SLOT_QUARANTINED = 3, /* Chunk marked draining after SER */
+	ZTE_RX_SLOT_SER_PENDING = 4, /* PPU/BA slot owned by a quiesced band at SER */
 };
 
 struct zte_nnp_woe_band_rings {
@@ -324,6 +325,7 @@ struct zte_nnp_woe_dev {
 	struct hrtimer rx_didx_timer;
 	bool rx_didx_timer_active;
 	unsigned long ser_quar_deadline;
+	bool ser_quar_flush_ok;
 	u64 ser_l1_resets;
 	u64 ser_l05_resets;
 	u64 ser_quar_chunk_releases;
@@ -453,7 +455,8 @@ int zte_nnp_wed_rx_punt_dispatch(u8 hw_vport, struct sk_buff *skb, void *ctx);
 void zte_nnp_woe_rx_slab_init(struct zte_nnp_woe_dev *w);
 int  zte_nnp_woe_rx_band_seed(struct zte_nnp_woe_band_ctx *bc);
 void zte_nnp_woe_rx_band_quiesce(struct zte_nnp_woe_band_ctx *bc);
-void zte_nnp_woe_rx_enter_ser_quarantine(struct zte_nnp_woe_dev *w);
+void zte_nnp_woe_rx_enter_ser_quarantine(struct zte_nnp_woe_dev *w,
+					 u32 stopped_bands, bool flush_ok);
 int  zte_nnp_woe_rx_ingest_free_pa_locked(struct zte_nnp_woe_dev *w,
 					  u8 band_idx, u32 raw_pa);
 void zte_nnp_woe_rx_recycle_direct_pa(struct zte_nnp_woe_dev *w,
