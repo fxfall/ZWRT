@@ -500,7 +500,7 @@ static __attribute__((__noinline__)) int cmd_ft_ctl(int argc, char **argv)
 }
 
 /*
- * Generic passthrough formatter for all 15-table debugfs `ctl` mutations:
+ * Generic passthrough formatter for debugfs `ctl` mutations:
  * `nnp-ctl raw-ctl <ctl_verb> <args...> [--debugfs-ctl <path>]`
  * and dedicated subcommands (`plcr-set`, `port-cfg`, `ddos-set`, `sqm-dscp`,
  * `pon-uapi`, `pon-omcc`, `fdb-add`, `fdb-del`, `pppoe-add`, `pppoe-del`,
@@ -878,7 +878,9 @@ static __attribute__((__noinline__)) int cmd_selftest(void)
 		fprintf(stderr, "[FAIL] nnp-ctl --selftest rc=%d\n", rc);
 		return 1;
 	}
-	printf("[PASS] nnp-ctl --selftest (NNV2 15-table ABI + 0x0305 CBR13 gates + SDT0 0-drop + NAPT66 + ACL/DDoS/SQM/PLCR + FDB/PPPoE/VXLAN/Wiretap/WOE/FakeIP)\n");
+	printf("[PASS] nnp-ctl --selftest (NNV2 %u-table ABI + 0x0305 CBR13 gates"
+	       " + SDT0 0-drop + NAPT66 + ACL/DDoS/SQM/PLCR"
+	       " + FDB/PPPoE/VXLAN/Wiretap/WOE/FakeIP)\n", NNP_CANONICAL_TABLE_COUNT);
 	return 0;
 }
 
