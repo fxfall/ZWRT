@@ -1760,6 +1760,60 @@ ${vl}
 	append_yaml_list_item "$v" "$out"
 }
 
+trim_ws() {
+	local s="${1:-}"
+	s="${s#"${s%%[![:space:]]*}"}"
+	s="${s%"${s##*[![:space:]]}"}"
+	printf '%s' "$s"
+}
+
+append_yaml_nameserver_policy_item() {
+	local entry="${1:-}" out="${2:-$YAML_OUT_TARGET}"
+	local key="" val="" kl="" item="" items="" first=1 old_ifs=""
+	entry="$(printf '%s' "$entry" | tr -d '\r\n')"
+	entry="$(trim_ws "$entry")"
+	[ -n "$entry" ] || return 0
+	case "$entry" in
+		\#*) return 0 ;;
+		*=*) ;;
+		*) return 0 ;;
+	esac
+	key="$(trim_ws "${entry%%=*}")"
+	val="$(trim_ws "${entry#*=}")"
+	[ -n "$key" ] && [ -n "$val" ] || return 0
+	kl="$(printf '%s' "$key" | tr 'A-Z' 'a-z')"
+	case "${YAML_NSPOLICY_SEEN:-}" in
+		*"
+${kl}
+"*) return 0 ;;
+	esac
+	YAML_NSPOLICY_SEEN="${YAML_NSPOLICY_SEEN:-
+}${kl}
+"
+	case "$val" in
+		*,*)
+			old_ifs="$IFS"
+			IFS=','
+			for item in $val; do
+				IFS="$old_ifs"
+				item="$(trim_ws "$item")"
+				if [ -n "$item" ]; then
+					if [ "$first" -eq 1 ]; then
+						printf '    "%s":\n' "$(escape_yaml_dq "$key")" >> "$out"
+						first=0
+					fi
+					printf '      - "%s"\n' "$(escape_yaml_dq "$item")" >> "$out"
+				fi
+				IFS=','
+			done
+			IFS="$old_ifs"
+			;;
+		*)
+			printf '    "%s": "%s"\n' "$(escape_yaml_dq "$key")" "$(escape_yaml_dq "$val")" >> "$out"
+			;;
+	esac
+}
+
 # Return local DNS patterns that a single active local dnsmasq instance serves
 # authoritatively on 127.0.0.1:53 without risking a loopback forwarding cycle.
 collect_mihomo_local_dns_names() {
@@ -2263,6 +2317,9 @@ EOF
 	fi
 
 	printf '  nameserver-policy:\n' >> "$out"
+	YAML_NSPOLICY_SEEN="
+"
+	config_list_foreach config nameserver_policy append_yaml_nameserver_policy_item "$out"
 	printf '    "+.msftconnecttest.com,+.msftncsi.com,+.connectivitycheck.gstatic.com,+.captive.apple.com,+.ntp.org,ntp.*.com,time.*.com,time.*.gov,time.*.apple.com,+.stun.l.google.com,stun.*.*,stun.*.*.*":\n' >> "$out"
 	if [ "$has_cndns" -gt 0 ]; then
 		config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
