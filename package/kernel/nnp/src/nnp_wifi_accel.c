@@ -1423,6 +1423,12 @@ int nnp_wifi_sta_upsert(const struct nnp_wifi_sta_cfg *cfg)
 			WRITE_ONCE(pe->vap_ifindex, resolved);
 	}
 	spin_lock_bh(&st->peer_lock);
+	/*
+	 * WED tracks fallback per WCID. An awake replacement starts at
+	 * zero, so it may never send an edge to clear the old state.
+	 */
+	if (!pe->is_mlo && !cfg->is_mlo && pe->pri_wcid12 != cfg->wcid12)
+		pe->fb_flags = 0U;
 	memcpy(pe->sta_mac, cfg->sta_mac, ETH_ALEN);
 	memcpy(pe->mld_mac, cfg->is_mlo ? cfg->mld_mac : cfg->sta_mac, ETH_ALEN);
 	pe->pri_wcid12 = cfg->wcid12;
