@@ -718,6 +718,10 @@ static void check_primary_ap(void)
 		{ "zmesh_ap_radio0", "\toption isolate '1'\n", ",\"isolate\":true", false, 0U },
 		{ "zmesh_ap_radio0", "\toption disabled '1'\n", ",\"disabled\":\"1\"", false, 0U },
 		{ "zmesh_ap_radio0", "\toption mlo '1'\n", ",\"mlo\":1", false, 0U },
+		{ "zmesh_ap_radio0", "\toption isolate 'Yes'\n", ",\"isolate\":\"Yes\"", false, 0U },
+		{ "zmesh_ap_radio0", "\toption disabled 'true'\n", ",\"disabled\":\"true\"", false, 0U },
+		{ "zmesh_ap_radio0", "\toption mlo 'on'\n", ",\"mlo\":\"on\"", false, 0U },
+		{ "default_radio0", "\toption zmesh_managed 'enabled'\n", ",\"zmesh_managed\":\"enabled\"", false, 0U },
 		{ "zmesh_ap_radio0", "\tlist device 'radio1'\n", ",\"device\":[\"radio0\",\"radio1\"]", false, 0U }
 	};
 	static const char *const names[] = { "Spare", "Old", "Default" };

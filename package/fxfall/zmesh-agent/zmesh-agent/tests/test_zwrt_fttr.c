@@ -440,12 +440,12 @@ static void test_s02_factory_m2(const char *root)
 	static const char base[] =
 		"config wifi-device 'radio0'\n\toption band '5g'\n\toption disabled '0'\n"
 		"config wifi-iface 'default_radio0'\n\toption device 'radio0'\n"
-		"\toption disabled '1'\n\toption mode 'ap'\n";
+		"\toption mode 'ap'\n";
 	static const char *const protected[] = {
-		"\toption ssid 'Private'\n",
-		"\toption ssid 'ImmortalWrt-Custom'\n",
-		"\toption ssid 'ImmortalWrt'\n\toption key 'existing-key'\n",
-		"\toption ssid 'ImmortalWrt'\n\toption encryption 'psk2'\n"
+		"\toption disabled 'true'\n\toption ssid 'Private'\n",
+		"\toption disabled '1'\n\toption ssid 'ImmortalWrt-Custom'\n",
+		"\toption disabled '1'\n\toption ssid 'ImmortalWrt'\n\toption key 'existing-key'\n",
+		"\toption disabled '1'\n\toption ssid 'ImmortalWrt'\n\toption encryption 'psk2'\n"
 	};
 	static struct zmesh_agent_ctx ag;
 	static struct zmesh_wsc_session reg;
@@ -479,10 +479,10 @@ static void test_s02_factory_m2(const char *root)
 		assert(zmesh_agent_backend_zwrt_ops()->apply_intent(&in, NULL, 0U) == ZMESH_ERR_NOENT);
 		assert(file_contains(wifi, cfg));
 	}
-	(void)snprintf(cfg, sizeof(cfg), "%s\toption ssid 'ImmortalWrt'\n", base);
+	(void)snprintf(cfg, sizeof(cfg), "%s\toption disabled '1'\n\toption ssid 'ImmortalWrt'\n", base);
 	write_text(wifi, cfg);
 	(void)snprintf(p, sizeof(p), "%s/etc/config/zmesh", root);
-	write_text(p, "config zmesh 'global'\n\toption user_disabled '1'\n");
+	write_text(p, "config zmesh 'global'\n\toption user_disabled 'yes'\n");
 	assert(zmesh_agent_backend_zwrt_ops()->apply_intent(&in, NULL, 0U) == ZMESH_ERR_NOENT);
 	assert(file_contains(wifi, cfg));
 	assert(unlink(p) == 0);
