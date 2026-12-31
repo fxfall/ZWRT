@@ -19,7 +19,10 @@ detect_wan_iface() {
 		network_get_device w "$w" || true
 	fi
 	[ -n "$w" ] || w="$(ip -4 route show default 2>/dev/null | awk 'NR==1 {for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
-	printf '%s' "${w:-lan1}"
+	if [ -z "$w" ]; then
+		if [ -d /sys/class/net/eth0 ]; then w="eth0"; else w="lan1"; fi
+	fi
+	printf '%s' "$w"
 }
 
 detect_if_mac() {

@@ -37,8 +37,8 @@ define Device/zte_g100
 	zte-nnp-wed-diag \
 	wpad-openssl \
 	zte-wlan-caldata \
-	zte-fttrd \
-	luci-app-zte-fttr \
+	zte-fpga-crypto \
+	luci-app-zte-fpga \
 	iw \
 	iwinfo \
 	luci-app-sfp \

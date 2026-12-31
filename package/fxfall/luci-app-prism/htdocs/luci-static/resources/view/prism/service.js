@@ -397,7 +397,7 @@ return view.extend({
 			ho.rmempty = false;
 			ho.default = '1';
 
-			ho = hs.option(form.ListValue, 'fpga_offload', _('Artix-7 FPGA Mode B 密码协处理策略 (G7615v1)'),
+			ho = hs.option(form.ListValue, 'fpga_offload', _('Artix-7 FPGA Mode B 密码协处理策略 (ZX279132 G7615 / G100)'),
 				_('协同模式下 ChaCha20-Poly1305 全程由 FPGA 硬件加速，AES-GCM 在 SEC 与 FPGA 双擎间自动协同；全卸载模式下 128..1840B 数据包优先走 FPGA。'));
 			ho.value('auto', _('智能双擎协同 (ChaCha20 走 FPGA + AES 双擎溢出)'));
 			ho.value('all', _('FPGA 优先全卸载 (ChaCha20 + AES-128/256 优先走 FPGA)'));

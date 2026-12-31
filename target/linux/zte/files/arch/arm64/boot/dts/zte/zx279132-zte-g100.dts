@@ -34,9 +34,9 @@
  *                * eth0:       1x 2.5GbE Realtek RTL8221B (C45 @ MDIO0 PHY 1 ->
  *                  XMAC1/XPCS1/Uni-SerDes Lane 1; 2.5G_PHY_RST on gpio2.4 is
  *                  released high by U-Boot and intentionally not pulsed on ifup)
- *                * Internal FTTR (swport=4, XMAC0 -> external SRAM FPGA + UX3326):
- *                  requires proprietary 3.8 MiB FPGA bitstream; intentionally
- *                  omitted per ZWRT open-source policy.
+ *                * Internal XMAC0 (2500BASE-X companion serdes -> Artix-7
+ *                  XC7A100T FPGA fpga0 via zx279132-fttr-olt.dtsi): supports
+ *                  125 MHz dual-mode hardware AEAD crypto acceleration.
  *  - Optical:  Upstream 10G XG-PON1 / Combo PON (Semtech GN28L96 on V1.0 vid=73/75,
  *              GN28L95 on V1.1 vid=121) on hardware &i2c0 (p0-7/p0-8),
  *              txp-gpios = gpio2.2 (active-low), opsd-gpios = gpio2.1 (active-low),

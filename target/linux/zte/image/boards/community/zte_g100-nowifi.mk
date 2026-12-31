@@ -20,8 +20,8 @@ define Device/zte_g100-nowifi
   DEVICE_PACKAGES += \
 	kmod-zte-zx279132-fpga \
 	kmod-leds-zx279133-sr \
-	zte-fttrd \
-	luci-app-zte-fttr \
+	zte-fpga-crypto \
+	luci-app-zte-fpga \
 	luci-app-sfp \
 	luci-i18n-sfp-zh-cn
   SUPPORTED_DEVICES := zte,g100 zte,zxhn-g100

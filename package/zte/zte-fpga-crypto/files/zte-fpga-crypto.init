@@ -30,7 +30,7 @@ enable_smp_rps_rfs() {
 	[ -w /proc/sys/net/ipv4/tcp_rmem ] && echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true
 	[ -w /proc/sys/net/ipv4/tcp_wmem ] && echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
 	if command -v ethtool >/dev/null 2>&1; then
-		for dev in lan1 lan2 lan3 lan4 br-lan; do
+		for dev in eth0 lan1 lan2 lan3 lan4 br-lan; do
 			[ -d "/sys/class/net/$dev" ] || continue
 			ethtool -K "$dev" gro on gso on 2>/dev/null || true
 		done
