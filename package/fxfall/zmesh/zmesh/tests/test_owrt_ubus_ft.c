@@ -51,6 +51,30 @@ static void check_pair(struct owrt_peer *p, const struct zmesh_mod_host_api *h,
 	}
 }
 
+/* Existing sections must use the same AP group as a newly added VAP.
+ * Global credentials may be different, or 5 GHz may be open there. */
+static void check_group_cred(struct owrt_peer *p, struct zmesh_mod_host_api *h,
+			     uint16_t high)
+{
+	const struct zmesh_node_cred cred = { .host = "twin:ft" };
+	struct zmesh_nr_entry_ir nr = { .ssid = "High", .nr_hex26 = "0102030405060708090a0b0c0d" };
+	char kh[33];
+
+	strcpy(h->ssid_5g, "Flat-5");
+	strcpy(h->passphrase_5g, "GlobalPass5");
+	h->akm_mask_5g = ZMESH_AKM_OPEN;
+	assert(build_ubus_http_req(p, h, &cred, OWRT_STEP_UCI_SET_5G));
+	assert(strstr(p->tx_buf, "\"ssid\":\"High\"") && strstr(p->tx_buf, "\"key\":\"TestPass5\""));
+	assert(strstr(p->tx_buf, "\"encryption\":\"sae-mixed\""));
+	assert(!strstr(p->tx_buf, "Flat-5") && !strstr(p->tx_buf, "GlobalPass5"));
+	assert(zmesh_derive_ft_kh_key("TestPass5", high, "High", kh));
+	assert(strstr(p->tx_buf, kh));
+	assert(owrt_entry_matches_band(p, h, 1U, &nr));
+	strcpy(h->ssid_5g, "High");
+	strcpy(h->passphrase_5g, "TestPass5");
+	h->akm_mask_5g = ZMESH_AKM_SAE;
+}
+
 /* If radio1 has no main wifi-iface yet, its primary network is an
  * outstanding UCI add. FT changes must not restart the guest/VLAN work. */
 static void check_pending_add(struct zmeshd_state *st, struct owrt_peer *p,
@@ -203,6 +227,7 @@ int main(void)
 	hi = profiles[1].derived_mdid;
 	assert(lo == 0x1234 && hi && hi != lo);
 	check_pair(p, h, lo, hi);
+	check_group_cred(p, h, hi);
 	sync_ft(st, false, lo);
 	check_pair(p, h, 0U, 0U);
 	sync_ft(st, true, lo);
