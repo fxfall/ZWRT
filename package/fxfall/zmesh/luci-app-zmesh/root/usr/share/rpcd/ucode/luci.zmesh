@@ -5918,7 +5918,11 @@ const methods = {
 				uci.set('zmesh', id, 'subnet_cidr', cidr);
 			else
 				uci.delete('zmesh', id, 'subnet_cidr');
-			const kind = clean_text(p.kind || (vid > 0 ? 'vlan' : 'primary'), 16);
+			/* networks.js omits kind. Guest, IoT and extra roles are independent
+			 * of VLAN tagging, while ordinary networks follow the selected VID. */
+			const old_kind = exists && p.kind == null ? lc(clean_text(uci.get('zmesh', id, 'kind'), 16)) : '';
+			const kind = (old_kind in [ 'guest', 'iot', 'extra' ])
+				? old_kind : clean_text(p.kind || (vid > 0 ? 'vlan' : 'primary'), 16);
 			uci.set('zmesh', id, 'kind', kind);
 
 			/* Keep global primary SSID mirrored so quick.js remains 100% consistent */

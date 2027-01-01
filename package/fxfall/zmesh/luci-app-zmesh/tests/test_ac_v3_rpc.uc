@@ -1,6 +1,7 @@
 'use strict';
 /* M6 RPC Counter-Proof Suite for luci.zmesh Enterprise AC v3.1 methods */
 import { readfile, writefile } from 'fs';
+import { cursor } from 'uci';
 
 const m = loadfile(ARGV[0])()['luci.zmesh'];
 const D = ARGV[1];
@@ -26,6 +27,42 @@ let sp = m.save_ac_profile.call({ args: { payload: {
 check(sp.ok === true && sp.id == 'guest_v20', 'save_ac_profile creates VLAN 20 profile');
 let bad_vid = m.save_ac_profile.call({ args: { payload: { ssid: 'Bad', encryption: 'none', vlan_id: 4095 } } });
 check(bad_vid.ok === false, 'save_ac_profile rejects VLAN 4095');
+
+/* Edit stored rows using the networks.js payload, which has no kind field. */
+const role_field = (section, key) => cursor(D + '/etc').get('zmesh', section, key);
+check(role_field('guest_v20', 'kind') == 'vlan', 'a newly created tagged network defaults to vlan');
+const before_roles = readfile(D + '/etc/zmesh');
+const save_profile = (payload) => m.save_ac_profile.call({ args: { payload } });
+writefile(D + '/etc/zmesh', "config zmesh 'global'\n option default_group 'campus'\n option ssid 'Home'\n" +
+	"config wlan_profile 'visitors'\n option kind 'guest'\n option ssid 'Visitors'\n option encryption 'none'\n" +
+	"config wlan_profile 'devices'\n option kind 'iot'\n option ssid 'Devices'\n option vlan_id '30'\n option passphrase 'DevicesPass'\n" +
+	"config wlan_profile 'lab'\n option kind 'extra'\n option ssid 'Lab'\n option enabled '0'\n option encryption 'none'\n" +
+	"config ap_group 'campus'\n list profiles 'visitors'\n list profiles 'lab'\n");
+const stored = m.get_ac_overview.call({}).uci_profiles;
+check(length(stored) == 3, 'three stored roles are available for editing');
+for (let profile in stored) {
+	const new_ssid = profile.ssid + '-new';
+	const saved = save_profile({
+		id: profile.id, enabled: profile.enabled, ssid: new_ssid, encryption: profile.encryption,
+		passphrase: '', keep_passphrase: profile.has_passphrase, vlan_id: profile.vlan_id,
+		bands: profile.bands, l2_isolate: profile.l2_isolate, hidden: profile.hidden,
+		roam_11k: profile.roam_11k, roam_11v: profile.roam_11v, roam_11r: profile.roam_11r,
+		auto_subnet: false, subnet_cidr: '', down_limit_kbps: 0, up_limit_kbps: 0
+	});
+	check(saved.ok && role_field(profile.id, 'ssid') == new_ssid && role_field(profile.id, 'kind') == profile.kind,
+	      'editing without kind retains ' + profile.kind);
+}
+check(role_field('devices', 'passphrase') == 'DevicesPass' && role_field('lab', 'enabled') == '0' &&
+      join(' ', role_field('campus', 'profiles')) == 'visitors lab', 'editing retains keys, disabled state and explicit bindings');
+const office = { id: 'office', ssid: 'Office', bands: '2g 5g', encryption: 'none', vlan_id: 0 };
+check(save_profile(office).ok && role_field('office', 'kind') == 'primary' &&
+      save_profile({ ...office, vlan_id: 20 }).ok && role_field('office', 'kind') == 'vlan' &&
+      save_profile(office).ok && role_field('office', 'kind') == 'primary',
+      'new and existing ordinary profiles follow the selected VLAN');
+check(save_profile({ ...office, id: 'visitors', kind: 'extra' }).ok && role_field('visitors', 'kind') == 'extra' &&
+      join(' ', role_field('campus', 'profiles')) == 'visitors lab office' && role_field('global', 'ssid') == 'Home',
+      'an explicit kind overrides the previous role and only new profiles join the default group');
+writefile(D + '/etc/zmesh', before_roles);
 
 /* 3. save_ac_group + soft load balance + default non-deletable guard */
 let sg = m.save_ac_group.call({ args: { payload: {
