@@ -265,13 +265,17 @@ struct bh_run {
 	struct zmesh_bh_sys   sys;
 };
 
+static bool bh_available(const struct zmesh_agent_ctx *ag)
+{
+	return strcmp(ag->active_backend, "zwrt") == 0 && access(ZMESH_BH_HELPER, X_OK) == 0;
+}
+
 static void bh_start(struct bh_run *b, struct zmesh_agent_ctx *ag, const char *bridge)
 {
 	struct zmesh_bh_cfg cfg;
 	uint32_t nonce;
 
-	ag->backhaul_capable = strcmp(ag->active_backend, "zwrt") == 0 &&
-			       access(ZMESH_BH_HELPER, X_OK) == 0;
+	ag->backhaul_capable = bh_available(ag);
 	zmesh_rng_bytes(&nonce, sizeof(nonce));
 	zmesh_bh_sys_init(&b->sys, bridge, ag->work_dir);
 	b->sys.detect = zmesh_agent_backend_zwrt_ops()->detect_backhaul;
@@ -406,6 +410,15 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 	if (zmesh_fttr_should_yield(fc, log_buf, sizeof(log_buf))) {
 		fc->state = ZMESH_FTTR_ST_YIELDED;
 		(void)snprintf(fc->last_reason, sizeof(fc->last_reason), "%.95s", log_buf);
+#ifdef ZMESH_AGENT_MOD_ZWRT
+		/* A previous agent may have exited before returning isolated
+		 * ports. Recover only its marker, without starting a backhaul. */
+		if (bh_available(ag)) {
+			zmesh_bh_sys_init(&run.backhaul.sys, bridge, ag->work_dir);
+			zmesh_bh_sys_recover(&run.backhaul.sys);
+			zmesh_bh_sys_exit(&run.backhaul.sys);
+		}
+#endif
 	} else {
 		set_agent_active(&run, ag, true, no_preempt);
 	}
