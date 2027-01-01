@@ -10,7 +10,7 @@ const view = fs.readFileSync(path.join(__dirname,
 const sweep = ['npu_offload', 'sec_offload', 'ppu_dport', 'dl_direct', 'sqm_tunnel_qos', 'ktls_tx'];
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-async function fixture(running = false, settings = {}) {
+async function fixture(running = false, settings = {}, tun_v2) {
 	const buttons = {}, fields = {}, calls = [];
 	const state = { pending: {}, fault: '', active: false, calls, badges: [], written: [] };
 	const values = { enabled: running ? '1' : '0', ipv6: '1', ...settings };
@@ -104,13 +104,56 @@ async function fixture(running = false, settings = {}) {
 		form: { Map: Form, JSONMap: Form }, dom: { content() {} }, poll: { add() {} } };
 	const service = new Function(...Object.keys(env), view)(...Object.values(env));
 	await service.render({ running, npu_offload: values.npu_offload !== '0',
-		sec_offload: values.sec_offload !== '0', hw: { sec: { available: true } } });
+		sec_offload: values.sec_offload !== '0', hw: { sec: { available: true }, tun_v2 } });
 	state.footer = () => service.handleSaveApply();
 	state.click = async name => { buttons[name]({ preventDefault() {} }); await tick(); };
 	return Object.assign(state, { fields, values });
 }
 
+async function ranges(tun_v2) {
+	const source = fs.readFileSync(path.join(__dirname,
+		'../htdocs/luci-static/resources/view/prism/diag.js'), 'utf8');
+	const labels = [];
+	function E(tag, attrs, text) {
+		if (tag === 'span' && typeof text === 'string' && text.startsWith('绕行区间 IPv4/v6'))
+			labels.push(text);
+		return { addEventListener() {} };
+	}
+	class Form {
+		section() { return this; }
+		option() { return { value() {}, depends() {} }; }
+		async render() {}
+	}
+	const env = { E, _: s => s, view: { extend: x => x }, api: { badge() {} },
+		form: { Map: Form }, uci: { get() {} }, dom: { content() {} }, poll: { add() {} } };
+	const diag = new Function(...Object.keys(env), source)(...Object.values(env));
+	await diag.render([null, { hw: { tun_v2 } }]);
+	assert.equal(labels.length, 1);
+	return labels[0];
+}
+
+async function telemetry() {
+	for (const ready of [false, undefined, '0', true, 1]) {
+		const t = await fixture(true, {}, { active: true, dl_direct_ready: ready });
+		await t.click('硬件加速与遥测');
+		assert(t.badges.includes(ready === true || ready === 1
+			? '286 下行快路已挂载' : '286 下行直转未就绪或驱动未上报'));
+		assert.equal(t.hw.dl_direct, '1');
+		assert.deepEqual(t.written, []);
+	}
+	for (const [v4, v6, expected] of [
+		[0, 0, '0 / 0（0 也可能表示驱动未上报）'],
+		[27, '0', '27 / 0（0 也可能表示驱动未上报）'],
+		[12, 6, '12 / 6'], [undefined, 2, '— / 2'], [undefined, null, '— / —']
+	]) {
+		const label = await ranges({ active: true, bypass_v4_ranges: v4, bypass_v6_ranges: v6,
+			direct_ht_entries: 4 });
+		assert.equal(label, '绕行区间 IPv4/v6: ' + expected + ' ｜ Direct-HT: 4');
+	}
+}
+
 async function main() {
+	await telemetry();
 	const xfrm = await fixture();
 	await xfrm.click('硬件加速与遥测');
 	const validId = value => xfrm.options.xfrmi_if_id.validate('hw', value) === true;

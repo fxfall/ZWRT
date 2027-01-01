@@ -334,7 +334,9 @@ return view.extend({
 						api.badge(tv2.available ? 'info' : 'neutral', tv2.soc || 'ZX279133 / ZX279132'),
 						tv2.ppu_tun_armed ? api.badge('success', 'ZFP_TUN Armed') : api.badge('neutral', 'ZFP_TUN Idle'),
 						tv2.ppu_dport_armed ? api.badge('success', 'ZFP_TUN_DPORT (SDT 0x4e 16KiB)') : api.badge('neutral', 'DPORT Bypass Idle'),
-						tv2.dl_direct_ready ? api.badge('success', _('286 下行快路已挂载')) : api.badge('neutral', _('286 标准栈'))
+						Number(tv2.dl_direct_ready) === 1
+							? api.badge('success', _('286 下行快路已挂载'))
+							: api.badge('neutral', _('286 下行直转未就绪或驱动未上报'))
 					])
 				]),
 				E('tr', { 'class': 'tr' }, [
