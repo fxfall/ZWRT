@@ -206,6 +206,26 @@ static bool hw_flow_offload = true;
 module_param(hw_flow_offload, bool, 0644);
 MODULE_PARM_DESC(hw_flow_offload, "Enable Linux TC_SETUP_FT 5,120-cell ZCAM flow offload (default: true)");
 
+static bool threaded_napi = true;
+module_param(threaded_napi, bool, 0444);
+MODULE_PARM_DESC(threaded_napi, "Run NNP IDM NAPI groups in kernel threads to minimize NET_RX sirq (default: Y)");
+
+static bool xfrm_tx_q2 = true;
+module_param(xfrm_tx_q2, bool, 0644);
+MODULE_PARM_DESC(xfrm_tx_q2, "Route XFRM zero-skb TX through dedicated lock-free IDM Q2 (default: Y)");
+
+static bool xfrm_tx_partial_sync = true;
+module_param(xfrm_tx_partial_sync, bool, 0644);
+MODULE_PARM_DESC(xfrm_tx_partial_sync, "Sync only CPU-touched head/tail cachelines on XFRM IDM RX/TX/repost (default: Y)");
+
+static bool xfrm_ppu_tramp = true;
+module_param(xfrm_ppu_tramp, bool, 0644);
+MODULE_PARM_DESC(xfrm_ppu_tramp, "Auto-arm PC 8176 per-packet PPU PC0 dispatch trampoline on boot/reload (default: Y)");
+
+static DEFINE_STATIC_KEY_FALSE(nnp_xfrm_active_key);
+static struct nnp_kmod_priv __rcu *nnp_xfrm_global_vpriv;
+static DEFINE_MUTEX(nnp_xfrm_reg_lock);
+
 static bool fg082_keep_clk_floor = true;
 module_param(fg082_keep_clk_floor, bool, 0644);
 MODULE_PARM_DESC(fg082_keep_clk_floor,
@@ -450,12 +470,63 @@ int nnp_idm_q0_xmit_epon_oam(struct nnp_priv *priv, const u8 *oam_frame,
 	return 0;
 }
 
-static void nnp_tx_reclaim_locked(struct nnp_priv *priv)
+static void nnp_idm_repost_batch_flush(struct nnp_kmod_priv *vpriv,
+				       void __iomem *idm,
+				       const u16 *buf_ids, u16 *cnt);
+
+#define NNP_XFRM_MAX_BORROWED		1024U
+
+static inline void nnp_xfrm_sync_rx_for_dev(struct device *dev,
+					    dma_addr_t dma, u32 slen)
 {
+	if (likely(READ_ONCE(xfrm_tx_partial_sync) && slen > 512U)) {
+		dma_sync_single_for_device(dev, dma, 320U, DMA_FROM_DEVICE);
+		dma_sync_single_for_device(dev, dma + slen - 192U, 192U,
+					   DMA_FROM_DEVICE);
+	} else {
+		dma_sync_single_for_device(dev, dma, slen, DMA_FROM_DEVICE);
+	}
+}
+
+static void nnp_xfrm_sync_and_repost(struct nnp_kmod_priv *vpriv,
+				     const u16 *idxs, const u16 *lens,
+				     u16 count)
+{
+	struct nnp_priv *priv = &vpriv->base;
+	void __iomem *idm = priv->nppt_base + NNP_IDM_BASE;
+	u16 buf_ids[32];
+	u16 n = 0U, i;
+
+	for (i = 0U; i < count; ++i) {
+		u16 ridx = idxs[i];
+		u32 slen = lens ? lens[i] : NNP_RX_BUF_BYTES;
+
+		if (unlikely(ridx >= NNP_IDM_RX_BUF_COUNT))
+			continue;
+		if (unlikely(!slen || slen > NNP_RX_BUF_BYTES))
+			slen = NNP_RX_BUF_BYTES;
+		nnp_xfrm_sync_rx_for_dev(priv->dev, priv->rx_pool[ridx].dma,
+					 slen);
+		buf_ids[n++] = ridx;
+		atomic_dec(&vpriv->xfrm_borrowed);
+		if (n == ARRAY_SIZE(buf_ids))
+			nnp_idm_repost_batch_flush(vpriv, idm, buf_ids, &n);
+	}
+	if (n)
+		nnp_idm_repost_batch_flush(vpriv, idm, buf_ids, &n);
+}
+
+static void nnp_tx_reclaim_collect_locked(struct nnp_priv *priv,
+					  u16 *out_idxs, u16 *out_lens,
+					  u16 *out_cnt, u16 out_cap)
+{
+	struct nnp_kmod_priv *vpriv = nnp_from_base(priv);
 	void __iomem *idm = priv->nppt_base + NNP_IDM_BASE;
 	u16 hw_done = readl(idm + nnp_idm_tx_done_reg(NNP_IDM_CPU_TX_QUEUE)) &
 		      0xffffU;
 	u16 delta = hw_done - priv->tx_done_hw;
+	u16 inline_repost[32];
+	u16 inline_cnt = 0U;
 
 	if (delta > priv->tx_pending)
 		delta = priv->tx_pending;
@@ -468,11 +539,171 @@ static void nnp_tx_reclaim_locked(struct nnp_priv *priv)
 			dma_unmap_single(priv->dev, sl->dma, sl->len,
 					 DMA_TO_DEVICE);
 			dev_consume_skb_any(sl->skb);
+		} else if (sl->is_xfrm) {
+			u16 ridx = sl->xfrm_rx_idx;
+			u16 slen = sl->xfrm_sync_len ? sl->xfrm_sync_len :
+				   NNP_RX_BUF_BYTES;
+
+			if (likely(ridx < NNP_IDM_RX_BUF_COUNT)) {
+				if (out_idxs && out_cnt && *out_cnt < out_cap) {
+					out_idxs[*out_cnt] = ridx;
+					if (out_lens)
+						out_lens[*out_cnt] = slen;
+					(*out_cnt)++;
+				} else {
+					nnp_xfrm_sync_rx_for_dev(
+						priv->dev,
+						priv->rx_pool[ridx].dma,
+						slen);
+					inline_repost[inline_cnt++] = ridx;
+					atomic_dec(&vpriv->xfrm_borrowed);
+					if (inline_cnt == ARRAY_SIZE(inline_repost))
+						nnp_idm_repost_batch_flush(
+							vpriv, idm,
+							inline_repost,
+							&inline_cnt);
+				}
+			}
 		}
 		memset(sl, 0, sizeof(*sl));
 		priv->tx_cons = (priv->tx_cons + 1U) & (NNP_IDM_TX_DEPTH - 1U);
 		priv->tx_pending--;
 	}
+	if (inline_cnt)
+		nnp_idm_repost_batch_flush(vpriv, idm, inline_repost, &inline_cnt);
+}
+
+static void nnp_tx_reclaim_locked(struct nnp_priv *priv)
+{
+	nnp_tx_reclaim_collect_locked(priv, NULL, NULL, NULL, 0U);
+}
+
+static void nnp_xfrm_q_reclaim_collect_locked(struct nnp_kmod_priv *vpriv,
+					      unsigned int queue,
+					      struct nnp_tx_slot *slots,
+					      u16 *cons, u16 *done_hw,
+					      u16 *pending,
+					      u16 *out_idxs, u16 *out_lens,
+					      u16 *out_cnt, u16 out_cap)
+{
+	struct nnp_priv *priv = &vpriv->base;
+	void __iomem *idm = priv->nppt_base + NNP_IDM_BASE;
+	u16 hw_done = readl(idm + nnp_idm_tx_done_reg(queue)) & 0xffffU;
+	u16 delta = hw_done - *done_hw;
+	u16 inline_repost[32];
+	u16 inline_cnt = 0U;
+
+	if (!slots)
+		return;
+	if (delta > *pending)
+		delta = *pending;
+	*done_hw = hw_done;
+
+	while (delta--) {
+		struct nnp_tx_slot *sl = &slots[*cons];
+
+		if (sl->skb) {
+			dma_unmap_single(priv->dev, sl->dma, sl->len,
+					 DMA_TO_DEVICE);
+			dev_consume_skb_any(sl->skb);
+		} else if (sl->is_xfrm) {
+			u16 ridx = sl->xfrm_rx_idx;
+			u16 slen = sl->xfrm_sync_len ? sl->xfrm_sync_len :
+				   NNP_RX_BUF_BYTES;
+
+			if (likely(ridx < NNP_IDM_RX_BUF_COUNT)) {
+				if (out_idxs && out_cnt && *out_cnt < out_cap) {
+					out_idxs[*out_cnt] = ridx;
+					if (out_lens)
+						out_lens[*out_cnt] = slen;
+					(*out_cnt)++;
+				} else {
+					nnp_xfrm_sync_rx_for_dev(
+						priv->dev,
+						priv->rx_pool[ridx].dma,
+						slen);
+					inline_repost[inline_cnt++] = ridx;
+					atomic_dec(&vpriv->xfrm_borrowed);
+					if (inline_cnt == ARRAY_SIZE(inline_repost))
+						nnp_idm_repost_batch_flush(
+							vpriv, idm,
+							inline_repost,
+							&inline_cnt);
+				}
+			}
+		}
+		memset(sl, 0, sizeof(*sl));
+		*cons = (*cons + 1U) & (NNP_IDM_TX_DEPTH - 1U);
+		(*pending)--;
+	}
+	if (inline_cnt)
+		nnp_idm_repost_batch_flush(vpriv, idm, inline_repost,
+					   &inline_cnt);
+}
+
+static void nnp_xfrm_tx_reclaim_work_fn(struct work_struct *work)
+{
+	struct nnp_kmod_priv *vpriv = container_of(
+		to_delayed_work(work), struct nnp_kmod_priv,
+		xfrm_tx_reclaim_work);
+	struct nnp_priv *priv = &vpriv->base;
+	u16 rep_idxs[64];
+	u16 rep_lens[64];
+	u16 n_rep = 0U;
+	bool more = false;
+
+	if (!READ_ONCE(priv->hw_ready))
+		return;
+
+	if (vpriv->xfrm_q2_slots) {
+		spin_lock_bh(&vpriv->xfrm_q2_lock);
+		if (vpriv->xfrm_q2_pending)
+			nnp_xfrm_q_reclaim_collect_locked(
+				vpriv, NNP_IDM_XFRM_TX_QUEUE,
+				vpriv->xfrm_q2_slots, &vpriv->xfrm_q2_cons,
+				&vpriv->xfrm_q2_done_hw,
+				&vpriv->xfrm_q2_pending, rep_idxs, rep_lens,
+				&n_rep, ARRAY_SIZE(rep_idxs));
+		if (vpriv->xfrm_q2_pending)
+			more = true;
+		spin_unlock_bh(&vpriv->xfrm_q2_lock);
+	}
+	if (n_rep) {
+		nnp_xfrm_sync_and_repost(vpriv, rep_idxs, rep_lens, n_rep);
+		n_rep = 0U;
+	}
+
+	if (vpriv->xfrm_q3_slots) {
+		spin_lock_bh(&vpriv->xfrm_q3_lock);
+		if (vpriv->xfrm_q3_pending)
+			nnp_xfrm_q_reclaim_collect_locked(
+				vpriv, NNP_IDM_PPU_INJ_TX_QUEUE,
+				vpriv->xfrm_q3_slots, &vpriv->xfrm_q3_cons,
+				&vpriv->xfrm_q3_done_hw,
+				&vpriv->xfrm_q3_pending, rep_idxs, rep_lens,
+				&n_rep, ARRAY_SIZE(rep_idxs));
+		if (vpriv->xfrm_q3_pending)
+			more = true;
+		spin_unlock_bh(&vpriv->xfrm_q3_lock);
+	}
+	if (n_rep) {
+		nnp_xfrm_sync_and_repost(vpriv, rep_idxs, rep_lens, n_rep);
+		n_rep = 0U;
+	}
+
+	spin_lock_bh(&priv->tx_lock);
+	if (priv->tx_pending)
+		nnp_tx_reclaim_collect_locked(priv, rep_idxs, rep_lens,
+					      &n_rep, ARRAY_SIZE(rep_idxs));
+	if (priv->tx_pending)
+		more = true;
+	spin_unlock_bh(&priv->tx_lock);
+	if (n_rep)
+		nnp_xfrm_sync_and_repost(vpriv, rep_idxs, rep_lens, n_rep);
+
+	if (more)
+		mod_delayed_work(system_dfl_wq, &vpriv->xfrm_tx_reclaim_work,
+				 msecs_to_jiffies(10));
 }
 
 static void nnp_idm_post_rx_buf(struct nnp_priv *priv, unsigned int idx)
@@ -494,12 +725,12 @@ static void nnp_idm_repost_batch_flush(struct nnp_kmod_priv *vpriv,
 
 	if (!n)
 		return;
-	spin_lock(&vpriv->rx_bp_lock);
+	spin_lock_bh(&vpriv->rx_bp_lock);
 	for (i = 0U; i < n; ++i)
 		nnp_idm_post_rx_buf(&vpriv->base, buf_ids[i]);
 	dma_wmb();
 	writel((u32)n, idm + 0x0100U);
-	spin_unlock(&vpriv->rx_bp_lock);
+	spin_unlock_bh(&vpriv->rx_bp_lock);
 	*cnt = 0U;
 }
 
@@ -608,6 +839,26 @@ static int nnp_idm_rings_prepare(struct nnp_priv *priv)
 		0xffffU;
 	priv->q0_tx_prod = priv->q0_tx_done_hw & (NNP_IDM_TX_DEPTH - 1U);
 	priv->q0_tx_pending = 0U;
+
+	{
+		struct nnp_kmod_priv *qvp = nnp_from_base(priv);
+
+		qvp->xfrm_q2_done_hw =
+			readl(idm + nnp_idm_tx_done_reg(NNP_IDM_XFRM_TX_QUEUE)) &
+			0xffffU;
+		qvp->xfrm_q2_prod = qvp->xfrm_q2_done_hw &
+				    (NNP_IDM_TX_DEPTH - 1U);
+		qvp->xfrm_q2_cons = qvp->xfrm_q2_prod;
+		qvp->xfrm_q2_pending = 0U;
+
+		qvp->xfrm_q3_done_hw =
+			readl(idm + nnp_idm_tx_done_reg(NNP_IDM_PPU_INJ_TX_QUEUE)) &
+			0xffffU;
+		qvp->xfrm_q3_prod = qvp->xfrm_q3_done_hw &
+				    (NNP_IDM_TX_DEPTH - 1U);
+		qvp->xfrm_q3_cons = qvp->xfrm_q3_prod;
+		qvp->xfrm_q3_pending = 0U;
+	}
 	/* Probe only, before IRQ registration. PON reregistration keeps Q0. */
 	priv->q0_stats.epoch = get_jiffies_64();
 
@@ -673,6 +924,7 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 	u16 repost_bufs[32];
 	int work = 0;
 	bool any_work;
+	bool xfrm_stole = false;
 
 	gs->poll_calls++;
 	vpriv->rx_napi_polls[group]++;
@@ -839,10 +1091,16 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 							u16 len = rx_info.frame_len;
 							u8 eff_port = rx_info.src_hw_port;
 
+							u32 rx_sync_init = rx_info.sync_len64;
+
+							if (static_branch_unlikely(&nnp_xfrm_active_key) &&
+							    READ_ONCE(xfrm_tx_partial_sync) &&
+							    rx_sync_init > 192U)
+								rx_sync_init = 192U;
 							dma_sync_single_for_cpu(
 								priv->dev,
 								priv->rx_pool[found].dma,
-								rx_info.sync_len64,
+								rx_sync_init,
 								DMA_FROM_DEVICE);
 							nnp_wifi_dbg_record_rx(
 								vpriv, (u8)q, w1, m3,
@@ -890,6 +1148,42 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 									rx_dev = nnp_ndev_for_hw_port(
 										priv, eff_port);
 							}
+							if (static_branch_unlikely(&nnp_xfrm_active_key) &&
+							    rx_dev && !rx_info.is_wiretap_mirror &&
+							    !rx_info.is_fakeip_tun &&
+							    atomic_read(&vpriv->xfrm_borrowed) <
+							    NNP_XFRM_MAX_BORROWED &&
+							    !(priv->pon_has_vlan_rewrite &&
+							      rx_dev == READ_ONCE(priv->pon_ndev))) {
+								nnp_xfrm_rx_cb_t xcb;
+								bool stolen = false;
+
+								rcu_read_lock();
+								xcb = rcu_dereference(vpriv->xfrm_rx_cb);
+								if (likely(xcb))
+									stolen = xcb(
+										(u16)found,
+										priv->rx_pool[found].alloc_virt,
+										priv->rx_pool[found].alloc_dma,
+										NNP_RX_HEADROOM, len,
+										rx_dev, eff_port, w1, m3,
+										READ_ONCE(vpriv->xfrm_cb_ctx));
+								rcu_read_unlock();
+								if (stolen) {
+									atomic_inc(&vpriv->xfrm_borrowed);
+									gs->packets_ok++;
+									xfrm_stole = true;
+									goto rx_stolen;
+								}
+							}
+							if (unlikely(rx_sync_init < rx_info.sync_len64))
+								dma_sync_single_for_cpu(
+									priv->dev,
+									priv->rx_pool[found].dma +
+									rx_sync_init,
+									rx_info.sync_len64 -
+									rx_sync_init,
+									DMA_FROM_DEVICE);
 							skb = napi_alloc_skb(napi,
 									     len + NET_IP_ALIGN);
 							if (skb) {
@@ -1059,6 +1353,7 @@ repost_rx_buf:
 					} else {
 						gs->desc_misses++;
 					}
+rx_stolen:
 					WRITE_ONCE(desc->address, 0);
 					q_work++;
 					work++;
@@ -1076,6 +1371,16 @@ repost_rx_buf:
 			}
 		}
 	} while (any_work && work < budget);
+
+	if (xfrm_stole) {
+		nnp_xfrm_kick_cb_t kcb;
+
+		rcu_read_lock();
+		kcb = rcu_dereference(vpriv->xfrm_kick_cb);
+		if (likely(kcb))
+			kcb(READ_ONCE(vpriv->xfrm_cb_ctx));
+		rcu_read_unlock();
+	}
 
 	if (group == 0U) {
 		if (READ_ONCE(priv->tx_pending)) {
@@ -3358,6 +3663,8 @@ static void nnp_populate_hw_ops(struct nnp_hw_ops *ops)
  *   - Finalizes `SPA[0, 1..6, 10/12, 14, 15]` and `PKT_TYPE[0,1,2,3,128,129,
  *     256,257,384,385]`, then releases NPPT/TM/ROUTE_CTRL (`hw_ready = true`).
  */
+static int nnp_xfrm_ppu_set_mode_locked(struct nnp_kmod_priv *vpriv, u8 mode);
+
 static int nnp_finalize_spa_and_omci_locked(struct nnp_kmod_priv *vpriv)
 {
 	static const u32 pt_cpu_idx[4] = { 0U, 1U, 128U, 129U };
@@ -3540,9 +3847,18 @@ static int nnp_finalize_spa_and_omci_locked(struct nnp_kmod_priv *vpriv)
 	priv->manifest_wcet = vpriv->v2_drv->manifest.hdr.pipeline_wcet_cycles;
 	priv->fw_crc32 = vpriv->v2_drv->manifest.hdr.header_crc32;
 	priv->reload_generation++;
+	WRITE_ONCE(vpriv->xfrm_ppu_mode, NNP_XFRM_PPU_INJ_OFF);
 
 out_unlock:
 	mutex_unlock(&priv->np_ind_lock);
+	if (!ret && READ_ONCE(xfrm_ppu_tramp)) {
+		int tr_rc = nnp_xfrm_ppu_set_mode_locked(
+			vpriv, NNP_XFRM_PPU_INJ_TRAMP);
+		if (tr_rc)
+			dev_warn(priv->dev,
+				 "nnp: xfrm PPU trampoline auto-arm failed: %d\n",
+				 tr_rc);
+	}
 	return ret;
 }
 
@@ -4771,6 +5087,133 @@ const struct ethtool_ops nnp_ethtool_ops = {
 	.get_strings = nnp_ethtool_get_strings,
 	.get_ethtool_stats = nnp_ethtool_get_stats,
 };
+
+/*
+ * Per-packet atomic CPU-TX vs PPU-PC0 Dispatch Trampoline (`PC 8176..8183`):
+ *   - Lives in verified-IDLE IRAM `[8176..8183]` (outside `[4096..8176)` ext
+ *     hook pool, strictly `< 8192` so 13-bit `CBR13` branches reach it).
+ *   - Inspects unused `desc->metadata[4]` (`meta+108 = 0x18d8`):
+ *       BIT(31) == 0 -> JMP `cpu_tx_pc` (`ADAPTER_CPU_TX`, 100% of Q0/Q1/Q2)
+ *       BIT(31) == 1, BIT(30) == 0 -> JMP `ADAPTER_UNI_<port_a>` -> `PC 0`
+ *       BIT(31) == 1, BIT(30) == 1 -> JMP `ADAPTER_UNI_<port_b>` -> `PC 0`
+ *   - Dual ingress ports (`port_a != port_b`) guarantee `in_port != out_port`
+ *     for every wired LAN port and Wi-Fi WOE vport (zero split-horizon drop).
+ */
+#define NNP_XFRM_PPU_TRAMP_PC		8176U
+#define NNP_XFRM_PPU_TRAMP_SLOTS	8U
+#define NNP_XFRM_PPU_META4_FLAG_INJ	BIT(31)
+#define NNP_XFRM_PPU_META4_FLAG_PORTB	BIT(30)
+
+#define NNP_PPU_ENC_CBR13_BIT1(src, bit_pos, abs_pc) \
+	((0x0290ULL << 48) | \
+	 ((((u64)(abs_pc) >> 6) & 0x7fULL) << 41) | \
+	 (((u64)(src) & 0x3fULL) << 35) | \
+	 (((u64)(bit_pos) & 0x1fULL) << 30) | \
+	 (((u64)(abs_pc) & 0x3fULL) << 13) | 0x0020ULL)
+
+static int nnp_xfrm_ppu_set_mode_locked(struct nnp_kmod_priv *vpriv, u8 mode)
+{
+	static const u32 pt_cpu_idx[4] = { 0U, 1U, 128U, 129U };
+	struct nnp_priv *priv = &vpriv->base;
+	u32 adapter_base = priv->is_zx279132 ? 16224U : 12128U;
+	u32 cpu_tx_pc, uni_a_pc, uni_b_pc, entry_pc, agclk, cur = 0U;
+	u8 port_a = priv->primary_hw_port ? priv->primary_hw_port : 5U;
+	u8 port_b = (port_a == 1U) ? 2U : 1U;
+	u64 tramp[NNP_XFRM_PPU_TRAMP_SLOTS];
+	u32 k;
+	int ret = 0;
+
+	if (mode > NNP_XFRM_PPU_INJ_TRAMP)
+		return -EINVAL;
+	if (!READ_ONCE(priv->hw_ready))
+		return -ENODEV;
+	if (vpriv->v2_drv && vpriv->v2_drv->manifest.hdr.adapter_start_pc)
+		adapter_base = vpriv->v2_drv->manifest.hdr.adapter_start_pc;
+	cpu_tx_pc = adapter_base;
+	uni_a_pc = adapter_base + 14U + ((u32)(port_a - 1U) * 6U);
+	uni_b_pc = adapter_base + 14U + ((u32)(port_b - 1U) * 6U);
+
+	if (mode == NNP_XFRM_PPU_INJ_TRAMP) {
+		tramp[0] = 0x0701400018d80523ULL; /* LD_META SPR[5] <- meta+108 */
+		tramp[1] = 0x0000000000000000ULL; /* NOP (1-cycle RAW hazard) */
+		tramp[2] = NNP_PPU_ENC_CBR13_BIT1(5U, 31U,
+						  NNP_XFRM_PPU_TRAMP_PC + 4U);
+		tramp[3] = NNP_PPU_ENC_JMP(cpu_tx_pc);
+		tramp[4] = NNP_PPU_ENC_CBR13_BIT1(5U, 30U,
+						  NNP_XFRM_PPU_TRAMP_PC + 6U);
+		tramp[5] = NNP_PPU_ENC_JMP(uni_a_pc);
+		tramp[6] = NNP_PPU_ENC_JMP(uni_b_pc);
+		tramp[7] = NNP_PPU_INST_IDLE;
+
+		/* Step 1: Write & readback-verify trampoline BEFORE switching SPA/PKT_TYPE */
+		mutex_lock(&priv->np_ind_lock);
+		agclk = nnp_pps_agclk_get(priv, NNP_PPS_AGCLK_PPU_CORE);
+		ret = nnp_ppu_write_block4_verified(
+			priv, NNP_XFRM_PPU_TRAMP_PC, &tramp[0]);
+		if (!ret)
+			ret = nnp_ppu_write_block4_verified(
+				priv, NNP_XFRM_PPU_TRAMP_PC + 4U, &tramp[4]);
+		nnp_pps_agclk_put(priv, agclk);
+		if (ret) {
+			mutex_unlock(&priv->np_ind_lock);
+			return ret;
+		}
+
+		/* Step 2: Hitless redirect SPA[15] + PKT_TYPE[0,1,128,129] -> 8176 */
+		entry_pc = NNP_XFRM_PPU_TRAMP_PC;
+		ret = nnp_spa_indirect_read(priv, NNP_IDM_TX_SELECTOR, 0U, &cur);
+		if (!ret) {
+			cur = (cur & ~0x00ffffffU) |
+			      (!priv->is_zx279132 ? BIT(15) : 0U) |
+			      ((entry_pc & 0x3fffU) << 1) | BIT(0);
+			ret = nnp_spa_indirect_write(priv, NNP_IDM_TX_SELECTOR,
+						     0U, cur);
+		}
+		if (!ret && !priv->is_zx279132) {
+			u32 pt_tramp = 0x00f7c000U | (entry_pc & 0x3fffU);
+
+			for (k = 0U; !ret && k < 4U; ++k)
+				ret = nnp_spa_indirect_write(
+					priv, NNP_SPA_PKT_TYPE_MEM_ID,
+					pt_cpu_idx[k], pt_tramp);
+		}
+		mutex_unlock(&priv->np_ind_lock);
+		if (ret)
+			return ret;
+
+		vpriv->xfrm_ppu_port_a = port_a;
+		vpriv->xfrm_ppu_port_b = port_b;
+		WRITE_ONCE(vpriv->xfrm_ppu_mode, NNP_XFRM_PPU_INJ_TRAMP);
+		return 0;
+	}
+
+	/* Disarm: stop new PPU submits, restore SPA[15] + PKT_TYPE -> cpu_tx_pc, drain, scrub */
+	WRITE_ONCE(vpriv->xfrm_ppu_mode, NNP_XFRM_PPU_INJ_OFF);
+	mutex_lock(&priv->np_ind_lock);
+	ret = nnp_spa_indirect_read(priv, NNP_IDM_TX_SELECTOR, 0U, &cur);
+	if (!ret) {
+		cur = (cur & ~0x00ffffffU) |
+		      (!priv->is_zx279132 ? BIT(15) : 0U) |
+		      ((cpu_tx_pc & 0x3fffU) << 1) | BIT(0);
+		ret = nnp_spa_indirect_write(priv, NNP_IDM_TX_SELECTOR,
+					     0U, cur);
+	}
+	if (!ret && !priv->is_zx279132) {
+		u32 pt_cpu = 0x00f7c000U | (cpu_tx_pc & 0x3fffU);
+
+		for (k = 0U; !ret && k < 4U; ++k)
+			ret = nnp_spa_indirect_write(
+				priv, NNP_SPA_PKT_TYPE_MEM_ID,
+				pt_cpu_idx[k], pt_cpu);
+	}
+	agclk = nnp_pps_agclk_get(priv, NNP_PPS_AGCLK_PPU_CORE);
+	udelay(50);
+	(void)nnp_ppu_scrub_idle_range(priv, NNP_XFRM_PPU_TRAMP_PC,
+				       NNP_XFRM_PPU_TRAMP_SLOTS);
+	nnp_pps_agclk_put(priv, agclk);
+	mutex_unlock(&priv->np_ind_lock);
+	return ret;
+}
 
 /* === `/sys/kernel/debug/nnp/` Complete Diagnostics & Control Plane === */
 
@@ -6024,6 +6467,235 @@ static ssize_t nnp_dbg_ctl_write(struct file *file, const char __user *ubuf,
 	kfree(sc);
 	return ret ? (ssize_t)ret : (ssize_t)count;
 }
+
+/*
+ * Phase 2: Safe on-demand live-silicon probe for dedicated IDM Q2/Q3 TX and
+ * per-packet PPU PC 0 injection (NEVER touches SPA[15] or PKT_TYPE[0,1,128,129]
+ * so normal Linux Q1 TX traffic is 100% undisturbed).
+ */
+struct nnp_xfrm_probe_res {
+	u32 done_delta;
+	u64 me_eop_delta;
+	s32 bmu_delta;
+	int rc;
+};
+
+
+static void nnp_xfrm_probe_send_one(struct nnp_kmod_priv *vpriv,
+				    unsigned int queue, u8 meta0_port,
+				    u32 meta4_val, bool ipv4_udp,
+				    struct nnp_xfrm_probe_res *out)
+{
+	struct nnp_priv *priv = &vpriv->base;
+	void __iomem *idm = priv->nppt_base + NNP_IDM_BASE;
+	struct nnp_tx_slot *slots;
+	spinlock_t *qlock;
+	u16 *prod_p, *cons_p, *done_p, *pend_p;
+	struct nnp_idm_desc *desc;
+	struct sk_buff *skb;
+	dma_addr_t dma;
+	u32 bmu0 = 0U, bmu1 = 0U, runt0 = 0U, runt1 = 0U;
+	u64 eop0 = 0ULL, eop1 = 0ULL;
+	u16 done0, done1, prod;
+	u32 len_flags, meta0;
+	u8 *p;
+
+	memset(out, 0, sizeof(*out));
+	if (queue == NNP_IDM_XFRM_TX_QUEUE) {
+		slots = vpriv->xfrm_q2_slots;
+		qlock = &vpriv->xfrm_q2_lock;
+		prod_p = &vpriv->xfrm_q2_prod;
+		cons_p = &vpriv->xfrm_q2_cons;
+		done_p = &vpriv->xfrm_q2_done_hw;
+		pend_p = &vpriv->xfrm_q2_pending;
+	} else if (queue == NNP_IDM_PPU_INJ_TX_QUEUE) {
+		slots = vpriv->xfrm_q3_slots;
+		qlock = &vpriv->xfrm_q3_lock;
+		prod_p = &vpriv->xfrm_q3_prod;
+		cons_p = &vpriv->xfrm_q3_cons;
+		done_p = &vpriv->xfrm_q3_done_hw;
+		pend_p = &vpriv->xfrm_q3_pending;
+	} else {
+		out->rc = -EINVAL;
+		return;
+	}
+	if (!slots || !READ_ONCE(priv->hw_ready)) {
+		out->rc = -ENODEV;
+		return;
+	}
+
+	skb = alloc_skb(128U, GFP_KERNEL);
+	if (!skb) {
+		out->rc = -ENOMEM;
+		return;
+	}
+	p = skb_put_zero(skb, 64U);
+	p[0] = 0x02U; p[1] = 0x00U; p[2] = 0x5eU; p[5] = 0x01U;
+	p[6] = 0x02U; p[7] = 0x00U; p[8] = 0x5eU; p[11] = 0x02U;
+	if (ipv4_udp) {
+		p[12] = 0x08U; p[13] = 0x00U;
+		p[14] = 0x45U; p[17] = 46U; p[22] = 1U; p[23] = 17U;
+		p[26] = 198U; p[27] = 18U; p[28] = 255U; p[29] = 253U;
+		p[30] = 198U; p[31] = 18U; p[32] = 255U; p[33] = 254U;
+		p[34] = 0xcaU; p[35] = 0xfeU; p[36] = 0xbaU; p[37] = 0xbeU;
+		p[39] = 26U;
+	} else {
+		p[12] = 0x88U; p[13] = 0xb5U;
+	}
+
+	dma = dma_map_single(priv->dev, skb->data, 64U, DMA_TO_DEVICE);
+	if (dma_mapping_error(priv->dev, dma)) {
+		dev_kfree_skb_any(skb);
+		out->rc = -ENOMEM;
+		return;
+	}
+
+	(void)nnp_probe_hw_read_counters(vpriv, &bmu0, &runt0, &eop0);
+	done0 = readl(idm + nnp_idm_tx_done_reg(queue)) & 0xffffU;
+
+	spin_lock_bh(qlock);
+	nnp_xfrm_q_reclaim_collect_locked(vpriv, queue, slots, cons_p, done_p,
+					  pend_p, NULL, NULL, NULL, 0U);
+	if (*pend_p >= NNP_IDM_TX_DEPTH - 1U) {
+		spin_unlock_bh(qlock);
+		dma_unmap_single(priv->dev, dma, 64U, DMA_TO_DEVICE);
+		dev_kfree_skb_any(skb);
+		out->rc = -ENOSPC;
+		return;
+	}
+
+	len_flags = (64U << 1) | ((u32)NNP_IDM_TX_SELECTOR << 24);
+	meta0 = NNP_IDM_TX_CTRL_BASE | (((u32)meta0_port & 0x3fU) << 16);
+	prod = *prod_p;
+	desc = &priv->tx_descs[queue * NNP_IDM_TX_DEPTH + prod];
+	WRITE_ONCE(desc->address, 0);
+	WRITE_ONCE(desc->length_flags, cpu_to_le32(len_flags));
+	memset(desc->metadata, 0, sizeof(desc->metadata));
+	WRITE_ONCE(desc->metadata[0], cpu_to_le32(meta0));
+	WRITE_ONCE(desc->metadata[4], cpu_to_le32(meta4_val));
+	dma_wmb();
+	WRITE_ONCE(desc->address, cpu_to_le32(lower_32_bits(dma)));
+
+	slots[prod].skb = skb;
+	slots[prod].dma = dma;
+	slots[prod].len = 64U;
+	slots[prod].is_xfrm = false;
+	*prod_p = (prod + 1U) & (NNP_IDM_TX_DEPTH - 1U);
+	(*pend_p)++;
+	dma_wmb();
+	writel(1U << 17, idm + nnp_idm_tx_doorbell_reg(queue));
+	spin_unlock_bh(qlock);
+
+	usleep_range(500, 800);
+
+	spin_lock_bh(qlock);
+	nnp_xfrm_q_reclaim_collect_locked(vpriv, queue, slots, cons_p, done_p,
+					  pend_p, NULL, NULL, NULL, 0U);
+	spin_unlock_bh(qlock);
+
+	done1 = readl(idm + nnp_idm_tx_done_reg(queue)) & 0xffffU;
+	(void)nnp_probe_hw_read_counters(vpriv, &bmu1, &runt1, &eop1);
+	out->done_delta = (u16)(done1 - done0);
+	out->me_eop_delta = (eop1 >= eop0) ? (eop1 - eop0) : 0ULL;
+	out->bmu_delta = (s32)bmu1 - (s32)bmu0;
+	out->rc = 0;
+}
+
+static int nnp_dbg_xfrm_ppu_probe_show(struct seq_file *m, void *unused)
+{
+	struct nnp_kmod_priv *vpriv = m->private;
+	struct nnp_priv *priv = &vpriv->base;
+	struct nnp_xfrm_probe_res r_q2, r_q3;
+	u32 pt_vals[4] = {};
+	static const u32 pt_idxs[4] = { 0U, 1U, 128U, 129U };
+	u8 port_a = priv->primary_hw_port ? priv->primary_hw_port : 5U;
+	u8 port_b = (port_a == 1U) ? 2U : 1U;
+	u8 cur_mode = READ_ONCE(vpriv->xfrm_ppu_mode);
+	u32 k;
+
+	(void)unused;
+	if (!READ_ONCE(priv->hw_ready)) {
+		seq_puts(m, "hw_ready=0\n");
+		return 0;
+	}
+	if (!priv->is_zx279132) {
+		mutex_lock(&priv->np_ind_lock);
+		for (k = 0U; k < 4U; ++k)
+			(void)nnp_spa_indirect_read(
+				priv, NNP_SPA_PKT_TYPE_MEM_ID,
+				pt_idxs[k], &pt_vals[k]);
+		mutex_unlock(&priv->np_ind_lock);
+	}
+
+	nnp_xfrm_probe_send_one(vpriv, NNP_IDM_XFRM_TX_QUEUE,
+				port_a, 0x08000000U, false, &r_q2);
+	nnp_xfrm_probe_send_one(vpriv, NNP_IDM_PPU_INJ_TX_QUEUE,
+				port_a,
+				cur_mode ? (0x08000000U | NNP_XFRM_PPU_META4_FLAG_INJ) :
+				0x08000000U,
+				true, &r_q3);
+
+	seq_printf(m, "xfrm_tx_q2=%u q2_pkts=%llu q1_pkts=%llu ppu_pkts=%llu ppu_mode=%u tramp_pc=%u port_a=%u port_b=%u\n",
+		   READ_ONCE(xfrm_tx_q2) ? 1U : 0U,
+		   (unsigned long long)READ_ONCE(vpriv->xfrm_tx_q2_pkts),
+		   (unsigned long long)READ_ONCE(vpriv->xfrm_tx_q1_pkts),
+		   (unsigned long long)READ_ONCE(vpriv->xfrm_tx_ppu_pkts),
+		   cur_mode, NNP_XFRM_PPU_TRAMP_PC, port_a, port_b);
+	seq_printf(m, "pkt_type: [0]=%08x [1]=%08x [128]=%08x [129]=%08x\n",
+		   pt_vals[0], pt_vals[1], pt_vals[2], pt_vals[3]);
+	seq_printf(m, "test_q2_direct: rc=%d done=%u me_eop=%llu bmu_delta=%d\n",
+		   r_q2.rc, r_q2.done_delta,
+		   (unsigned long long)r_q2.me_eop_delta, r_q2.bmu_delta);
+	seq_printf(m, "test_q3_tramp : rc=%d done=%u me_eop=%llu bmu_delta=%d\n",
+		   r_q3.rc, r_q3.done_delta,
+		   (unsigned long long)r_q3.me_eop_delta, r_q3.bmu_delta);
+	return 0;
+}
+
+static int nnp_dbg_xfrm_ppu_probe_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, nnp_dbg_xfrm_ppu_probe_show, inode->i_private);
+}
+
+static const struct file_operations nnp_dbg_xfrm_ppu_probe_fops = {
+	.owner = THIS_MODULE,
+	.open = nnp_dbg_xfrm_ppu_probe_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static ssize_t nnp_dbg_xfrm_ppu_ctl_write(struct file *file,
+					  const char __user *ubuf,
+					  size_t count, loff_t *ppos)
+{
+	struct nnp_kmod_priv *vpriv = file->f_inode->i_private;
+	char buf[32];
+	size_t n = min_t(size_t, count, sizeof(buf) - 1U);
+	int ret;
+
+	(void)ppos;
+	if (copy_from_user(buf, ubuf, n))
+		return -EFAULT;
+	buf[n] = '\0';
+	strim(buf);
+
+	if (!strcmp(buf, "off") || !strcmp(buf, "0"))
+		ret = nnp_xfrm_ppu_set_mode_locked(vpriv, NNP_XFRM_PPU_INJ_OFF);
+	else if (!strcmp(buf, "tramp") || !strcmp(buf, "on") || !strcmp(buf, "1"))
+		ret = nnp_xfrm_ppu_set_mode_locked(vpriv,
+						   NNP_XFRM_PPU_INJ_TRAMP);
+	else
+		return -EINVAL;
+
+	return ret ? ret : (ssize_t)count;
+}
+
+static const struct file_operations nnp_dbg_xfrm_ppu_ctl_fops = {
+	.owner = THIS_MODULE,
+	.write = nnp_dbg_xfrm_ppu_ctl_write,
+	.llseek = noop_llseek,
+};
 
 static const struct file_operations nnp_dbg_ctl_fops = {
 	.owner = THIS_MODULE,
@@ -9266,27 +9938,29 @@ static int nnp_plat_probe(struct platform_device *pdev)
 	}
 
 	for (i = 0U; i < NNP_IDM_RX_BUF_COUNT; ++i) {
-		priv->rx_pool[i].virt = kmalloc(NNP_RX_BUF_BYTES, GFP_KERNEL);
-		if (!priv->rx_pool[i].virt) {
+		void *abuf = kmalloc(NNP_RX_ALLOC_BYTES, GFP_KERNEL);
+		dma_addr_t adma;
+
+		if (!abuf) {
 			ret = -ENOMEM;
 			goto err_rx_pool;
 		}
-		priv->rx_pool[i].dma = dma_map_single(dev,
-						      priv->rx_pool[i].virt,
-						      NNP_RX_BUF_BYTES,
-						      DMA_FROM_DEVICE);
-		if (dma_mapping_error(dev, priv->rx_pool[i].dma) ||
-		    nnp_idm_validate_rx_dma_buf((u64)priv->rx_pool[i].dma,
-						NNP_RX_BUF_BYTES) != 0) {
-			if (!dma_mapping_error(dev, priv->rx_pool[i].dma))
-				dma_unmap_single(dev, priv->rx_pool[i].dma,
-						 NNP_RX_BUF_BYTES,
-						 DMA_FROM_DEVICE);
-			kfree(priv->rx_pool[i].virt);
-			priv->rx_pool[i].virt = NULL;
+		adma = dma_map_single(dev, abuf, NNP_RX_ALLOC_BYTES,
+				      DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(dev, adma) ||
+		    nnp_idm_validate_rx_dma_buf((u64)adma,
+						NNP_RX_ALLOC_BYTES) != 0) {
+			if (!dma_mapping_error(dev, adma))
+				dma_unmap_single(dev, adma, NNP_RX_ALLOC_BYTES,
+						 DMA_BIDIRECTIONAL);
+			kfree(abuf);
 			ret = -ENOMEM;
 			goto err_rx_pool;
 		}
+		priv->rx_pool[i].alloc_virt = abuf;
+		priv->rx_pool[i].alloc_dma = adma;
+		priv->rx_pool[i].virt = (u8 *)abuf + NNP_RX_HEADROOM;
+		priv->rx_pool[i].dma = adma + NNP_RX_HEADROOM;
 	}
 
 	/* Bare-metal cold reset of NPPT / BMU / TM / SE / IRAM (`CP-DBG-01`) */
@@ -9392,19 +10066,23 @@ static int nnp_plat_probe(struct platform_device *pdev)
 		vpriv->rx_group_mask[0] |= NNP_IDM_RX_GROUP2_MASK;
 
 	netif_napi_add_weight(ndev, &priv->napi, nnp_napi_poll, 128);
-	napi_enable(&priv->napi);
 	if (vpriv->rx_group_mask[1]) {
 		netif_napi_add_weight(ndev, &vpriv->local_napi,
 				      nnp_local_napi_poll, 128);
-		napi_enable(&vpriv->local_napi);
 		vpriv->local_napi_enabled = true;
 	}
 	if (vpriv->rx_group_mask[2]) {
 		netif_napi_add_weight(ndev, &vpriv->wifi_napi,
 				      nnp_wifi_napi_poll, 128);
-		napi_enable(&vpriv->wifi_napi);
 		vpriv->wifi_napi_enabled = true;
 	}
+	if (threaded_napi)
+		netif_threaded_enable(ndev);
+	napi_enable(&priv->napi);
+	if (vpriv->local_napi_enabled)
+		napi_enable(&vpriv->local_napi);
+	if (vpriv->wifi_napi_enabled)
+		napi_enable(&vpriv->wifi_napi);
 
 	ret = nnp_idm_rings_prepare(priv);
 	if (ret)
@@ -9453,6 +10131,18 @@ static int nnp_plat_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_idm_irq;
 
+	spin_lock_init(&vpriv->xfrm_q2_lock);
+	spin_lock_init(&vpriv->xfrm_q3_lock);
+	vpriv->xfrm_q2_slots = devm_kcalloc(dev, NNP_IDM_TX_DEPTH,
+					    sizeof(*vpriv->xfrm_q2_slots),
+					    GFP_KERNEL);
+	vpriv->xfrm_q3_slots = devm_kcalloc(dev, NNP_IDM_TX_DEPTH,
+					    sizeof(*vpriv->xfrm_q3_slots),
+					    GFP_KERNEL);
+	INIT_DELAYED_WORK(&vpriv->xfrm_tx_reclaim_work,
+			  nnp_xfrm_tx_reclaim_work_fn);
+	atomic_set(&vpriv->xfrm_borrowed, 0);
+
 	ret = register_netdev(ndev);
 	if (ret)
 		goto err_idm_irq;
@@ -9499,6 +10189,8 @@ static int nnp_plat_probe(struct platform_device *pdev)
 		       priv->nppt_base + NNP_IDM_BASE + 0x0040U);
 		spin_unlock_irqrestore(&priv->irq_lock, irq_flags);
 	}
+
+	rcu_assign_pointer(nnp_xfrm_global_vpriv, vpriv);
 
 	spin_lock_init(&vpriv->fttr_fdb_lock);
 	vpriv->fttr_hairpin_en = true;
@@ -9573,6 +10265,10 @@ static int nnp_plat_probe(struct platform_device *pdev)
 				    vpriv, &nnp_dbg_fttr_fdb_fops);
 		debugfs_create_file("ctl", 0200, priv->dbg_dir,
 				    vpriv, &nnp_dbg_ctl_fops);
+		debugfs_create_file("xfrm_ppu_probe", 0444, priv->dbg_dir,
+				    vpriv, &nnp_dbg_xfrm_ppu_probe_fops);
+		debugfs_create_file("xfrm_ppu_ctl", 0200, priv->dbg_dir,
+				    vpriv, &nnp_dbg_xfrm_ppu_ctl_fops);
 		nnp_ctl_cdev_register_debugfs(vpriv, priv->dbg_dir);
 	}
 #endif
@@ -9670,13 +10366,15 @@ err_quiesce:
 #endif
 	nnp_wifi_accel_exit(vpriv);
 	nnp_ext_hooks_exit(vpriv);
+	if (READ_ONCE(vpriv->xfrm_ppu_mode) != NNP_XFRM_PPU_INJ_OFF)
+		(void)nnp_xfrm_ppu_set_mode_locked(vpriv, NNP_XFRM_PPU_INJ_OFF);
 	nnp_hw_quiesce(priv);
 err_rx_pool:
 	for (i = 0U; i < NNP_IDM_RX_BUF_COUNT; ++i) {
-		if (priv->rx_pool[i].virt) {
-			dma_unmap_single(dev, priv->rx_pool[i].dma,
-					 NNP_RX_BUF_BYTES, DMA_FROM_DEVICE);
-			kfree(priv->rx_pool[i].virt);
+		if (priv->rx_pool[i].alloc_virt) {
+			dma_unmap_single(dev, priv->rx_pool[i].alloc_dma,
+					 NNP_RX_ALLOC_BYTES, DMA_BIDIRECTIONAL);
+			kfree(priv->rx_pool[i].alloc_virt);
 		}
 	}
 err_clk:
@@ -9698,6 +10396,19 @@ static void nnp_remove(struct platform_device *pdev)
 	if (!priv)
 		return;
 	vpriv = nnp_from_base(priv);
+
+	mutex_lock(&nnp_xfrm_reg_lock);
+	if (rcu_dereference_protected(nnp_xfrm_global_vpriv,
+				      lockdep_is_held(&nnp_xfrm_reg_lock)) == vpriv) {
+		rcu_assign_pointer(nnp_xfrm_global_vpriv, NULL);
+		rcu_assign_pointer(vpriv->xfrm_rx_cb, NULL);
+		rcu_assign_pointer(vpriv->xfrm_kick_cb, NULL);
+		if (static_key_enabled(&nnp_xfrm_active_key))
+			static_branch_disable(&nnp_xfrm_active_key);
+	}
+	mutex_unlock(&nnp_xfrm_reg_lock);
+	synchronize_rcu();
+	cancel_delayed_work_sync(&vpriv->xfrm_tx_reclaim_work);
 
 	if (priv->oc_nb_registered) {
 		zx279133_p1376_notifier_unregister(&priv->oc_nb);
@@ -9831,11 +10542,41 @@ static void nnp_remove(struct platform_device *pdev)
 	}
 	spin_unlock_bh(&priv->tx_lock);
 
+	if (vpriv->xfrm_q2_slots) {
+		spin_lock_bh(&vpriv->xfrm_q2_lock);
+		for (i = 0U; i < NNP_IDM_TX_DEPTH; ++i) {
+			if (vpriv->xfrm_q2_slots[i].skb) {
+				dma_unmap_single(priv->dev,
+						 vpriv->xfrm_q2_slots[i].dma,
+						 vpriv->xfrm_q2_slots[i].len,
+						 DMA_TO_DEVICE);
+				dev_kfree_skb_any(vpriv->xfrm_q2_slots[i].skb);
+				vpriv->xfrm_q2_slots[i].skb = NULL;
+			}
+		}
+		spin_unlock_bh(&vpriv->xfrm_q2_lock);
+	}
+	if (vpriv->xfrm_q3_slots) {
+		spin_lock_bh(&vpriv->xfrm_q3_lock);
+		for (i = 0U; i < NNP_IDM_TX_DEPTH; ++i) {
+			if (vpriv->xfrm_q3_slots[i].skb) {
+				dma_unmap_single(priv->dev,
+						 vpriv->xfrm_q3_slots[i].dma,
+						 vpriv->xfrm_q3_slots[i].len,
+						 DMA_TO_DEVICE);
+				dev_kfree_skb_any(vpriv->xfrm_q3_slots[i].skb);
+				vpriv->xfrm_q3_slots[i].skb = NULL;
+			}
+		}
+		spin_unlock_bh(&vpriv->xfrm_q3_lock);
+	}
+
 	for (i = 0U; i < NNP_IDM_RX_BUF_COUNT; ++i) {
-		if (priv->rx_pool[i].virt) {
-			dma_unmap_single(priv->dev, priv->rx_pool[i].dma,
-					 NNP_RX_BUF_BYTES, DMA_FROM_DEVICE);
-			kfree(priv->rx_pool[i].virt);
+		if (priv->rx_pool[i].alloc_virt) {
+			dma_unmap_single(priv->dev, priv->rx_pool[i].alloc_dma,
+					 NNP_RX_ALLOC_BYTES, DMA_BIDIRECTIONAL);
+			kfree(priv->rx_pool[i].alloc_virt);
+			priv->rx_pool[i].alloc_virt = NULL;
 			priv->rx_pool[i].virt = NULL;
 		}
 	}
@@ -9925,6 +10666,526 @@ static void __exit nnp_module_exit(void)
 	platform_driver_unregister(&nnp_platform_driver);
 	nnp_pon_driver_unregister();
 }
+
+/* === Narrow WOE-style Zero-skb IPsec XFRM Fastpath Bridge === */
+
+int nnp_xfrm_register_hooks(nnp_xfrm_rx_cb_t rx_cb,
+			    nnp_xfrm_kick_cb_t kick_cb, void *ctx)
+{
+	struct nnp_kmod_priv *vpriv;
+	int ret = 0;
+
+	if (!rx_cb)
+		return -EINVAL;
+	mutex_lock(&nnp_xfrm_reg_lock);
+	vpriv = rcu_dereference_protected(nnp_xfrm_global_vpriv,
+					  lockdep_is_held(&nnp_xfrm_reg_lock));
+	if (!vpriv) {
+		ret = -ENODEV;
+	} else if (rcu_access_pointer(vpriv->xfrm_rx_cb)) {
+		ret = -EBUSY;
+	} else {
+		WRITE_ONCE(vpriv->xfrm_cb_ctx, ctx);
+		rcu_assign_pointer(vpriv->xfrm_kick_cb, kick_cb);
+		rcu_assign_pointer(vpriv->xfrm_rx_cb, rx_cb);
+	}
+	mutex_unlock(&nnp_xfrm_reg_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(nnp_xfrm_register_hooks);
+
+void nnp_xfrm_unregister_hooks(nnp_xfrm_rx_cb_t rx_cb)
+{
+	struct nnp_kmod_priv *vpriv;
+
+	mutex_lock(&nnp_xfrm_reg_lock);
+	if (static_key_enabled(&nnp_xfrm_active_key))
+		static_branch_disable(&nnp_xfrm_active_key);
+	vpriv = rcu_dereference_protected(nnp_xfrm_global_vpriv,
+					  lockdep_is_held(&nnp_xfrm_reg_lock));
+	if (vpriv && (!rx_cb || rcu_access_pointer(vpriv->xfrm_rx_cb) == rx_cb)) {
+		rcu_assign_pointer(vpriv->xfrm_rx_cb, NULL);
+		rcu_assign_pointer(vpriv->xfrm_kick_cb, NULL);
+		WRITE_ONCE(vpriv->xfrm_cb_ctx, NULL);
+	}
+	mutex_unlock(&nnp_xfrm_reg_lock);
+	synchronize_rcu();
+}
+EXPORT_SYMBOL_GPL(nnp_xfrm_unregister_hooks);
+
+void nnp_xfrm_set_active(bool active)
+{
+	mutex_lock(&nnp_xfrm_reg_lock);
+	if (active) {
+		if (!static_key_enabled(&nnp_xfrm_active_key))
+			static_branch_enable(&nnp_xfrm_active_key);
+	} else {
+		if (static_key_enabled(&nnp_xfrm_active_key))
+			static_branch_disable(&nnp_xfrm_active_key);
+	}
+	mutex_unlock(&nnp_xfrm_reg_lock);
+}
+EXPORT_SYMBOL_GPL(nnp_xfrm_set_active);
+
+void nnp_xfrm_rx_repost_batch(const u16 *rx_idxs, unsigned int count)
+{
+	struct nnp_kmod_priv *vpriv;
+	struct nnp_priv *priv;
+	void __iomem *idm;
+	u16 buf_ids[32];
+	u16 n = 0U;
+	unsigned int i;
+
+	if (!rx_idxs || !count)
+		return;
+	rcu_read_lock();
+	vpriv = rcu_dereference(nnp_xfrm_global_vpriv);
+	if (unlikely(!vpriv || !READ_ONCE(vpriv->base.hw_ready))) {
+		rcu_read_unlock();
+		return;
+	}
+	priv = &vpriv->base;
+	idm = priv->nppt_base + NNP_IDM_BASE;
+	for (i = 0U; i < count; ++i) {
+		u16 idx = rx_idxs[i];
+
+		if (unlikely(idx >= NNP_IDM_RX_BUF_COUNT))
+			continue;
+		dma_sync_single_for_device(priv->dev, priv->rx_pool[idx].dma,
+					   NNP_RX_BUF_BYTES, DMA_FROM_DEVICE);
+		buf_ids[n++] = idx;
+		atomic_dec(&vpriv->xfrm_borrowed);
+		if (n == ARRAY_SIZE(buf_ids))
+			nnp_idm_repost_batch_flush(vpriv, idm, buf_ids, &n);
+	}
+	if (n)
+		nnp_idm_repost_batch_flush(vpriv, idm, buf_ids, &n);
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(nnp_xfrm_rx_repost_batch);
+
+void nnp_xfrm_rx_repost(u16 rx_idx)
+{
+	nnp_xfrm_rx_repost_batch(&rx_idx, 1U);
+}
+EXPORT_SYMBOL_GPL(nnp_xfrm_rx_repost);
+
+static unsigned int nnp_xfrm_tx_submit_q(struct nnp_kmod_priv *vpriv,
+					 unsigned int queue,
+					 spinlock_t *qlock,
+					 struct nnp_tx_slot *slots,
+					 u16 *prod_p, u16 *cons_p,
+					 u16 *done_p, u16 *pend_p,
+					 const struct nnp_xfrm_tx_item *items,
+					 unsigned int count,
+					 bool want_ppu)
+{
+	struct nnp_priv *priv = &vpriv->base;
+	void __iomem *idm = priv->nppt_base + NNP_IDM_BASE;
+	u16 rep_idxs[64];
+	u16 rep_lens[64];
+	u16 n_rep = 0U;
+	unsigned int sent = 0U, i;
+	u8 port_a = vpriv->xfrm_ppu_port_a ? vpriv->xfrm_ppu_port_a :
+		    (priv->primary_hw_port ? priv->primary_hw_port : 5U);
+	u8 port_b = vpriv->xfrm_ppu_port_b ? vpriv->xfrm_ppu_port_b :
+		    ((port_a == 1U) ? 2U : 1U);
+
+	spin_lock_bh(qlock);
+	if (likely(*pend_p)) {
+		if (queue == NNP_IDM_CPU_TX_QUEUE)
+			nnp_tx_reclaim_collect_locked(priv, rep_idxs, rep_lens,
+						      &n_rep,
+						      ARRAY_SIZE(rep_idxs));
+		else
+			nnp_xfrm_q_reclaim_collect_locked(
+				vpriv, queue, slots, cons_p, done_p, pend_p,
+				rep_idxs, rep_lens, &n_rep,
+				ARRAY_SIZE(rep_idxs));
+	}
+
+	for (i = 0U; i < count; ++i) {
+		const struct nnp_xfrm_tx_item *it = &items[i];
+		struct nnp_idm_desc *desc;
+		struct nnp_tx_slot *sl;
+		dma_addr_t dma;
+		u32 addr0_le = 0U, body_le[7];
+		u32 end_off, sync_body;
+		u16 prod;
+		int st_err;
+
+		if ((it->ppu_inject != 0U) != want_ppu)
+			continue;
+
+		if (unlikely(it->rx_idx >= NNP_IDM_RX_BUF_COUNT ||
+			     it->len < ETH_ZLEN ||
+			     (u32)it->head_off + (u32)it->len >
+			     NNP_RX_ALLOC_BYTES)) {
+			if (n_rep < ARRAY_SIZE(rep_idxs)) {
+				rep_idxs[n_rep] = it->rx_idx;
+				rep_lens[n_rep] = NNP_RX_BUF_BYTES;
+				n_rep++;
+			}
+			continue;
+		}
+		if (unlikely(*pend_p >= NNP_IDM_TX_DEPTH - 1U)) {
+			if (queue == NNP_IDM_CPU_TX_QUEUE)
+				nnp_tx_reclaim_collect_locked(
+					priv, rep_idxs, rep_lens, &n_rep,
+					ARRAY_SIZE(rep_idxs));
+			else
+				nnp_xfrm_q_reclaim_collect_locked(
+					vpriv, queue, slots, cons_p, done_p,
+					pend_p, rep_idxs, rep_lens, &n_rep,
+					ARRAY_SIZE(rep_idxs));
+			if (*pend_p >= NNP_IDM_TX_DEPTH - 1U) {
+				if (n_rep < ARRAY_SIZE(rep_idxs)) {
+					rep_idxs[n_rep] = it->rx_idx;
+					rep_lens[n_rep] = NNP_RX_BUF_BYTES;
+					n_rep++;
+				}
+				continue;
+			}
+		}
+
+		dma = priv->rx_pool[it->rx_idx].alloc_dma + it->head_off;
+
+		if (want_ppu) {
+			bool use_b = (it->hw_port == port_a);
+			u8 sp = use_b ? port_b : port_a;
+			u32 lf = ((u32)it->len << 1) |
+				 ((u32)NNP_IDM_TX_SELECTOR << 24);
+			u32 m0 = NNP_IDM_TX_CTRL_BASE |
+				 (((u32)sp & 0x3fU) << 16);
+			u32 m4 = 0x08000000U | NNP_XFRM_PPU_META4_FLAG_INJ |
+				 (use_b ? NNP_XFRM_PPU_META4_FLAG_PORTB : 0U);
+
+			memset(body_le, 0, sizeof(body_le));
+			addr0_le = (__force u32)cpu_to_le32(lower_32_bits(dma));
+			body_le[0] = (__force u32)cpu_to_le32(lf);
+			body_le[1] = (__force u32)cpu_to_le32(m0);
+			body_le[5] = (__force u32)cpu_to_le32(m4);
+			st_err = 0;
+		} else if (it->is_pon) {
+			st_err = nnp_pon_stage_data_tx_desc(
+				(u64)dma, it->len, it->hw_port,
+				it->pon_meta4, &addr0_le, body_le);
+		} else {
+			st_err = nnp_idm_stage_tx_desc_csum(
+				(u64)dma, it->len, it->hw_port,
+				false, 0x08000000U, false, 0U, 0U,
+				&addr0_le, body_le);
+		}
+		if (unlikely(st_err != 0)) {
+			if (n_rep < ARRAY_SIZE(rep_idxs)) {
+				rep_idxs[n_rep] = it->rx_idx;
+				rep_lens[n_rep] = NNP_RX_BUF_BYTES;
+				n_rep++;
+			}
+			continue;
+		}
+
+		prod = *prod_p;
+		desc = &priv->tx_descs[queue * NNP_IDM_TX_DEPTH + prod];
+		WRITE_ONCE(desc->address, 0);
+		WRITE_ONCE(desc->length_flags, (__force __le32)body_le[0]);
+		memcpy(desc->metadata, &body_le[1], sizeof(desc->metadata));
+		dma_wmb();
+		WRITE_ONCE(desc->address, (__force __le32)addr0_le);
+
+		end_off = (u32)it->head_off + (u32)it->len;
+		sync_body = (end_off > NNP_RX_HEADROOM) ?
+			    ALIGN(end_off - NNP_RX_HEADROOM + 128U, 64U) : 128U;
+		if (sync_body > NNP_RX_BUF_BYTES)
+			sync_body = NNP_RX_BUF_BYTES;
+
+		sl = &slots[prod];
+		sl->skb = NULL;
+		sl->dma = dma;
+		sl->len = it->len;
+		sl->xfrm_rx_idx = it->rx_idx;
+		sl->xfrm_sync_len = (u16)sync_body;
+		sl->is_xfrm = true;
+
+		*prod_p = (prod + 1U) & (NNP_IDM_TX_DEPTH - 1U);
+		(*pend_p)++;
+		if (it->ndev && it->ndev->tstats)
+			dev_sw_netstats_tx_add(it->ndev, 1, it->len);
+		sent++;
+	}
+
+	if (sent) {
+		if (queue == NNP_IDM_XFRM_TX_QUEUE)
+			vpriv->xfrm_tx_q2_pkts += sent;
+		else if (queue == NNP_IDM_PPU_INJ_TX_QUEUE)
+			vpriv->xfrm_tx_ppu_pkts += sent;
+		else
+			vpriv->xfrm_tx_q1_pkts += sent;
+		if (queue == NNP_IDM_CPU_TX_QUEUE) {
+			priv->tx_notify_pending += sent;
+			nnp_idm_cpu_tx_flush_locked(priv);
+		} else {
+			dma_wmb();
+			writel((u32)sent << 17,
+			       idm + nnp_idm_tx_doorbell_reg(queue));
+		}
+	}
+	spin_unlock_bh(qlock);
+
+	if (n_rep)
+		nnp_xfrm_sync_and_repost(vpriv, rep_idxs, rep_lens, n_rep);
+	return sent;
+}
+
+unsigned int nnp_xfrm_tx_batch(const struct nnp_xfrm_tx_item *items,
+			       unsigned int count)
+{
+	struct nnp_kmod_priv *vpriv;
+	struct nnp_priv *priv;
+	unsigned int sent = 0U, i;
+	bool has_direct = false, has_ppu = false;
+
+	if (!items || !count)
+		return 0U;
+
+	rcu_read_lock();
+	vpriv = rcu_dereference(nnp_xfrm_global_vpriv);
+	if (unlikely(!vpriv || !READ_ONCE(vpriv->base.hw_ready))) {
+		rcu_read_unlock();
+		for (i = 0U; i < count; ++i)
+			nnp_xfrm_rx_repost(items[i].rx_idx);
+		return 0U;
+	}
+	priv = &vpriv->base;
+
+	/* Sync TX payloads to RAM BEFORE taking any queue lock */
+	for (i = 0U; i < count; ++i) {
+		const struct nnp_xfrm_tx_item *it = &items[i];
+
+		if (it->ppu_inject)
+			has_ppu = true;
+		else
+			has_direct = true;
+		if (likely(it->rx_idx < NNP_IDM_RX_BUF_COUNT &&
+			   it->len >= ETH_ZLEN &&
+			   (u32)it->head_off + (u32)it->len <=
+			   NNP_RX_ALLOC_BYTES)) {
+			dma_addr_t dma = priv->rx_pool[it->rx_idx].alloc_dma +
+					 it->head_off;
+			u32 slen = ALIGN((u32)it->len, 64U);
+
+			if (likely(READ_ONCE(xfrm_tx_partial_sync) && slen > 256U))
+				slen = 256U;
+			dma_sync_single_for_device(priv->dev, dma, slen,
+						   DMA_TO_DEVICE);
+		}
+	}
+
+	if (has_direct) {
+		if (likely(READ_ONCE(xfrm_tx_q2) && vpriv->xfrm_q2_slots))
+			sent += nnp_xfrm_tx_submit_q(
+				vpriv, NNP_IDM_XFRM_TX_QUEUE,
+				&vpriv->xfrm_q2_lock, vpriv->xfrm_q2_slots,
+				&vpriv->xfrm_q2_prod, &vpriv->xfrm_q2_cons,
+				&vpriv->xfrm_q2_done_hw,
+				&vpriv->xfrm_q2_pending, items, count, false);
+		else
+			sent += nnp_xfrm_tx_submit_q(
+				vpriv, NNP_IDM_CPU_TX_QUEUE,
+				&priv->tx_lock, priv->tx_slots,
+				&priv->tx_prod, &priv->tx_cons,
+				&priv->tx_done_hw, &priv->tx_pending,
+				items, count, false);
+	}
+
+	if (has_ppu) {
+		if (likely(READ_ONCE(vpriv->xfrm_ppu_mode) !=
+			   NNP_XFRM_PPU_INJ_OFF && vpriv->xfrm_q3_slots)) {
+			sent += nnp_xfrm_tx_submit_q(
+				vpriv, NNP_IDM_PPU_INJ_TX_QUEUE,
+				&vpriv->xfrm_q3_lock, vpriv->xfrm_q3_slots,
+				&vpriv->xfrm_q3_prod, &vpriv->xfrm_q3_cons,
+				&vpriv->xfrm_q3_done_hw,
+				&vpriv->xfrm_q3_pending, items, count, true);
+		} else {
+			for (i = 0U; i < count; ++i) {
+				if (items[i].ppu_inject)
+					nnp_xfrm_rx_repost(items[i].rx_idx);
+			}
+		}
+	}
+
+	if (sent && !delayed_work_pending(&vpriv->xfrm_tx_reclaim_work))
+		schedule_delayed_work(&vpriv->xfrm_tx_reclaim_work,
+				      msecs_to_jiffies(10));
+	rcu_read_unlock();
+	return sent;
+}
+EXPORT_SYMBOL_GPL(nnp_xfrm_tx_batch);
+
+int nnp_xfrm_resolve_port(struct net_device *phys_dev,
+			  const u8 *l2_hdr, u16 l2_len,
+			  struct nnp_xfrm_port_info *out)
+{
+	struct nnp_kmod_priv *vpriv;
+	struct nnp_priv *priv;
+	int ret = -ENODEV;
+	u32 p;
+
+	if (!phys_dev || !out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+
+	rcu_read_lock();
+	vpriv = rcu_dereference(nnp_xfrm_global_vpriv);
+	if (!vpriv || !READ_ONCE(vpriv->base.hw_ready)) {
+		rcu_read_unlock();
+		return -ENODEV;
+	}
+	priv = &vpriv->base;
+
+	if (phys_dev == READ_ONCE(priv->pon_ndev)) {
+		struct sk_buff *dummy;
+		u32 meta4 = NNP_PON_TX_IDLE_META4;
+
+		if (priv->pon_has_vlan_rewrite || !l2_hdr || l2_len < ETH_HLEN) {
+			rcu_read_unlock();
+			return -EOPNOTSUPP;
+		}
+		dummy = alloc_skb(l2_len + 16U, GFP_ATOMIC);
+		if (!dummy) {
+			rcu_read_unlock();
+			return -ENOMEM;
+		}
+		dummy->dev = phys_dev;
+		skb_put_data(dummy, l2_hdr, l2_len);
+		skb_reset_mac_header(dummy);
+		if (nnp_pon_select_tx_meta4(priv, dummy, &meta4)) {
+			out->hw_port = priv->pon_hw_port;
+			out->is_pon = 1U;
+			out->pon_meta4 = meta4;
+			ret = 0;
+		} else {
+			ret = -EAGAIN;
+		}
+		kfree_skb(dummy);
+		rcu_read_unlock();
+		return ret;
+	}
+
+	if (phys_dev == priv->primary_ndev) {
+		out->hw_port = priv->primary_hw_port;
+		ret = 0;
+	} else if (priv->companion_port &&
+		   phys_dev == READ_ONCE(priv->companion_lan_ndev)) {
+		out->hw_port = nnp_effective_comp_hw_port(priv);
+		out->companion_tpid = 0x0703U;
+		ret = 0;
+	} else if (priv->has_lan_conduit &&
+		   phys_dev == READ_ONCE(priv->lan_ndev)) {
+		out->hw_port = NNP_LAN_CONDUIT_HW_PORT;
+		ret = 0;
+	} else {
+		for (p = 0U; p < priv->ge_port_count; ++p) {
+			if (priv->ge_ports[p].active &&
+			    priv->ge_ports[p].ndev == phys_dev) {
+				out->hw_port = priv->ge_ports[p].hw_port;
+				ret = 0;
+				break;
+			}
+		}
+		if (ret != 0) {
+			u8 band_idx = 0U, vport = 0U;
+
+			if (nnp_wifi_resolve_netdev_vport(vpriv, phys_dev,
+							  &band_idx, &vport,
+							  NULL)) {
+				out->is_wifi_woe = 1U;
+				out->wifi_band_idx = band_idx;
+				out->wifi_vport = vport;
+				out->hw_port = vport;
+				ret = 0;
+			}
+		}
+	}
+	rcu_read_unlock();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(nnp_xfrm_resolve_port);
+
+bool nnp_xfrm_ppu_inject_ready(void)
+{
+	struct nnp_kmod_priv *vpriv;
+	bool ready = false;
+
+	rcu_read_lock();
+	vpriv = rcu_dereference(nnp_xfrm_global_vpriv);
+	if (vpriv && READ_ONCE(vpriv->base.hw_ready) &&
+	    vpriv->xfrm_q3_slots &&
+	    READ_ONCE(vpriv->xfrm_ppu_mode) != NNP_XFRM_PPU_INJ_OFF)
+		ready = true;
+	rcu_read_unlock();
+	return ready;
+}
+EXPORT_SYMBOL_GPL(nnp_xfrm_ppu_inject_ready);
+
+void nnp_xfrm_get_tx_stats(u64 *q2_pkts, u64 *q1_pkts,
+			   u64 *ppu_pkts, u8 *ppu_mode)
+{
+	struct nnp_kmod_priv *vpriv;
+
+	rcu_read_lock();
+	vpriv = rcu_dereference(nnp_xfrm_global_vpriv);
+	if (vpriv) {
+		if (q2_pkts)
+			*q2_pkts = READ_ONCE(vpriv->xfrm_tx_q2_pkts);
+		if (q1_pkts)
+			*q1_pkts = READ_ONCE(vpriv->xfrm_tx_q1_pkts);
+		if (ppu_pkts)
+			*ppu_pkts = READ_ONCE(vpriv->xfrm_tx_ppu_pkts);
+		if (ppu_mode)
+			*ppu_mode = READ_ONCE(vpriv->xfrm_ppu_mode);
+	} else {
+		if (q2_pkts)
+			*q2_pkts = 0ULL;
+		if (q1_pkts)
+			*q1_pkts = 0ULL;
+		if (ppu_pkts)
+			*ppu_pkts = 0ULL;
+		if (ppu_mode)
+			*ppu_mode = 0U;
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(nnp_xfrm_get_tx_stats);
+
+struct device *nnp_xfrm_dma_dev(void)
+{
+	struct nnp_kmod_priv *vpriv;
+	struct device *dev = NULL;
+
+	rcu_read_lock();
+	vpriv = rcu_dereference(nnp_xfrm_global_vpriv);
+	if (vpriv)
+		dev = vpriv->base.dev;
+	rcu_read_unlock();
+	return dev;
+}
+EXPORT_SYMBOL_GPL(nnp_xfrm_dma_dev);
+
+u32 nnp_xfrm_borrowed_count(void)
+{
+	struct nnp_kmod_priv *vpriv;
+	u32 cnt = 0U;
+
+	rcu_read_lock();
+	vpriv = rcu_dereference(nnp_xfrm_global_vpriv);
+	if (vpriv)
+		cnt = (u32)atomic_read(&vpriv->xfrm_borrowed);
+	rcu_read_unlock();
+	return cnt;
+}
+EXPORT_SYMBOL_GPL(nnp_xfrm_borrowed_count);
 
 module_init(nnp_module_init);
 module_exit(nnp_module_exit);

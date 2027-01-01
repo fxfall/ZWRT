@@ -484,4 +484,62 @@ struct nnp_admit_ops {
 int nnp_coord_register_admit(const struct nnp_admit_ops *ops);
 void nnp_coord_unregister_admit(const char *name);
 
+/* Narrow WOE-style Zero-skb IPsec XFRM Fastpath Bridge (`nnp` <-> `zte-nnp-ipsec`) */
+#define NNP_XFRM_RX_HEADROOM		256U
+#define NNP_XFRM_RX_BUF_BYTES		2048U
+#define NNP_XFRM_RX_SLOT_INVALID	0xffffU
+#define NNP_XFRM_MAX_TX_BATCH		64U
+
+struct device;
+
+#define NNP_XFRM_PPU_INJ_OFF		0U
+#define NNP_XFRM_PPU_INJ_TRAMP		1U /* PC 8176 meta4[31] per-packet PPU PC0 dispatch */
+
+struct nnp_xfrm_tx_item {
+	u16 rx_idx;
+	u16 head_off;
+	u16 len;
+	u8  hw_port;
+	u8  is_pon;
+	u8  ppu_inject;
+	u8  ppu_src_port;
+	u16 pad0;
+	u32 pon_meta4;
+	struct net_device *ndev;
+};
+
+struct nnp_xfrm_port_info {
+	u8  hw_port;
+	u8  is_pon;
+	u8  is_wifi_woe;
+	u8  wifi_band_idx;
+	u8  wifi_vport;
+	u8  pad0;
+	u16 companion_tpid;
+	u32 pon_meta4;
+};
+
+typedef bool (*nnp_xfrm_rx_cb_t)(u16 rx_idx, void *alloc_virt,
+				 dma_addr_t alloc_dma, u16 data_off,
+				 u16 len, struct net_device *rx_dev,
+				 u8 src_hw_port, u32 w1, u32 m3, void *ctx);
+typedef void (*nnp_xfrm_kick_cb_t)(void *ctx);
+
+int nnp_xfrm_register_hooks(nnp_xfrm_rx_cb_t rx_cb,
+			    nnp_xfrm_kick_cb_t kick_cb, void *ctx);
+void nnp_xfrm_unregister_hooks(nnp_xfrm_rx_cb_t rx_cb);
+void nnp_xfrm_set_active(bool active);
+void nnp_xfrm_rx_repost(u16 rx_idx);
+void nnp_xfrm_rx_repost_batch(const u16 *rx_idxs, unsigned int count);
+unsigned int nnp_xfrm_tx_batch(const struct nnp_xfrm_tx_item *items,
+			       unsigned int count);
+int nnp_xfrm_resolve_port(struct net_device *phys_dev,
+			  const u8 *l2_hdr, u16 l2_len,
+			  struct nnp_xfrm_port_info *out);
+struct device *nnp_xfrm_dma_dev(void);
+u32 nnp_xfrm_borrowed_count(void);
+bool nnp_xfrm_ppu_inject_ready(void);
+void nnp_xfrm_get_tx_stats(u64 *q2_pkts, u64 *q1_pkts,
+			   u64 *ppu_pkts, u8 *ppu_mode);
+
 #endif /* _NNP_EXT_API_H */

@@ -24,6 +24,7 @@
 #include <linux/types.h>
 
 #include "nnp_drv.h"
+#include "nnp_ext_api.h"
 #include "nnp_pon_hw.h"
 #include "nnp_flow_table.h"
 #include "nnp_drv_core.h"
@@ -712,6 +713,33 @@ struct nnp_kmod_priv {
 	bool inetaddr_nb_registered;
 	struct notifier_block inet6addr_nb;
 	bool inet6addr_nb_registered;
+	nnp_xfrm_rx_cb_t __rcu xfrm_rx_cb;
+	nnp_xfrm_kick_cb_t __rcu xfrm_kick_cb;
+	void *xfrm_cb_ctx;
+	atomic_t xfrm_borrowed;
+	struct delayed_work xfrm_tx_reclaim_work;
+
+	/* Phase 2: dedicated lock-free XFRM IDM TX Q2 + PPU PC0 inject Q3 */
+	spinlock_t xfrm_q2_lock;
+	struct nnp_tx_slot *xfrm_q2_slots;
+	u16 xfrm_q2_prod;
+	u16 xfrm_q2_cons;
+	u16 xfrm_q2_done_hw;
+	u16 xfrm_q2_pending;
+	u64 xfrm_tx_q2_pkts;
+	u64 xfrm_tx_q1_pkts;
+
+	spinlock_t xfrm_q3_lock;
+	struct nnp_tx_slot *xfrm_q3_slots;
+	u16 xfrm_q3_prod;
+	u16 xfrm_q3_cons;
+	u16 xfrm_q3_done_hw;
+	u16 xfrm_q3_pending;
+	u64 xfrm_tx_ppu_pkts;
+	u8  xfrm_ppu_mode;
+	u8  xfrm_ppu_port_a;
+	u8  xfrm_ppu_port_b;
+	u8  xfrm_ppu_pad;
 };
 static_assert(offsetof(struct nnp_kmod_priv, base) == 0,
 	      "nnp_kmod_priv.base must be at offset 0");

@@ -380,13 +380,19 @@
 #define NNP_IDM_TX_DEPTH		1024U
 #define NNP_IDM_OMCI_TX_QUEUE		0U
 #define NNP_IDM_CPU_TX_QUEUE		1U
+#define NNP_IDM_XFRM_TX_QUEUE		2U
+#define NNP_IDM_PPU_INJ_TX_QUEUE	3U
 #define NNP_IDM_Q0_SLOTS		32U
 #define NNP_IDM_Q0_SLOT_BYTES		2048U
 #define NNP_IDM_TX_CTRL_BASE		0x00400000U
 #define NNP_PON_OMCI_SPA_SELECTOR	0x0eU
 #define NNP_IDM_TX_SELECTOR		0x0fU
 #define NNP_MAX_GE_PORTS		4U
+#define NNP_RX_HEADROOM			256U
 #define NNP_RX_BUF_BYTES		2048U
+#define NNP_RX_ALLOC_BYTES		(NNP_RX_HEADROOM + NNP_RX_BUF_BYTES)
+static_assert((NNP_RX_HEADROOM & 63U) == 0U,
+	      "IDM RX headroom must be 64B-cacheline aligned");
 static_assert((NNP_RX_BUF_BYTES & 63U) == 0U,
 	      "IDM RX buffer size must be 64B-cacheline aligned");
 
@@ -439,7 +445,9 @@ struct nnp_hw_snapshot {
 };
 
 struct nnp_rx_buf {
+	void *alloc_virt;
 	void *virt;
+	dma_addr_t alloc_dma;
 	dma_addr_t dma;
 	bool in_hw;
 };
@@ -448,6 +456,9 @@ struct nnp_tx_slot {
 	struct sk_buff *skb;
 	dma_addr_t dma;
 	u32 len;
+	u16 xfrm_rx_idx;
+	u16 xfrm_sync_len;
+	bool is_xfrm;
 };
 
 /* IDM queue 0 is shared by OMCI and EPON OAM. Protected by q0_tx_lock. */
