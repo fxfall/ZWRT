@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += zte-nnp-ipsec.o
+zte-nnp-ipsec-y := zte_nnp_ipsec_main.o
+
+ccflags-y += -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wframe-larger-than=512 -fstack-usage
+ifneq ($(ZTE_EXT_INC),)
+ccflags-y += -I$(ZTE_EXT_INC)
+endif
