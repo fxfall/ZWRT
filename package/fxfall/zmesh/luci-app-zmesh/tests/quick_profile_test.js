@@ -24,10 +24,10 @@ function E(tag, attr, children) {
 }
 const view = new Function('view', 'dom', 'ui', 'api', 'E', '_', 'L', src)(
 	{ extend: x => x }, { content(parent, child) { parent.kids = [ child ]; } }, ui, api, E, s => s, L);
-function page(source, role = 'controller', dash = {}, rows = []) {
+function page(source, role = 'controller', dash = {}, rows = [], options = {}) {
 	liveRows = rows;
 	const root = view.render([ { enabled: true, role, wifi_profile_source: source,
-		extra_bss: rows, ssid: 'fixture-name', key: 'fixture-key' }, { role, has_local_wifi: true, ...dash } ]);
+		extra_bss: rows, ssid: 'fixture-name', key: 'fixture-key', ...options }, { role, has_local_wifi: true, ...dash } ]);
 	const walk = n => n?.tag ? [ n, ...n.kids.flatMap(walk) ] : [];
 	const nodes = walk(root);
 	const row = title => nodes.find(n => n.kids[0]?.kids?.[0] === title);
@@ -52,6 +52,47 @@ function page(source, role = 'controller', dash = {}, rows = []) {
 		const select = stored.nodes().find(n => n.tag === 'select' && n.kids.some(k => k.kids[0] === 'WPA2/WPA3'));
 		assert.equal(select.value, mode);
 	}
+	// A deliberate edit may produce precisely what an older page sent on every save.
+	const vlan = { section: 'equipment', vlan_id: 20, ssid: 'Equipment', band: '5g',
+		enabled: false, hidden: false, isolate: true, encryption: 'sae', key: 'equipment-pw' };
+	const current = page('mesh', 'controller', {}, [ vlan ]);
+	await current.save({ ok: true });
+	assert.equal(payload.extra_bss, undefined, 'an untouched imported VLAN does not submit the table');
+	const cells = current.nodes().find(n => n.tag === 'tr' &&
+		n.kids.some(c => c.kids.some(k => k?.tag === 'small' && k.kids[0] === 'VLAN 20'))).kids;
+	cells[0].kids[0].attr.change.call({ checked: true });
+	cells[3].kids[0].attr.change.call({ value: 'psk2' });
+	cells[5].kids[0].attr.change.call({ checked: false });
+	await current.save({ ok: true, extra_bss_sections: [ 'equipment' ] });
+	assert.equal(payload.extra_bss_schema, 2, 'distinguish deliberate edits from a cached page');
+	assert.deepEqual(payload.extra_bss, [ { ...vlan, enabled: true, encryption: 'psk2', isolate: false } ]);
+	assert.deepEqual(payload.removed_bss, []);
+	await current.save({ ok: true });
+	assert.equal(payload.extra_bss, undefined, 'no replay after the VLAN edit succeeds');
+
+	const aux = page('mesh', 'controller', {}, [], { guest_key: 'visitor-test', iot_key: 'iot-test' });
+	const field = value => aux.nodes().find(n => n.attr.type === 'password' && n.value === value);
+	const visitor = field('visitor-test'), iot = field('iot-test');
+	await aux.save({ ok: true });
+	assert.equal(payload.guest_key, undefined);
+	assert.equal(payload.iot_key, undefined);
+	visitor.value = '';
+	iot.value = 'first-edit';
+	await aux.save({ ok: false });
+	assert.equal(payload.guest_key_clear, true);
+	const saving = aux.save({ ok: true });
+	iot.value = 'second-edit';
+	await saving;
+	assert.equal(payload.guest_key, '');
+	assert.equal(payload.guest_key_clear, true);
+	assert.equal(payload.iot_key, 'first-edit');
+	await aux.save({ ok: true });
+	assert.equal(payload.iot_key, 'second-edit');
+	assert.equal(payload.guest_key_clear, undefined);
+	assert.equal(payload.guest_key, undefined);
+	iot.value = '';
+	await aux.save({ ok: true });
+	assert.equal(payload.iot_key_clear, true);
 	const firstRow = { section: 'bss_1', ssid: 'First', encryption: 'sae', key: 'fixture-1' };
 	const older = page('mesh', 'controller', {}, [ firstRow ]);
 	liveRows = [ { ...firstRow, key: 'fixture-2' } ];

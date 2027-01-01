@@ -249,6 +249,58 @@ function opt_bool(g, primary, alias, def_val) {
 	return (v == '1' || v == 'true' || v === true);
 }
 
+/* A legacy Quick page posts an empty value when only the older
+ * *_passphrase option exists. Require an explicit clear in that case. */
+function quick_key_change(prev, p, kind) {
+	const name = kind + '_key';
+	const alias = kind + '_passphrase';
+	if (p[name] == null)
+		return null;
+	const key = '' + p[name];
+	if (key === (prev[name] || prev[alias] || ''))
+		return null;
+	if (!length(key) && !prev[name] && prev[alias] && p[name + '_clear'] !== true)
+		return null;
+	return key;
+}
+
+/* The applier trims these two fields. Reject a malformed edit even
+ * while disabled, but let the user turn off a broken imported profile. */
+function quick_key_valid(prev, kind, change, enabled) {
+	if (change == null && !enabled)
+		return true;
+	const raw = change ?? (prev[kind + '_key'] || prev[kind + '_passphrase'] || '');
+	const k = trim('' + raw);
+	if (change != null && k !== raw)
+		return false;
+	return !length(raw) || (length(k) >= 8 && length(raw) <= 63) ||
+		(change == null && match(k, /^[0-9a-fA-F]{64}$/) != null);
+}
+
+/* Map the QSDK representation back to the modes offered in Quick
+ * Setup. Separate WPA2 and SAE credentials need separate settings. */
+function quick_local_ap(uci, ap) {
+	const dev = type(ap.device) == 'string' ? uci.get('wireless', ap.device, 'type') : null;
+	if (!(lc('' + (dev || '')) in [ 'qcawificfg80211', 'qcawifi' ]))
+		return ap;
+	let enc = ap.encryption, key = ap.key || '';
+	if (ap.sae == '1') {
+		if (enc == 'ccmp')
+			enc = 'sae';
+		else if (enc == 'psk2+ccmp')
+			enc = 'sae-mixed';
+		const pw = ap.sae_password;
+		const first = type(pw) == 'array' ? pw[0] : pw;
+		if (!key && enc == 'sae')
+			key = first || '';
+		if ((type(pw) == 'array' && length(pw) > 1) || (first && first !== key))
+			return null;
+	} else if (enc == 'psk2+ccmp') {
+		enc = 'psk2';
+	}
+	return { ssid: ap.ssid, encryption: enc, key };
+}
+
 function read_passphrase(g) {
 	if (g.passphrase != null && length('' + g.passphrase) > 0)
 		return '' + g.passphrase;
@@ -3772,11 +3824,15 @@ function same_quick_bss(row, old) {
 	return true;
 }
 
-function plan_quick_bss(u, rows, removed) {
+function plan_quick_bss(u, rows, removed, schema) {
 	if (type(rows) != 'array')
 		return {};
 	const explicit = type(removed) == 'array';
 	const old = quick_bss_rows(u);
+	/* The first named form still used the old flag and encryption
+	 * defaults but already read the active VLAN passphrase. It posted
+	 * every row, even on a main-network-only save. */
+	const cached = explicit && schema == null ? quick_bss_rows(u, true) : [];
 	if (!explicit)
 		removed = [];
 	/* Accept unchanged seven-field rows from previous versions of the page. */
@@ -3812,8 +3868,26 @@ function plan_quick_bss(u, rows, removed) {
 			return invalid;
 		push(keep, name);
 		existing[name] = saved;
-		if (same_quick_bss(r, saved))
+		if (same_quick_bss(r, saved)) {
 			push(unchanged, name);
+			continue;
+		}
+		const prev = filter(cached, (o) => o.section === name)[0];
+		if (prev) {
+			prev.key = saved.key;
+			if (same_quick_bss(r, prev)) {
+				push(unchanged, name);
+				continue;
+			}
+			/* A partial edit on a cached form can silently reset the
+			 * other fields. Quick has no hidden control, so a current
+			 * hidden value that differs from the old one rules it out. */
+			if (r.hidden === prev.hidden) {
+				for (let k in [ 'enabled', 'hidden', 'isolate', 'encryption' ])
+					if (r[k] === prev[k] && prev[k] !== saved[k])
+						return invalid;
+			}
+		}
 	}
 	const drop = [];
 	for (let o in old) {
@@ -4063,6 +4137,8 @@ const methods = {
 								found_ap = ws;
 						}
 					});
+					if (found_ap)
+						found_ap = quick_local_ap(uci, found_ap);
 					if (found_ap) {
 						prefilled = true;
 						ssid_base = '' + found_ap.ssid;
@@ -4146,12 +4222,12 @@ const methods = {
 				led_enabled: g.led_enabled != '0',
 				iot_enabled: g.iot_enabled == '1',
 				iot_ssid: g.iot_ssid || (ssid_base + '-IoT'),
-				iot_key: g.iot_key || '',
+				iot_key: g.iot_key || g.iot_passphrase || '',
 				beacon_interval: +(g.beacon_interval || 100),
 				guest_supported: guest_possible(),
 				guest_enabled: g.guest_enabled == '1',
 				guest_ssid: g.guest_ssid || 'ZMesh-Guest',
-				guest_key: g.guest_key || '',
+				guest_key: g.guest_key || g.guest_passphrase || '',
 				guest_duration_hours: +(g.guest_duration_hours || 0),
 				roam_11r_mode: (() => {
 					const rm = lc(trim('' + (g.roam_11r ?? g.ieee80211r ?? 'auto')));
@@ -4421,7 +4497,9 @@ const methods = {
 
 			const guest_en = !!p.guest_enabled;
 			const g_ssid = clean_text(p.guest_ssid || 'ZMesh-Guest', 0);
-			const g_key = '' + (p.guest_key ?? '');
+			const g_key = quick_key_change(prev, p, 'guest');
+			if (!quick_key_valid(prev, 'guest', g_key, guest_en))
+				return { ok: false, error: '访客 Wi-Fi 密码需留空（开放网络）或填写 8..63 个字符，首尾不能有空白' };
 			const g_dur = +(p.guest_duration_hours ?? 0);
 			if (g_dur < 0 || g_dur > 168)
 				return { ok: false, error: '访客网络限时需在 0..168 小时之间（0 表示长期开启）' };
@@ -4431,22 +4509,20 @@ const methods = {
 				const g_err = validate_ssid_bytes(g_ssid, 32, '访客 Wi-Fi 名称');
 				if (g_err)
 					return { ok: false, error: g_err };
-				if (length(g_key) > 0 && (length(g_key) < 8 || length(g_key) > 63))
-					return { ok: false, error: '访客 Wi-Fi 密码需留空（开放网络）或填写 8..63 个字符' };
 			}
 
 			const iot_en = !!p.iot_enabled;
 			const iot_ssid = clean_text(p.iot_ssid || (substr(ssid, 0, 28) + '-IoT'), 0);
-			const iot_key = '' + (p.iot_key ?? '');
+			const iot_key = quick_key_change(prev, p, 'iot');
+			if (!quick_key_valid(prev, 'iot', iot_key, iot_en))
+				return { ok: false, error: '2.4G IoT 专网密码需留空（开放网络）或填写 8..63 个字符，首尾不能有空白' };
 			if (iot_en) {
 				const i_err = validate_ssid_bytes(iot_ssid, 32, '2.4G IoT 专网名称');
 				if (i_err)
 					return { ok: false, error: i_err };
-				if (length(iot_key) > 0 && (length(iot_key) < 8 || length(iot_key) > 63))
-					return { ok: false, error: '2.4G IoT 专网密码需留空（开放网络）或填写 8..63 个字符' };
 			}
 
-			const bss = plan_quick_bss(uci, p.extra_bss, p.removed_bss);
+			const bss = plan_quick_bss(uci, p.extra_bss, p.removed_bss, p.extra_bss_schema);
 			if (bss.error)
 				return { ok: false, error: bss.error };
 			const valid_bss = [];
@@ -4567,16 +4643,20 @@ const methods = {
 				uci.set('zmesh', 'global', 'iot_enabled', iot_en ? '1' : '0');
 				if (length(iot_ssid) > 0)
 					uci.set('zmesh', 'global', 'iot_ssid', clean_text(iot_ssid, 32));
-				if (p.iot_key != null)
+				if (iot_key != null) {
 					uci.set('zmesh', 'global', 'iot_key', iot_key);
+					uci.delete('zmesh', 'global', 'iot_passphrase');
+				}
 			}
 			const guest_was = (uci.get('zmesh', 'global', 'guest_enabled') == '1');
 			const dur_was = +(uci.get('zmesh', 'global', 'guest_duration_hours') || 0);
 			uci.set('zmesh', 'global', 'guest_enabled', guest_en ? '1' : '0');
 			if (length(g_ssid) > 0)
 				uci.set('zmesh', 'global', 'guest_ssid', clean_text(g_ssid, 32));
-			if (p.guest_key != null)
+			if (g_key != null) {
 				uci.set('zmesh', 'global', 'guest_key', g_key);
+				uci.delete('zmesh', 'global', 'guest_passphrase');
+			}
 			/* Switched on, or another time chosen: it runs from now */
 			const reset_guest = !guest_en || !guest_was || int(g_dur) != dur_was;
 			if (reset_guest)

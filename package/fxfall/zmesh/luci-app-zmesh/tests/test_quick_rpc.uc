@@ -267,6 +267,67 @@ check([ r.ok, glob_opt('guest_enabled') ], [ false, null ], 'no router: guest re
 check(quick({}).ok, true, 'no router: saving without guest');
 check(m.get_config.call({}).guest_supported, false, 'no router: the page is told');
 global.__router = true;
+{
+	const disabled = { iot_enabled: false, guest_enabled: false };
+	const turn_on = { iot_enabled: true, iot_ssid: 'Devices', guest_enabled: true, guest_ssid: 'Visitors' };
+	conf();
+	for (let bad in [ 'short', '        ', '   tiny   ' ]) {
+		check(quick({ ...disabled, guest_key: bad }).ok, false, 'reject invalid guest changes even while disabled');
+		check(quick({ ...disabled, iot_key: bad }).ok, false, 'reject invalid IoT changes even while disabled');
+	}
+	conf(" option guest_passphrase 'tiny'\n");
+	check(quick(disabled).ok, true, 'turning off a broken network still works');
+	check(quick(turn_on).ok, false, 'a disabled guest profile cannot be enabled with a short alias');
+	conf(" option iot_key 'tiny'\n");
+	check(quick(turn_on).ok, false, 'an omitted field still needs a valid effective key on enable');
+	const raw = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
+	conf(" option iot_passphrase '" + raw + "'\n");
+	check(quick(turn_on).ok, true, 'keep an existing raw PSK when enabling an imported PSK2 network');
+	check(quick({ ...turn_on, guest_key: raw }).ok, false, 'Quick Setup still accepts only passphrases for new values');
+}
+/* Local Wi-Fi trims the edges but the AC profile keeps them. */
+{
+	const enabled = { guest_enabled: true, guest_ssid: 'GuestTest', iot_enabled: true, iot_ssid: 'IotTest' };
+	conf(" option guest_passphrase ' visitors-legacy '\n option iot_key 'things-legacy '\n");
+	check([ quick({ ...enabled, ssid: 'Unrelated' }).ok, glob_opt('guest_passphrase'), glob_opt('iot_key') ],
+	      [ true, ' visitors-legacy ', 'things-legacy ' ], 'keep whitespace in imported credentials on unrelated saves');
+	for (let invalid in [ ' eightletters', 'eightletters ' ]) {
+		const before = readfile(D + '/etc/zmesh');
+		check([ quick({ ...enabled, ssid: 'RejectGuest', guest_key: invalid }).ok,
+		        quick({ ...enabled, ssid: 'RejectIot', iot_key: invalid }).ok,
+		        readfile(D + '/etc/zmesh') == before ],
+		      [ false, false, true ], 'reject ambiguous key edges before editing either profile');
+	}
+	check([ quick({ ...enabled, guest_key: 'visitors test', iot_key: 'things test' }).ok,
+	        glob_opt('guest_key'), glob_opt('iot_key') ],
+	      [ true, 'visitors test', 'things test' ], 'ordinary spaces inside guest and IoT passphrases work');
+}
+
+/* Imported guest and IoT networks can have only *_passphrase. */
+{
+	const both = { guest_enabled: true, guest_ssid: 'Visitors', iot_enabled: true, iot_ssid: 'Devices' };
+	const saved = () => {
+		const g = m.get_config.call({});
+		return [ g.guest_key, g.iot_key ];
+	};
+	const aliases = () => [ glob_opt('guest_passphrase'), glob_opt('iot_passphrase') ];
+	const pair = [ 'visitors-test', 'devices-test' ];
+	conf(" option guest_passphrase 'visitors-test'\n option iot_key ''\n option iot_passphrase 'devices-test'\n");
+	check(saved(), pair, 'imported guest and IoT keys are visible with missing or empty new names');
+	check([ quick(both).ok, saved(), aliases() ], [ true, pair, pair ], 'unrelated save keeps legacy options');
+	check([ quick({ ...both, guest_key: '', iot_key: '' }).ok, saved(), aliases() ],
+	      [ true, pair, pair ], 'empty fields from an older page do not open imported networks');
+	check([ quick({ ...both, guest_key: 'short', iot_key: 'new-devices' }).ok, saved() ],
+	      [ false, pair ], 'reject bad replacement without changing either network');
+	check([ quick({ ...both, guest_key: '', guest_key_clear: true, iot_key: 'new-devices' }).ok,
+	        saved(), aliases() ], [ true, [ '', 'new-devices' ], [ null, null ] ], 'explicit clear and replacement retire aliases');
+	conf(" option guest_key 'primary-test'\n option guest_passphrase 'old-visitors'\n option iot_passphrase 'devices-test'\n");
+	check([ quick({ ...both, guest_key: 'primary-test', iot_key: 'devices-test' }).ok, saved(), aliases() ],
+	      [ true, [ 'primary-test', 'devices-test' ], [ 'old-visitors', 'devices-test' ] ], 'an unchanged key keeps the stored spelling');
+	check([ quick({ ...both, guest_key: '', iot_key: '', iot_key_clear: true }).ok, saved(), aliases() ],
+	      [ true, [ '', '' ], [ null, null ] ], 'cleared credentials do not fall back to a stale alias');
+}
+conf();
 const guest = { guest_enabled: true, guest_ssid: 'Visitors', guest_duration_hours: 2 };
 const until = (v) => { const u = cursor(D + '/etc', D + '/save'); u.set('zmesh', 'global', 'guest_until', v); u.commit('zmesh'); };
 r = quick(guest);
@@ -354,6 +415,23 @@ const fresh = "config zmesh 'global'\n\toption enabled '1'\n\toption role 'contr
 const source = () => m.get_config.call({}).wifi_profile_source;
 writefile(D + '/etc/zmesh', fresh);
 check(source(), 'default', 'no local SSID to prefill');
+{
+	const primary = (enc, options) => {
+		writefile(D + '/etc/wireless', "config wifi-device 'wifi0'\n option type 'qcawificfg80211'\n" +
+			"config wifi-iface 'ap0'\n option device 'wifi0'\n option mode 'ap'\n" +
+			" option ssid 'Lab'\n option encryption '" + enc + "'\n" + options);
+		const f = m.get_config.call({});
+		return [ f.wifi_profile_source, f.ssid, f.encryption, f.key ];
+	};
+	const options = " option sae '1'\n list sae_password 'sample-pass'\n";
+	const one = " option key 'sample-pass'\n";
+	check(primary('ccmp', options), [ 'prefill', 'Lab', 'sae', 'sample-pass' ], 'QSDK SAE-only import');
+	check(primary('psk2+ccmp', one + options), [ 'prefill', 'Lab', 'sae-mixed', 'sample-pass' ], 'QSDK transition mode import');
+	check(primary('psk2+ccmp', one), [ 'prefill', 'Lab', 'psk2', 'sample-pass' ], 'QSDK PSK2 import');
+	for (let extra in [ " list sae_password 'another-pass'\n", " option key 'different-pass'\n" ])
+		check(primary('ccmp', options + extra), [ 'default', 'ZMesh', 'sae-mixed', '' ],
+		      'separate QSDK credentials are not a single Quick Setup profile');
+}
 writefile(D + '/etc/wireless', "config wifi-iface 'home'\n\toption mode 'ap'\n\toption network 'lan'\n" +
 	"\toption ssid 'Local'\n\toption key 'local-test-key'\n\toption encryption 'psk2'\n");
 const form = m.get_config.call({});
@@ -585,6 +663,53 @@ for (let enc in [ 'wpa3', 'psk2+sae', 'owe', 'psk-mixed', 'psk2+ccmp' ]) {
 	check([ quick({ extra_bss: entries, removed_bss: [] }).ok, bss_option('equipment', 'enabled'),
 	        bss_option('equipment', 'isolate'), bss_option('equipment', 'hidden'), bss_option('equipment', 'encryption') ],
 	      [ true, tagged ? '1' : '0', tagged ? '0' : '1', 'true', enc == 'wpa3' ? 'sae-mixed' : 'sae' ], 'explicit edits still apply: ' + enc);
+}
+
+/* The intermediate Quick page sent section, VLAN and removed_bss, but
+ * displayed string booleans and AKM aliases as simple defaults. It already
+ * read passphrase first on tagged rows, unlike the oldest seven-field form. */
+{
+	const imported = replace(replace(alias_bss, "option encryption 'psk2'", "option encryption 'wpa3'"),
+		" option isolate '1'", " option enabled 'false'\n option hidden 'true'\n option isolate 'on'");
+	const printer = { section: 'printer', vlan_id: 0, ssid: 'Printer', band: '2g', enabled: true,
+		hidden: false, isolate: false, encryption: 'none', key: '' };
+	const equipment = { section: 'equipment', vlan_id: 20, ssid: 'Equipment', band: '5g', enabled: true,
+		hidden: false, isolate: false, encryption: 'psk2', key: 'equipment-pw' };
+	const cached = { extra_bss: [ printer, equipment ], removed_bss: [] };
+	const fields = () => map([ 'enabled', 'hidden', 'isolate', 'encryption', 'vlan_id', 'custom' ],
+		(name) => bss_option('equipment', name));
+	const retained = [ 'false', 'true', 'on', 'wpa3', '20', 'keep' ];
+	conf(imported);
+	check([ quick({ ...cached, ssid: 'NewMain' }).ok, glob_opt('ssid'), fields(),
+	        bss_option('equipment', 'key') == 'legacy-pw', bss_option('equipment', 'passphrase') == equipment.key,
+	        bss_option('lab', 'profiles') ],
+	      [ true, 'NewMain', retained, true, true, [ 'equipment' ] ],
+	      'a cached named form does not rewrite imported flags, mode or key aliases on a main edit');
+	conf(imported);
+	/* Renaming the ambiguous row from the cached page must not
+	 * apply its old defaults, even if other fields are also submitted. */
+	const pre_edit = readfile(D + '/etc/zmesh');
+	const partial = { ...equipment, ssid: 'StaleRename' };
+	check([ quick({ ssid: 'NotSaved', extra_bss: [ printer, partial ], removed_bss: [] }).ok,
+	        readfile(D + '/etc/zmesh') == pre_edit ],
+	      [ false, true ], 'reject ambiguous partial edits atomically and require refresh');
+	const edited = { ...printer, ssid: 'OnlyPrinter' };
+	check([ quick({ extra_bss: [ edited, equipment ], removed_bss: [] }).ok, bss_option('printer', 'ssid'), fields() ],
+	      [ true, 'OnlyPrinter', retained ], 'an edit to a different named row leaves a cached VLAN row intact');
+	conf(imported);
+	check([ quick({ extra_bss: [ equipment ], removed_bss: [ 'printer' ] }).ok,
+	        bss_option('printer', 'ssid'), fields() ],
+	      [ true, null, retained ], 'removing the preceding row preserves the cached VLAN by section');
+
+	/* Quick exposes enabled, isolate and encryption but not hidden. With
+	 * hidden already off, a genuine edit can exactly match the old payload. */
+	const visible = replace(imported, "option hidden 'true'", "option hidden '0'");
+	conf(visible);
+	check([ quick(cached).ok, fields() ], [ true, [ 'false', '0', 'on', 'wpa3', '20', 'keep' ] ],
+	      'the unmarked cached table leaves a visible imported VLAN unchanged');
+	check([ quick({ ...cached, extra_bss_schema: 2 }).ok, fields() ],
+	      [ true, [ '1', '0', '0', 'psk2', '20', 'keep' ] ],
+	      'current Quick Setup can deliberately choose exactly the former display defaults');
 }
 
 const hex_psk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
