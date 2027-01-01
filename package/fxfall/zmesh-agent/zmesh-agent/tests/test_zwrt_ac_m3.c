@@ -252,6 +252,37 @@ int main(void)
 	assert(ops->rollback(pv.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
 	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_OK);
 	assert(ops->rollback(vp.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	/* A restore can stop between committing zte_iptv and network. The
+	 * physical ports still in br-iptv must remain reserved in WAN-only. */
+	snprintf(p, sizeof(p), "%s/etc/config/network", root);
+	write_text(p, "config device 'zte_iptv_br'\n option type 'bridge'\n"
+		      " list ports 'pon.99'\n list ports 'lan2:u*'\n list ports 'lan3'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned port lan3") != NULL);
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "lan2");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned port lan2") != NULL);
+	/* Match whole physical names and only the named device section. */
+	write_text(p, "config device 'zte_iptv_br'\n option ports 'lan20:u* lan10 lan2.99 pon.99'\n"
+		      "config device 'zte_iptv_br_old'\n list ports 'lan2'\n list ports 'lan1'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->rollback(pv.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->rollback(vp.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	/* The uplink is added implicitly to both kinds of VLAN plan. */
+	write_text(p, "config device 'zte_iptv_br'\n option ports 'pon.99 lan1:t'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	snprintf(p, sizeof(p), "%s/etc/config/zte_iptv", root);
+	assert(unlink(p) == 0);
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	snprintf(p, sizeof(p), "%s/etc/config/network", root);
+	write_text(p, "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n");
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "lan3");
+	snprintf(p, sizeof(p), "%s/etc/config/zte_iptv", root);
 	write_text(p, "config iptv 'main'\n option mode 'ipoe_wan_only'\n option enabled '1'\n"
 		      " option lan_ports 'lan2'\n list _pulled_ports 'lan1'\n");
 	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
