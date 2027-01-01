@@ -342,7 +342,8 @@ int nnp_pon_provision_gem(struct nnp_pon_ctx *pon, u16 gem_id,
 	return 0;
 }
 
-void nnp_pon_clear_stale_data_hw(struct nnp_pon_ctx *pon)
+static void nnp_pon_clear_stale_data_hw_impl(struct nnp_pon_ctx *pon,
+					     bool clear_tconts)
 {
 	unsigned long flags;
 	unsigned int slot;
@@ -351,9 +352,11 @@ void nnp_pon_clear_stale_data_hw(struct nnp_pon_ctx *pon)
 	if (!pon)
 		return;
 
-	for (tc = 1U; tc <= NNP_PON_MAX_UOPC_DATA_TCONTS; ++tc) {
-		if (pon->tconts[tc].valid)
-			nnp_pon_hw_write_tcont(pon, tc, 0U, false);
+	if (clear_tconts) {
+		for (tc = 1U; tc <= NNP_PON_MAX_UOPC_DATA_TCONTS; ++tc) {
+			if (pon->tconts[tc].valid)
+				nnp_pon_hw_write_tcont(pon, tc, 0U, false);
+		}
 	}
 	for (slot = 0U; slot < NNP_PON_MAX_GEMS; ++slot) {
 		u16 gid = pon->gems[slot].gem_port_id;
@@ -366,10 +369,12 @@ void nnp_pon_clear_stale_data_hw(struct nnp_pon_ctx *pon)
 	}
 
 	spin_lock_irqsave(&pon->lock, flags);
-	for (tc = 1U; tc <= NNP_PON_MAX_UOPC_DATA_TCONTS; ++tc) {
-		pon->tconts[tc].valid = false;
-		pon->tconts[tc].alloc_id = 0U;
-		pon->ploam_fsm.data_alloc_ids[tc - 1U] = 0U;
+	if (clear_tconts) {
+		for (tc = 1U; tc <= NNP_PON_MAX_UOPC_DATA_TCONTS; ++tc) {
+			pon->tconts[tc].valid = false;
+			pon->tconts[tc].alloc_id = 0U;
+			pon->ploam_fsm.data_alloc_ids[tc - 1U] = 0U;
+		}
 	}
 	for (slot = 0U; slot < NNP_PON_MAX_GEMS; ++slot) {
 		u16 gid = pon->gems[slot].gem_port_id;
@@ -390,6 +395,16 @@ void nnp_pon_clear_stale_data_hw(struct nnp_pon_ctx *pon)
 	memset(pon->echo_ring, 0, sizeof(pon->echo_ring));
 	memset(pon->echo_repl, 0, sizeof(pon->echo_repl));
 	spin_unlock_bh(&pon->echo_lock);
+}
+
+void nnp_pon_clear_stale_data_hw(struct nnp_pon_ctx *pon)
+{
+	nnp_pon_clear_stale_data_hw_impl(pon, true);
+}
+
+void nnp_pon_clear_stale_data_hw_keep_tconts(struct nnp_pon_ctx *pon)
+{
+	nnp_pon_clear_stale_data_hw_impl(pon, false);
 }
 
 static void nnp_pon_clk_enable(struct nnp_pon_ctx *pon)
@@ -1042,7 +1057,7 @@ static void nnp_pon_hw_set_profile(struct nnp_pon_ctx *pon,
 	u8 delim[8] = { 0xa5, 0x66, 0x79, 0xe0, 0xa5, 0x66, 0x79, 0xe0 };
 	unsigned int shift = prof_idx * 2U;
 	unsigned long flags;
-	u32 val, ctrl, base_off;
+	u32 ctrl, base_off;
 
 	if (!pon || !pon->pon_base || pream_len == 0U ||
 	    pream_len > 8U || delim_len > 8U)
@@ -1053,29 +1068,67 @@ static void nnp_pon_hw_set_profile(struct nnp_pon_ctx *pon,
 	memcpy(delim, &ds48[7], delim_len);
 	memcpy(pream, &ds48[17], pream_len);
 
-	spin_lock_irqsave(&pon->lock, flags);
-	memcpy(pon->pon_tag8, &ds48[25], 8U);
-	nnp_pon_ploam_set_credentials(&pon->ploam_fsm, pon->sn8,
-				      pon->regid36, pon->pon_tag8);
-	if (!pon->omci_sec.keys_valid && pon->ploam_fsm.keys_derived)
-		(void)nnp_pon_omci_sec_install_ik(
-			&pon->omci_sec, pon->ploam_fsm.pri_keys.omci_ik,
-			NNP_PON_IK_IMMEDIATE);
-	spin_unlock_irqrestore(&pon->lock, flags);
+	{
+		bool tag_changed;
 
-	val = readl(pon->pon_base + 0x59428U);
-	val &= ~(3U << shift);
-	val |= (1U | ((u32)fec_ind << 1)) << shift;
-	writel(val, pon->pon_base + 0x59428U);
+		spin_lock_irqsave(&pon->lock, flags);
+		tag_changed = !pon->pon_tag_valid ||
+			      memcmp(pon->pon_tag8, &ds48[25], 8U) != 0;
+		if (tag_changed || !pon->ploam_fsm.keys_derived) {
+			memcpy(pon->pon_tag8, &ds48[25], 8U);
+			pon->pon_tag_valid = true;
+			if (pon->custom_msk_active) {
+				nnp_pon_derive_keys_from_msk(
+					pon->custom_msk, pon->sn8,
+					pon->pon_tag8,
+					&pon->ploam_fsm.pri_keys);
+				pon->ploam_fsm.keys_derived = 1U;
+				pon->ploam_fsm.msk_locked = 1U;
+			} else {
+				nnp_pon_ploam_set_credentials(
+					&pon->ploam_fsm, pon->sn8,
+					pon->regid36, pon->pon_tag8);
+			}
+			(void)nnp_pon_omci_sec_install_ik(
+				&pon->omci_sec, pon->ploam_fsm.pri_keys.omci_ik,
+				NNP_PON_IK_IMMEDIATE);
+		} else if (!pon->omci_sec.keys_valid &&
+			   pon->ploam_fsm.keys_derived) {
+			(void)nnp_pon_omci_sec_install_ik(
+				&pon->omci_sec, pon->ploam_fsm.pri_keys.omci_ik,
+				NNP_PON_IK_IMMEDIATE);
+		}
+		spin_unlock_irqrestore(&pon->lock, flags);
+	}
 
-	ctrl = (pream_len & 0xfU) | ((u32)(delim_len & 0xfU) << 8) |
-	       ((u32)pream_rep << 16);
-	base_off = 0x59880U + (u32)prof_idx * 0x14U;
-	writel(ctrl, pon->pon_base + base_off + 0x00U);
-	writel(get_unaligned_be32(&pream[0]), pon->pon_base + base_off + 0x04U);
-	writel(get_unaligned_be32(&pream[4]), pon->pon_base + base_off + 0x08U);
-	writel(get_unaligned_be32(&delim[0]), pon->pon_base + base_off + 0x0cU);
-	writel(get_unaligned_be32(&delim[4]), pon->pon_base + base_off + 0x10U);
+	{
+		u32 p0 = get_unaligned_be32(&pream[0]);
+		u32 p1 = get_unaligned_be32(&pream[4]);
+		u32 d0 = get_unaligned_be32(&delim[0]);
+		u32 d1 = get_unaligned_be32(&delim[4]);
+		u32 cur_val, new_val;
+
+		ctrl = (pream_len & 0xfU) | ((u32)(delim_len & 0xfU) << 8) |
+		       ((u32)pream_rep << 16);
+		base_off = 0x59880U + (u32)prof_idx * 0x14U;
+		cur_val = readl(pon->pon_base + 0x59428U);
+		new_val = (cur_val & ~(3U << shift)) |
+			  ((1U | ((u32)fec_ind << 1)) << shift);
+
+		if (cur_val != new_val ||
+		    readl(pon->pon_base + base_off + 0x00U) != ctrl ||
+		    readl(pon->pon_base + base_off + 0x04U) != p0 ||
+		    readl(pon->pon_base + base_off + 0x08U) != p1 ||
+		    readl(pon->pon_base + base_off + 0x0cU) != d0 ||
+		    readl(pon->pon_base + base_off + 0x10U) != d1) {
+			writel(ctrl, pon->pon_base + base_off + 0x00U);
+			writel(p0, pon->pon_base + base_off + 0x04U);
+			writel(p1, pon->pon_base + base_off + 0x08U);
+			writel(d0, pon->pon_base + base_off + 0x0cU);
+			writel(d1, pon->pon_base + base_off + 0x10U);
+			writel(new_val, pon->pon_base + 0x59428U);
+		}
+	}
 }
 
 static void nnp_pon_hw_init_omci_fifo(struct nnp_pon_ctx *pon)
@@ -2269,13 +2322,16 @@ int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force)
 	spin_lock_irqsave(&pon->lock, flags);
 	pon->pon_mode = mode;
 	pon->core->pon_is_epon = nnp_pon_mode_is_epon(mode);
+	pon->custom_msk_active = false;
+	memzero_explicit(pon->custom_msk, sizeof(pon->custom_msk));
 	nnp_pon_ploam_fsm_init(&pon->ploam_fsm, mode);
 	nnp_pon_ploam_set_credentials(&pon->ploam_fsm, pon->sn8,
 				      pon->regid36, pon->pon_tag8);
 	nnp_pon_omci_sec_init(&pon->omci_sec, mode);
-	(void)nnp_pon_omci_sec_install_ik(&pon->omci_sec,
-					  pon->ploam_fsm.pri_keys.omci_ik,
-					  NNP_PON_IK_IMMEDIATE);
+	if (pon->pon_tag_valid)
+		(void)nnp_pon_omci_sec_install_ik(
+			&pon->omci_sec, pon->ploam_fsm.pri_keys.omci_ik,
+			NNP_PON_IK_IMMEDIATE);
 	pon->onu_state = nnp_pon_mode_is_epon(mode) ? 1U :
 			 pon->ploam_fsm.onu_state;
 	pon->onu_id = nnp_pon_mode_is_epon(mode) ? 0x3ffU :
@@ -4242,9 +4298,6 @@ static int nnp_pon_probe(struct platform_device *pdev)
 	nnp_pon_ploam_set_credentials(&pon->ploam_fsm, pon->sn8,
 				      pon->regid36, pon->pon_tag8);
 	nnp_pon_omci_sec_init(&pon->omci_sec, pon->pon_mode);
-	(void)nnp_pon_omci_sec_install_ik(&pon->omci_sec,
-					  pon->ploam_fsm.pri_keys.omci_ik,
-					  NNP_PON_IK_IMMEDIATE);
 
 	pon->keep_txp_gpio_mux =
 		of_property_read_bool(dev->of_node, "zte,keep-txp-gpio-mux");

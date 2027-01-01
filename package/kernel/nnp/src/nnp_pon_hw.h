@@ -242,6 +242,9 @@ struct nnp_pon_ctx {
 	u8   sn8[8];
 	u8   regid36[36];
 	u8   pon_tag8[8];
+	bool pon_tag_valid;
+	bool custom_msk_active;
+	u8   custom_msk[16];
 	struct nnp_pon_vlan_cfg vlan_cfg;
 
 	/* Active UAPI datapath flows (`ZTE_PON_IOC_SET_DATAPATH`) */
@@ -336,6 +339,7 @@ int nnp_pon_provision_gem(struct nnp_pon_ctx *pon, u16 gem_id,
 			   u8 tcont_idx, u8 prio_qid,
 			   bool ds_en, bool us_en, bool aes_en);
 void nnp_pon_clear_stale_data_hw(struct nnp_pon_ctx *pon);
+void nnp_pon_clear_stale_data_hw_keep_tconts(struct nnp_pon_ctx *pon);
 void nnp_pon_record_bcast_tx(struct nnp_priv *priv,
 			      const struct sk_buff *skb);
 bool nnp_pon_should_drop_bcast_echo(struct nnp_priv *priv,

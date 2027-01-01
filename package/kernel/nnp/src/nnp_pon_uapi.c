@@ -99,9 +99,12 @@ static int nnp_pon_lp_send_omci(struct nnp_pon_ctx *pon,
 		writel(get_unaligned_be32(&blk[12]), lp + 0x78U);
 	}
 
-	if (lp_mode == 3U)
+	if (lp_mode == 3U) {
 		gem_field = ((u32)(gem_id & 0xffffU)) << 16;
-	tx_ctrl = gem_field | BIT(16) | ((u32)wire_len & 0x7ffU);
+		tx_ctrl = gem_field | ((u32)wire_len & 0x7ffU);
+	} else {
+		tx_ctrl = BIT(16) | ((u32)wire_len & 0x7ffU);
+	}
 	writel(tx_ctrl, lp + 0x7cU);
 	for (i = 0; i < 600; ++i) {
 		if (readl(lp + 0x134U) != prev_all)
@@ -544,11 +547,14 @@ static int nnp_pon_apply_uapi_config(struct nnp_pon_ctx *pon,
 		memcpy(pon->regid_str, cfg->regid, sizeof(pon->regid_str) - 1U);
 		pon->regid_str[sizeof(pon->regid_str) - 1U] = '\0';
 		memcpy(pon->regid36, regid36, sizeof(pon->regid36));
+		pon->custom_msk_active = false;
+		memzero_explicit(pon->custom_msk, sizeof(pon->custom_msk));
 		nnp_pon_ploam_set_credentials(&pon->ploam_fsm, pon->sn8,
 					      pon->regid36, pon->pon_tag8);
-		(void)nnp_pon_omci_sec_install_ik(
-			&pon->omci_sec, pon->ploam_fsm.pri_keys.omci_ik,
-			NNP_PON_IK_IMMEDIATE);
+		if (pon->pon_tag_valid)
+			(void)nnp_pon_omci_sec_install_ik(
+				&pon->omci_sec, pon->ploam_fsm.pri_keys.omci_ik,
+				NNP_PON_IK_IMMEDIATE);
 		spin_unlock_irqrestore(&pon->lock, flags);
 	}
 
@@ -556,7 +562,10 @@ static int nnp_pon_apply_uapi_config(struct nnp_pon_ctx *pon,
 		if (cfg->omci_ik_mode > ZTE_PON_IK_AFTER_TWO_TX)
 			return -EINVAL;
 		spin_lock_irqsave(&pon->lock, flags);
-		pon->omci_tx_mode = cfg->omci_tx_mode;
+		if (pon->omci_tx_mode != cfg->omci_tx_mode) {
+			pon->omci_tx_mode = cfg->omci_tx_mode;
+			pon->active_tx_path = 0U;
+		}
 		pon->omci_ik_mode = cfg->omci_ik_mode;
 		spin_unlock_irqrestore(&pon->lock, flags);
 	}
@@ -690,7 +699,7 @@ static int nnp_pon_apply_uapi_datapath(struct nnp_pon_ctx *pon,
 	}
 
 	if (dp->count == 0U) {
-		nnp_pon_clear_stale_data_hw(pon);
+		nnp_pon_clear_stale_data_hw_keep_tconts(pon);
 	} else {
 		for (slot = 0U; slot < NNP_PON_MAX_GEMS; ++slot) {
 			u16 gid = pon->gems[slot].gem_port_id;
@@ -935,6 +944,8 @@ static long nnp_pon_chr_ioctl(struct file *file, unsigned int cmd,
 		}
 		mutex_lock(&pon->cfg_lock);
 		spin_lock_irqsave(&pon->lock, flags);
+		memcpy(pon->custom_msk, msk.msk, sizeof(pon->custom_msk));
+		pon->custom_msk_active = true;
 		nnp_pon_derive_keys_from_msk(msk.msk, pon->sn8,
 					     pon->pon_tag8, dk);
 		pon->ploam_fsm.pri_keys = *dk;
