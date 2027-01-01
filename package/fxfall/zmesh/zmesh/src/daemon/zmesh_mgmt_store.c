@@ -1141,11 +1141,20 @@ zmesh_err_t zmesh_mgmt_reload_file(struct zmesh_mgmt_ctx *ctx, const char *path)
 	FILE *fp;
 	long fsz;
 	char *buf;
-	size_t n;
+	char source[sizeof(ctx->ac_json_path)];
+	size_t n, path_len;
 	zmesh_err_t rc;
 
 	if (!ctx || !path || !path[0])
 		return ZMESH_ERR_INVAL;
+	/* Reconcile passes ctx->ac_json_path itself. Keep the source with
+	 * its active generation until the replacement is fully validated. */
+	path_len = strlen(path);
+	if (path_len >= sizeof(source)) {
+		(void)snprintf(ctx->last_error, sizeof(ctx->last_error), "AC path too long");
+		return ZMESH_ERR_INVAL;
+	}
+	memcpy(source, path, path_len + 1U);
 	fp = fopen(path, "rb");
 	if (!fp) {
 		(void)snprintf(ctx->last_error, sizeof(ctx->last_error),
@@ -1168,8 +1177,14 @@ zmesh_err_t zmesh_mgmt_reload_file(struct zmesh_mgmt_ctx *ctx, const char *path)
 	fclose(fp);
 	buf[n] = '\0';
 
-	(void)snprintf(ctx->ac_json_path, sizeof(ctx->ac_json_path), "%s", path);
-	rc = zmesh_mgmt_reload_json(ctx, buf, n);
+	if (n != (size_t)fsz) {
+		(void)snprintf(ctx->last_error, sizeof(ctx->last_error), "short AC file read");
+		rc = ZMESH_ERR_IO;
+	} else {
+		rc = zmesh_mgmt_reload_json(ctx, buf, n);
+		if (rc == ZMESH_OK)
+			memcpy(ctx->ac_json_path, source, path_len + 1U);
+	}
 	zmesh_wipe_secret(buf, (size_t)fsz + 1U);
 	free(buf);
 	return rc;

@@ -2060,22 +2060,41 @@ ZMESH_NOINLINE
 static void rpc_handle_ac_reconcile(struct zmeshd_state *st, const char *req,
 				    char *resp, size_t resp_sz)
 {
+	struct zmesh_jspan request = { req, strlen(req) }, params, mac;
 	bool reload = false, force = false;
 	char mac_s[24] = "";
 	uint8_t filter_mac[6];
 	bool has_filter = false;
+	const char *error = NULL;
 	uint64_t now_ms;
 
-	(void)json_get_bool(req, "reload", &reload);
-	(void)json_get_bool(req, "force", &force);
-	if (json_get_str(req, "al_mac", mac_s, sizeof(mac_s)) && mac_s[0])
-		has_filter = zmesh_parse_mac(mac_s, filter_mac);
+	if (!zmesh_json_obj_find(request, "params", &params))
+		params = request;
+	(void)zmesh_json_get_bool(params, "reload", &reload);
+	(void)zmesh_json_get_bool(params, "force", &force);
+	/* The CLI sends "" for an unfiltered request. A malformed filter
+	 * must never turn a targeted force into a broadcast. */
+	if (zmesh_json_obj_find(params, "al_mac", &mac)) {
+		if (!zmesh_json_span_str(mac, mac_s, sizeof(mac_s)) ||
+		    (mac_s[0] && !zmesh_parse_mac(mac_s, filter_mac)))
+			error = "invalid_al_mac";
+		else
+			has_filter = mac_s[0] != '\0';
+	}
 
-	if (reload && st->mgmt) {
-		const char *p = st->mgmt->ac_json_path[0] ?
+	if (!error && reload) {
+		const char *p = st->mgmt && st->mgmt->ac_json_path[0] ?
 				st->mgmt->ac_json_path : st->conf_path;
-		if (p[0])
-			(void)zmesh_mgmt_reload_file(st->mgmt, p);
+		if (zmesh_mgmt_reload_file(st->mgmt, p) != ZMESH_OK)
+			error = "reload_failed";
+	}
+	if (error) {
+		/* A rejected request is a valid RPC response. Do not dispatch
+		 * the previous generation or trigger a transport fallback. */
+		(void)snprintf(resp, resp_sz,
+			       "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":false,\"error\":\"%s\"}}\n",
+			       error);
+		return;
 	}
 	now_ms = zmesh_mono_ms();
 	if (force && (!has_filter || !zmesh_mac_is_zero(filter_mac)))

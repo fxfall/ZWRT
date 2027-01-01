@@ -835,6 +835,190 @@ static void test_local_apply_ack(void)
 	printf("[PASS] Local AC apply acknowledgment, retries, reload and removal\n");
 }
 
+static void test_local_tagged_vap_subnet(void)
+{
+	const char cfg[] = "{\"bridge\":\"br-profiles\",\"profiles\":[{\"id\":\"guest20\","
+			   "\"ssid\":\"Guest-V20\",\"enabled\":true,\"vlan_id\":20,"
+			   "\"encryption\":\"psk2\",\"passphrase\":\"GuestPass12\"}]}";
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	struct zmesh_node_plan *plan;
+	struct zmesh_node_ir *nd;
+	struct zmesh_dom_shadow *ds;
+	struct zmesh_wlan_profile *p;
+	char dir[] = "/tmp/zmesh-subnet-XXXXXX", path[192];
+	uint32_t remote[ZMESH_DOM_COUNT], disabled, sent, wanted;
+	pid_t child;
+
+	assert(st && st->mgmt);
+	assert(zmesh_mgmt_reload_json(st->mgmt, cfg, strlen(cfg)) == ZMESH_OK);
+	st->bridge[0] = '\0';
+	p = &st->mgmt->active->profiles[0];
+	ds = &st->mgmt->local_dom[ZMESH_DOM_VAP_PLAN];
+	plan = &st->ac_plan_scratch;
+	nd = &st->nodes[0];
+	nd->al_mac[0] = 0x02U;
+	nd->role = ZMESH_ROLE_AGENT;
+	nd->backhaul = ZMESH_LINK_WIRED;
+	(void)snprintf(nd->proto_id, sizeof(nd->proto_id), "zmesh_ext");
+	zmesh_reconcile_build_node_plan(st, nd, ZMESH_EXT_CAP_AC_VAP_VLAN, plan);
+	assert(plan->vap_count == 1U && plan->vaps[0].vlan_id == 20U);
+	memcpy(remote, plan->hashes, sizeof(remote));
+
+	/* The CIDR is inert until the controller owns the subnet. */
+	zmesh_reconcile_tick(st, 1000U);
+	disabled = ds->desired_hash;
+	assert(disabled && !plan->pvlan_count && !plan->hashes[ZMESH_DOM_PORT_VLAN]);
+	(void)snprintf(p->subnet_cidr, sizeof(p->subnet_cidr), "192.168.20.1/24");
+	zmesh_reconcile_tick(st, 2000U);
+	assert(ds->desired_hash == disabled);
+	p->auto_subnet = true;
+	zmesh_reconcile_build_node_plan(st, NULL, 0U, plan);
+	assert(plan->hashes[ZMESH_DOM_VAP_PLAN] != disabled);
+
+	/* The first child's success cannot acknowledge a newer CIDR. */
+	assert(mkdtemp(dir));
+	(void)snprintf(path, sizeof(path), "%s/local_effective_plan.json", dir);
+	(void)snprintf(st->run_dir, sizeof(st->run_dir), "%s", dir);
+	st->start_local_apply = start_local_child;
+	st->allow_local_wifi_exec = true;
+	zmesh_reconcile_tick(st, 3000U);
+	child = st->local_apply.pid;
+	sent = ds->desired_hash;
+	assert(child > 0 && sent != disabled && ds->state == ZMESH_SYNC_INFLIGHT);
+	(void)snprintf(p->subnet_cidr, sizeof(p->subnet_cidr), "192.168.21.1/24");
+	zmesh_reconcile_tick(st, 4000U);
+	wanted = ds->desired_hash;
+	assert(wanted != sent && st->local_apply.pid == child && ds->state == ZMESH_SYNC_PENDING);
+	finish_local_child(st, 0U);
+	assert(ds->pushed_hash == sent && ds->desired_hash == wanted && ds->state == ZMESH_SYNC_PENDING);
+	zmesh_reconcile_tick(st, 5000U);
+	finish_local_child(st, 0U);
+	assert(ds->pushed_hash == wanted && ds->state == ZMESH_SYNC_APPLIED);
+	zmesh_reconcile_tick(st, 6000U);
+	assert(!st->local_apply.pid);
+	assert(unlink(path) == 0 && rmdir(dir) == 0);
+
+	/* No port rules: the tagged VAP still determines the local bridge VLANs. */
+	st->mgmt->active->mgmt_vlan = 10U;
+	zmesh_reconcile_build_node_plan(st, NULL, 0U, plan);
+	assert(plan->hashes[ZMESH_DOM_VAP_PLAN] != wanted && !plan->hashes[ZMESH_DOM_PORT_VLAN]);
+	wanted = plan->hashes[ZMESH_DOM_VAP_PLAN];
+	(void)snprintf(st->mgmt->active->bridge, sizeof(st->mgmt->active->bridge), "br-alt");
+	zmesh_reconcile_build_node_plan(st, NULL, 0U, plan);
+	assert(plan->hashes[ZMESH_DOM_VAP_PLAN] != wanted);
+	wanted = plan->hashes[ZMESH_DOM_VAP_PLAN];
+	(void)snprintf(st->bridge, sizeof(st->bridge), "br-runtime");
+	zmesh_reconcile_build_node_plan(st, NULL, 0U, plan);
+	assert(plan->hashes[ZMESH_DOM_VAP_PLAN] != wanted);
+	wanted = plan->hashes[ZMESH_DOM_VAP_PLAN];
+	(void)snprintf(st->mgmt->active->bridge, sizeof(st->mgmt->active->bridge), "br-unused");
+	zmesh_reconcile_build_node_plan(st, NULL, 0U, plan);
+	assert(plan->hashes[ZMESH_DOM_VAP_PLAN] == wanted);
+	zmesh_reconcile_build_node_plan(st, nd, ZMESH_EXT_CAP_AC_VAP_VLAN, plan);
+	assert(memcmp(remote, plan->hashes, sizeof(remote)) == 0);
+
+	p->vlan_id = 0U;
+	zmesh_reconcile_build_node_plan(st, NULL, 0U, plan);
+	wanted = plan->hashes[ZMESH_DOM_VAP_PLAN];
+	p->auto_subnet = false;
+	st->mgmt->active->mgmt_vlan = 1U;
+	st->bridge[0] = '\0';
+	zmesh_reconcile_build_node_plan(st, NULL, 0U, plan);
+	assert(plan->hashes[ZMESH_DOM_VAP_PLAN] == wanted);
+	zmeshd_state_free(st);
+	printf("[PASS] Local tagged VAP subnet changes, in-flight apply and domain isolation\n");
+}
+
+static void write_reconcile_config(const char *path, const char *json)
+{
+	FILE *fp = fopen(path, "wb");
+
+	assert(fp && fputs(json, fp) >= 0);
+	assert(fclose(fp) == 0);
+}
+
+static void test_reconcile_reload(void)
+{
+	test_local_tagged_vap_subnet();
+	static const char reload[] =
+		"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.ac.reconcile\","
+		"\"params\":{\"reload\":true,\"force\":true,\"al_mac\":\"\"}}";
+	static const char first[] = "{\"profiles\":[{\"id\":\"main\",\"ssid\":\"First\"}]}";
+	static const char second[] = "{\"profiles\":[{\"id\":\"main\",\"ssid\":\"Second\"}]}";
+	const uint8_t target[6] = { 2, 0, 0, 0, 0, 1 };
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	struct zmesh_dom_shadow *ds;
+	struct zmesh_node_shadow *sh;
+	char dir[] = "/tmp/zmesh-reload-XXXXXX", ac[96], resp[192];
+	uint32_t generation, pushed;
+
+	assert(st && st->mgmt && mkdtemp(dir));
+	(void)snprintf(st->conf_path, sizeof(st->conf_path), "%s/zmeshd.json", dir);
+	(void)snprintf(ac, sizeof(ac), "%s/desired_ac.json", dir);
+	ds = &st->mgmt->local_dom[ZMESH_DOM_VAP_PLAN];
+
+	/* No dedicated source yet. A legacy config with no WLANs is valid. */
+	write_reconcile_config(st->conf_path, "{}");
+	handle_rpc(st, reload, resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true") && st->mgmt->active && !st->mgmt->active->profile_count);
+	assert(strcmp(st->mgmt->ac_json_path, st->conf_path) == 0);
+
+	/* Startup discovers the sibling. Repeated RPCs must keep using it. */
+	write_reconcile_config(ac, first);
+	assert(load_json_config(st, st->conf_path));
+	assert(strcmp(st->mgmt->ac_json_path, ac) == 0);
+	handle_rpc(st, reload, resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true") && strcmp(st->mgmt->ac_json_path, ac) == 0);
+	write_reconcile_config(ac, second);
+	handle_rpc(st, reload, resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true") && st->mgmt->active->profile_count == 1U);
+	assert(strcmp(st->mgmt->active->profiles[0].ssid, "Second") == 0);
+	generation = st->mgmt->active->generation;
+	pushed = ds->pushed_hash;
+	assert(pushed && ds->state == ZMESH_SYNC_APPLIED);
+
+	/* Rejection must precede reload, force and even a normal tick. */
+	sh = zmesh_mgmt_get_shadow(st->mgmt, target, true);
+	assert(sh);
+	sh->dom[ZMESH_DOM_VAP_PLAN].pushed_hash = pushed;
+	ds->state = ZMESH_SYNC_PENDING;
+	ds->retry_count = 2U;
+	handle_rpc(st, "{\"method\":\"zmesh.ac.reconcile\",\"params\":{"
+		       "\"reload\":true,\"force\":true,\"al_mac\":\"--mac\"}}", resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":false") && strstr(resp, "invalid_al_mac"));
+	assert(st->mgmt->active->generation == generation && ds->retry_count == 2U);
+
+	write_reconcile_config(st->conf_path, "{");
+	assert(zmesh_mgmt_reload_file(st->mgmt, st->conf_path) == ZMESH_ERR_PARSE);
+	assert(strcmp(st->mgmt->ac_json_path, ac) == 0);
+	write_reconcile_config(st->conf_path, "{}");
+	write_reconcile_config(ac, "{");
+	handle_rpc(st, reload, resp, sizeof(resp));
+	assert(strstr(resp, "\"result\":{\"ok\":false") && strstr(resp, "reload_failed"));
+	assert(!strstr(resp, dir) && !st->local_apply.force && ds->state == ZMESH_SYNC_PENDING);
+	assert(unlink(ac) == 0);
+	handle_rpc(st, reload, resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":false") && strstr(resp, "reload_failed"));
+	assert(st->mgmt->active->generation == generation && strcmp(st->mgmt->ac_json_path, ac) == 0);
+	assert(ds->retry_count == 2U && ds->pushed_hash == pushed);
+	assert(sh->dom[ZMESH_DOM_VAP_PLAN].pushed_hash == pushed);
+
+	/* A valid filter still forces just its target. */
+	ds->next_retry_ms = UINT64_MAX;
+	handle_rpc(st, "{\"method\":\"zmesh.ac.reconcile\",\"params\":{"
+		       "\"force\":true,\"al_mac\":\"02:00:00:00:00:01\"}}", resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true") && !sh->dom[ZMESH_DOM_VAP_PLAN].pushed_hash);
+	assert(ds->retry_count == 2U);
+
+	write_reconcile_config(ac, "{\"profiles\":[]}");
+	handle_rpc(st, reload, resp, sizeof(resp));
+	assert(strstr(resp, "\"ok\":true") && st->mgmt->active->generation == generation + 1U);
+	assert(!ds->pushed_hash && ds->state == ZMESH_SYNC_IDLE);
+	assert(unlink(ac) == 0 && unlink(st->conf_path) == 0 && rmdir(dir) == 0);
+	zmeshd_state_free(st);
+	printf("[PASS] Reconcile reload source, rejection, filtering and empty profiles\n");
+}
+
 int main(void)
 {
 	test_m1_a1_json_depth_and_jbuf_truncation();
@@ -845,6 +1029,7 @@ int main(void)
 	test_m2_offline_preprovision_and_domain_isolation();
 	test_m2_budget_degradation_and_local_plan();
 	test_local_apply_ack();
+	test_reconcile_reload();
 	printf("=== ALL M1 + M2 AC STORE & 6-DOMAIN RECONCILER COUNTER-PROOF TESTS PASSED ===\n");
 	return 0;
 }

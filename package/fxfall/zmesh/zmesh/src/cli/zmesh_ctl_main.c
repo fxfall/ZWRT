@@ -110,8 +110,8 @@ static int dispatch_ac_subcmd(const char *sock, int argc, char **argv, int sub_i
 	}
 	if (strcmp(sub, "reconcile") == 0) {
 		bool reload = false, force = false;
-		const char *mac = "";
-		char emac[48];
+		const char *mac = NULL;
+		uint8_t parsed[6];
 		int k;
 
 		for (k = sub_idx + 1; k < argc; ++k) {
@@ -119,14 +119,21 @@ static int dispatch_ac_subcmd(const char *sock, int argc, char **argv, int sub_i
 				reload = true;
 			else if (strcmp(argv[k], "--force") == 0)
 				force = true;
-			else if (!mac[0])
+			else {
+				if (strcmp(argv[k], "--mac") == 0)
+					++k;
+				if (mac || k >= argc || strlen(argv[k]) != 17U ||
+				    !zmesh_parse_mac(argv[k], parsed)) {
+					fprintf(stderr, "zmesh-ctl: reconcile expects one optional AL_MAC\n");
+					return 1;
+				}
 				mac = argv[k];
+			}
 		}
-		zmesh_json_escape(emac, sizeof(emac), mac);
 		(void)snprintf(req, req_sz,
 			       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.ac.reconcile\","
 			       "\"params\":{\"reload\":%s,\"force\":%s,\"al_mac\":\"%s\"}}\n",
-			       reload ? "true" : "false", force ? "true" : "false", emac);
+			       reload ? "true" : "false", force ? "true" : "false", mac ? mac : "");
 		return send_rpc(sock, req);
 	}
 	if (strcmp(sub, "rrm-plan") == 0) {
@@ -210,7 +217,7 @@ int main(int argc, char **argv)
 	if (argi >= argc || strcmp(argv[argi], "--help") == 0) {
 		printf("Usage: zmesh-ctl [--sock PATH] "
 		       "<status|dashboard|roam-status|modules|reload-modules|nodes|"
-		       "ac-overview|reconcile [--reload] [--force] [AL_MAC]|"
+		       "ac-overview|reconcile [--reload] [--force] [[--mac] AL_MAC]|"
 		       "rrm-plan [--dfs] [--apply]|poe <status|on|off|cycle> <TARGET> [PORT]|"
 		       "wids [list|ack <BSSID|all>]|unbind <AL_MAC>|"
 		       "ac <overview|reconcile|rrm-plan|poe-cycle|poe|wids>|"

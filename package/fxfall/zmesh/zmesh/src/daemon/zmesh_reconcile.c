@@ -374,6 +374,14 @@ void zmesh_reconcile_build_node_plan(const struct zmeshd_state *st,
 			crc = crc32_str(crc, p->passphrase);
 			crc = crc32_u8(crc, p->akm_mask);
 			crc = crc32_u16(crc, ev->vlan_id);
+			/* Local tagged VAPs build bridge VLANs even without port rules. */
+			if (!nd && ev->vlan_id >= 2U) {
+				crc = crc32_str(crc, st->bridge[0] ? st->bridge : ac->bridge);
+				crc = crc32_u16(crc, ac->mgmt_vlan);
+				crc = crc32_u8(crc, p->auto_subnet ? 1U : 0U);
+				if (p->auto_subnet)
+					crc = crc32_str(crc, p->subnet_cidr);
+			}
 			crc = crc32_u8(crc, p->band_mask);
 			if (!nd || owrt)
 				crc = crc32_u8(crc, p->bss_kind);
