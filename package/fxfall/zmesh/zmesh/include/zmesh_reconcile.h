@@ -78,6 +78,10 @@ bool zmesh_reconcile_write_local_plan(struct zmeshd_state *st,
 				      char *path_out,
 				      size_t path_sz);
 
+/* Called by the daemon's child reaper for the tracked local apply only. */
+void zmesh_reconcile_local_done(struct zmeshd_state *st, const char *error,
+				uint64_t now_ms);
+
 /*
  * Periodic 500ms reconciliation tick:
  *  1. Reconciles local controller Effective Plan (`apply-local-ac` non-blocking).
@@ -92,7 +96,8 @@ void zmesh_reconcile_tick(struct zmeshd_state *st, uint64_t now_ms);
 
 /*
  * Force immediate re-push across all domains (or a single node when
- * @opt_al_mac is non-NULL), clearing `pushed_hash` & `REJECTED` latches.
+ * @opt_al_mac is nonzero). Preserve the local confirmed hashes until
+ * the asynchronous application succeeds.
  */
 void zmesh_reconcile_force(struct zmeshd_state *st,
 			   const uint8_t *opt_al_mac,

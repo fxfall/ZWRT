@@ -678,6 +678,163 @@ static void test_m2_budget_degradation_and_local_plan(void)
 	printf("[PASS] M2-Budget/Degrade: budget=2/tick, proto/backhaul Tagged VAP stripping & local plan JSON verified\n");
 }
 
+/* Delay a real child's exit until the test releases it. The daemon must
+ * return to its loop and reap only the matching PID as the apply result. */
+static int local_ack;
+static bool fail_start;
+
+static pid_t start_local_child(const char *path)
+{
+	int fds[2];
+	pid_t child;
+
+	assert(access(path, R_OK) == 0);
+	if (fail_start)
+		return -1;
+	assert(pipe(fds) == 0);
+	child = fork();
+	assert(child >= 0);
+	if (child == 0) {
+		unsigned char result;
+		ssize_t n;
+
+		close(fds[1]);
+		do {
+			n = read(fds[0], &result, 1U);
+		} while (n < 0 && errno == EINTR);
+		_exit(n == 1 ? result : 126);
+	}
+	close(fds[0]);
+	local_ack = fds[1];
+	return child;
+}
+
+static void finish_local_child(struct zmeshd_state *st, unsigned char result)
+{
+	unsigned int i;
+
+	assert(st->local_apply.pid > 0);
+	assert(write(local_ack, &result, 1U) == 1);
+	close(local_ack);
+	for (i = 0U; i < 2000U && st->local_apply.pid > 0; ++i) {
+		reap_roam_hooks(st);
+		if (st->local_apply.pid > 0)
+			(void)poll(NULL, 0, 1);
+	}
+	assert(st->local_apply.pid == 0);
+}
+
+static void test_local_apply_ack(void)
+{
+	const char first[] = "{\"profiles\":[{\"id\":\"main\",\"ssid\":\"First\"}]}";
+	const char second[] = "{\"profiles\":[{\"id\":\"main\",\"ssid\":\"Second\"}]}";
+	const char empty[] = "{\"profiles\":[]}";
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	struct zmesh_dom_shadow *ds;
+	char dir[] = "/tmp/zmesh-ack-XXXXXX", path[192], resp[256];
+	uint32_t a, b;
+	pid_t current, other;
+	unsigned int i;
+	struct stat before, after;
+
+	assert(st && st->mgmt && mkdtemp(dir));
+	ds = &st->mgmt->local_dom[ZMESH_DOM_VAP_PLAN];
+	(void)snprintf(path, sizeof(path), "%s/local_effective_plan.json", dir);
+	(void)snprintf(st->run_dir, sizeof(st->run_dir), "%s", dir);
+	st->start_local_apply = start_local_child;
+	assert(zmesh_mgmt_reload_json(st->mgmt, first, strlen(first)) == ZMESH_OK);
+	zmesh_reconcile_tick(st, 1000U);
+	a = ds->desired_hash;
+	assert(a && ds->pushed_hash == a && ds->state == ZMESH_SYNC_APPLIED);
+	assert(!st->local_apply.pid && access(path, F_OK) != 0);
+
+	/* Write and spawn failures keep the last successful hash. */
+	st->allow_local_wifi_exec = true;
+	assert(zmesh_mgmt_reload_json(st->mgmt, second, strlen(second)) == ZMESH_OK);
+	(void)snprintf(st->run_dir, sizeof(st->run_dir), "%s/missing/sub", dir);
+	zmesh_reconcile_tick(st, 2000U);
+	b = ds->desired_hash;
+	assert(b && b != a && ds->pushed_hash == a && ds->state == ZMESH_SYNC_PENDING);
+	assert(ds->next_retry_ms == 4000U && ds->retry_count == 1U);
+	assert(strcmp(ds->detail, "plan_write_failed") == 0);
+	(void)snprintf(st->run_dir, sizeof(st->run_dir), "%s", dir);
+	zmesh_reconcile_tick(st, 3999U);
+	assert(!st->local_apply.pid && access(path, F_OK) != 0);
+	fail_start = true;
+	zmesh_reconcile_tick(st, 4000U);
+	assert(!st->local_apply.pid && ds->retry_count == 2U && ds->next_retry_ms == 9000U);
+	assert(ds->pushed_hash == a && strcmp(ds->detail, "apply_start_failed") == 0);
+	fail_start = false;
+
+	/* The same request coalesces; another child cannot acknowledge it. */
+	zmesh_reconcile_tick(st, 9000U);
+	current = st->local_apply.pid;
+	assert(current > 0 && ds->state == ZMESH_SYNC_INFLIGHT && ds->pushed_hash == a);
+	assert(stat(path, &before) == 0);
+	other = fork();
+	assert(other >= 0);
+	if (!other)
+		_exit(0);
+	st->hook_pids[0] = other;
+	for (i = 0U; i < 2000U && st->hook_pids[0]; ++i) {
+		reap_roam_hooks(st);
+		(void)poll(NULL, 0, 1);
+	}
+	assert(!st->hook_pids[0] && st->local_apply.pid == current);
+	assert(zmesh_mgmt_reload_json(st->mgmt, second, strlen(second)) == ZMESH_OK);
+	zmesh_reconcile_tick(st, 10000U);
+	assert(st->local_apply.pid == current && ds->state == ZMESH_SYNC_INFLIGHT);
+	assert(!zmesh_reconcile_write_local_plan(st, NULL, 0U));
+	assert(stat(path, &after) == 0 && after.st_ino == before.st_ino);
+	finish_local_child(st, 1U);
+	assert(ds->state == ZMESH_SYNC_PENDING && ds->pushed_hash == a);
+	assert(strcmp(ds->detail, "apply_failed") == 0 && ds->retry_count == 3U);
+	zmesh_reconcile_tick(st, ds->next_retry_ms - 1U);
+	assert(!st->local_apply.pid);
+
+	/* Reload during apply, including a zero-hash removal. */
+	zmesh_reconcile_tick(st, ds->next_retry_ms);
+	current = st->local_apply.pid;
+	assert(current > 0 && stat(path, &before) == 0);
+	assert(zmesh_mgmt_reload_json(st->mgmt, empty, strlen(empty)) == ZMESH_OK);
+	zmesh_reconcile_tick(st, zmesh_mono_ms());
+	assert(st->local_apply.pid == current && !ds->desired_hash && ds->state == ZMESH_SYNC_PENDING);
+	assert(stat(path, &after) == 0 && after.st_ino == before.st_ino);
+	finish_local_child(st, 0U);
+	assert(ds->pushed_hash == b && !ds->desired_hash && ds->state == ZMESH_SYNC_PENDING);
+	zmesh_reconcile_tick(st, zmesh_mono_ms());
+	finish_local_child(st, 127U);
+	assert(ds->pushed_hash == b && ds->retry_count == 1U && ds->state == ZMESH_SYNC_PENDING);
+	assert(strcmp(ds->detail, "apply_exec_failed") == 0);
+	zmesh_reconcile_force(st, NULL, zmesh_mono_ms());
+	zmesh_reconcile_tick(st, zmesh_mono_ms());
+	assert(ds->pushed_hash == b && ds->state == ZMESH_SYNC_INFLIGHT);
+	finish_local_child(st, 0U);
+	assert(!ds->pushed_hash && ds->state == ZMESH_SYNC_IDLE && !ds->detail[0]);
+
+	/* Force while busy schedules one more pass, even for identical hashes. */
+	assert(zmesh_mgmt_reload_json(st->mgmt, first, strlen(first)) == ZMESH_OK);
+	zmesh_reconcile_tick(st, zmesh_mono_ms());
+	current = st->local_apply.pid;
+	assert(current > 0);
+	handle_rpc(st, "{\"method\":\"zmesh.ac.reconcile\",\"params\":{\"force\":true}}",
+		   resp, sizeof(resp));
+	assert(st->local_apply.pid == current && st->local_apply.force);
+	finish_local_child(st, 0U);
+	assert(ds->pushed_hash == a && ds->state == ZMESH_SYNC_PENDING);
+	zmesh_reconcile_tick(st, zmesh_mono_ms());
+	finish_local_child(st, 1U);
+	assert(ds->pushed_hash == a && ds->state == ZMESH_SYNC_PENDING);
+	zmesh_reconcile_tick(st, ds->next_retry_ms);
+	finish_local_child(st, 0U);
+	assert(ds->pushed_hash == a && ds->state == ZMESH_SYNC_APPLIED && !ds->detail[0]);
+	zmesh_reconcile_tick(st, zmesh_mono_ms());
+	assert(!st->local_apply.pid);
+	assert(unlink(path) == 0 && rmdir(dir) == 0);
+	zmeshd_state_free(st);
+	printf("[PASS] Local AC apply acknowledgment, retries, reload and removal\n");
+}
+
 int main(void)
 {
 	test_m1_a1_json_depth_and_jbuf_truncation();
@@ -687,6 +844,7 @@ int main(void)
 	test_m2_a1_dfs_txpower_clamp_1000_ticks();
 	test_m2_offline_preprovision_and_domain_isolation();
 	test_m2_budget_degradation_and_local_plan();
+	test_local_apply_ack();
 	printf("=== ALL M1 + M2 AC STORE & 6-DOMAIN RECONCILER COUNTER-PROOF TESTS PASSED ===\n");
 	return 0;
 }

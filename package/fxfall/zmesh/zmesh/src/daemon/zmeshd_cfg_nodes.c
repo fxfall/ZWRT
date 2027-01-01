@@ -1629,14 +1629,26 @@ ZMESHD_FUNC void reap_roam_hooks(struct zmeshd_state *st)
 
 	if (!st)
 		return;
-	/* Reap all exited children (roam.d hooks and async sync-local-wifi) */
+	/* Roam hooks and sync-local-wifi do not acknowledge an AC plan. */
 	while ((r = waitpid(-1, &status, WNOHANG)) > 0) {
+		if (r == st->local_apply.pid) {
+			const char *error = NULL;
+
+			if (!WIFEXITED(status))
+				error = "apply_interrupted";
+			else if (WEXITSTATUS(status) != 0)
+				error = WEXITSTATUS(status) == 127 ? "apply_exec_failed" : "apply_failed";
+			zmesh_reconcile_local_done(st, error, zmesh_mono_ms());
+			continue;
+		}
 		for (i = 0U; i < ZMESH_MAX_HOOK_PROCS; ++i) {
 			if (st->hook_pids[i] == r)
 				st->hook_pids[i] = 0;
 		}
 	}
 	if (r < 0 && errno == ECHILD) {
+		if (st->local_apply.pid > 0)
+			zmesh_reconcile_local_done(st, "apply_status_lost", zmesh_mono_ms());
 		for (i = 0U; i < ZMESH_MAX_HOOK_PROCS; ++i)
 			st->hook_pids[i] = 0;
 	}

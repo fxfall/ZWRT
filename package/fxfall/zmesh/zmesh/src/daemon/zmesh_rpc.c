@@ -2064,7 +2064,7 @@ static void rpc_handle_ac_reconcile(struct zmeshd_state *st, const char *req,
 	char mac_s[24] = "";
 	uint8_t filter_mac[6];
 	bool has_filter = false;
-	size_t i, d;
+	uint64_t now_ms;
 
 	(void)json_get_bool(req, "reload", &reload);
 	(void)json_get_bool(req, "force", &force);
@@ -2077,32 +2077,10 @@ static void rpc_handle_ac_reconcile(struct zmeshd_state *st, const char *req,
 		if (p[0])
 			(void)zmesh_mgmt_reload_file(st->mgmt, p);
 	}
-	if (force && st->mgmt) {
-		if (!has_filter) {
-			for (d = 0U; d < (size_t)ZMESH_DOM_COUNT; ++d) {
-				st->mgmt->local_dom[d].pushed_hash = 0U;
-				st->mgmt->local_dom[d].retry_count = 0U;
-				st->mgmt->local_dom[d].next_retry_ms = 0ULL;
-				if (st->mgmt->local_dom[d].state == ZMESH_SYNC_REJECTED)
-					st->mgmt->local_dom[d].state = ZMESH_SYNC_PENDING;
-			}
-		}
-		for (i = 0U; i < ZMESH_AC_MAX_NODES; ++i) {
-			struct zmesh_node_shadow *sh = &st->mgmt->shadows[i];
-			if (!sh->used)
-				continue;
-			if (has_filter && memcmp(sh->al_mac, filter_mac, 6U) != 0)
-				continue;
-			for (d = 0U; d < (size_t)ZMESH_DOM_COUNT; ++d) {
-				sh->dom[d].pushed_hash = 0U;
-				sh->dom[d].retry_count = 0U;
-				sh->dom[d].next_retry_ms = 0ULL;
-				if (sh->dom[d].state == ZMESH_SYNC_REJECTED)
-					sh->dom[d].state = ZMESH_SYNC_PENDING;
-			}
-		}
-	}
-	zmesh_reconcile_tick(st, zmesh_mono_ms());
+	now_ms = zmesh_mono_ms();
+	if (force && (!has_filter || !zmesh_mac_is_zero(filter_mac)))
+		zmesh_reconcile_force(st, has_filter ? filter_mac : NULL, now_ms);
+	zmesh_reconcile_tick(st, now_ms);
 	(void)snprintf(resp, resp_sz,
 		       "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"generation\":%u}}\n",
 		       (unsigned)((st->mgmt && st->mgmt->active) ?

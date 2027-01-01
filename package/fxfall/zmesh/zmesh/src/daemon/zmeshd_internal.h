@@ -323,6 +323,12 @@ struct zmeshd_state {
 	/* Enterprise AC v3.1 store, 6-domain reconciler scratch & off-stack poll buffers */
 	struct zmesh_mgmt_ctx             *mgmt;
 	struct zmesh_node_plan             ac_plan_scratch;
+	/* Never retain pointers into the reloadable store or shared plan scratch. */
+	struct {
+		pid_t    pid;
+		uint32_t hashes[ZMESH_DOM_COUNT];
+		bool     force;
+	} local_apply;
 	struct zmesh_action_ir             ac_act_scratch;
 	struct zmesh_ext_ac_vap_plan_msg   ac_vap_msg_scratch;
 	struct zmesh_ext_ac_port_vlan_msg  ac_pv_msg_scratch;
@@ -347,6 +353,7 @@ struct zmeshd_state {
 					 const struct zmesh_node_plan *plan,
 					 void *user_ctx);
 	void                      *reconcile_exec_ctx;
+	pid_t (*start_local_apply)(const char *plan_path);
 };
 
 /* An older backend may have no live state bit. A reported down radio

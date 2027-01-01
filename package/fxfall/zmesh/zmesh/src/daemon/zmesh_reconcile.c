@@ -580,7 +580,7 @@ bool zmesh_reconcile_write_local_plan(struct zmeshd_state *st,
 	uint8_t i, p, t;
 	bool ok = false;
 
-	if (!st || !st->mgmt || !st->mgmt->active)
+	if (!st || !st->mgmt || !st->mgmt->active || st->local_apply.pid > 0)
 		return false;
 	ac = st->mgmt->active;
 	plan = &st->ac_plan_scratch;
@@ -680,12 +680,13 @@ bool zmesh_reconcile_write_local_plan(struct zmeshd_state *st,
 	fd = open(tmppath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	if (fd >= 0) {
 		ssize_t w = write(fd, buf, jb.len);
-		if (w == (ssize_t)jb.len && close(fd) == 0 && rename(tmppath, fpath) == 0) {
+		int rc = close(fd);
+
+		if (w == (ssize_t)jb.len && rc == 0 && rename(tmppath, fpath) == 0) {
 			ok = true;
 			if (path_out && path_sz > 0U)
 				(void)snprintf(path_out, path_sz, "%s", fpath);
 		} else {
-			(void)close(fd);
 			(void)unlink(tmppath);
 		}
 	}
@@ -695,21 +696,18 @@ bool zmesh_reconcile_write_local_plan(struct zmeshd_state *st,
 	return ok;
 }
 
-static void spawn_apply_local_ac_nonblocking(const struct zmeshd_state *st,
-					     const char *plan_path)
+static pid_t spawn_apply_local_ac_nonblocking(const char *plan_path)
 {
 	pid_t pid;
 
-	if (!st || !st->allow_local_wifi_exec)
-		return;
 	if (access("/usr/libexec/zmesh/apply-local-ac", X_OK) != 0)
-		return;
+		return -1;
 	pid = fork();
 	if (pid == 0) {
 		char *av[4] = {
 			"/usr/libexec/zmesh/apply-local-ac",
 			"--plan",
-			(char *)(plan_path ? plan_path : "/var/run/zmesh/local_effective_plan.json"),
+			(char *)plan_path,
 			NULL
 		};
 		char *ev[2] = { "PATH=/usr/sbin:/sbin:/usr/bin:/bin", NULL };
@@ -717,45 +715,102 @@ static void spawn_apply_local_ac_nonblocking(const struct zmeshd_state *st,
 		execve(av[0], av, ev);
 		_exit(127);
 	}
+	return pid;
+}
+
+/* Publish only what this child consumed. A newer desired plan, including
+ * removal (hash zero), or a force received during the run remains pending. */
+void zmesh_reconcile_local_done(struct zmeshd_state *st, const char *error,
+				uint64_t now_ms)
+{
+	unsigned int d;
+
+	if (!st)
+		return;
+	st->local_apply.pid = 0;
+	if (!st->mgmt)
+		return;
+	for (d = 0U; d < (unsigned int)ZMESH_DOM_COUNT; ++d) {
+		struct zmesh_dom_shadow *ds = &st->mgmt->local_dom[d];
+		uint32_t sent = st->local_apply.hashes[d];
+
+		if (!error)
+			ds->pushed_hash = sent;
+		if (st->local_apply.force || ds->desired_hash != sent) {
+			ds->state = ZMESH_SYNC_PENDING;
+		} else if (error && (ds->state == ZMESH_SYNC_INFLIGHT ||
+		                     ds->state == ZMESH_SYNC_PENDING)) {
+			uint8_t step = ds->retry_count < 4U ? ds->retry_count : 4U;
+
+			if (ds->retry_count < UINT8_MAX)
+				ds->retry_count++;
+			ds->state = ZMESH_SYNC_PENDING;
+			ds->next_retry_ms = now_ms + k_retry_backoff_ms[step];
+			(void)snprintf(ds->detail, sizeof(ds->detail), "%s", error);
+			continue;
+		} else {
+			ds->state = sent ? ZMESH_SYNC_APPLIED : ZMESH_SYNC_IDLE;
+		}
+		ds->retry_count = 0U;
+		ds->next_retry_ms = 0U;
+		ds->detail[0] = '\0';
+	}
 }
 
 static void reconcile_local_controller(struct zmeshd_state *st, uint64_t now_ms)
 {
 	struct zmesh_node_plan *plan = &st->ac_plan_scratch;
-	bool changed = false;
+	bool due = st->local_apply.force;
 	unsigned int d;
-	char plan_path[192] = "";
-
-	if (!st || !st->mgmt || !st->mgmt->active)
-		return;
+	char plan_path[192];
+	pid_t pid;
 
 	zmesh_reconcile_build_node_plan(st, NULL, 0xFFFFFFFFU, plan);
 	for (d = 0U; d < (unsigned int)ZMESH_DOM_COUNT; ++d) {
-		struct zmesh_dom_shadow *lds = &st->mgmt->local_dom[d];
-		if (lds->desired_hash != plan->hashes[d]) {
-			lds->desired_hash = plan->hashes[d];
-			lds->state = (plan->hashes[d] == 0U && lds->pushed_hash == 0U) ?
-				     ZMESH_SYNC_IDLE : ZMESH_SYNC_PENDING;
+		struct zmesh_dom_shadow *ds = &st->mgmt->local_dom[d];
+
+		if (ds->desired_hash != plan->hashes[d]) {
+			ds->desired_hash = plan->hashes[d];
+			ds->state = ZMESH_SYNC_PENDING;
+			ds->retry_count = 0U;
+			ds->next_retry_ms = 0U;
+			ds->detail[0] = '\0';
 		}
-		if (lds->pushed_hash != lds->desired_hash)
-			changed = true;
+		if ((ds->state == ZMESH_SYNC_PENDING || ds->desired_hash != ds->pushed_hash) &&
+		    now_ms >= ds->next_retry_ms)
+			due = true;
 	}
 
-	if (!changed)
+	/* One consumer of local_effective_plan.json at a time. */
+	if (!due || st->local_apply.pid > 0)
 		return;
 
-	/* Only write local runtime files when allow_local_wifi_exec or explicit run_dir exists */
-	if (st->allow_local_wifi_exec) {
-		if (zmesh_reconcile_write_local_plan(st, plan_path, sizeof(plan_path)))
-			spawn_apply_local_ac_nonblocking(st, plan_path);
-	}
 	for (d = 0U; d < (unsigned int)ZMESH_DOM_COUNT; ++d) {
-		struct zmesh_dom_shadow *lds = &st->mgmt->local_dom[d];
-		lds->pushed_hash = lds->desired_hash;
-		lds->retry_count = 0U;
-		lds->next_retry_ms = now_ms;
-		lds->state = (lds->desired_hash == 0U) ? ZMESH_SYNC_IDLE : ZMESH_SYNC_APPLIED;
+		struct zmesh_dom_shadow *ds = &st->mgmt->local_dom[d];
+
+		st->local_apply.hashes[d] = ds->desired_hash;
+		if (st->local_apply.force || ds->state == ZMESH_SYNC_PENDING ||
+		    ds->desired_hash != ds->pushed_hash) {
+			ds->state = ZMESH_SYNC_INFLIGHT;
+			ds->detail[0] = '\0';
+		}
 	}
+	st->local_apply.force = false;
+
+	if (!st->allow_local_wifi_exec) {
+		zmesh_reconcile_local_done(st, NULL, now_ms);
+		return;
+	}
+	if (!zmesh_reconcile_write_local_plan(st, plan_path, sizeof(plan_path))) {
+		zmesh_reconcile_local_done(st, "plan_write_failed", now_ms);
+		return;
+	}
+	pid = st->start_local_apply ? st->start_local_apply(plan_path) :
+				     spawn_apply_local_ac_nonblocking(plan_path);
+	if (pid > 0)
+		st->local_apply.pid = pid;
+	else
+		zmesh_reconcile_local_done(st, "apply_start_failed", now_ms);
 }
 
 static void fill_vap_ft(struct zmesh_wire_ac_vap *wv, const struct zmesh_effective_vap *ev,
@@ -1286,10 +1341,14 @@ void zmesh_reconcile_force(struct zmeshd_state *st,
 		return;
 
 	if (!opt_al_mac || zmesh_mac_is_zero(opt_al_mac)) {
+		st->local_apply.force = true;
 		for (d = 0U; d < (unsigned int)ZMESH_DOM_COUNT; ++d) {
-			st->mgmt->local_dom[d].pushed_hash = 0U;
-			st->mgmt->local_dom[d].retry_count = 0U;
-			st->mgmt->local_dom[d].next_retry_ms = now_ms;
+			struct zmesh_dom_shadow *ds = &st->mgmt->local_dom[d];
+
+			ds->state = ZMESH_SYNC_PENDING;
+			ds->retry_count = 0U;
+			ds->next_retry_ms = now_ms;
+			ds->detail[0] = '\0';
 		}
 	}
 
