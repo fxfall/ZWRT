@@ -45,7 +45,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **星网锐捷 STAR SG350H** *(兼容 SG351 / SG350 v1.1)* | `star_sg350h` | <kbd>🟢 已验证</kbd> | `zxboot-ubi` 免改 env (`32M + 211M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sg350h.md](ttl-flash-sg350h.md) |
 | **中移铁通 CMDC HX5-9saLite** *(F627 V6.0)* | `cmdc_hx5-9salite` | <kbd>🟢 已验证</kbd> | `zxboot-ubi` 免改 env (`32M + 211M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-hx5-9salite.md](ttl-flash-hx5-9salite.md) |
-| **创维 Skyworth SK-D840N** *(移动 `vid=5`)* | `skyworth_sk-d840n` | <kbd>🟢 已验证</kbd> | `zxboot-ubi` 免改 env (`32M + 196M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sk-d840n.md](ttl-flash-sk-d840n.md) |
+| **创维 Skyworth SK-D840N** *(移动 `vid=5`)* | `skyworth_sk-d840n`<br>`skyworth_sk-d840n-slot-a` | <kbd>🟢 已验证</kbd> | 旧 U-Boot `svn308776`: `zxboot-ubi` 免改 env (`kernel1` 32M + 196M UBI)；新 U-Boot `svn370971`: `slot-a` 免改 env (`kernel0` 32M + 160M UBI，保留设备自带 `kernel1`/`awifi`) | `sysupgrade.bin` + `initramfs.itb` | [旧批次教程](ttl-flash-sk-d840n.md) · [新 U-Boot / slot-A 教程](ttl-flash-sk-d840n-slot-a.md) |
 | **创维 Skyworth SK-D840L** *(电信 `vid=5 / TDY0A`)* | `skyworth_sk-d840l` | <kbd>🟢 已验证</kbd> | `nand-ubi` 需改 env (`22M @0x200000 + 224M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-sk-d840l.md](ttl-flash-sk-d840l.md) |
 | **创维 Skyworth SK-D841N** *(移动带电话口版)* | `skyworth_sk-d841n` | <kbd>🔵 测试中</kbd> | `zxboot-ubi` 免改 env (`32M @0x200000 + 196M UBI`) | `sysupgrade.bin` + `initramfs.itb` | 同系参考 [ttl-flash-sk-d840n.md](ttl-flash-sk-d840n.md)（注意物理槽偏移） |
 | **中兴 ZXHN F7005MV3** *(移动版)* | `zte_f7005mv3` | <kbd>🟢 已验证</kbd> | `nand-ubi` 需改 env (`16M + 233M UBI`) | `sysupgrade.bin` + `initramfs.itb` | [ttl-flash-f7005mv3.md](ttl-flash-f7005mv3.md) |

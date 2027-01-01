@@ -6,10 +6,15 @@
 #    (32 MiB @ 0x02200000) using `#conf@133` with zero U-Boot env changes,
 #    paired with a 196 MiB concatenated dynamic UBI (`ubiconcat0` + `ubiconcat1`).
 #  - 1x 2.5G RTL8226/RTL8221B (C45 @ MDIO1 PHY5) + 3x 1G + dual USB 3.1 (no Wi-Fi).
-#  - Adaptive XG-PON/GPON/XGS-PON/1G-EPON/10G-EPON optical interface on &pon_i2c
-#    (gpio0.7/0.8), with multi-BOSA calibration (UX3361/UX3360/GN28L95/GN28L96/
-#    GN28L97 + EEPROM auto-probe) loaded automatically from the preserved
-#    read-only "wlan" / "usercfg" / "parameter tags" JFFS2 partitions.
+#  - XG-PON / 10G-EPON (asymmetric) optical interface on &pon_i2c
+#    (gpio0.7/0.8); the D840N front-end does NOT support GPON or 1G-EPON.
+#    Multi-BOSA calibration (UX3361/UX3360/GN28L95/GN28L96/GN28L97 + EEPROM
+#    auto-probe) is loaded from the preserved read-only "wlan" / "usercfg" /
+#    "parameter tags" JFFS2 partitions.
+#  - A PON-to-LAN transparent bridge (br-pon-*) uses the Linux software bridge.
+#    It is not accelerated by the NNP L2 hardware FDB.
+#
+# The U-Boot 2021.01-svn370971 batch uses skyworth_sk-d840n-slot-a.mk instead.
 
 define Device/skyworth_sk-d840n
   $(Device/zte-xgpon-onu-zxboot-ubi)

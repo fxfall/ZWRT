@@ -64,7 +64,7 @@
 
 ## 支持机型与适配状态
 
-> **提示**：下表收录 **40 款**实体硬件（其中 `target/linux/zte/` 含 39 款 `ZX279133`/`ZX279132` 实体机型的 69 个 `.mk` Profile（含 `-nowifi` 变体），另含 `ZX279131`/`ZX279128` 独立目标）；目前已完成 **`ZX279133`（`G7615AV5`）** 首轮全链路实机联调与压测验收，`ZX279132` 及其他机型正随测试推进逐步完成 NNP 验收。
+> **提示**：下表收录 **40 款**实体硬件（其中 `target/linux/zte/` 含 39 款 `ZX279133`/`ZX279132` 实体机型的 70 个 `.mk` Profile（含 `-nowifi` 变体），另含 `ZX279131`/`ZX279128` 独立目标）；目前已完成 **`ZX279133`（`G7615AV5`）** 首轮全链路实机联调与压测验收，`ZX279132` 及其他机型正随测试推进逐步完成 NNP 验收。
 
 刷机或选购前请先核对下表中的 **适配状态** 与 **刷机方式**：
 
@@ -92,7 +92,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **星网锐捷 STAR SG350H**<br>*(兼容 SG351 / SG350 v1.1)* | `star_sg350h` | ZX279133 (双核)<br>512M / 256M NAND | 10G XG-PON/10G-EPON + 1× 2.5G (`GPY211C`) + 3× 1G + USB | <kbd>🟢 已验证</kbd><br>TTL 免改 U-Boot 环境变量（`zxboot-ubi`，211M UBI） | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-sg350h.md) |
 | **中移铁通 CMDC HX5-9saLite**<br>*(F627 V6.0)* | `cmdc_hx5-9salite` | ZX279133 (双核)<br>512M / 256M NAND | 10G XG-PON/10G-EPON + 1× 2.5G (`RTL8226/8221B`) + 3× 1G + 双 USB | <kbd>🟢 已验证</kbd><br>TTL 免改 U-Boot 环境变量（自动匹配多批次 VID） | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-hx5-9salite.md) |
-| **创维 Skyworth SK-D840N**<br>*(移动版 `vid=5`)* | `skyworth_sk-d840n` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 多制式 10G PON + 1× 2.5G (`RTL8226/8221B`) + 3× 1G + 双 USB | <kbd>🟢 已验证</kbd><br>TTL 免改 U-Boot 环境变量（196M 拼接 UBI） | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-sk-d840n.md) |
+| **创维 Skyworth SK-D840N**<br>*(移动版 `vid=5`)* | `skyworth_sk-d840n`<br>`skyworth_sk-d840n-slot-a` | ZX279133 (双核)<br>512M / 256M SPI-NAND | **10G XG-PON / 10G-EPON（不支持 GPON / 1G-EPON）** + 1× 2.5G (`RTL8226/8221B`) + 3× 1G + 双 USB | <kbd>🟢 已验证</kbd><br>旧 U-Boot `2021.01-svn308776` 用 `skyworth_sk-d840n`；新 U-Boot `2021.01-svn370971` 用 `skyworth_sk-d840n-slot-a`（写 `kernel0`，保留设备自带 `kernel1`）。**透明桥 `br-pon-*` 无法使用 NNP 二层加速**；用户桥接模式线路测速最高约 **699 Mbps**，同线路 F7015TV3 出厂固件约 **1419 Mbps**（单点实测，非受控对比） | `sysupgrade.bin` + `initramfs.itb`<br>[旧批次 TTL 教程](docs/flashing/ttl-flash-sk-d840n.md) · [新 U-Boot / slot-A 教程](docs/flashing/ttl-flash-sk-d840n-slot-a.md) |
 | **创维 Skyworth SK-D840L**<br>*(电信版 `vid=5 / TDY0A`)* | `skyworth_sk-d840l` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 10G XG-PON/10G-EPON + 1× 2.5G (`RTL8221B`) + 3× 1G + 双 USB（无 Wi-Fi） | <kbd>🟢 已验证</kbd><br>TTL 需在原厂 telnet 中写 U-Boot 环境变量（`22M kernel + 224M UBI`，保留 `wlan` / `parameter tags` 校准） | `sysupgrade.bin` + `initramfs.itb`<br>[TTL / telnet 刷机教程](docs/flashing/ttl-flash-sk-d840l.md) |
 | **中兴 ZXHN F7005MV3**<br>*(移动版)* | `zte_f7005mv3` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 10G XG-PON/10G-EPON + 1× 2.5G (`RTL8221B`) + 3× 1G | <kbd>🟢 已验证</kbd><br>TTL 需修改 U-Boot 启动环境变量（233M UBI） | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-f7005mv3.md) |
 | **中兴 ZXHN F7005TV3**<br>*(电信版 `vid=4`)* | `zte_f7005tv3` | ZX279133 (双核)<br>512M / 256M SPI-NAND | 10G-EPON/XG-PON + 1× 2.5G (`RTL8221B`) + 3× 1G | <kbd>🟢 已验证</kbd><br>TTL 需改引导变量（保留原厂 4M 校准分区，216M UBI） | `sysupgrade.bin` + `initramfs.itb`<br>[TTL 刷机教程](docs/flashing/ttl-flash-f7005tv3.md) |

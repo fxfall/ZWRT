@@ -5,6 +5,9 @@
 - **硬件规格**：`ZX279133`（双核 A53）、512 MiB DDR、256 MiB SPI-NAND（多批次兼容 `GD5F2GM7UExxG` / `Unim` / `Winbond`）、单模 10G 光口（1577 nm / 1270 nm，支持 XG-PON / 10G-EPON 非对称，**硬件不支持 GPON / 1G-EPON**）+ 1× 2.5G (`RTL8226`/`RTL8221B`) + 3× 1G + 双 USB
 - **引导特点**：**`zxboot-ubi` 零环境变量修改方案**，原厂 `U-Boot 2021.01-svn308776` 自动跳过已格为 UBI 的 `kernel0` 并直启 `kernel1`（固定 `bootm 0x880001e0#conf@133`）
 
+> [!IMPORTANT]
+> **先确认 U-Boot 和分区批次。** 本文只适用于 U-Boot `2021.01-svn308776` 的旧 `kernel1` 布局（`skyworth_sk-d840n`，196 MiB 拼接 UBI）。若启动日志为 `U-Boot 2021.01-svn370971 (Mar 19 2026)`，或 `mtdparts` 含 `phoneapp0/phoneapp1/osgi0/osgi1/plugin_data/awifi`，请改用 **[新 U-Boot / slot-A 刷机教程](ttl-flash-sk-d840n-slot-a.md)** 和 `skyworth_sk-d840n-slot-a`（写 `kernel0`，160 MiB UBI，保留设备自带 `kernel1`）。两套布局的镜像和写入槽位不可混用。
+
 ---
 
 ## 一、所需固件文件
@@ -71,3 +74,11 @@ sysupgrade -n /tmp/immortalwrt-zte-zx279133-skyworth_sk-d840n-squashfs-sysupgrad
 | `usercfg` | `0x04c00000` | `8 MiB` | 原厂配置与校准备份（RO） |
 | `middleware` | `0x05400000` | `4 MiB` | 原厂中间件区（RO） |
 | `wlan` | `0x05800000` | `4 MiB` | 原厂校准数据区（RO） |
+
+---
+
+## 五、桥接模式与 NNP 硬件加速
+
+- **光口透明桥不走 NNP 二层卸载。** 当前 NNP 架构只对符合条件的有线 LAN 网桥启用硬件 FDB；`br-pon-*`（例如 `br-pon-510`）按设计使用 Linux 软件桥。桥接状态下 `/sys/kernel/debug/nnp/status` 的 `l2=0`、`/sys/kernel/debug/nnp/l2br` 只列出 `br-lan` 而没有 `br-pon-*`，属于预期现象，不是漏配，也没有受支持的 UCI 或模块参数可以直接为它开启 NNP L2 卸载。
+- **纯桥接模式没有 NNP 转发加速。** 此时 ONU 不做 IP 路由或 PPPoE，PPPoE/NAT 由下游路由器完成；NNP 的三层 flowtable 卸载同样不参与 WAN 转发。
+- 用户在新 U-Boot `svn370971` 批次上实测，ZWRT 以透明桥方式运行时线路测速最高约 **699 Mbps**；同线路 ZTE F7015TV3 出厂固件约 **1419 Mbps**。该对比为单次用户测试，设备和拨号角色也不同，不是受控的卸载收益测试；完整条件与说明见[新 U-Boot / slot-A 教程](ttl-flash-sk-d840n-slot-a.md)。

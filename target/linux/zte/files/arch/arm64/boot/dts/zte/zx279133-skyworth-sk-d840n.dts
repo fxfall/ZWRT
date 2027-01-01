@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /*
  * Device Tree for Skyworth SK-D840N (China Mobile non-Wi-Fi 10G PON ONU,
- * HW V2.0, vid=5 / TDY0A)
+ * HW V2.0, vid=5 / TDY0A) - legacy `kernel1` flash layout.
+ *
+ * The U-Boot 2021.01-svn370971 batch has a different 14-partition layout and
+ * uses zx279133-skyworth-sk-d840n-slot-a.dts with the slot-a image profile.
  *
  * Verified against OEM CMNV1.0.022 SPI-NAND flash dump (U-Boot 2021.01-svn308776,
  * fdt@133.dts, paramtag 0x0887="SK-D840N", getid EXTERNAL_ID=SK-D840N,
@@ -23,13 +26,16 @@
  *  - Ethernet: 1x 2.5GbE Realtek RTL8226 / RTL8221B (C45 @ MDIO1 PHY 5 -> NPPT,
  *              hardware 2500Base-X / SGMII auto-rate adaptation -> lan1)
  *              3x 1GbE internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..4)
- *              Supports PON L3 WAN, D-13 v2 pure-L2 optical bridge offload, and
- *              adaptive online-PON vs Ethernet WAN priority (zx279133-wan-ports).
- *  - Optical:  Multi-protocol (XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON) &
- *              multi-BOSA (UX3361 / UX3360 / GN28L95 / GN28L96 / GN28L97 in
- *              MCU host-load or EEPROM self-load mode) adaptive interface on
- *              &pon_i2c (SoC I2C0 pads p0-6/p0-7 = gpio0.7 SCL / gpio0.8 SDA);
- *              txp-gpios = gpio2.2 (active low), opsd-gpios = gpio2.1 (active low).
+ *              Supports PON L3 WAN and online-PON vs Ethernet WAN priority
+ *              (zx279133-wan-ports). A PON-to-LAN transparent bridge
+ *              (`br-pon-*`) uses the Linux software bridge; it is not offloaded
+ *              by the NNP L2 FDB.
+ *  - Optical:  XG-PON / 10G-EPON (asymmetric) interface on &pon_i2c (SoC I2C0
+ *              pads p0-6/p0-7 = gpio0.7 SCL / gpio0.8 SDA); txp-gpios = gpio2.2
+ *              (active low), opsd-gpios = gpio2.1 (active low). The D840N
+ *              front-end does NOT support GPON or 1G-EPON. Multi-BOSA types
+ *              (UX3361 / UX3360 / GN28L95 / GN28L96 / GN28L97 in MCU host-load
+ *              or EEPROM self-load mode) are probed at runtime.
  *  - USB:      Dual USB 3.1 xHCI (&usb2 @ 0x15008000 and &usb3 @ 0x15010000)
  *  - Wi-Fi / VoIP: Unpopulated on hardware (`wifi=nowifi`, `total_line_num=0`)
  */
@@ -247,9 +253,12 @@
 /*
  * BOSA laser TX power-down sits on gpio2.2 (p2-5, active low) and optical
  * signal detect sits on gpio2.1 (p2-4, active low); burst-enable p2-2 is
- * inherited via pon_ben_pins. &pon_serdes remains disabled in template so
- * zx279133-pon dynamically switches SerDes & MAC across XG-PON, GPON, XGS-PON,
- * 1G-EPON, and 10G-EPON (asym/sym) via zte-pond / zte-ponctl.
+ * inherited via pon_ben_pins. &pon_serdes remains disabled in the template so
+ * zte-pond / zte-ponctl can configure the SerDes and MAC.
+ *
+ * The generic ZX279133 driver supports more protocols than this board's
+ * optical front-end. The D840N front-end supports XG-PON / 10G-EPON (asym);
+ * GPON and 1G-EPON are NOT supported.
  */
 &pon_port {
 	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
