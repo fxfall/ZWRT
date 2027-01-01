@@ -276,13 +276,19 @@ ctx.foreach('network', 'device', function(s) {
 /* Inspect zte_iptv ownership before modifying br-lan VLANs (#978) */
 let iptv_path = confdir ? `${confdir}/zte_iptv` : '/etc/config/zte_iptv';
 let iptv_enabled = false;
-let iptv_hybrid = false;
+let iptv_lan_guard = null;
 let iptv_ports = {};
-if (fs.access(iptv_path)) {
+if (ctx.load('zte_iptv')) {
 	let en = `${ctx.get('zte_iptv', 'main', 'enabled') || ''}`;
 	let en_lc = lc(en);
 	iptv_enabled = (en === '1' || en_lc === 'true' || en_lc === 'yes' || en_lc === 'on' || en_lc === 'enabled');
-	iptv_hybrid = (`${ctx.get('zte_iptv', 'main', 'mode') || ''}` === 'ipoe_bridge_hybrid');
+	const links = ctx.get('zte_iptv', 'main', '_hybrid_links') || '';
+	if (iptv_enabled && ctx.get('zte_iptv', 'main', 'mode') === 'ipoe_bridge_hybrid')
+		iptv_lan_guard = 'zte_iptv ipoe_bridge_hybrid is active';
+	else if (length(trim(type(links) === 'array' ? join(' ', links) : links)) > 0 ||
+		 ctx.get('zte_iptv', 'main', '_hybrid_brstate_saved') === '1' ||
+		 ctx.get('zte_iptv', 'main', '_hybrid_force_saved') === '1')
+		iptv_lan_guard = 'zte_iptv hybrid cleanup is pending';
 	let lp = ctx.get('zte_iptv', 'main', 'lan_ports');
 	let larr = (type(lp) === 'array') ? lp :
 		   ((type(lp) === 'string' && length(lp)) ? split(trim(lp), /[ \t,]+/) : []);
@@ -290,6 +296,9 @@ if (fs.access(iptv_path)) {
 		if (type(p) === 'string' && length(p))
 			iptv_ports[p] = true;
 	}
+} else if (fs.access(iptv_path)) {
+	/* Missing packages are normal. A broken configuration has unknown ownership. */
+	iptv_lan_guard = 'zte_iptv configuration cannot be loaded';
 }
 
 /* Validate port_vlans against WAN/uplink anti-lockout (FG-AC-05) & IPTV/FTTR ownership */
@@ -349,13 +358,24 @@ let has_vlan_filtering = (length(keys(active_vids)) > 0 || length(keys(port_cfg_
 
 /* Remove stale zmesh_bv_* bridge-vlan sections before rebuilding idempotently */
 let old_bvs = [];
+let touches_lan = bridge === 'br-lan' && has_vlan_filtering;
 ctx.foreach('network', 'bridge-vlan', function(s) {
-	if (index(s['.name'], 'zmesh_bv_') === 0)
+	if (index(s['.name'], 'zmesh_bv_') === 0) {
 		push(old_bvs, s['.name']);
+		if (s.device === 'br-lan')
+			touches_lan = true;
+	}
 });
-if (iptv_enabled && iptv_hybrid && bridge === 'br-lan' &&
-    (has_vlan_filtering || length(old_bvs) > 0)) {
-	warn(`apply-local-ac: refused bridge-vlan update on br-lan while zte_iptv ipoe_bridge_hybrid is active\n`);
+/* Empty plans and bridge changes also reconcile old VLAN interfaces. */
+if (iptv_lan_guard && !touches_lan) {
+	ctx.foreach('network', 'interface', function(s) {
+		if (index(s['.name'], 'zmesh_vlan_') === 0 &&
+		    match(s.device || s.ifname || '', /^br-lan(\.[0-9]+)?$/))
+			touches_lan = true;
+	});
+}
+if (iptv_lan_guard && touches_lan) {
+	warn(`apply-local-ac: refused bridge-vlan update on br-lan while ${iptv_lan_guard}\n`);
 	exit(2);
 }
 for (let sname in old_bvs)

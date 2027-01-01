@@ -781,4 +781,78 @@ check "legacy secondary" "$(opt custom ssid)" Other
 uc sync-local-wifi --restore --no-reload
 check "legacy restored" "$(opt zmesh_ap_radio0 ssid)" User
 check "legacy WDS restored" "$(opt zmesh_ap_radio0 wds)" ''
+# IPTV A+B keeps runtime VLANs on every br-lan port, including unselected ones.
+(
+	mkdir hybrid
+	cd hybrid
+	export ZMESH_UCI_CONFDIR="$PWD"
+	config wired 0
+	: > dhcp; : > firewall
+	printf "config wifi-device 'radio0'\n\toption band '2g'\n" > wireless
+	ap default_radio0 radio0 User
+	cat > base <<'EOF'
+config device 'lan_bridge'
+	option type 'bridge'
+	option name 'br-lan'
+	list ports 'lan2'
+	list ports 'lan3'
+config device 'other_bridge'
+	option type 'bridge'
+	option name 'br-ac'
+	list ports 'lan4'
+EOF
+	cp base network
+	iptv() {
+		printf "config iptv 'main'\n\toption enabled '%s'\n\toption mode '%s'\n\tlist lan_ports 'lan2'\n" "$1" "$2" > zte_iptv
+	}
+	refused() {
+		printf '%s\n' "$1" > local_effective_plan.json
+		for f in network wireless dhcp firewall zte_iptv; do cp "$f" "$f.before"; done
+		rc=0; apply 2>err || rc=$?
+		check 'hybrid VLAN conflict' "$rc" 2
+		grep -Fq "${2:-refused bridge-vlan update on br-lan}" err
+		for f in network wireless dhcp firewall zte_iptv; do cmp "$f" "$f.before"; done
+	}
+	port='{"port_vlans":[{"port":"lan3","mode":"access","pvid":34}]}'
+	iptv 1 ipoe_bridge_hybrid
+	refused "$port"
+	refused '{"port_vlans":[{"port":"lan3","pvid":1}]}'
+	refused '{"vaps":[{"kind":"extra","vlan_id":34,"ssid":"Tagged"}]}'
+	# A plan without VLANs is safe unless it would clean up old br-lan state.
+	printf '%s\n' '{"beacon_int_ms":120}' > local_effective_plan.json
+	apply
+	check 'ordinary Wi-Fi during IPTV' "$(opt radio0 beacon_int)" 120
+	printf "config bridge-vlan 'zmesh_bv_34'\n\toption device 'br-lan'\n\toption vlan '34'\n" >> network
+	refused '{}'
+	refused '{"bridge":"br-ac","port_vlans":[{"port":"lan4","pvid":1}]}'
+	cp base network
+	printf "config interface 'zmesh_vlan_34'\n\toption device 'br-lan.34'\n" >> network
+	refused '{}'
+	cp base network
+	printf '%s\n' '{"bridge":"br-ac","port_vlans":[{"port":"lan4","mode":"access","pvid":34}]}' > local_effective_plan.json
+	apply
+	grep -q "option device 'br-ac'" network
+	apply
+	# Removing old br-ac VLANs alone must not count as changing br-lan.
+	printf '%s\n' '{}' > local_effective_plan.json
+	apply
+	! grep -q 'zmesh_bv_34' network || exit 1
+	for marker in "list _hybrid_links 'pon.99'" "option _hybrid_brstate_saved '1'" "option _hybrid_force_saved '1'"; do
+		iptv 0 ipoe_wan_only
+		printf '\t%s\n' "$marker" >> zte_iptv
+		refused "$port" 'zte_iptv hybrid cleanup is pending'
+	done
+	# A broken configuration must not be mistaken for a missing package.
+	printf '%s\n' "invalid directive" > zte_iptv
+	refused "$port" 'zte_iptv configuration cannot be loaded'
+	# Retry after cleanup, and with an unrelated enabled IPTV mode.
+	iptv 0 ipoe_bridge_hybrid
+	apply
+	grep -q "option device 'br-lan'" network
+	iptv 1 ipoe_wan_only
+	apply
+	grep -q "config bridge-vlan 'zmesh_bv_34'" network
+	refused '{"port_vlans":[{"port":"lan2","pvid":34}]}' 'refused IPTV-owned port lan2'
+	refused '{"port_vlans":[{"port":"fttr0","pvid":1}]}' 'refused optical FTTR port fttr0'
+)
 echo "test_local_iot: OK"
