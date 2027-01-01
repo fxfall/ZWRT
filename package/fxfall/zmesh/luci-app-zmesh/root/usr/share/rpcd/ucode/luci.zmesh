@@ -3436,23 +3436,59 @@ function read_roam_engine(g) {
 	};
 }
 
-/* Quick Setup posts the whole BSS table even on a main-network edit.
+/* Older Quick Setup pages post the whole table even on a main-network edit.
  * A named section can own VLAN settings and be referenced by an AP group. */
+function quick_bss_flag(v, fallback) {
+	/* Match as_bool() in zmesh-compile-cfg for VLAN-backed profiles. */
+	const value = lc(trim('' + (v ?? '')));
+	if (value in [ '0', 'false', 'off', 'no', 'disabled' ])
+		return false;
+	if (value in [ '1', 'true', 'on', 'yes', 'enabled' ])
+		return true;
+	return fallback;
+}
+
+function quick_bss_enabled(s, legacy) {
+	return !legacy && int(s.vlan_id || 0) ? quick_bss_flag(s.enabled, true) : s.enabled != '0';
+}
+
+function quick_bss_encryption(v, tagged, legacy) {
+	if (!legacy && tagged) {
+		const enc = lc(trim('' + (v || 'psk2')));
+		if (enc in [ 'sae', 'wpa3' ])
+			return 'sae';
+		if (enc in [ 'sae-mixed', 'psk2+sae' ])
+			return 'sae-mixed';
+		if (enc in [ 'none', 'open' ])
+			return 'none';
+		if (enc == 'owe')
+			return 'owe';
+		if (enc == 'psk2' || index(enc, 'psk2+') === 0 || index(enc, 'psk-mixed') === 0)
+			return 'psk2';
+		return 'sae-mixed';
+	}
+	if (!legacy && !tagged && v in [ 'psk-mixed', 'psk2+ccmp' ])
+		return v;
+	return (v in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? v : 'psk2';
+}
+
 function quick_bss_rows(u, legacy) {
 	const rows = [];
 	u.foreach('zmesh', 'bss', (s) => {
+		const vid = int(s.vlan_id || 0);
+		const ac = !legacy && vid != 0;
 		push(rows, {
 			section: s['.name'],
-			vlan_id: int(s.vlan_id || 0),
-			enabled: s.enabled != '0',
+			vlan_id: vid,
+			enabled: quick_bss_enabled(s, legacy),
 			band: (s.band in [ '2g', '5g', 'both' ]) ? s.band : 'both',
 			ssid: s.ssid || '',
 			/* Tagged rows go through zmesh-compile-cfg. Older pages
 			 * always submitted key first, including hidden rows. */
-			key: !legacy && int(s.vlan_id || 0) ? (s.passphrase ?? s.key ?? '') : (s.key || s.passphrase || ''),
-			encryption: (s.encryption in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? s.encryption : 'psk2',
-			hidden: s.hidden == '1',
-			isolate: s.isolate == '1'
+			key: ac ? (s.passphrase ?? s.key ?? '') : (s.key || s.passphrase || ''),
+			encryption: quick_bss_encryption(s.encryption, vid, legacy),
+			hidden: ac ? quick_bss_flag(s.hidden, false) : s.hidden == '1',
+			isolate: ac ? quick_bss_flag(s.isolate, false) : s.isolate == '1'
 		});
 	});
 	return rows;
@@ -3493,7 +3529,7 @@ function plan_quick_bss(u, rows, removed) {
 			if (length(trim(id)))
 				push(bound, trim(id));
 	});
-	const keep = [], unchanged = [], keep_key = [];
+	const keep = [], unchanged = [], existing = {};
 	for (let r in rows) {
 		if (type(r) != 'object')
 			return invalid;
@@ -3507,8 +3543,7 @@ function plan_quick_bss(u, rows, removed) {
 		if (!saved || name in keep || name in removed || r.vlan_id !== saved.vlan_id)
 			return invalid;
 		push(keep, name);
-		if (r.key === saved.key)
-			push(keep_key, name);
+		existing[name] = saved;
 		if (same_quick_bss(r, saved))
 			push(unchanged, name);
 	}
@@ -3538,7 +3573,7 @@ function plan_quick_bss(u, rows, removed) {
 			return { error: '多 SSID 槽位已用于其他配置，请在企业 AC 中调整模板' };
 		push(names, name);
 	}
-	return { names, drop, unchanged, keep_key };
+	return { names, drop, unchanged, existing };
 }
 
 const methods = {
@@ -3629,7 +3664,7 @@ const methods = {
 
 			let extra_bss_count = 0;
 			uci.foreach('zmesh', 'bss', (s) => {
-				if (s.enabled != '0' && length(s.ssid || '') > 0)
+				if (quick_bss_enabled(s) && length(s.ssid || '') > 0)
 					extra_bss_count++;
 			});
 
@@ -4158,15 +4193,20 @@ const methods = {
 					const eb_err = validate_ssid_bytes(eb_ssid, 32, `扩展槽位 #${idx} SSID`);
 					if (eb_err)
 						return { ok: false, error: eb_err };
-					const eb_enc = (eb.encryption in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? eb.encryption : 'psk2';
+					const original = bss.existing[section];
+					const eb_enc = original && eb.encryption === original.encryption ? original.encryption :
+						((eb.encryption in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? eb.encryption : 'psk2');
 					const eb_key = '' + (eb.key ?? eb.passphrase ?? '');
-					if (eb_enc != 'none' && (length(eb_key) < 8 || length(eb_key) > 63))
+					const keep_psk = original && original.key === eb_key &&
+						original.encryption === eb_enc && eb_enc in [ 'psk2', 'psk2+ccmp', 'psk-mixed' ] &&
+						match(eb_key, /^[0-9a-fA-F]{64}$/);
+					if (!(eb_enc in [ 'none', 'owe' ]) && !keep_psk && (length(eb_key) < 8 || length(eb_key) > 63))
 						return { ok: false, error: `扩展槽位 #${idx} 密码长度需为 8..63 个字符` };
 					push(valid_bss, {
 						section,
 						enabled: eb.enabled !== false,
 						band: (eb.band in [ '2g', '5g', 'both' ]) ? eb.band : 'both',
-						ssid: eb_ssid,
+						ssid: original && original.ssid === eb.ssid ? original.ssid : eb_ssid,
 						key: eb_key,
 						encryption: eb_enc,
 						hidden: !!eb.hidden,
@@ -4282,20 +4322,24 @@ const methods = {
 					const sn = eb.section;
 					if (!uci.get('zmesh', sn))
 						uci.set('zmesh', sn, 'bss');
-					uci.set('zmesh', sn, 'enabled', eb.enabled ? '1' : '0');
-					uci.set('zmesh', sn, 'band', eb.band);
-					uci.set('zmesh', sn, 'ssid', eb.ssid);
-					if (!(sn in bss.keep_key)) {
+					/* Keep the exact UCI spelling and missing defaults on a rename.
+					 * A reused name after removal is a new section. */
+					const original = bss.existing[sn];
+					for (let field in [ 'enabled', 'hidden', 'isolate', 'band', 'ssid', 'encryption' ]) {
+						const value = eb[field];
+						if (!original || original[field] !== value)
+							uci.set('zmesh', sn, field, type(value) == 'bool' ? (value ? '1' : '0') : value);
+					}
+					if (!original || original.key !== eb.key) {
 						if (uci.get('zmesh', sn, 'passphrase') != null)
 							uci.delete('zmesh', sn, 'passphrase');
 						uci.set('zmesh', sn, 'key', eb.key);
 					}
-					uci.set('zmesh', sn, 'encryption', eb.encryption);
-					uci.set('zmesh', sn, 'hidden', eb.hidden ? '1' : '0');
-					uci.set('zmesh', sn, 'isolate', eb.isolate ? '1' : '0');
 				}
 			}
 
+			/* Return only names, including normalized SSIDs, in submission order. */
+			const bss_ssids = bss.names ? map(bss.names, (sn) => uci.get('zmesh', sn, 'ssid') || '') : null;
 			const prev_ht_2g = trim('' + (uci.get('zmesh', 'global', 'band_2g_htmode') || ''));
 			const prev_ht_5g = trim('' + (uci.get('zmesh', 'global', 'band_5g_htmode') || ''));
 			const ht_2g = trim('' + (p.band_2g_htmode ?? ''));
@@ -4480,7 +4524,8 @@ const methods = {
 			    system('/usr/libexec/zmesh/zmesh-compile-cfg >/dev/null 2>&1') !== 0)
 				return { ok: true, enabled: want_en, service_running: call_ctl([ 'dashboard' ]).daemon_online, role,
 				         warning: '设置已保存，生成 AC 配置失败。请检查可用空间后重新保存',
-				         extra_bss_sections: bss.names, wifi_profile_source: quick_wifi_source(uci, ssid, key, false) };
+				         extra_bss_sections: bss.names, extra_bss_ssids: bss_ssids,
+				         wifi_profile_source: quick_wifi_source(uci, ssid, key, false) };
 			if (want_en)
 				sync_local_wifi(true);
 			const running = ensure_zmeshd(want_en, want_en, ssid);
@@ -4506,7 +4551,8 @@ const methods = {
 					push(warnings, err);
 			const warning = join('；', warnings);
 			return { ok: true, enabled: want_en, service_running: running, role, warning,
-			         extra_bss_sections: bss.names, wifi_profile_source: quick_wifi_source(uci, ssid, key, false) };
+			         extra_bss_sections: bss.names, extra_bss_ssids: bss_ssids,
+			         wifi_profile_source: quick_wifi_source(uci, ssid, key, false) };
 		}
 	},
 

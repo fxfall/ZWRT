@@ -952,6 +952,9 @@ msgstr "Mesh 服务已关闭，后台进程已停止"
 msgid "Mesh settings saved. Check each node on the Nodes page."
 msgstr "Mesh 设置已保存。可在节点页面核对各节点状态。"
 
+msgid "Additional wireless networks changed. Reload the page before saving."
+msgstr "附加无线网络已变更，请刷新页面后重新保存。"
+
 msgid "Could not confirm that the Mesh settings were saved. Reload this page to check."
 msgstr "无法确认 Mesh 设置是否已保存，请刷新页面核对。"
 

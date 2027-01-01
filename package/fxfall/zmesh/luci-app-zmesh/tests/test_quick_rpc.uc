@@ -554,4 +554,59 @@ for (let tagged in [ true, false ]) {
 	      [ true, true, true ], 'an explicit password edit replaces both aliases');
 }
 
+/* A rename must not normalize options owned by an imported profile. */
+for (let enc in [ 'wpa3', 'psk2+sae', 'owe', 'psk-mixed', 'psk2+ccmp' ]) {
+	const tagged = !(enc in [ 'psk-mixed', 'psk2+ccmp' ]);
+	let imported = replace(tagged_bss, " option isolate '1'", " option enabled 'false'\n option hidden 'true'\n option isolate 'on'");
+	imported = replace(imported, "option encryption 'psk2'", "option encryption '" + enc + "'");
+	if (!tagged)
+		imported = replace(imported, " option vlan_id '20'\n", '');
+	if (enc == 'owe')
+		imported = replace(imported, " option passphrase 'equipment-pw'\n", '');
+	conf(imported);
+	const entries = m.get_config.call({}).extra_bss;
+	check(m.get_dashboard.call({}).extra_bss_count, tagged ? 1 : 2, 'count the active networks for ' + enc);
+	const b = entries[1];
+	check([ b.enabled, b.hidden, b.isolate, b.encryption ],
+	      [ !tagged, tagged, tagged, enc == 'wpa3' ? 'sae' : (enc == 'psk2+sae' ? 'sae-mixed' : enc) ],
+	      'show imported BSS options as applied: ' + enc);
+	const older = previous_form(entries);
+	older[1] = { ...older[1], enabled: true, hidden: false, isolate: false, encryption: 'psk2' };
+	check(quick({ ssid: 'NewMain', extra_bss: older }).ok, true, 'accept unchanged legacy fields for ' + enc);
+	b.ssid = 'RenameOnly';
+	check([ quick({ extra_bss: entries, removed_bss: [] }).ok, bss_option('equipment', 'ssid'),
+	        bss_option('equipment', 'enabled'), bss_option('equipment', 'hidden'),
+	        bss_option('equipment', 'isolate'), bss_option('equipment', 'encryption') ],
+	      [ true, 'RenameOnly', 'false', 'true', 'on', enc ], 'rename preserves imported BSS options: ' + enc);
+	b.enabled = !b.enabled;
+	b.isolate = !b.isolate;
+	b.encryption = enc == 'wpa3' ? 'sae-mixed' : 'sae';
+	b.key = 'fixture-new-key';
+	check([ quick({ extra_bss: entries, removed_bss: [] }).ok, bss_option('equipment', 'enabled'),
+	        bss_option('equipment', 'isolate'), bss_option('equipment', 'hidden'), bss_option('equipment', 'encryption') ],
+	      [ true, tagged ? '1' : '0', tagged ? '0' : '1', 'true', enc == 'wpa3' ? 'sae-mixed' : 'sae' ], 'explicit edits still apply: ' + enc);
+}
+
+const hex_psk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+conf("config bss 'bss_1'\n option ssid 'Device'\n option encryption 'psk2'\n option key '" + hex_psk + "'\n");
+const psk_edit = m.get_config.call({}).extra_bss;
+psk_edit[0].ssid = 'RenamedPSK';
+check([ quick({ extra_bss: psk_edit, removed_bss: [] }).ok,
+        bss_option('bss_1', 'ssid'), bss_option('bss_1', 'key') == hex_psk ],
+      [ true, 'RenamedPSK', true ], 'keep a local raw PSK on an unrelated edit');
+psk_edit[0].encryption = 'sae';
+check(quick({ extra_bss: psk_edit, removed_bss: [] }).ok, false, 'do not reuse an old raw PSK as a new SAE password');
+
+conf("config bss 'bss_1'\n option vlan_id '20'\n option ssid ' Desk '\n option encryption 'psk2'\n option passphrase '" + hex_psk + "'\n");
+const tagged_psk = m.get_config.call({}).extra_bss;
+tagged_psk[0].isolate = true;
+check([ quick({ extra_bss: tagged_psk, removed_bss: [] }).ok, bss_option('bss_1', 'ssid') ],
+      [ true, ' Desk ' ], 'leave the original SSID spelling alone when editing isolation');
+tagged_psk[0].ssid = ' NewDesk ';
+const trimmed = quick({ extra_bss: tagged_psk, removed_bss: [] });
+check([ trimmed.ok, trimmed.extra_bss_ssids, bss_option('bss_1', 'ssid'), bss_option('bss_1', 'passphrase') == hex_psk ],
+      [ true, [ 'NewDesk' ], 'NewDesk', true ], 'report the normalized SSID and preserve a tagged raw PSK');
+tagged_psk[0].encryption = 'sae-mixed';
+check(quick({ extra_bss: tagged_psk, removed_bss: [] }).ok, false, 'a tagged raw PSK cannot be carried over to mixed SAE');
+
 exit(fails ? 1 : 0);

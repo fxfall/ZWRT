@@ -944,6 +944,9 @@ msgstr ""
 msgid "Mesh settings saved. Check each node on the Nodes page."
 msgstr ""
 
+msgid "Additional wireless networks changed. Reload the page before saving."
+msgstr ""
+
 msgid "Could not confirm that the Mesh settings were saved. Reload this page to check."
 msgstr ""
 
