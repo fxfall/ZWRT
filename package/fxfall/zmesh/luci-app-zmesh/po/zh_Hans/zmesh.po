@@ -2755,8 +2755,11 @@ msgstr "802.1Q Trunk 干道"
 msgid "AC Management VLAN ID"
 msgstr "AC 管理 VLAN ID"
 
-msgid "AC device policy saved and queued for 6-domain reconciliation."
-msgstr "设备 AC 策略已保存并排入六域对账队列。"
+msgid "AC device policy saved. Sync requested."
+msgstr "设备 AC 策略已保存，已请求同步。"
+
+msgid "AC device policy saved. Sync request unconfirmed."
+msgstr "设备 AC 策略已保存，未确认同步。"
 
 msgid "AC security & access guard policy saved."
 msgstr "AC 无线安全与准入策略已保存。"
@@ -2779,8 +2782,11 @@ msgstr "AP 上行总限速 (kbps，0=不限速)"
 msgid "AP group deleted."
 msgstr "AP 策略组已删除。"
 
-msgid "AP group policy saved and reconciled."
-msgstr "AP 策略组已保存并触发对账。"
+msgid "AP group policy saved. Sync requested."
+msgstr "AP 策略组已保存，已请求同步。"
+
+msgid "AP group policy saved. Sync request unconfirmed."
+msgstr "AP 策略组已保存，未确认同步。"
 
 msgid "APs"
 msgstr "关联 AP"
@@ -3067,8 +3073,11 @@ msgstr "白名单（仅允许列表内 MAC 接入）"
 msgid "Whitelist (Allow)"
 msgstr "白名单放行"
 
-msgid "Wireless network profile saved and reconciled."
-msgstr "无线网络模板已保存并完成对账。"
+msgid "Wireless network profile saved. Sync requested."
+msgstr "无线网络模板已保存，已请求同步。"
+
+msgid "Wireless network profile saved. Sync request unconfirmed."
+msgstr "无线网络模板已保存，未确认同步。"
 
 msgid "Wireless profile deleted."
 msgstr "无线网络模板已删除。"

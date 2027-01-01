@@ -192,7 +192,11 @@ return view.extend({
 								return;
 							}
 							ui.hideModal();
-							ui.addTimeLimitedNotification(null, E('p', {}, [ _('Wireless network profile saved and reconciled.') ]), 3000, 'notice');
+							var requested = res.daemon_reconciled === true;
+							var message = requested ? _('Wireless network profile saved. Sync requested.') :
+								_('Wireless network profile saved. Sync request unconfirmed.');
+							ui.addTimeLimitedNotification(null, E('p', {}, [ message ]),
+								requested ? 3000 : 5000, requested ? 'notice' : 'warning');
 							self.reloadView(container);
 						}).catch(function(err) {
 							cancelBtn.disabled = false;

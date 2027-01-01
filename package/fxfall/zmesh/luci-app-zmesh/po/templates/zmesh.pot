@@ -2312,7 +2312,10 @@ msgstr ""
 msgid "AC Management VLAN ID"
 msgstr ""
 
-msgid "AC device policy saved and queued for 6-domain reconciliation."
+msgid "AC device policy saved. Sync requested."
+msgstr ""
+
+msgid "AC device policy saved. Sync request unconfirmed."
 msgstr ""
 
 msgid "AC security & access guard policy saved."
@@ -2336,7 +2339,10 @@ msgstr ""
 msgid "AP group deleted."
 msgstr ""
 
-msgid "AP group policy saved and reconciled."
+msgid "AP group policy saved. Sync requested."
+msgstr ""
+
+msgid "AP group policy saved. Sync request unconfirmed."
 msgstr ""
 
 msgid "APs"
@@ -2624,7 +2630,10 @@ msgstr ""
 msgid "Whitelist (Allow)"
 msgstr ""
 
-msgid "Wireless network profile saved and reconciled."
+msgid "Wireless network profile saved. Sync requested."
+msgstr ""
+
+msgid "Wireless network profile saved. Sync request unconfirmed."
 msgstr ""
 
 msgid "Wireless profile deleted."

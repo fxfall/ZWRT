@@ -451,7 +451,11 @@ return view.extend({
 						return;
 					}
 					ui.hideModal();
-					ui.addTimeLimitedNotification(null, E('p', {}, [ _('AC device policy saved and queued for 6-domain reconciliation.') ]), 3000, 'notice');
+					var requested = res.daemon_reconciled === true;
+					var message = requested ? _('AC device policy saved. Sync requested.') :
+						_('AC device policy saved. Sync request unconfirmed.');
+					ui.addTimeLimitedNotification(null, E('p', {}, [ message ]),
+						requested ? 3000 : 5000, requested ? 'notice' : 'warning');
 					self.reloadView(container);
 				}).catch(function(err) {
 					cancelBtn.disabled = false;
