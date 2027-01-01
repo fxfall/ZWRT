@@ -870,6 +870,8 @@ static void nnp_pon_hw_set_state(struct nnp_pon_ctx *pon,
 		writel((val & ~BIT(0)) | BIT(16),
 		       pon->pon_base + NNP_PON_TOP_CLK_GATE24);
 		pon->next_o5_wd_jiffies = jiffies + msecs_to_jiffies(200);
+		pon->o5_5949c_primed = false;
+		pon->o5_stall_consec = 0U;
 	} else if (!nnp_pon_mode_is_epon(pon->pon_mode)) {
 		val = readl(pon->pon_base + NNP_PON_TOP_CLK_GATE24);
 		writel(val & ~BIT(16),
@@ -2290,6 +2292,11 @@ int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force)
 	pon->emergency_stop = false;
 	pon->active_tx_path = 0U;
 	pon->o5_5949c_primed = false;
+	pon->o5_stall_consec = 0U;
+	if (prev_mode != mode) {
+		pon->o5_reinit_backoff_stage = 0U;
+		pon->o5_reinit_not_before = 0UL;
+	}
 	pon->tx_power_configured = false;
 	pon->aux_gpon_tx_synced = false;
 	WRITE_ONCE(pon->mac_initialized, true);
@@ -2358,6 +2365,9 @@ static void nnp_pon_poll_xgmac_locked(struct nnp_pon_ctx *pon)
 	/* 200ms O5 `0x5949c` RX stall watchdog recovery */
 	if (pon->ploam_fsm.onu_state == 5U &&
 	    time_after_eq(jiffies, pon->next_o5_wd_jiffies)) {
+		static const unsigned long o5_backoff_ms[] = {
+			15000UL, 30000UL, 60000UL, 120000UL
+		};
 		u32 cur = readl(pon->pon_base + 0x5949cU);
 
 		pon->next_o5_wd_jiffies = jiffies + msecs_to_jiffies(200);
@@ -2366,10 +2376,53 @@ static void nnp_pon_poll_xgmac_locked(struct nnp_pon_ctx *pon)
 			u32 dn_v = readl(pon->pon_base + 0x58400U);
 
 			writel(up_v & ~BIT(1), pon->pon_base + 0x59800U);
+			(void)readl(pon->pon_base + 0x59800U);
+			udelay(10);
 			writel(up_v | BIT(1), pon->pon_base + 0x59800U);
 			writel(dn_v & ~BIT(0), pon->pon_base + 0x58400U);
+			(void)readl(pon->pon_base + 0x58400U);
+			udelay(10);
 			writel(dn_v | BIT(0), pon->pon_base + 0x58400U);
 			pon->o5_stall_recoveries++;
+			if (pon->o5_stall_consec < U8_MAX)
+				pon->o5_stall_consec++;
+
+			if (pon->o5_stall_consec >= 25U &&
+			    !pon->disabled && !pon->emergency_stop &&
+			    (!pon->o5_reinit_not_before ||
+			     time_after_eq(jiffies, pon->o5_reinit_not_before))) {
+				u8 stage = min_t(u8, pon->o5_reinit_backoff_stage,
+						 ARRAY_SIZE(o5_backoff_ms) - 1);
+				unsigned long wait_ms = o5_backoff_ms[stage];
+				u8 mode = pon->pon_mode;
+				int err;
+
+				pon->o5_reinit_not_before =
+					jiffies + msecs_to_jiffies(wait_ms);
+				if (!pon->o5_reinit_not_before)
+					pon->o5_reinit_not_before = 1UL;
+				if (pon->o5_reinit_backoff_stage <
+				    ARRAY_SIZE(o5_backoff_ms) - 1)
+					pon->o5_reinit_backoff_stage++;
+
+				dev_warn(pon->dev,
+					 "pon: O5 RX stall persisted (%u consecutive, total=%u, 0x5949c=%#x); escalating to %s re-init (next backoff=%lums)\n",
+					 pon->o5_stall_consec,
+					 pon->o5_stall_recoveries, cur,
+					 nnp_pon_mode_name(mode), wait_ms);
+				err = nnp_pon_hw_apply_mode(pon, mode, true);
+				if (err)
+					dev_err(pon->dev,
+						"pon: O5 stall %s re-init failed: %d\n",
+						nnp_pon_mode_name(mode), err);
+				else
+					nnp_pon_uapi_notify_state(pon);
+				return;
+			}
+		} else if (pon->o5_5949c_primed) {
+			pon->o5_stall_consec = 0U;
+			pon->o5_reinit_backoff_stage = 0U;
+			pon->o5_reinit_not_before = 0UL;
 		}
 		pon->o5_last_5949c = cur;
 		pon->o5_5949c_primed = true;
