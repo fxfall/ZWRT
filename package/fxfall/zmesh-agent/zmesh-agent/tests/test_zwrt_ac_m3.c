@@ -217,6 +217,54 @@ int main(void)
 	pv.ports[0].pvid = 30U;
 	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
 	assert(strstr(log_buf, "ipoe_bridge_hybrid") != NULL);
+	/* Hybrid cleanup may still replace the PVID after enable or mode changes. */
+	{
+		static const char *const held[] = {
+			"config iptv 'main'\n option enabled '0'\n list _hybrid_links 'pon.99'\n",
+			"config iptv 'main'\n option mode 'ipoe_route'\n option _hybrid_brstate_saved '1'\n",
+			"config iptv 'main'\n option _hybrid_force_saved '1'\n",
+			"config\tiptv \"main\"\n option\tenabled 1\n option\tmode ipoe_bridge_hybrid\n"
+		};
+		size_t i;
+
+		for (i = 0; i < sizeof(held) / sizeof(held[0]); ++i) {
+			write_text(p, held[i]);
+			assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+			assert(strstr(log_buf, "ipoe_bridge_hybrid") != NULL);
+			assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+			assert(strstr(log_buf, "ipoe_bridge_hybrid") != NULL);
+		}
+		zmesh_zwrt_set_options(false, 2U, "br-other");
+		assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_OK);
+		assert(ops->rollback(pv.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+		zmesh_zwrt_set_options(false, 2U, "br-lan");
+		/* A directory at the package path gives a read error, unlike an absent file. */
+		assert(unlink(p) == 0 && mkdir(p, 0755) == 0);
+		assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_IO);
+		assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_IO);
+		assert(rmdir(p) == 0);
+	}
+
+	/* Auto-added uplinks are port owners too, even on an empty port plan. */
+	write_text(p, "config iptv 'main'\n option enabled '1'\n option mode 'ipoe_bridge'\n"
+		      " list lan_ports 'lan1:u*'\n");
+	pv.port_count = 0U;
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	pv.port_count = 1U;
+	write_text(p, "config iptv 'main'\n option enabled '1'\n option mode 'ipoe_bridge'\n"
+		      " list lan_ports 'lan3:t'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned port lan3") != NULL);
+	snprintf(p, sizeof(p), "%s/work/zwrt-tx-pending.105", root);
+	assert(access(p, F_OK) != 0);
+	snprintf(p, sizeof(p), "%s/work/zwrt-network.bak.105", root);
+	assert(access(p, F_OK) != 0);
+	snprintf(p, sizeof(p), "%s/work/zwrt-wireless.bak.103", root);
+	assert(access(p, F_OK) != 0);
+
 	snprintf(p, sizeof(p), "%s/etc/config/network", root);
 	read_text(p, fbuf, sizeof(fbuf));
 	assert(strstr(fbuf, "zmesh_pvbv_") == NULL);
@@ -257,6 +305,10 @@ int main(void)
 	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
 	assert(strstr(log_buf, "fttr0") != NULL);
 
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "pon");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "optical FTTR port pon") != NULL);
+
 	/* 5e. Sub-ONU PON uplink: synthetic fttr0 alias allowed on mgmt_vid, emits pon not fttr0 */
 	snprintf(p, sizeof(p), "%s/sys/class/net/br-lan/brif/pon", root);
 	(void)mkdir(p, 0755);
@@ -282,6 +334,17 @@ int main(void)
 	snprintf(pv.ports[1].ifname, sizeof(pv.ports[1].ifname), "lan2");
 	pv.ports[1].mode = 1U;
 	pv.ports[1].pvid = 40U;
+	/* The optical backhaul is added as pon even when the AC omits fttr0. */
+	snprintf(p, sizeof(p), "%s/etc/config/zte_iptv", root);
+	write_text(p, "config iptv 'main'\n option enabled '1'\n option mode 'ipoe_bridge'\n"
+		      " list lan_ports 'fttr0'\n");
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "pon");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	assert(unlink(p) == 0);
+	snprintf(pv.ports[0].ifname, sizeof(pv.ports[0].ifname), "fttr0");
 	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_OK);
 	snprintf(p, sizeof(p), "%s/etc/config/network", root);
 	read_text(p, fbuf, sizeof(fbuf));
