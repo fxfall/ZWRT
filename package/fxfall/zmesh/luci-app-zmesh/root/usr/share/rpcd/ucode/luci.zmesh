@@ -3438,7 +3438,7 @@ function read_roam_engine(g) {
 
 /* Quick Setup posts the whole BSS table even on a main-network edit.
  * A named section can own VLAN settings and be referenced by an AP group. */
-function quick_bss_rows(u) {
+function quick_bss_rows(u, legacy) {
 	const rows = [];
 	u.foreach('zmesh', 'bss', (s) => {
 		push(rows, {
@@ -3447,7 +3447,9 @@ function quick_bss_rows(u) {
 			enabled: s.enabled != '0',
 			band: (s.band in [ '2g', '5g', 'both' ]) ? s.band : 'both',
 			ssid: s.ssid || '',
-			key: s.key || s.passphrase || '',
+			/* Tagged rows go through zmesh-compile-cfg. Older pages
+			 * always submitted key first, including hidden rows. */
+			key: !legacy && int(s.vlan_id || 0) ? (s.passphrase ?? s.key ?? '') : (s.key || s.passphrase || ''),
 			encryption: (s.encryption in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? s.encryption : 'psk2',
 			hidden: s.hidden == '1',
 			isolate: s.isolate == '1'
@@ -3469,14 +3471,18 @@ function same_quick_bss(row, old) {
 function plan_quick_bss(u, rows, removed) {
 	if (type(rows) != 'array')
 		return {};
-	const old = quick_bss_rows(u);
 	const explicit = type(removed) == 'array';
+	const old = quick_bss_rows(u);
 	if (!explicit)
 		removed = [];
 	/* Accept unchanged seven-field rows from previous versions of the page. */
-	if (length(rows) == length(old) && !length(removed) &&
-	    !length(filter(rows, (r, i) => !same_quick_bss(r, old[i]))))
-		return {};
+	if (length(rows) == length(old) && !length(removed)) {
+		const matches = (view) => !length(filter(rows, (r, i) => !same_quick_bss(r, view[i])));
+		/* A cached page can have loaded its values before or after upgrade. */
+		if (matches(old) || (!explicit && !length(filter(rows, (r) => r?.section)) &&
+		                     matches(quick_bss_rows(u, true))))
+			return {};
+	}
 	const invalid = { error: '扩展网络已变化或无法对应原配置，请刷新页面后重试' };
 	if (length(rows) > 4)
 		return { error: '扩展多 SSID 槽位最多支持 4 个' };
@@ -3487,7 +3493,7 @@ function plan_quick_bss(u, rows, removed) {
 			if (length(trim(id)))
 				push(bound, trim(id));
 	});
-	const keep = [], unchanged = [];
+	const keep = [], unchanged = [], keep_key = [];
 	for (let r in rows) {
 		if (type(r) != 'object')
 			return invalid;
@@ -3501,6 +3507,8 @@ function plan_quick_bss(u, rows, removed) {
 		if (!saved || name in keep || name in removed || r.vlan_id !== saved.vlan_id)
 			return invalid;
 		push(keep, name);
+		if (r.key === saved.key)
+			push(keep_key, name);
 		if (same_quick_bss(r, saved))
 			push(unchanged, name);
 	}
@@ -3530,7 +3538,7 @@ function plan_quick_bss(u, rows, removed) {
 			return { error: '多 SSID 槽位已用于其他配置，请在企业 AC 中调整模板' };
 		push(names, name);
 	}
-	return { names, drop, unchanged };
+	return { names, drop, unchanged, keep_key };
 }
 
 const methods = {
@@ -4274,12 +4282,14 @@ const methods = {
 					const sn = eb.section;
 					if (!uci.get('zmesh', sn))
 						uci.set('zmesh', sn, 'bss');
-					else if (uci.get('zmesh', sn, 'passphrase') != null)
-						uci.delete('zmesh', sn, 'passphrase');
 					uci.set('zmesh', sn, 'enabled', eb.enabled ? '1' : '0');
 					uci.set('zmesh', sn, 'band', eb.band);
 					uci.set('zmesh', sn, 'ssid', eb.ssid);
-					uci.set('zmesh', sn, 'key', eb.key);
+					if (!(sn in bss.keep_key)) {
+						if (uci.get('zmesh', sn, 'passphrase') != null)
+							uci.delete('zmesh', sn, 'passphrase');
+						uci.set('zmesh', sn, 'key', eb.key);
+					}
 					uci.set('zmesh', sn, 'encryption', eb.encryption);
 					uci.set('zmesh', sn, 'hidden', eb.hidden ? '1' : '0');
 					uci.set('zmesh', sn, 'isolate', eb.isolate ? '1' : '0');

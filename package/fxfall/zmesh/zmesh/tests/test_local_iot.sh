@@ -468,6 +468,10 @@ EOF
 			2g) want="radio0" ;;
 		esac
 		check_tagged "$want"
+		# The AC path must keep its active credential when both aliases exist.
+		sed -i "s/option key 'equipment-pw'/option key 'legacy-pw'/" zmesh
+		printf "\toption passphrase 'equipment-pw'\n" >>zmesh
+		check_tagged "$want"
 		uc zmesh-compile-cfg --materialize-flat
 		check_tagged "$want"
 	done

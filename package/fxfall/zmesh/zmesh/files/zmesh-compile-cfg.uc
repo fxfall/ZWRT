@@ -274,7 +274,10 @@ if (flat) {
 			id: s['.name'] || `extra_${bidx}`,
 			enabled: as_bool(s.enabled, true),
 			ssid: bs,
-			passphrase: '' + (s.key || s.passphrase || ''),
+			/* Tagged BSS have always used the AC path, which prefers
+			 * passphrase. Plain BSS use sync-local-wifi's key first. */
+			passphrase: '' + (as_u32(s.vlan_id, 0)
+				? (s.passphrase ?? s.key ?? '') : (s.key || s.passphrase || '')),
 			encryption: trim('' + (s.encryption || 'psk2')),
 			vlan_id: as_u32(s.vlan_id, 0),
 			bands: bband,

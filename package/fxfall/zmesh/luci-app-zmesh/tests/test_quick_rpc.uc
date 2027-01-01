@@ -526,4 +526,32 @@ check([ quick({ extra_bss: mixed_bss, removed_bss: [] }).ok, bss_option('bss_3',
         bss_option('equipment', 'passphrase') == 'equipment-pw', bss_option('equipment', 'key') == null ],
       [ true, 'OnlyChanged', true, true ], 'editing one row does not rewrite another row or its credential alias');
 
+/* Older configurations can carry both aliases. Tagged BSS use the AC
+ * compiler, while the ordinary local sync path reads key first. */
+const alias_bss = replace(tagged_bss, " option passphrase 'equipment-pw'",
+	" option key 'legacy-pw'\n option passphrase 'equipment-pw'");
+for (let tagged in [ true, false ]) {
+	conf(tagged ? alias_bss : replace(alias_bss, " option vlan_id '20'\n", ''));
+	const renamed = m.get_config.call({}).extra_bss;
+	const legacy = previous_form(renamed);
+	check(quick({ ssid: 'FreshMain', extra_bss: legacy }).ok, true,
+	      'a cached page can submit unchanged rows from a newer RPC');
+	legacy[1].key = 'different-pw';
+	if (tagged)
+		check(quick({ extra_bss: legacy }).ok, false, 'old clients cannot edit a named VLAN implicitly');
+	legacy[1].key = 'legacy-pw';
+	check([ renamed[1].key == (tagged ? 'equipment-pw' : 'legacy-pw'),
+	        quick({ ssid: 'NewMain', extra_bss: legacy }).ok ],
+	      [ true, true ], 'match the active password source and accept unchanged old forms');
+	renamed[1].ssid = 'RenamedOnly';
+	check([ quick({ extra_bss: renamed, removed_bss: [] }).ok,
+	        bss_option('equipment', 'ssid'), bss_option('equipment', 'key') == 'legacy-pw',
+	        bss_option('equipment', 'passphrase') == 'equipment-pw' ],
+	      [ true, 'RenamedOnly', true, true ], 'a rename alone keeps both credential aliases');
+	renamed[1].key = 'changed-pw';
+	check([ quick({ extra_bss: renamed, removed_bss: [] }).ok,
+	        bss_option('equipment', 'key') == 'changed-pw', bss_option('equipment', 'passphrase') == null ],
+	      [ true, true, true ], 'an explicit password edit replaces both aliases');
+}
+
 exit(fails ? 1 : 0);
