@@ -203,6 +203,8 @@ struct nnp_pon_ctx {
 	struct mutex cfg_lock;
 	struct delayed_work poll_work;
 	unsigned long next_o5_wd_jiffies;
+	unsigned long ranging_deadline;
+	u32 ranging_timeouts;
 	u32 o5_last_5949c;
 	bool o5_5949c_primed;
 	u32 o5_stall_recoveries;
