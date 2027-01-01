@@ -96,8 +96,8 @@ function buildFloorCoverageInputs(plan, nodes, basePoints) {
 	var all = floorplan.listFloors();
 	var active = all.active;
 	var mergedPoints = {};
-	Object.keys(basePoints || {}).forEach(function(k) { mergedPoints[k] = basePoints[k]; });
 	var crossNodes = [];
+	var remoteOnly = new Set();
 	var nodeMap = indexMergeNodes(nodes);
 	all.items.forEach(function(fl, idx) {
 		if (idx === active)
@@ -120,11 +120,26 @@ function buildFloorCoverageInputs(plan, nodes, basePoints) {
 				clients: [],
 				mesh_links: []
 			});
+			remoteOnly.add(src);
 			crossNodes.push(cp);
 			mergedPoints[xfKey] = { x: p.x * plan.width, y: p.y * plan.height };
 		});
 	});
-	return { nodes: (nodes || []).concat(crossNodes), placements: mergedPoints, crossCount: crossNodes.length };
+	/* The topology auto-places every AP for display. A manual point on
+	 * another floor must not also radiate here from an automatic card. */
+	if (remoteOnly.size) {
+		var saved = floorplan.getDevicePositions(plan.id) || {};
+		Object.keys(saved).forEach(function(k) {
+			if (saved[k] && !saved[k].auto)
+				remoteOnly.delete(nodeMap[k]);
+		});
+	}
+	Object.keys(basePoints || {}).forEach(function(k) {
+		if (!remoteOnly.has(nodeMap[k]))
+			mergedPoints[k] = basePoints[k];
+	});
+	var localNodes = (nodes || []).filter(function(n) { return !remoteOnly.has(n); });
+	return { nodes: localNodes.concat(crossNodes), placements: mergedPoints, crossCount: crossNodes.length };
 }
 
 function mergeSvgNode(tag, attrs, children) {
@@ -2782,9 +2797,7 @@ return view.extend({
 					mergePrefNow.floors.forEach(function(fi) {
 						if (!stAll.items[fi]) return;
 						var flObj = stAll.items[fi];
-						var fPlan = (flObj.planId === 'custom') ? (floorplan.getCustomPlan && floorplan.getCustomPlan()) : floorplan.getTemplate(flObj.planId);
-						if (!fPlan)
-							fPlan = (flObj.planId === floorplan.getPlanId() || flObj.planId === 'custom') ? floorplan.getActivePlan() : floorplan.getTemplate(floorplan.getPlanId());
+						var fPlan = floorplan.buildPlanById(flObj.planId);
 						if (!fPlan || !(fPlan.width > 0)) return;
 						var pTitle = flObj.name + (fi === stAll.active ? (' (' + _('Current Floor') + ')') : '');
 						var btnEdit = E('button', { 'type': 'button', 'class': 'zmesh-btn zmesh-btn-sm' }, [ _('编辑房间') ]);
