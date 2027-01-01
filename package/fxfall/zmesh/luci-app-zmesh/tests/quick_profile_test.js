@@ -55,7 +55,12 @@ function page(source, role = 'controller', dash = {}) {
 		assert.equal(notice.kind, 'danger');
 		assert.doesNotMatch(notice.text, /fixture/);
 	}
+	await f.save({ ok: true, wifi_profile_source: 'ac', warning: 'Settings saved, retry AC sync' });
+	assert.equal(notice.kind, 'warning');
+	assert.match(notice.text, /retry AC sync/);
+	assert.doesNotMatch(notice.text, /Check each node/);
 	await f.save({ ok: true, wifi_profile_source: 'mesh' });
+	assert.equal(notice.kind, 'notice');
 	assert.match(f.text(), /Wireless apply to this device only/);
 	assert.match(notice.text, /Check each node/);
 	assert.doesNotMatch(notice.text, /synced|fixture/);

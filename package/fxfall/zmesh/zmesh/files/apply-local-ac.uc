@@ -620,7 +620,8 @@ for (let r in radios) {
 		if (plan.flat && !is_primary(vaps[vi]) && int(vaps[vi].vlan_id || 0) < 2)
 			continue;
 		let bm = int(vaps[vi].band_mask || 0x07);
-		if ((bm & r.bbit) || (r.bbit === 4 && (bm & 2)))
+		/* The compiler includes 5gh in shared profiles. A 5g-only mask is explicit. */
+		if (bm & r.bbit)
 			push(r_vaps, { idx: vi, vap: vaps[vi] });
 	}
 	let primary = primary_ap_by_dev[r.name];
