@@ -980,6 +980,37 @@ hybrid_restore_opt125() {
 	logger -t zte-iptv "A+B hybrid: restored dhcp.lan.dhcp_option_force to its pre-plugin state"
 }
 
+# A+B changes VLAN 1 and the service VID across the entire br-lan pool.
+# An AC plan on another bridge is fine, even if it has the same VID.
+HYBRID_BRIDGE_ERROR=""
+hybrid_check_bridge() {
+	local network owner
+	HYBRID_BRIDGE_ERROR=""
+	if ! network="$(uci -q show network 2>/dev/null)" || [ -z "${network}" ] ||
+	   ! owner="$(printf '%s\n' "$network" | awk -F= -v want="${1:-}" '
+		/^network\.zmesh_(bv|pvbv|vapbv)_[A-Za-z0-9_]+=bridge-vlan$/ { mesh[++n] = $1 }
+		$2 == "\047br-lan\047" && sub(/\.device$/, "", $1) { lan[$1] = 1 }
+		sub(/\.vlan$/, "", $1) { gsub(/\047/, "", $2); vid[$1] = $2 }
+		END {
+			for (i = 1; i <= n; i++) {
+				k = mesh[i]
+				if (lan[k] && (want == "" || vid[k] == "" || vid[k] + 0 == want + 0)) {
+					print substr(k, 9)
+					break
+				}
+			}
+		}
+	   ')"; then
+		HYBRID_BRIDGE_ERROR="无法读取网络配置，不能在 br-lan 上启用 A+B 混合口"
+		return 1
+	fi
+	if [ -n "$owner" ]; then
+		HYBRID_BRIDGE_ERROR="ZMesh 的 $owner 正在管理 br-lan 的 VLAN。请先停用 A+B 或解除对应的 ZMesh VLAN，并在网络设备页面核对 br-lan 的网桥 VLAN 过滤。"
+		return 1
+	fi
+	return 0
+}
+
 # Apply the runtime-only bridge state for A+B hybrid mode:
 #   - PON.<vlan_id> (unicast) and PON.<mcast_vlan> (multicast) VLAN subifs
 #   - br-lan vlan_filtering=1; A plane stays on untagged VLAN 1, B plane is
@@ -1018,6 +1049,9 @@ hybrid_runtime_apply() {
 		return 1
 	}
 
+	# Hotplug and MSD can re-enter here after a network reload.
+	hybrid_check_bridge || return 1
+
 	old_links="$(uci -q get zte_iptv.main._hybrid_links 2>/dev/null || true)"
 	for tok in ${old_links}; do
 		case " ${wan_subif} ${mcast_subif} " in
@@ -1046,10 +1080,6 @@ hybrid_runtime_apply() {
 		ip link set dev "${tok}" master br-lan 2>/dev/null || true
 		ip link set dev "${tok}" up 2>/dev/null || true
 	done
-
-	if uci -q show network 2>/dev/null | grep -qE '^network\.zmesh_(bv|pvbv|vapbv)_'; then
-		logger -t zte-iptv -p daemon.warn "A+B hybrid: detected zmesh bridge-vlan sections on br-lan; avoid concurrent zmesh AC port_vlan on br-lan"
-	fi
 
 	bridge vlan add dev br-lan vid 1 pvid untagged self 2>/dev/null || true
 	ip link set dev br-lan type bridge vlan_filtering 1 2>/dev/null || {
@@ -1140,7 +1170,7 @@ EOT
 # Remove everything hybrid_runtime_apply created at runtime; callers reload
 # network afterwards so netifd restores br-lan from UCI.
 hybrid_cleanup_runtime() {
-	local wan_dev vlan_id mcast_vlan links tok sn qr br_sec full_pool p first_link
+	local wan_dev vlan_id mcast_vlan links tok sn qr br_sec full_pool p first_link mesh_bridge=0
 
 	command -v nft >/dev/null 2>&1 && nft delete table bridge zte_iptv_hybrid_iso 2>/dev/null || true
 
@@ -1172,7 +1202,11 @@ hybrid_cleanup_runtime() {
 
 	br_sec="$(find_br_lan_section || true)"
 	full_pool="$(get_full_lan_pool "${br_sec}")"
-	if [ -n "${vlan_id}" ]; then
+	# Older installations may already have both configurations. Always
+	# release the IPTV links and tracking state, but leave a shared VID
+	# (including br-lan.<vid>) and AC-owned filtering to netifd.
+	hybrid_check_bridge || mesh_bridge=1
+	if [ -n "${vlan_id}" ] && { [ "$mesh_bridge" = 0 ] || hybrid_check_bridge "$vlan_id"; }; then
 		hybrid_msd_live_iface_cleanup "${vlan_id}"
 		for p in ${full_pool}; do
 			bridge vlan del dev "${p}" vid "${vlan_id}" 2>/dev/null || true
@@ -1192,7 +1226,9 @@ hybrid_cleanup_runtime() {
 			[ -w /sys/class/net/br-lan/bridge/multicast_querier ] && [ -n "${qr}" ] && \
 				echo "${qr}" > /sys/class/net/br-lan/bridge/multicast_querier 2>/dev/null || true
 		fi
-		ip link set dev br-lan type bridge vlan_filtering "${vf}" 2>/dev/null || true
+		if [ "$mesh_bridge" = 0 ]; then
+			ip link set dev br-lan type bridge vlan_filtering "${vf}" 2>/dev/null || true
+		fi
 	fi
 	uci -q delete zte_iptv.main._hybrid_brstate_saved 2>/dev/null || true
 	uci -q delete zte_iptv.main._hybrid_prev_snoop 2>/dev/null || true
@@ -1359,6 +1395,10 @@ apply_config() {
 		ipoe_wan_only|ipoe_route|ipoe_bridge|ipoe_bridge_hybrid) ;;
 		*) fail_json "不支持的专网模式: ${mode}" ;;
 	esac
+
+	if [ "${mode}" = "ipoe_bridge_hybrid" ]; then
+		hybrid_check_bridge || fail_json "$HYBRID_BRIDGE_ERROR"
+	fi
 
 	br_sec="$(find_br_lan_section || true)"
 	[ -n "${br_sec}" ] || fail_json "未找到 br-lan 网桥设备段 (network.@device[*])，拒绝修改以防断网"
@@ -1892,7 +1932,10 @@ apply_config() {
 	reload_system_services "${boot_mode}"
 
 	if [ "${mode}" = "ipoe_bridge_hybrid" ]; then
-		hybrid_runtime_apply || logger -t zte-iptv -p daemon.warn "A+B hybrid runtime setup incomplete (hotplug will retry)"
+		if ! hybrid_runtime_apply; then
+			[ -z "$HYBRID_BRIDGE_ERROR" ] || fail_json "$HYBRID_BRIDGE_ERROR"
+			logger -t zte-iptv -p daemon.warn "A+B hybrid runtime setup incomplete (hotplug will retry)"
+		fi
 		if [ "${boot_mode}" = "0" ] && \
 		   [ "$(uci -q get zte_msd.main.enabled 2>/dev/null || echo 0)" = "1" ] && \
 		   [ -x /etc/init.d/zte-iptv-msd ]; then
@@ -2032,6 +2075,7 @@ sync_msd_networks() {
 			logger -t zte-iptv -p daemon.warn "disable-all: failed to restore hybrid bridge after MSD cleanup" 2>/dev/null || true
 			return 0
 		fi
+		[ -z "$HYBRID_BRIDGE_ERROR" ] || fail_json "$HYBRID_BRIDGE_ERROR"
 		fail_json "Failed to restore the hybrid bridge. Apply the changes again."
 	fi
 	MSD_HYBRID_GUARD=0
@@ -2511,6 +2555,8 @@ case "${cmd}" in
 				   [ -x /etc/init.d/zte-iptv-msd ]; then
 					/etc/init.d/zte-iptv-msd restart >/dev/null 2>&1 9>&- || true
 				fi
+			elif [ -n "$HYBRID_BRIDGE_ERROR" ]; then
+				fail_json "$HYBRID_BRIDGE_ERROR"
 			fi
 		fi
 		printf '{"ok":true}\n'

@@ -606,6 +606,11 @@ var CBILanPortMulti = form.Value.extend({
 
 		var selected = L.toArray(value);
 		if (curMode === 'ipoe_bridge_hybrid') {
+			var owner = uci.sections('network', 'bridge-vlan').find(function(s) {
+				return s.device === 'br-lan' && /^zmesh_(bv|pvbv|vapbv)_[A-Za-z0-9_]+$/.test(s['.name']);
+			});
+			if (owner)
+				return _('ZMesh 正在管理 br-lan 的 VLAN。请先停用 A+B 或解除对应的 ZMesh VLAN，并在网络设备页面核对 br-lan 的网桥 VLAN 过滤。') + ' (' + owner['.name'] + ')';
 			if (selected.length === 0)
 				return _('A+B 混合口模式至少需要选择一个物理 LAN 口（如 lan2）；所选端口保留在 br-lan，不会抽离');
 			return true;
