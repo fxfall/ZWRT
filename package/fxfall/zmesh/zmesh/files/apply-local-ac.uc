@@ -619,10 +619,15 @@ for (let r in radios) {
 		/* Only sync-local-wifi creates untagged simple guest, IoT and extra APs. */
 		if (plan.flat && !is_primary(vaps[vi]) && int(vaps[vi].vlan_id || 0) < 2)
 			continue;
-		let bm = int(vaps[vi].band_mask || 0x07);
-		/* The compiler includes 5gh in shared profiles. A 5g-only mask is explicit. */
-		if (bm & r.bbit)
-			push(r_vaps, { idx: vi, vap: vaps[vi] });
+		const v = vaps[vi];
+		const bm = int(v.band_mask || 0x07);
+		/* Only Quick Setup's split primary reserves 5gh for corp_5gh,
+		 * even when that profile is disabled or outside this AP group.
+		 * Existing AC profiles and tagged BSSes use 5g for both radios. */
+		const split_primary = bm === 2 && v.id === 'corp_5g' && v.kind === 'primary'
+			&& int(v.vlan_id || 0) === 0;
+		if ((bm & r.bbit) || (r.bbit === 4 && (bm & 2) && !split_primary))
+			push(r_vaps, { idx: vi, vap: v });
 	}
 	let primary = primary_ap_by_dev[r.name];
 	for (let k = 0; k < length(r_vaps); k++) {

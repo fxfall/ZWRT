@@ -374,7 +374,7 @@ EOF
 	cmp conflict zmesh
 )
 
-# A 5g-only profile must not also claim the second 5 GHz radio. Test the
+# The split corp_5g profile must not also claim the second 5 GHz radio. Test the
 # real appliers as well as the masks and group bindings in desired.json.
 (
 	mkdir radios
@@ -443,6 +443,64 @@ EOF
 	uc zmesh-compile-cfg --materialize-flat
 	compile; sync_wifi; apply
 	check_bands Main_5G Main_5G
+	# A tagged legacy BSS selecting 5 GHz has always used both radios.
+	check_tagged() {
+		compile; sync_wifi; apply
+		WANT="$1" LD_LIBRARY_PATH="${UCODE_LIB:-}" "${UCODE:-ucode}" -e '
+			const c = require("uci").cursor(getenv("ZMESH_UCI_CONFDIR"));
+			const devices = [];
+			c.foreach("wireless", "wifi-iface", (s) => {
+				if (s.ssid != "Equipment")
+					return;
+				assert(s.network == "zmesh_vlan_20" && s.key == "equipment-pw");
+				assert(s.isolate == "1");
+				push(devices, s.device);
+			});
+			assert(join(" ", sort(devices)) == getenv("WANT"));
+		'
+	}
+	for band in 5g both 2g; do
+		tri_setup
+		printf "\nconfig bss 'equipment'\n\toption ssid 'Equipment'\n\toption encryption 'psk2'\n\toption key 'equipment-pw'\n\toption band '%s'\n\toption vlan_id '20'\n\toption isolate '1'\n" "$band" >>zmesh
+		case "$band" in
+			5g) want="radio1 radio2" ;;
+			both) want="radio0 radio1 radio2" ;;
+			2g) want="radio0" ;;
+		esac
+		check_tagged "$want"
+		uc zmesh-compile-cfg --materialize-flat
+		check_tagged "$want"
+	done
+	# Preserve separate, manually defined AC networks that also use 5g.
+	tri_setup
+	cat >>zmesh <<'EOF'
+config wlan_profile 'office'
+	option ssid 'Office'
+	option encryption 'psk2'
+	option passphrase 'office-test-5g'
+	option bands '5g'
+EOF
+	compile; apply; sync_wifi
+	count Office 2
+	check "office low" "$(opt default_radio1 ssid)" Office
+	check "office high" "$(opt default_radio2 ssid)" Office
+	# Sharing the reserved name alone must not narrow a different profile.
+	for kind in primary extra; do
+		tri_setup
+		vid=0
+		[ "$kind" != primary ] || vid=20
+		cat >>zmesh <<EOF
+config wlan_profile 'corp_5g'
+	option kind '$kind'
+	option vlan_id '$vid'
+	option ssid 'Custom'
+	option passphrase 'custom-test-5g'
+	option encryption 'psk2'
+	option bands '5g'
+EOF
+		compile; apply; sync_wifi
+		count Custom 2
+	done
 )
 
 # A borrowed AP's FT key-holder lists and ACL belong to the user on release.
