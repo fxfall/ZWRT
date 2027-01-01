@@ -4166,9 +4166,23 @@ static int nnp_netdev_open(struct net_device *ndev)
 			if (gp->ndev == ndev && gp->phy_np && !ndev->phydev) {
 				struct phy_device *p =
 					of_phy_find_device(gp->phy_np);
+				bool need_pdown_reset = false;
 
 				if (!p)
 					return -EPROBE_DEFER;
+				/*
+				 * Sample BMCR_PDOWN before phy_connect_direct()
+				 * because phy_attach_direct() calls phy_resume()
+				 * which clears BMCR_PDOWN on Generic PHY.
+				 */
+				if (!gp->phy_reset_done &&
+				    nnp_is_internal_ge_phy(p)) {
+					int bmcr = phy_read(p, MII_BMCR);
+
+					need_pdown_reset =
+						bmcr >= 0 &&
+						!(bmcr & BMCR_PDOWN);
+				}
 				if (phy_connect_direct(ndev, p,
 						       nnp_ge_adjust_link,
 						       gp->phy_mode)) {
@@ -4180,11 +4194,27 @@ static int nnp_netdev_open(struct net_device *ndev)
 				/* SMAC obeys RX PAUSE frames but does not transmit PAUSE */
 				phy_support_asym_pause(p);
 				if (nnp_is_internal_ge_phy(p)) {
+					int err;
+
+					if (need_pdown_reset &&
+					    phy_modify(p, MII_BMCR, 0,
+						       BMCR_PDOWN) == 0)
+						msleep(250);
 					phy_write(p, 0x17, 0x2448);
 					phy_write(p, 0x15, 0x0000);
-					phy_modify(p, MII_BMCR, BMCR_PDOWN,
-						   BMCR_ANENABLE |
-						   BMCR_ANRESTART);
+					err = phy_modify(p, MII_BMCR,
+							 BMCR_PDOWN,
+							 BMCR_ANENABLE |
+							 BMCR_ANRESTART);
+					if (err < 0) {
+						netdev_err(ndev,
+							   "internal GE PHY resume failed: %d\n",
+							   err);
+						phy_disconnect(p);
+						gp->phydev = NULL;
+						return err;
+					}
+					gp->phy_reset_done = true;
 					phy_start_aneg(p);
 				}
 			}
@@ -9854,9 +9884,17 @@ static void nnp_remove(struct platform_device *pdev)
 static void nnp_shutdown(struct platform_device *pdev)
 {
 	struct nnp_priv *priv = platform_get_drvdata(pdev);
+	u32 i;
 
-	if (priv)
-		nnp_hw_quiesce(priv);
+	if (!priv)
+		return;
+	for (i = 0U; i < priv->ge_port_count; ++i) {
+		struct phy_device *p = priv->ge_ports[i].phydev;
+
+		if (priv->ge_ports[i].active && p && nnp_is_internal_ge_phy(p))
+			phy_modify(p, MII_BMCR, 0, BMCR_PDOWN);
+	}
+	nnp_hw_quiesce(priv);
 }
 
 static const struct of_device_id nnp_of_match[] = {

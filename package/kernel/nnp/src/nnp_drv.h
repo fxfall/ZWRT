@@ -470,6 +470,7 @@ struct nnp_ge_subport {
 	u8 hw_port;
 	u8 mac_idx;
 	bool active;
+	bool phy_reset_done;
 };
 
 struct nnp_pon_ctx;
