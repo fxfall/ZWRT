@@ -436,12 +436,16 @@ function renderCoverageBar(svg, plan, nodes, viewCtx) {
 				viewCtx.view.openFloorSettingsModal(viewCtx.container, viewCtx.data);
 		}
 	}, _('Floor Settings'));
-	var view3d = floorplan.getView3D ? floorplan.getView3D() : false;
+	var allow3d = plan.kind !== 'custom';
+	var view3d = allow3d && floorplan.getView3D && floorplan.getView3D();
 	var viewToggleBtn = E('button', {
 		'type': 'button',
 		'class': 'zmesh-btn zmesh-btn-sm zmesh-fp-view-btn',
-		'title': view3d ? _('Switch to 2D flat view') : _('Switch to 3D isometric view'),
+		'disabled': allow3d ? null : 'disabled',
+		'title': !allow3d ? _('2D Flat View') : (view3d ? _('Switch to 2D flat view') : _('Switch to 3D isometric view')),
 		'click': function() {
+			if (!allow3d)
+				return;
 			if (!floorplan.setView3D(!view3d)) {
 				ui.addTimeLimitedNotification(null, E('p', {}, _('Unable to save coverage map preference.')), 3000, 'danger');
 				return;
