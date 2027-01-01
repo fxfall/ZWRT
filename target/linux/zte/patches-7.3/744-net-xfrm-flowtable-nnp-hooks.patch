@@ -1,0 +1,221 @@
+From: cskyz <25399113+cskyz@users.noreply.github.com>
+Subject: [PATCH] net: xfrm/flowtable: add vmlinux-hosted NNP IPsec fastpath hooks and threaded xfrm gro_cells
+
+Expose RCU-protected xfrm_input_register_fast_cb() and nf_flow_xfrm_*
+dispatch hooks from built-in vmlinux so out-of-tree nnp.ko and
+zte-nnp-ipsec.ko have zero module dependency on nf_flow_table.ko.
+Also enable threaded NAPI on xfrm_napi_dev gro_cells.
+
+Signed-off-by: cskyz <25399113+cskyz@users.noreply.github.com>
+---
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -531,6 +531,22 @@
+ 
+ int nf_flow_table_offload_init(void);
+ void nf_flow_table_offload_exit(void);
++
++struct nf_flow_xfrm_ops {
++	void (*flow_add)(struct nf_flowtable *ft, struct flow_offload *flow);
++	void (*flow_del)(struct flow_offload *flow);
++};
++#ifdef CONFIG_XFRM
++void nf_flow_xfrm_register_ops(const struct nf_flow_xfrm_ops *ops);
++const struct nf_flow_xfrm_ops *nf_flow_xfrm_get_ops(void);
++void nf_flow_xfrm_register_touch(void (*touch)(struct flow_offload *flow));
++void nf_flow_xfrm_touch(struct flow_offload *flow);
++#else
++static inline void nf_flow_xfrm_register_ops(const struct nf_flow_xfrm_ops *ops) {}
++static inline const struct nf_flow_xfrm_ops *nf_flow_xfrm_get_ops(void) { return NULL; }
++static inline void nf_flow_xfrm_register_touch(void (*touch)(struct flow_offload *flow)) {}
++static inline void nf_flow_xfrm_touch(struct flow_offload *flow) {}
++#endif
+ #ifdef CONFIG_NF_FLOW_TABLE_SQM
+ unsigned int nf_flow_quic_extract_sni(const struct sk_buff *skb,
+ 				      unsigned int payload_off,
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -434,10 +434,22 @@
+ 	kmem_cache_free(flow_offload_cachep, flow);
+ }
+ 
++static void nf_flow_xfrm_deactivate(struct flow_offload *flow)
++{
++	const struct nf_flow_xfrm_ops *xops;
++
++	rcu_read_lock();
++	xops = nf_flow_xfrm_get_ops();
++	if (xops && xops->flow_del)
++		xops->flow_del(flow);
++	rcu_read_unlock();
++}
++
+ void flow_offload_free(struct flow_offload *flow)
+ {
+ 	nf_flow_clients_deactivate(flow);
+ 	nf_flow_sqm_flow_deactivate(flow);
++	nf_flow_xfrm_deactivate(flow);
+ 	switch (flow->type) {
+ 	case NF_FLOW_OFFLOAD_ROUTE:
+ 		flow_offload_route_release(flow);
+@@ -540,6 +552,19 @@
+ 	    nf_flow_offload_check_cps_gate(flow))
+ 		nf_flow_offload_add(flow_table, flow);
+ 
++	if (flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.xmit_type ==
++	    FLOW_OFFLOAD_XMIT_XFRM ||
++	    flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.xmit_type ==
++	    FLOW_OFFLOAD_XMIT_XFRM) {
++		const struct nf_flow_xfrm_ops *xops;
++
++		rcu_read_lock();
++		xops = nf_flow_xfrm_get_ops();
++		if (xops && xops->flow_add)
++			xops->flow_add(flow_table, flow);
++		rcu_read_unlock();
++	}
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_add);
+@@ -719,6 +744,7 @@
+ 		flow_offload_fixup_ct(flow);
+ 	nf_flow_clients_deactivate(flow);
+ 	nf_flow_sqm_flow_deactivate(flow);
++	nf_flow_xfrm_deactivate(flow);
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_teardown);
+ 
+@@ -1839,6 +1865,14 @@
+ 	.exit_batch = nf_flow_table_pernet_exit,
+ };
+ 
++static void nf_flow_xfrm_touch_impl(struct flow_offload *flow)
++{
++	if (!flow || test_bit(NF_FLOW_TEARDOWN, &flow->flags))
++		return;
++	WRITE_ONCE(flow->timeout, nf_flowtable_time_stamp +
++		   flow_offload_get_timeout(flow));
++}
++
+ static int __init nf_flow_table_module_init(void)
+ {
+ 	int ret;
+@@ -1859,6 +1893,7 @@
+ 	if (ret)
+ 		goto out_bpf;
+ 
++	nf_flow_xfrm_register_touch(nf_flow_xfrm_touch_impl);
+ 	return 0;
+ 
+ out_bpf:
+@@ -1872,6 +1907,7 @@
+ 
+ static void __exit nf_flow_table_module_exit(void)
+ {
++	nf_flow_xfrm_register_touch(NULL);
+ 	cancel_work_sync(&nf_flow_dead_addr_work);
+ 	flush_delayed_work(&nf_flow_moved_work);
+ 	rcu_barrier();
+--- a/include/net/xfrm.h
++++ b/include/net/xfrm.h
+@@ -1975,6 +1975,14 @@
+ 	      xfrm_address_t *addr);
+ 
+ void xfrm_input_init(void);
++void xfrm_input_register_fast_cb(void (*cb)(struct xfrm_state *x,
++					    struct net_device *xfrm_dev));
++struct nf_flow_xfrm_ops;
++struct flow_offload;
++void nf_flow_xfrm_register_ops(const struct nf_flow_xfrm_ops *ops);
++const struct nf_flow_xfrm_ops *nf_flow_xfrm_get_ops(void);
++void nf_flow_xfrm_register_touch(void (*touch)(struct flow_offload *flow));
++void nf_flow_xfrm_touch(struct flow_offload *flow);
+ int xfrm_parse_spi(struct sk_buff *skb, u8 nexthdr, __be32 *spi, __be32 *seq);
+ 
+ void xfrm_probe_algs(void);
+--- a/net/xfrm/xfrm_input.c
++++ b/net/xfrm/xfrm_input.c
+@@ -49,6 +49,52 @@
+ 
+ static struct gro_cells gro_cells;
+ static struct net_device *xfrm_napi_dev;
++struct nf_flow_xfrm_ops;
++struct flow_offload;
++
++static void (*__rcu xfrm_input_fast_cb)(struct xfrm_state *x,
++					struct net_device *xfrm_dev);
++static const struct nf_flow_xfrm_ops __rcu *nf_flow_xfrm_ops_ptr;
++static void (*__rcu nf_flow_xfrm_touch_cb)(struct flow_offload *flow);
++
++void xfrm_input_register_fast_cb(void (*cb)(struct xfrm_state *x,
++					    struct net_device *xfrm_dev))
++{
++	rcu_assign_pointer(xfrm_input_fast_cb, cb);
++}
++EXPORT_SYMBOL_GPL(xfrm_input_register_fast_cb);
++
++void nf_flow_xfrm_register_ops(const struct nf_flow_xfrm_ops *ops)
++{
++	rcu_assign_pointer(nf_flow_xfrm_ops_ptr, ops);
++}
++EXPORT_SYMBOL_GPL(nf_flow_xfrm_register_ops);
++
++const struct nf_flow_xfrm_ops *nf_flow_xfrm_get_ops(void)
++{
++	return rcu_dereference(nf_flow_xfrm_ops_ptr);
++}
++EXPORT_SYMBOL_GPL(nf_flow_xfrm_get_ops);
++
++void nf_flow_xfrm_register_touch(void (*touch)(struct flow_offload *flow))
++{
++	rcu_assign_pointer(nf_flow_xfrm_touch_cb, touch);
++}
++EXPORT_SYMBOL_GPL(nf_flow_xfrm_register_touch);
++
++void nf_flow_xfrm_touch(struct flow_offload *flow)
++{
++	void (*touch)(struct flow_offload *flow);
++
++	if (!flow)
++		return;
++	rcu_read_lock();
++	touch = rcu_dereference(nf_flow_xfrm_touch_cb);
++	if (touch)
++		touch(flow);
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(nf_flow_xfrm_touch);
+ 
+ static DEFINE_PER_CPU(struct xfrm_trans_tasklet, xfrm_trans_tasklet);
+ 
+@@ -743,8 +789,19 @@
+ 
+ 	if (decaps) {
+ 		sp = skb_sec_path(skb);
+-		if (sp)
++		if (sp) {
++			if (sp->len) {
++				void (*fast_cb)(struct xfrm_state *,
++						struct net_device *) =
++					rcu_dereference(xfrm_input_fast_cb);
++				struct xfrm_state *fx = sp->xvec[sp->len - 1];
++
++				if (fast_cb && fx && fx->if_id &&
++				    fx->props.mode == XFRM_MODE_TUNNEL)
++					fast_cb(fx, skb->dev);
++			}
+ 			sp->olen = 0;
++		}
+ 		if (skb_valid_dst(skb))
+ 			skb_dst_drop(skb);
+ 		if (async)
+@@ -873,6 +930,8 @@
+ 	err = gro_cells_init(&gro_cells, xfrm_napi_dev);
+ 	if (err)
+ 		gro_cells.cells = NULL;
++	else
++		netif_threaded_enable(xfrm_napi_dev);
+ 
+ 	for_each_possible_cpu(i) {
+ 		struct xfrm_trans_tasklet *trans;

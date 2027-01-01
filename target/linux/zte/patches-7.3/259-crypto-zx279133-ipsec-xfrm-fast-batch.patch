@@ -1,0 +1,1090 @@
+From: cskyz <25399113+cskyz@users.noreply.github.com>
+Subject: [PATCH] crypto: zte: add ZX279133/ZX279132 BTTL SEC XFRM zero-skb fast-batch API and threaded PD0
+
+Expose in-kernel persistent-SA batch submission/completion APIs
+(zx279133_sec_xfrm_*) over the adaptive zx_user_q hardware queues
+(1Q-Mux / 2Q / 4Q) and optional kthread PD0 completion worker for
+0% sirq IPsec XFRM hardware acceleration.
+
+Signed-off-by: cskyz <25399113+cskyz@users.noreply.github.com>
+---
+--- /dev/null
++++ b/include/linux/zx279133_ipsec_fast.h
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * In-kernel zero-sk_buff batch fastpath interface to ZX279133/ZX279132 BTTL SEC
++ *
++ * Uses persistent ctxStatic SA key slots (zero per-packet key copy) and
++ * batched PD1..PD3 (or 1Q-Mux PD0) FIFO push/poll with a single doorbell per
++ * batch, eliminating TASKLET softirq and per-packet Crypto API overhead.
++ */
++#ifndef _LINUX_ZX279133_IPSEC_FAST_H
++#define _LINUX_ZX279133_IPSEC_FAST_H
++
++#include <linux/types.h>
++
++struct device;
++
++#define ZX_SEC_XFRM_MAX_SAS		64U
++#define ZX_SEC_XFRM_MAX_BATCH		64U
++
++enum zx_sec_xfrm_alg {
++	ZX_SEC_XFRM_ALG_RFC4106_GCM = 0,
++	ZX_SEC_XFRM_ALG_CBC_HMAC_SHA1,
++	ZX_SEC_XFRM_ALG_CBC_HMAC_SHA256,
++	ZX_SEC_XFRM_ALG_CBC_HMAC_SHA384,
++	ZX_SEC_XFRM_ALG_CBC_HMAC_SHA512,
++	ZX_SEC_XFRM_ALG_CBC_HMAC_MD5,
++	ZX_SEC_XFRM_ALG_SM4_CBC_HMAC_SM3,
++};
++
++struct zx_sec_xfrm_sa_cfg {
++	u8 alg;
++	u8 dir; /* 0 = encrypt, 1 = decrypt */
++	u8 cipher_key_len;
++	u8 auth_key_len;
++	u8 icv_len;
++	u8 cipher_key[32];
++	u8 auth_key[64];
++};
++
++struct zx_sec_xfrm_op {
++	u64 cookie;
++	int sa_id;
++	u8 dir; /* 0 = encrypt, 1 = decrypt */
++	u8 iv_len;
++	u8 aad_len;
++	u8 iv[16];
++	u8 aad[16];
++	u32 src_phys;
++	u32 dst_phys;
++	u16 assoc_len;
++	u16 plain_len;
++	u16 icv_len;
++};
++
++struct zx_sec_xfrm_done {
++	u64 cookie;
++	int err;
++};
++
++#if IS_ENABLED(CONFIG_CRYPTO_DEV_ZX279133_IPSEC)
++bool zx279133_sec_xfrm_available(void);
++struct device *zx279133_sec_xfrm_dma_dev(void);
++bool zx279133_sec_xfrm_unaligned_ok(void);
++int zx279133_sec_xfrm_alloc_sa(const struct zx_sec_xfrm_sa_cfg *cfg);
++void zx279133_sec_xfrm_free_sa(int sa_id);
++int zx279133_sec_xfrm_submit_batch(const struct zx_sec_xfrm_op *ops,
++				   unsigned int count, u32 *submitted_out);
++unsigned int zx279133_sec_xfrm_poll(struct zx_sec_xfrm_done *out,
++				    unsigned int max);
++int zx279133_sec_xfrm_wait(unsigned long timeout_jiffies);
++void zx279133_sec_xfrm_register_wakeup(void (*cb)(void *), void *ctx);
++#else
++static inline bool zx279133_sec_xfrm_available(void) { return false; }
++static inline struct device *zx279133_sec_xfrm_dma_dev(void) { return NULL; }
++static inline bool zx279133_sec_xfrm_unaligned_ok(void) { return false; }
++static inline int zx279133_sec_xfrm_alloc_sa(const struct zx_sec_xfrm_sa_cfg *cfg)
++{
++	return -ENODEV;
++}
++static inline void zx279133_sec_xfrm_free_sa(int sa_id) {}
++static inline int zx279133_sec_xfrm_submit_batch(const struct zx_sec_xfrm_op *ops,
++						 unsigned int count,
++						 u32 *submitted_out)
++{
++	if (submitted_out)
++		*submitted_out = 0;
++	return -ENODEV;
++}
++static inline unsigned int zx279133_sec_xfrm_poll(struct zx_sec_xfrm_done *out,
++						  unsigned int max)
++{
++	return 0;
++}
++static inline int zx279133_sec_xfrm_wait(unsigned long timeout_jiffies)
++{
++	return -ENODEV;
++}
++static inline void zx279133_sec_xfrm_register_wakeup(void (*cb)(void *),
++						     void *ctx) {}
++#endif
++
++#endif /* _LINUX_ZX279133_IPSEC_FAST_H */
+--- a/drivers/crypto/zte/zx279133-ipsec.c
++++ b/drivers/crypto/zte/zx279133-ipsec.c
+@@ -47,7 +47,9 @@
+ #include <linux/iopoll.h>
+ #include <linux/jiffies.h>
+ #include <linux/kernel.h>
++#include <linux/kthread.h>
+ #include <linux/ktime.h>
++#include <linux/zx279133_ipsec_fast.h>
+ #include <linux/minmax.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
+@@ -209,6 +211,9 @@
+ #define ZX_PD0_SLOTS			2048U
+ #define ZX_PD1_BASE			2048U
+ #define ZX_PD1_SLOTS			2048U
++/* Persistent kernel XFRM SA keys live in ctxStatic[2560..2623], disjoint from pd1_sessions[0..255] */
++#define ZX_XFRM_CSTAT_BASE		(ZX_PD1_BASE + ZX_SEC_MAX_SESSIONS * 2U)
++#define ZX_XFRM_DONE_RING_SZ		1024U
+ #define ZX_PD_SIZE			64U
+ #define ZX_KHB_SIZE			64U
+ #define ZX_DESC_STRIDE			128U
+@@ -281,6 +286,12 @@
+ static unsigned int sec_arena_kb = 1024;
+ static unsigned int bounce_slots = ZX_BOUNCE_POOL_DEF_SLOTS;
+ static bool force_mux_pd0;
++static bool pd0_threaded = true;
++module_param(pd0_threaded, bool, 0644);
++MODULE_PARM_DESC(pd0_threaded, "Run PD0 completions in kthread_worker instead of TASKLET softirq (default: Y)");
++static bool authenc_bpool;
++module_param(authenc_bpool, bool, 0644);
++MODULE_PARM_DESC(authenc_bpool, "Use PD0 split bounce pool for authenc AEAD (default: N)");
+ 
+ module_param_named(spin_us, sec_spin_us, uint, 0644);
+ MODULE_PARM_DESC(spin_us, "PD1 (/dev/zx279133-sec & /dev/crypto) adaptive spin-poll window in us (default: 150)");
+@@ -454,12 +465,26 @@
+ 
+ struct zx_pd1_slot {
+ 	bool in_use;
++	bool is_xfrm;
+ 	u8 dir;
+ 	u8 aad_dirty_len;
+ 	u16 op_idx;
++	u64 xfrm_cookie;
+ 	struct zx_pd1_batch_waiter *waiter;
+ };
+ 
++struct zx_xfrm_sa_hw {
++	bool in_use;
++	u8 alg;
++	u8 dir;
++	u8 cipher_alg;
++	u8 auth_alg;
++	u8 cipher_key_len;
++	u8 auth_key_len;
++	u8 icv_len;
++	u32 cstat_phys;
++};
++
+ struct zx_user_q {
+ 	struct zx279133_ipsec_dev *priv;
+ 	u8 hw_q;		/* 1..3 dedicated HW queue, or 0 for 1Q-Mux on PD0 */
+@@ -519,6 +544,8 @@
+ 	spinlock_t irq_mask_lock;
+ 	spinlock_t trng_lock;
+ 	struct tasklet_struct done_tasklet;
++	struct kthread_worker *pd0_kworker;
++	struct kthread_work pd0_kwork;
+ 
+ 	u16 free_ring[ZX_PD0_SLOTS];
+ 	u32 pd0_slots;
+@@ -643,6 +670,20 @@
+ 	atomic64_t gcm_half_src_zc;
+ 	atomic64_t gcm_pool_bounce;
+ 	atomic64_t gcm_kmalloc_bounce;
++	/* Kernel XFRM zero-sk_buff fast-batch engine */
++	spinlock_t xfrm_sa_lock;
++	struct zx_xfrm_sa_hw xfrm_sas[ZX_SEC_XFRM_MAX_SAS];
++	struct zx_sec_xfrm_done xfrm_done_ring[ZX_XFRM_DONE_RING_SZ];
++	u32 xfrm_done_head;
++	u32 xfrm_done_tail;
++	u32 xfrm_done_count;
++	atomic_t xfrm_active_ops;
++	void (*xfrm_wake_cb)(void *);
++	void *xfrm_wake_ctx;
++	atomic64_t xfrm_fast_ops;
++	atomic64_t xfrm_fast_bytes;
++	atomic64_t xfrm_fast_errors;
++	atomic64_t xfrm_fast_batches;
+ 	struct zx_alg_stats stats[ZX_STAT_MAX];
+ };
+ 
+@@ -1242,6 +1283,45 @@
+ 	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
+ }
+ 
++static inline void zx_pd0_schedule(struct zx279133_ipsec_dev *priv)
++{
++	if (likely(READ_ONCE(pd0_threaded) && priv->pd0_kworker))
++		kthread_queue_work(priv->pd0_kworker, &priv->pd0_kwork);
++	else
++		tasklet_schedule(&priv->done_tasklet);
++}
++
++static inline void zx_pd0_worker_quiesce(struct zx279133_ipsec_dev *priv)
++{
++	tasklet_disable(&priv->done_tasklet);
++	if (priv->pd0_kworker)
++		kthread_flush_work(&priv->pd0_kwork);
++}
++
++static inline void zx_pd0_worker_resume(struct zx279133_ipsec_dev *priv)
++{
++	tasklet_enable(&priv->done_tasklet);
++}
++
++static inline struct zx_user_q *zx_xfrm_uq(struct zx279133_ipsec_dev *priv)
++{
++	if (!priv || !priv->pd1_hw_ok)
++		return NULL;
++	if (priv->cdev_uq && priv->cdev_uq->slots)
++		return priv->cdev_uq;
++	if (priv->num_sec_uqs > 0 && priv->sec_uqs[0] && priv->sec_uqs[0]->slots)
++		return priv->sec_uqs[0];
++	return NULL;
++}
++
++static inline void zx_xfrm_wake(struct zx279133_ipsec_dev *priv)
++{
++	void (*cb)(void *) = READ_ONCE(priv->xfrm_wake_cb);
++
++	if (cb && READ_ONCE(priv->xfrm_done_count) > 0)
++		cb(READ_ONCE(priv->xfrm_wake_ctx));
++}
++
+ static void zx_pd0_irq_kick_async(struct zx279133_ipsec_dev *priv)
+ {
+ 	unsigned long flags;
+@@ -1264,7 +1344,7 @@
+ 	if (unmasked &&
+ 	    (readl_relaxed(priv->ctrl_base + ZX_CTRL_DONE_DEC(0)) ||
+ 	     readl_relaxed(priv->ctrl_base + ZX_CTRL_DONE_ENC(0))))
+-		tasklet_schedule(&priv->done_tasklet);
++		zx_pd0_schedule(priv);
+ }
+ 
+ static void zx_ipsec_hw_stop(struct zx279133_ipsec_dev *priv)
+@@ -1619,11 +1699,11 @@
+ 	had_trng = priv->trng_base && READ_ONCE(priv->trng_enabled);
+ 	zx_ipsec_hw_stop(priv);
+ 	zx_ipsec_sync_irqs(priv);
+-	tasklet_disable(&priv->done_tasklet);
++	zx_pd0_worker_quiesce(priv);
+ 	zx_ipsec_hw_init(priv, pulse_reset);
+ 	if (had_trng)
+ 		zx_trng_hw_init(priv);
+-	tasklet_enable(&priv->done_tasklet);
++	zx_pd0_worker_resume(priv);
+ 	up_write(&priv->hw_reset_sem);
+ }
+ 
+@@ -1759,6 +1839,7 @@
+ 			(!READ_ONCE(priv->algs_registered) ||
+ 			 atomic_read(&priv->pd1_open_files) > 0 ||
+ 			 atomic_read(&priv->cdev_open_files) > 0 ||
++			 atomic_read(&priv->xfrm_active_ops) > 0 ||
+ 			 READ_ONCE(priv->pd0_mux_count) > 0));
+ }
+ 
+@@ -2238,7 +2319,7 @@
+ 	spin_unlock_irqrestore(&priv->ring_lock, flags);
+ 
+ 	/* The slots may all have completed before the request was listed */
+-	tasklet_schedule(&priv->done_tasklet);
++	zx_pd0_schedule(priv);
+ 	return -EBUSY;
+ }
+ 
+@@ -2314,7 +2395,7 @@
+ 
+ 		if (readl_relaxed(priv->ctrl_base + done_off) ||
+ 		    READ_ONCE(priv->pd0_mux_count) > 0)
+-			tasklet_schedule(&priv->done_tasklet);
++			zx_pd0_schedule(priv);
+ 		up_read(&priv->hw_reset_sem);
+ 		ret = zx_backlog_async_req(priv, prep, hw);
+ 		goto release;
+@@ -2419,10 +2500,20 @@
+ 		struct aead_request *req =
+ 			container_of(st->areq, struct aead_request, base);
+ 
+-		if (!err && st->bounce_buf)
+-			memcpy_to_sglist(req->dst, 0, st->bounce_buf,
+-					 st->copy_len);
+-		zx_free_bounce_buf(st->bounce_buf, sensitive);
++		if (!err && st->bounce_buf) {
++			if (st->bpool_flags != ZX_BPOOL_NONE) {
++				if (req->src != req->dst && st->assoclen)
++					memcpy_sglist(req->dst, req->src, st->assoclen);
++				if (st->copy_len > st->assoclen)
++					memcpy_to_sglist(req->dst, st->assoclen,
++							 (u8 *)st->bounce_buf + st->assoclen,
++							 st->copy_len - st->assoclen);
++			} else {
++				memcpy_to_sglist(req->dst, 0, st->bounce_buf,
++						 st->copy_len);
++			}
++		}
++		zx_release_slot_buf_batched(priv, st, sensitive, acct);
+ 		aead_request_complete(req, err);
+ 		break;
+ 	}
+@@ -2571,6 +2662,7 @@
+ 
+ static void zx_uq_reclaim_slots(struct zx_user_q *uq, int abort_err)
+ {
++	struct zx279133_ipsec_dev *priv = uq->priv;
+ 	unsigned long flags;
+ 	bool woke = false;
+ 	u16 idx;
+@@ -2585,6 +2677,26 @@
+ 
+ 		if (!sl->in_use)
+ 			continue;
++		if (sl->is_xfrm) {
++			if (priv->xfrm_done_count < ZX_XFRM_DONE_RING_SZ) {
++				struct zx_sec_xfrm_done *d =
++					&priv->xfrm_done_ring[priv->xfrm_done_tail];
++
++				d->cookie = sl->xfrm_cookie;
++				d->err = abort_err;
++				priv->xfrm_done_tail =
++					(priv->xfrm_done_tail + 1U) &
++					(ZX_XFRM_DONE_RING_SZ - 1U);
++				WRITE_ONCE(priv->xfrm_done_count,
++					   priv->xfrm_done_count + 1U);
++			}
++			atomic_dec_if_positive(&priv->xfrm_active_ops);
++			sl->is_xfrm = false;
++			sl->xfrm_cookie = 0;
++			woke = true;
++			zx_uq_slot_free_locked(uq, idx, sl->dir);
++			continue;
++		}
+ 		w = sl->waiter;
+ 		if (w) {
+ 			if (w->ops)
+@@ -2597,8 +2709,10 @@
+ 	}
+ 	spin_unlock_irqrestore(&uq->lock, flags);
+ 
+-	if (woke)
++	if (woke) {
+ 		wake_up_all(&uq->wq);
++		zx_xfrm_wake(priv);
++	}
+ }
+ 
+ static void zx_uq_reclaim_all(struct zx279133_ipsec_dev *priv, int abort_err)
+@@ -2625,6 +2739,8 @@
+ 	zx_ipsec_hw_stop(priv);
+ 	zx_ipsec_sync_irqs(priv);
+ 	tasklet_kill(&priv->done_tasklet);
++	if (priv->pd0_kworker)
++		kthread_flush_work(&priv->pd0_kwork);
+ 	zx_ipsec_reset_mux_ring(priv);
+ 	zx_ipsec_reclaim_pd0_slots(priv, -ESHUTDOWN);
+ 	zx_ipsec_fail_backlog(priv, -ESHUTDOWN);
+@@ -2640,17 +2756,17 @@
+ 	had_trng = priv->trng_base && READ_ONCE(priv->trng_enabled);
+ 	zx_ipsec_hw_stop(priv);
+ 	zx_ipsec_sync_irqs(priv);
+-	tasklet_disable(&priv->done_tasklet);
++	zx_pd0_worker_quiesce(priv);
+ 	zx_ipsec_reset_mux_ring(priv);
+ 	zx_ipsec_reclaim_pd0_slots(priv, -ETIMEDOUT);
+ 	zx_uq_reclaim_all(priv, -ETIMEDOUT);
+ 	zx_ipsec_hw_init(priv, true);
+ 	if (had_trng)
+ 		zx_trng_hw_init(priv);
+-	tasklet_enable(&priv->done_tasklet);
++	zx_pd0_worker_resume(priv);
+ 	up_write(&priv->hw_reset_sem);
+ 	/* Resume requests that were backlogged during the reset */
+-	tasklet_schedule(&priv->done_tasklet);
++	zx_pd0_schedule(priv);
+ 	mutex_unlock(&priv->recovery_lock);
+ }
+ 
+@@ -2728,6 +2844,30 @@
+ 
+ 	if (unlikely(!sl->in_use))
+ 		return;
++	if (sl->is_xfrm) {
++		if (likely(priv->xfrm_done_count < ZX_XFRM_DONE_RING_SZ)) {
++			struct zx_sec_xfrm_done *d =
++				&priv->xfrm_done_ring[priv->xfrm_done_tail];
++
++			d->cookie = sl->xfrm_cookie;
++			d->err = hw_err;
++			priv->xfrm_done_tail =
++				(priv->xfrm_done_tail + 1U) &
++				(ZX_XFRM_DONE_RING_SZ - 1U);
++			WRITE_ONCE(priv->xfrm_done_count,
++				   priv->xfrm_done_count + 1U);
++		}
++		if (hw_err)
++			atomic64_inc(&priv->xfrm_fast_errors);
++		else
++			atomic64_inc(&priv->xfrm_fast_ops);
++		atomic_dec_if_positive(&priv->xfrm_active_ops);
++		sl->is_xfrm = false;
++		sl->xfrm_cookie = 0;
++		*out_woke = true;
++		zx_uq_slot_free_locked(uq, rel_idx, dir);
++		return;
++	}
+ 	w = sl->waiter;
+ 	if (likely(w)) {
+ 		if (w->ops)
+@@ -2886,15 +3026,16 @@
+ 		if (n_pd1) {
+ 			zx_uq_complete_hw_slots(&priv->uq[0], dir, pd1_idx,
+ 						n_pd1, &woke);
+-			if (woke)
++			if (woke) {
+ 				wake_up_all(&priv->uq[0].wq);
++				zx_xfrm_wake(priv);
++			}
+ 		}
+ 	}
+ }
+ 
+-static void zx_ipsec_done_tasklet(struct tasklet_struct *t)
++static void zx_ipsec_done_run(struct zx279133_ipsec_dev *priv)
+ {
+-	struct zx279133_ipsec_dev *priv = from_tasklet(priv, t, done_tasklet);
+ 	unsigned int loops = 0;
+ 
+ 	atomic64_inc(&priv->tasklet_runs);
+@@ -2956,12 +3097,29 @@
+ 			zx_drain_fifo_dir(priv, 0, done_enc);
+ 
+ 		if (++loops >= 64) {
+-			tasklet_schedule(&priv->done_tasklet);
++			zx_pd0_schedule(priv);
+ 			break;
+ 		}
+ 	}
+ }
+ 
++static void zx_ipsec_done_tasklet(struct tasklet_struct *t)
++{
++	struct zx279133_ipsec_dev *priv = from_tasklet(priv, t, done_tasklet);
++
++	zx_ipsec_done_run(priv);
++}
++
++static void zx_ipsec_done_kwork(struct kthread_work *work)
++{
++	struct zx279133_ipsec_dev *priv =
++		container_of(work, struct zx279133_ipsec_dev, pd0_kwork);
++
++	local_bh_disable();
++	zx_ipsec_done_run(priv);
++	local_bh_enable();
++}
++
+ static irqreturn_t zx_ipsec_pd0_isr(int irq, void *dev_id)
+ {
+ 	struct zx279133_ipsec_dev *priv = dev_id;
+@@ -2975,7 +3133,7 @@
+ 	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
+ 	(void)readl(priv->ctrl_base + ZX_CTRL_PD_INT_ST(0));
+ 	atomic64_inc(&priv->irq_cnt);
+-	tasklet_schedule(&priv->done_tasklet);
++	zx_pd0_schedule(priv);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -3093,9 +3251,11 @@
+ 		total += zx_pd1_mux_poll_dir(uq, 1, &woke, &sched_tasklet);
+ 		total += zx_pd1_mux_poll_dir(uq, 0, &woke, &sched_tasklet);
+ 		if (sched_tasklet)
+-			tasklet_schedule(&priv->done_tasklet);
+-		if (woke)
++			zx_pd0_schedule(priv);
++		if (woke) {
+ 			wake_up_all(&uq->wq);
++			zx_xfrm_wake(priv);
++		}
+ 		return total;
+ 	}
+ 
+@@ -3113,8 +3273,10 @@
+ 		total += zx_uq_drain_dir_locked(uq, 0, done_enc, &woke);
+ 	spin_unlock_irqrestore(&uq->lock, flags);
+ 
+-	if (woke)
++	if (woke) {
+ 		wake_up_all(&uq->wq);
++		zx_xfrm_wake(priv);
++	}
+ 	return total;
+ }
+ 
+@@ -3727,25 +3889,53 @@
+ 			return -ENOMEM;
+ 		prep.dma_dst = prep.dma_src;
+ 	} else {
+-		gfp_t gfp = (req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP) ?
+-			    GFP_KERNEL : GFP_ATOMIC;
++		bool pooled = false;
+ 
+-		prep.bounce_buf = kmalloc(total_span, gfp);
+-		if (!prep.bounce_buf)
+-			return -ENOMEM;
+-		memcpy_from_sglist(prep.bounce_buf, req->src, 0, in_len);
+-		if (total_span > in_len)
+-			memset((u8 *)prep.bounce_buf + in_len, 0,
+-			       total_span - in_len);
+-		prep.dma_src_len = total_span;
+-		prep.dma_src_dir = DMA_BIDIRECTIONAL;
+-		prep.dma_src = dma_map_single(priv->dev, prep.bounce_buf,
+-					      total_span, DMA_BIDIRECTIONAL);
+-		if (dma_mapping_error(priv->dev, prep.dma_src)) {
+-			kfree_sensitive(prep.bounce_buf);
+-			return -ENOMEM;
++		if (READ_ONCE(authenc_bpool) && priv->gcm_dual_dma_ok && total_span <= ZX_BOUNCE_SLOT_SIZE) {
++			int bidx = zx_bpool_alloc(priv);
++
++			if (bidx >= 0) {
++				u8 *wc_src = priv->bpool_src_cpu +
++					     (size_t)bidx * ZX_BOUNCE_SLOT_SIZE;
++				size_t dst_sync = ALIGN(total_span,
++							dma_get_cache_alignment());
++
++				memcpy_from_sglist(wc_src, req->src, 0, in_len);
++				if (total_span > in_len)
++					memset(wc_src + in_len, 0,
++					       total_span - in_len);
++				prep.bpool_flags = ZX_BPOOL_BOTH;
++				prep.bpool_idx = (u16)bidx;
++				prep.bounce_buf = priv->bpool_dst_cpu[bidx];
++				prep.dma_src = priv->bpool_src_dma +
++					       (size_t)bidx * ZX_BOUNCE_SLOT_SIZE;
++				prep.dma_dst = priv->bpool_dst_dma[bidx];
++				prep.dma_dst_len = dst_sync;
++				prep.assoclen = assoclen;
++				pooled = true;
++			}
++		}
++		if (!pooled) {
++			gfp_t gfp = (req->base.flags & CRYPTO_TFM_REQ_MAY_SLEEP) ?
++				    GFP_KERNEL : GFP_ATOMIC;
++
++			prep.bounce_buf = kmalloc(total_span, gfp);
++			if (!prep.bounce_buf)
++				return -ENOMEM;
++			memcpy_from_sglist(prep.bounce_buf, req->src, 0, in_len);
++			if (total_span > in_len)
++				memset((u8 *)prep.bounce_buf + in_len, 0,
++				       total_span - in_len);
++			prep.dma_src_len = total_span;
++			prep.dma_src_dir = DMA_BIDIRECTIONAL;
++			prep.dma_src = dma_map_single(priv->dev, prep.bounce_buf,
++						      total_span, DMA_BIDIRECTIONAL);
++			if (dma_mapping_error(priv->dev, prep.dma_src)) {
++				kfree_sensitive(prep.bounce_buf);
++				return -ENOMEM;
++			}
++			prep.dma_dst = prep.dma_src;
+ 		}
+-		prep.dma_dst = prep.dma_src;
+ 	}
+ 
+ 	hw.khb_flags = dir ? ZX_KHB_AUTHENC_DEC : ZX_KHB_AUTHENC_ENC;
+@@ -8524,10 +8714,10 @@
+ 			 readl(priv->ctrl_base + ZX_CTRL_DONE_ENC(3)));
+ 		zx_ipsec_hw_stop(priv);
+ 		zx_ipsec_sync_irqs(priv);
+-		tasklet_disable(&priv->done_tasklet);
++		zx_pd0_worker_quiesce(priv);
+ 		zx_ipsec_reset_mux_ring(priv);
+ 		zx_uq_reclaim_slots(uq, -ETIMEDOUT);
+-		tasklet_enable(&priv->done_tasklet);
++		zx_pd0_worker_resume(priv);
+ 		dma_free_wc(priv->dev, PAGE_SIZE, wc_buf, dma_buf);
+ 		zx_ipsec_hw_reinit_safe(priv, true);
+ 		return false;
+@@ -9821,6 +10011,438 @@
+ 	crypto_free_aead(tfm);
+ }
+ 
++/* ================== In-Kernel XFRM Zero-SKB Fast-Batch API ================== */
++
++bool zx279133_sec_xfrm_available(void)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++
++	return priv && priv->ring_virt && zx_xfrm_uq(priv) != NULL;
++}
++EXPORT_SYMBOL_GPL(zx279133_sec_xfrm_available);
++
++struct device *zx279133_sec_xfrm_dma_dev(void)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++
++	return priv ? priv->dev : NULL;
++}
++EXPORT_SYMBOL_GPL(zx279133_sec_xfrm_dma_dev);
++
++bool zx279133_sec_xfrm_unaligned_ok(void)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++
++	return priv ? priv->hw_unaligned_dma_ok : false;
++}
++EXPORT_SYMBOL_GPL(zx279133_sec_xfrm_unaligned_ok);
++
++void zx279133_sec_xfrm_register_wakeup(void (*cb)(void *), void *ctx)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++
++	if (!priv)
++		return;
++	WRITE_ONCE(priv->xfrm_wake_ctx, ctx);
++	smp_wmb();
++	WRITE_ONCE(priv->xfrm_wake_cb, cb);
++}
++EXPORT_SYMBOL_GPL(zx279133_sec_xfrm_register_wakeup);
++
++int zx279133_sec_xfrm_alloc_sa(const struct zx_sec_xfrm_sa_cfg *cfg)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++	u8 c_alg, a_alg;
++	u8 key_buf[ZX_CTX_KEY_MAX];
++	u8 dec_key[AES_MAX_KEY_SIZE];
++	u32 key_total, write_len, cstat_slot;
++	unsigned long flags;
++	int id = -ENOSPC, i;
++
++	if (!priv || !priv->pd1_hw_ok || !priv->ring_virt || !cfg)
++		return -ENODEV;
++
++	switch (cfg->alg) {
++	case ZX_SEC_XFRM_ALG_RFC4106_GCM:
++		if (!priv->gcm_hw_supported || !priv->gcm_ring_aad_ok)
++			return -EOPNOTSUPP;
++		if (aes_check_keylen(cfg->cipher_key_len) ||
++		    crypto_gcm_check_authsize(cfg->icv_len))
++			return -EINVAL;
++		c_alg = ZX_CIPHER_AES_GCM;
++		a_alg = ZX_AUTH_NONE;
++		break;
++	case ZX_SEC_XFRM_ALG_CBC_HMAC_SHA1:
++	case ZX_SEC_XFRM_ALG_CBC_HMAC_SHA256:
++	case ZX_SEC_XFRM_ALG_CBC_HMAC_SHA384:
++	case ZX_SEC_XFRM_ALG_CBC_HMAC_SHA512:
++	case ZX_SEC_XFRM_ALG_CBC_HMAC_MD5:
++		if (!priv->authenc_hw_ok || aes_check_keylen(cfg->cipher_key_len))
++			return -EOPNOTSUPP;
++		c_alg = ZX_CIPHER_AES_CBC;
++		if (cfg->alg == ZX_SEC_XFRM_ALG_CBC_HMAC_SHA1)
++			a_alg = ZX_AUTH_HMAC_SHA1;
++		else if (cfg->alg == ZX_SEC_XFRM_ALG_CBC_HMAC_SHA256)
++			a_alg = ZX_AUTH_HMAC_SHA256;
++		else if (cfg->alg == ZX_SEC_XFRM_ALG_CBC_HMAC_SHA384)
++			a_alg = ZX_AUTH_HMAC_SHA384;
++		else if (cfg->alg == ZX_SEC_XFRM_ALG_CBC_HMAC_SHA512)
++			a_alg = ZX_AUTH_HMAC_SHA512;
++		else
++			a_alg = ZX_AUTH_HMAC_MD5;
++		break;
++	case ZX_SEC_XFRM_ALG_SM4_CBC_HMAC_SM3:
++		if (!priv->authenc_hw_ok || !priv->sm3_hw_ok ||
++		    !priv->sm4_cbc_id || cfg->cipher_key_len != 16U)
++			return -EOPNOTSUPP;
++		c_alg = priv->sm4_cbc_id;
++		a_alg = ZX_AUTH_HMAC_SM3;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	key_total = (u32)cfg->cipher_key_len + (u32)cfg->auth_key_len;
++	if (key_total > ZX_CTX_KEY_MAX)
++		return -EINVAL;
++
++	memset(key_buf, 0, sizeof(key_buf));
++	if (cfg->dir == 1 && c_alg == ZX_CIPHER_AES_CBC) {
++		u8 tmp_enc[AES_MAX_KEY_SIZE];
++
++		if (zx_aes_derive_keys(tmp_enc, dec_key,
++				       cfg->cipher_key, cfg->cipher_key_len)) {
++			memzero_explicit(tmp_enc, sizeof(tmp_enc));
++			return -EINVAL;
++		}
++		memcpy(key_buf, dec_key, cfg->cipher_key_len);
++		memzero_explicit(tmp_enc, sizeof(tmp_enc));
++		memzero_explicit(dec_key, sizeof(dec_key));
++	} else if (cfg->dir == 1 && zx_alg_is_sm4_cbc(c_alg)) {
++		zx_sm4_derive_dec_key(dec_key, cfg->cipher_key);
++		memcpy(key_buf, dec_key, 16);
++		memzero_explicit(dec_key, sizeof(dec_key));
++	} else {
++		memcpy(key_buf, cfg->cipher_key, cfg->cipher_key_len);
++	}
++	if (cfg->auth_key_len)
++		memcpy(key_buf + cfg->cipher_key_len, cfg->auth_key,
++		       cfg->auth_key_len);
++
++	spin_lock_irqsave(&priv->xfrm_sa_lock, flags);
++	for (i = 0; i < (int)ZX_SEC_XFRM_MAX_SAS; i++) {
++		if (!priv->xfrm_sas[i].in_use) {
++			priv->xfrm_sas[i].in_use = true;
++			priv->xfrm_sas[i].alg = cfg->alg;
++			priv->xfrm_sas[i].dir = cfg->dir ? 1U : 0U;
++			priv->xfrm_sas[i].cipher_alg = c_alg;
++			priv->xfrm_sas[i].auth_alg = a_alg;
++			priv->xfrm_sas[i].cipher_key_len = cfg->cipher_key_len;
++			priv->xfrm_sas[i].auth_key_len = cfg->auth_key_len;
++			priv->xfrm_sas[i].icv_len = cfg->icv_len;
++			cstat_slot = ZX_XFRM_CSTAT_BASE + (u32)i;
++			priv->xfrm_sas[i].cstat_phys =
++				(u32)priv->ring_phys + ZX_CTX_STATIC_OFFSET +
++				cstat_slot * ZX_CTX_STATIC_SIZE;
++			id = i;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&priv->xfrm_sa_lock, flags);
++
++	if (id >= 0) {
++		void __iomem *cstat_io = priv->ring_virt + ZX_CTX_STATIC_OFFSET +
++			(ZX_XFRM_CSTAT_BASE + (u32)id) * ZX_CTX_STATIC_SIZE;
++
++		write_len = ALIGN(max_t(u32, key_total, 16U), 16U);
++		memcpy_toio(cstat_io, key_buf, write_len);
++		wmb();
++	}
++	memzero_explicit(key_buf, sizeof(key_buf));
++	return id;
++}
++EXPORT_SYMBOL_GPL(zx279133_sec_xfrm_alloc_sa);
++
++void zx279133_sec_xfrm_free_sa(int sa_id)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++	unsigned long flags;
++
++	if (!priv || sa_id < 0 || sa_id >= (int)ZX_SEC_XFRM_MAX_SAS)
++		return;
++
++	if (priv->ring_virt) {
++		void __iomem *cstat_io = priv->ring_virt + ZX_CTX_STATIC_OFFSET +
++			(ZX_XFRM_CSTAT_BASE + (u32)sa_id) * ZX_CTX_STATIC_SIZE;
++
++		memset_io(cstat_io, 0, ZX_CTX_KEY_MAX);
++		wmb();
++	}
++	spin_lock_irqsave(&priv->xfrm_sa_lock, flags);
++	memset(&priv->xfrm_sas[sa_id], 0, sizeof(priv->xfrm_sas[sa_id]));
++	spin_unlock_irqrestore(&priv->xfrm_sa_lock, flags);
++}
++EXPORT_SYMBOL_GPL(zx279133_sec_xfrm_free_sa);
++
++int zx279133_sec_xfrm_submit_batch(const struct zx_sec_xfrm_op *ops,
++				   unsigned int count, u32 *submitted_out)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++	struct zx_user_q *uq;
++	u16 rel_slots[ZX_SEC_XFRM_MAX_BATCH];
++	u32 pd_phys_arr[ZX_SEC_XFRM_MAX_BATCH];
++	u8 dir_arr[ZX_SEC_XFRM_MAX_BATCH];
++	u32 n_enc = 0, n_dec = 0, n_sub = 0, max_depth, i;
++	u64 batch_bytes = 0;
++	unsigned int q;
++	unsigned long flags;
++
++	if (submitted_out)
++		*submitted_out = 0;
++	uq = zx_xfrm_uq(priv);
++	if (!priv || !priv->ring_virt || !uq)
++		return -ENODEV;
++	if (!count || count > ZX_SEC_XFRM_MAX_BATCH)
++		return -EINVAL;
++
++	if (!down_read_trylock(&priv->hw_reset_sem))
++		return -EBUSY;
++
++	q = uq->hw_q;
++	max_depth = zx_uq_max_inflight(priv, uq);
++
++	spin_lock_irqsave(&uq->lock, flags);
++	for (i = 0; i < count; i++) {
++		const struct zx_sec_xfrm_op *op = &ops[i];
++		u8 dir = op->dir ? 1U : 0U;
++		u32 depth = dir ? (uq->inflight_dec + n_dec) :
++				  (uq->inflight_enc + n_enc);
++		u16 rel;
++
++		if (unlikely(op->sa_id < 0 || op->sa_id >= (int)ZX_SEC_XFRM_MAX_SAS ||
++			     !priv->xfrm_sas[op->sa_id].in_use))
++			break;
++		if (unlikely(!uq->free_count || depth >= max_depth))
++			break;
++
++		rel = uq->free_ring[uq->free_head];
++		uq->free_head = (uq->free_head + 1U) % uq->slot_count;
++		uq->free_count--;
++		uq->slots[rel].in_use = true;
++		uq->slots[rel].is_xfrm = true;
++		uq->slots[rel].dir = dir;
++		uq->slots[rel].waiter = NULL;
++		uq->slots[rel].xfrm_cookie = op->cookie;
++		rel_slots[n_sub] = rel;
++		dir_arr[n_sub] = dir;
++		if (dir)
++			n_dec++;
++		else
++			n_enc++;
++		n_sub++;
++	}
++	uq->inflight_enc += n_enc;
++	uq->inflight_dec += n_dec;
++	if (n_sub)
++		atomic_add((int)n_sub, &priv->xfrm_active_ops);
++	spin_unlock_irqrestore(&uq->lock, flags);
++
++	if (!n_sub) {
++		up_read(&priv->hw_reset_sem);
++		return -EBUSY;
++	}
++
++	for (i = 0; i < n_sub; i++) {
++		const struct zx_sec_xfrm_op *op = &ops[i];
++		const struct zx_xfrm_sa_hw *sa = &priv->xfrm_sas[op->sa_id];
++		u16 rel = rel_slots[i];
++		u16 hw_slot = uq->slot_base + rel;
++		void __iomem *desc_io = priv->ring_virt + (u32)hw_slot * ZX_DESC_STRIDE;
++		void __iomem *aad_io = priv->ring_virt + ZX_CTX_STATIC_OFFSET +
++			(u32)hw_slot * ZX_CTX_STATIC_SIZE + ZX_CTX_AAD_OFFSET;
++		void __iomem *cdyn_io = priv->ring_virt + ZX_CTX_DYNAMIC_OFFSET +
++			(u32)hw_slot * ZX_CTX_DYNAMIC_SIZE;
++		u32 pd_phys = (u32)priv->ring_phys + (u32)hw_slot * ZX_DESC_STRIDE;
++		u32 aad_phys = (u32)priv->ring_phys + ZX_CTX_STATIC_OFFSET +
++			(u32)hw_slot * ZX_CTX_STATIC_SIZE + ZX_CTX_AAD_OFFSET;
++		u32 cdyn_phys = (u32)priv->ring_phys + ZX_CTX_DYNAMIC_OFFSET +
++			(u32)hw_slot * ZX_CTX_DYNAMIC_SIZE;
++		struct zx_hw_desc_req hw = {};
++		u8 desc[ZX_DESC_STRIDE];
++		u8 iv_buf[16];
++		u32 src_phys;
++
++		memset(iv_buf, 0, sizeof(iv_buf));
++		if (sa->alg == ZX_SEC_XFRM_ALG_RFC4106_GCM) {
++			u8 aad_pad[16] = {};
++
++			memcpy(iv_buf, op->iv, 12);
++			if (priv->gcm_iv_mode == 1)
++				put_unaligned_be32(1U, iv_buf + 12);
++			memcpy_toio(cdyn_io, iv_buf, 16);
++
++			if (op->aad_len) {
++				memcpy(aad_pad, op->aad, min_t(u8, op->aad_len, 16U));
++				memcpy_toio(aad_io, aad_pad, 16);
++				uq->slots[rel].aad_dirty_len = 16;
++			} else if (uq->slots[rel].aad_dirty_len) {
++				memset_io(aad_io, 0, 16);
++				uq->slots[rel].aad_dirty_len = 0;
++			}
++			src_phys = aad_phys;
++			hw.khb_flags = op->dir ? ZX_KHB_CIPHER_ONLY_DEC :
++						 ZX_KHB_CIPHER_ONLY_ENC;
++			hw.dir = op->dir ? 1U : 0U;
++			hw.cipher_alg = ZX_CIPHER_AES_GCM;
++			hw.auth_alg = ZX_AUTH_NONE;
++			hw.cipher_key_len = sa->cipher_key_len;
++			hw.src2_phys = op->src_phys;
++			hw.src_len = op->aad_len;
++			hw.src2_len = op->dir ? (op->plain_len + op->icv_len) :
++						op->plain_len;
++			hw.cipher_offset = op->aad_len;
++			hw.cipher_len = op->plain_len;
++			hw.auth_offset = 0;
++			hw.auth_len = op->aad_len;
++			hw.icv_offset = op->dir ? (op->aad_len + op->plain_len) :
++						  op->plain_len;
++			hw.icv_len = op->icv_len;
++			hw.dst_phys = op->dst_phys;
++		} else {
++			u16 auth_len = op->assoc_len + op->plain_len;
++			u16 in_len = op->dir ? (auth_len + op->icv_len) : auth_len;
++
++			memcpy(iv_buf, op->iv, min_t(u8, op->iv_len, 16U));
++			memcpy_toio(cdyn_io, iv_buf, 16);
++			src_phys = op->src_phys;
++			hw.khb_flags = op->dir ? ZX_KHB_AUTHENC_DEC :
++						 ZX_KHB_AUTHENC_ENC;
++			hw.dir = op->dir ? 1U : 0U;
++			hw.cipher_alg = sa->cipher_alg;
++			hw.auth_alg = sa->auth_alg;
++			hw.cipher_key_len = sa->cipher_key_len;
++			hw.auth_key_len = sa->auth_key_len;
++			hw.src_phys = op->src_phys;
++			hw.src2_phys = 0;
++			hw.src_len = in_len;
++			hw.cipher_offset = op->assoc_len;
++			hw.cipher_len = op->plain_len;
++			hw.auth_offset = 0;
++			hw.auth_len = op->assoc_len;
++			hw.icv_offset = op->dir ? auth_len : 0xffffU;
++			hw.icv_len = op->icv_len;
++			hw.dst_phys = op->dst_phys;
++		}
++
++		zx_format_pd_khb(desc, pd_phys, sa->cstat_phys, cdyn_phys,
++				 src_phys, &hw);
++		memcpy_toio(desc_io, desc, sizeof(desc));
++		pd_phys_arr[i] = pd_phys;
++		batch_bytes += op->plain_len;
++	}
++	wmb();
++
++	spin_lock_irqsave(&uq->lock, flags);
++	if (unlikely(!uq->dedicated))
++		spin_lock(&priv->fifo0_lock);
++	for (i = 0; i < n_sub; i++) {
++		if (dir_arr[i])
++			writel_relaxed(pd_phys_arr[i],
++				       priv->fifo_base + ZX_FIFO_PUSH_DEC(q));
++		else
++			writel_relaxed(pd_phys_arr[i],
++				       priv->fifo_base + ZX_FIFO_PUSH_ENC(q));
++	}
++	wmb();
++	if (n_enc)
++		writel_relaxed(n_enc, priv->ctrl_base + ZX_CTRL_DB_ENC(q));
++	if (n_dec)
++		writel_relaxed(n_dec, priv->ctrl_base + ZX_CTRL_DB_DEC(q));
++	wmb();
++	if (unlikely(!uq->dedicated))
++		spin_unlock(&priv->fifo0_lock);
++	spin_unlock_irqrestore(&uq->lock, flags);
++
++	up_read(&priv->hw_reset_sem);
++	atomic64_add(batch_bytes, &priv->xfrm_fast_bytes);
++	atomic64_inc(&priv->xfrm_fast_batches);
++	if (submitted_out)
++		*submitted_out = n_sub;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279133_sec_xfrm_submit_batch);
++
++unsigned int zx279133_sec_xfrm_poll(struct zx_sec_xfrm_done *out,
++				    unsigned int max)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++	struct zx_user_q *uq;
++	unsigned int popped = 0;
++	unsigned long flags;
++
++	uq = zx_xfrm_uq(priv);
++	if (!priv || !uq || !out || !max)
++		return 0;
++
++	zx_uq_poll_proc(uq);
++	if (!READ_ONCE(priv->xfrm_done_count))
++		return 0;
++
++	spin_lock_irqsave(&uq->lock, flags);
++	while (popped < max && priv->xfrm_done_count > 0) {
++		out[popped++] = priv->xfrm_done_ring[priv->xfrm_done_head];
++		priv->xfrm_done_head = (priv->xfrm_done_head + 1U) &
++				       (ZX_XFRM_DONE_RING_SZ - 1U);
++		WRITE_ONCE(priv->xfrm_done_count, priv->xfrm_done_count - 1U);
++	}
++	spin_unlock_irqrestore(&uq->lock, flags);
++	return popped;
++}
++EXPORT_SYMBOL_GPL(zx279133_sec_xfrm_poll);
++
++int zx279133_sec_xfrm_wait(unsigned long timeout_jiffies)
++{
++	struct zx279133_ipsec_dev *priv = READ_ONCE(zx_global_dev);
++	struct zx_user_q *uq;
++	unsigned int q;
++	long rem;
++
++	uq = zx_xfrm_uq(priv);
++	if (!priv || !uq)
++		return -ENODEV;
++
++	if (READ_ONCE(priv->xfrm_done_count) > 0)
++		return 0;
++
++	q = uq->hw_q;
++	atomic_inc(&uq->irq_waiters);
++	zx_uq_arm_irq_and_poll(uq);
++	if (READ_ONCE(priv->xfrm_done_count) > 0) {
++		if (atomic_dec_and_test(&uq->irq_waiters) &&
++		    down_read_trylock(&priv->hw_reset_sem)) {
++			if (uq->dedicated)
++				zx_ipsec_queue_irq_set_enabled(priv, q, false);
++			up_read(&priv->hw_reset_sem);
++		}
++		return 0;
++	}
++	rem = wait_event_interruptible_timeout(
++		uq->wq,
++		(zx_uq_poll_proc(uq),
++		 READ_ONCE(priv->xfrm_done_count) > 0 ||
++		 atomic_read(&priv->xfrm_active_ops) == 0 ||
++		 kthread_should_stop()),
++		timeout_jiffies);
++	if (atomic_dec_and_test(&uq->irq_waiters) &&
++	    down_read_trylock(&priv->hw_reset_sem)) {
++		if (uq->dedicated)
++			zx_ipsec_queue_irq_set_enabled(priv, q, false);
++		up_read(&priv->hw_reset_sem);
++	}
++	return rem < 0 ? (int)rem : 0;
++}
++EXPORT_SYMBOL_GPL(zx279133_sec_xfrm_wait);
++
+ static int zx_dbg_stats_show(struct seq_file *s, void *unused)
+ {
+ 	struct zx279133_ipsec_dev *priv = s->private;
+@@ -9974,6 +10596,13 @@
+ 		   atomic64_read(&priv->pd1_ring_full_cnt),
+ 		   READ_ONCE(sec_cached_arena) ? 1U : 0U,
+ 		   READ_ONCE(priv->pd_int_en_shadow));
++	seq_printf(s, "  xfrm_fast      : ops=%lld bytes=%lld batches=%lld errors=%lld inflight=%d pd0_threaded=%u\n",
++		   atomic64_read(&priv->xfrm_fast_ops),
++		   atomic64_read(&priv->xfrm_fast_bytes),
++		   atomic64_read(&priv->xfrm_fast_batches),
++		   atomic64_read(&priv->xfrm_fast_errors),
++		   atomic_read(&priv->xfrm_active_ops),
++		   READ_ONCE(pd0_threaded));
+ 	seq_printf(s, "  err_irqs       : %lld\n",
+ 		   atomic64_read(&priv->err_irq_cnt));
+ 	seq_printf(s, "  trng_bytes_out : %lld\n\n",
+@@ -10584,6 +11213,7 @@
+ 	spin_lock_init(&priv->fifo0_lock);
+ 	spin_lock_init(&priv->bpool_lock);
+ 	spin_lock_init(&priv->pd1_sess_lock);
++	spin_lock_init(&priv->xfrm_sa_lock);
+ 	spin_lock_init(&priv->irq_mask_lock);
+ 	spin_lock_init(&priv->trng_lock);
+ 	mutex_init(&priv->bench_lock);
+@@ -10679,6 +11309,13 @@
+ 	 */
+ 	zx_ipsec_configure_queues(priv, 1U, false);
+ 	tasklet_setup(&priv->done_tasklet, zx_ipsec_done_tasklet);
++	kthread_init_work(&priv->pd0_kwork, zx_ipsec_done_kwork);
++	priv->pd0_kworker = kthread_create_worker(0, "zx279133-sec-pd0");
++	if (IS_ERR(priv->pd0_kworker)) {
++		dev_warn(dev, "failed to create pd0 kthread worker (%ld), using tasklet\n",
++			 PTR_ERR(priv->pd0_kworker));
++		priv->pd0_kworker = NULL;
++	}
+ 	zx_ipsec_hw_init(priv, true);
+ 
+ 	ret = devm_request_irq(dev, priv->q_irqs[0], zx_ipsec_pd0_isr, 0,
+@@ -10917,6 +11554,10 @@
+ 	zx279133_ipsec_unregister_algs(priv);
+ 	WRITE_ONCE(zx_global_dev, NULL);
+ 	zx_ipsec_quiesce_sec(priv);
++	if (priv->pd0_kworker) {
++		kthread_destroy_worker(priv->pd0_kworker);
++		priv->pd0_kworker = NULL;
++	}
+ 	zx_bpool_destroy(priv);
+ }
+ 
