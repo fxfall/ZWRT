@@ -230,6 +230,45 @@ uci.load('wireless');
 global.__uci = uci;
 check(map(global.__devs(uci), (d) => [ d.name, d.subband ]), map(loadfile(D + '/bands.uc')(), (d) => [ d.name, d.band ]),
 	'same bands as sync-local-wifi');
+/* Coupled 5 GHz radios can appear in either order. Use a separate UCI
+ * directory so the real topology fixture keeps its original radio order. */
+{
+	const qdev = (name, ch) => "config wifi-device '" + name + "'\n\toption type 'qcawificfg80211'\n" +
+		"\toption hwmode '11a'\n\toption channel '" + ch + "'\n";
+	const bands = (wireless, want, label) => {
+		writefile(D + '/etc/wireless', wireless);
+		const c = cursor(D + '/etc');
+		c.load('wireless');
+		global.__uci = c;
+		const devices = global.__devs(c);
+		check(map(devices, (d) => d.subband), want, 'local bands: ' + label);
+		check(map(loadfile(D + '/bands.uc')(), (d) => d.band), want, 'sync bands: ' + label);
+		return devices;
+	};
+	const lo = [ '5g', '5gh' ], hi = [ '5gh', '5g' ];
+	bands(qdev('a', 157), [ '5g' ], 'single high channel');
+	bands(dev('a', '5gh', {}) + dev('b', '5g', {}), hi, 'explicit high first');
+	bands(dev('a', '5g', { channel: 157 }) + dev('b', '5g', { channel: 44 }), lo, 'explicit order');
+	bands(qdev('a', 157) + qdev('b', 44), hi, 'high then low');
+	bands(qdev('a', 157) + qdev('b', 'auto'), hi, 'high then auto');
+	bands(qdev('a', 'auto') + qdev('b', 44), hi, 'auto then low');
+	bands(qdev('a', 44) + qdev('b', 'auto'), lo, 'low then auto');
+	bands(qdev('a', 'auto') + qdev('b', 157), lo, 'auto then high');
+	bands(qdev('a', 'auto') + qdev('b', 'auto'), lo, 'two automatic channels');
+	bands(qdev('a', 100) + dev('six', '6g', {}) + dev('b', '5g', {}),
+	      [ '5gh', '6g', '5g' ], 'mixed devices and independent 6 GHz');
+	const marked = (ch, orig, wrote) => qdev('a', ch) +
+		(orig != null ? "\toption zmesh_orig_channel '" + orig + "'\n" : '') +
+		(wrote != null ? "\toption zmesh_set_channel '" + wrote + "'\n" : '') + qdev('b', 'auto');
+	const owned = bands(marked('auto', 157, 'auto'), hi, 'retain the high slot through an automatic override');
+	check(map(owned, (r) => r.sec.channel), [ 'auto', 'auto' ], 'status still sees the active settings');
+	bands(marked(44, 157, 'auto'), lo, 'a manual channel edit supersedes the previous override');
+	bands(marked(157, '__unset__', 157), lo, 'an originally absent channel carries no subband hint');
+	bands(replace(marked(157, '__unset__', 157), "option hwmode '11a'", "option disabled '0'"), [ '5g', '2g' ], 'an active channel still identifies 5 GHz without hwmode');
+	bands(marked('auto', 157, null), lo, 'an original without an ownership marker is stale');
+	bands(marked(157, null, 157), hi, 'no original recorded');
+	global.__uci = uci;
+}
 const combo = loadfile(D + '/combo.uc')();
 let differ = 0;
 for (let b in [ '2g', '5g', '6g' ])

@@ -405,6 +405,59 @@ EOF
 		check "6g" "$(opt default_radio3 ssid)" "$2"
 		check "no duplicate AP" "$(grep -c '^config wifi-iface ' wireless)" 4
 	}
+	# A high radio listed first must not also consume the low radio's slot.
+	qca_radio() {
+		printf "config wifi-device '%s'\n\toption type 'qcawificfg80211'\n\toption hwmode '11a'\n\toption channel '%s'\n" "$1" "$2"
+	}
+	for pair in explicit high-auto auto-low override; do
+		for mode in flat ac; do
+			config wired 0
+			printf "\toption ssid_5gh 'High'\n\toption passphrase_5gh 'test-high-5gh'\n" >> zmesh
+			case "$pair" in
+				explicit) printf "config wifi-device 'radio1'\n\toption band '5gh'\nconfig wifi-device 'radio2'\n\toption band '5g'\n" ;;
+				high-auto|override) qca_radio radio1 157; qca_radio radio2 auto ;;
+				auto-low) qca_radio radio1 auto; qca_radio radio2 44 ;;
+			esac > wireless
+			ap default_radio1 radio1 HighUser
+			ap default_radio2 radio2 LowUser
+			if [ "$mode" = ac ]; then
+				uc zmesh-compile-cfg --materialize-flat
+			fi
+			if [ "$pair" = override ]; then
+				printf "\nconfig node 'local'\n\toption node_id '%s'\n\toption band_5gh_channel 'auto'\n" "$ZMESH_LOCAL_MAC" >> zmesh
+			fi
+			compile
+			for round in 1 2 3; do
+				sync_wifi; apply
+				if [ "$pair" = override ]; then
+					check "$mode round $round high channel" "$(opt radio1 channel)" auto
+					check "$mode round $round low channel" "$(opt radio2 channel)" auto
+					check "$mode round $round original" "$(opt radio1 zmesh_orig_channel)" 157
+					check "$mode round $round applied" "$(opt radio1 zmesh_set_channel)" auto
+					check "$mode round $round low unclaimed" "$(opt radio2 zmesh_set_channel)" ""
+				fi
+				check "$pair $mode high SSID" "$(opt default_radio1 ssid)" High
+				check "$pair $mode low SSID" "$(opt default_radio2 ssid)" Main_5G
+				check "$pair $mode high key" "$(opt default_radio1 key)" test-high-5gh
+				check "$pair $mode low key" "$(opt default_radio2 key)" test-main-5g
+				check "$pair $mode AP count" "$(grep -c '^config wifi-iface ' wireless)" 2
+			done
+			if [ "$pair" = override ]; then
+				# A channel change in the wireless settings relinquishes the old slot.
+				LD_LIBRARY_PATH="${UCODE_LIB:-}" "${UCODE:-ucode}" -e '
+					const c = require("uci").cursor(getenv("ZMESH_UCI_CONFDIR"));
+					assert(c.set("wireless", "radio1", "channel", "44"));
+					assert(c.commit("wireless"));
+				'
+				sync_wifi; apply
+				check "$mode manual channel" "$(opt radio1 channel)" 44
+				check "$mode stale original removed" "$(opt radio1 zmesh_orig_channel)" ""
+				check "$mode stale marker removed" "$(opt radio1 zmesh_set_channel)" ""
+				check "$mode low after edit" "$(opt default_radio1 ssid)" Main_5G
+				check "$mode high after edit" "$(opt default_radio2 ssid)" High
+			fi
+		done
+	done
 	for mode in flat ac; do
 		tri_setup
 		printf "\toption ssid_5gh 'High'\n" >> zmesh

@@ -485,18 +485,20 @@ for (let vk in sort(keys(vap_vid_info), (a, b) => int(a) - int(b))) {
 	}
 }
 
-/* Discover wifi-device sections & assign band bits (1=2G, 2=5G, 4=5GH, 8=6G).
- * Keep the same band rule as sync-local-wifi.uc and luci.zmesh: explicit band
- * uses order; inferred 5G stays 5g when unique, else uses channel (>=100 = 5gh). */
+/* Discover wifi-device sections and assign band bits (1=2G, 2=5G, 4=5GH, 8=6G). */
 let radios = [];
 ctx.foreach('wireless', 'wifi-device', function(s) {
 	let band_str = lc(s.band || '');
-	let ch = int(s.channel || 0);
+	/* Classify by the pre-override channel only while ZMesh still owns it.
+	 * Keep the configured channel intact for validation and status. */
+	const base_ch = s.zmesh_orig_channel != null && s.zmesh_set_channel === (s.channel ?? '__unset__')
+		? s.zmesh_orig_channel : s.channel;
+	const ch = base_ch == '__unset__' ? 0 : +(base_ch || 0);
 	const explicit = (band_str in [ '2g', '5g', '5gh', '6g' ]);
 	let band = band_str;
 	if (!explicit) {
 		const hw = lc('' + (s.hwmode || ''));
-		band = ((index(hw, 'a') >= 0 && index(hw, 'g') < 0) || ch >= 36) ? '5g' : '2g';
+		band = ((index(hw, 'a') >= 0 && index(hw, 'g') < 0) || ch >= 36 || +(s.channel || 0) >= 36) ? '5g' : '2g';
 	}
 	push(radios, {
 		name: s['.name'],
@@ -506,37 +508,25 @@ ctx.foreach('wireless', 'wifi-device', function(s) {
 		ch: ch
 	});
 });
-const count_5g = length(filter(radios, (r) => r.oband == '5g' || r.oband == '5gh'));
-let seen_5g = false;
+/* A lone inferred 5 GHz radio stays on 5g. With a pair, reserve both
+ * slots together: explicit 5gh wins, then a known channel, then UCI order.
+ * Two explicit 5g devices retain their order even after a channel edit. */
+const five = filter(radios, (r) => r.oband == '5g' || r.oband == '5gh');
+if (length(five) == 2) {
+	const ordered = five[0].explicit && five[1].explicit;
+	const rank = (r) => r.oband == '5gh' ? 2 :
+		(ordered || !(r.ch > 0) ? 0 : (r.ch >= 100 ? 1 : -1));
+	const high = rank(five[0]) > rank(five[1]) ? 0 : 1;
+	five[high].band = '5gh';
+	five[1 - high].band = '5g';
+} else if (length(five) > 2) {
+	/* Keep the existing per-device rule on larger configurations. */
+	for (let i, r in five)
+		if (r.oband == '5g' && (r.explicit || !(r.ch > 0) ? i > 0 : r.ch >= 100))
+			r.band = '5gh';
+}
 for (let r in radios) {
-	let sb = r.oband;
-	if (sb == '5g' || sb == '5gh') {
-		if (r.explicit) {
-			if (sb == '5gh')
-				seen_5g = true;
-			else if (seen_5g)
-				sb = '5gh';
-			else
-				seen_5g = true;
-		} else if (count_5g <= 1) {
-			sb = '5g';
-			seen_5g = true;
-		} else if (sb == '5gh') {
-			seen_5g = true;
-		} else if (r.ch >= 100) {
-			sb = '5gh';
-			seen_5g = true;
-		} else if (r.ch > 0 && r.ch < 100) {
-			sb = '5g';
-			seen_5g = true;
-		} else if (seen_5g) {
-			sb = '5gh';
-		} else {
-			sb = '5g';
-			seen_5g = true;
-		}
-	}
-	r.band = sb;
+	const sb = r.band;
 	r.bbit = (sb == '6g') ? 8 : ((sb == '5gh') ? 4 : ((sb == '5g') ? 2 : 1));
 	r.is_6g = (sb == '6g');
 }
