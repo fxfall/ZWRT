@@ -3635,16 +3635,25 @@ static bool zwrt_port_in_list(const char *list, const char *ifname)
 }
 
 struct zwrt_iptv_state {
-	bool enabled, hybrid, cleanup;
+	bool enabled, hybrid, cleanup, wan_only;
 	char ports[ZMESH_MAX_PORTS * 16U];
+	char pulled[ZMESH_MAX_PORTS * 16U];
 };
+
+/* WAN-only returns the LAN ports but can retain the previous selection.
+ * A port still recorded as pulled remains reserved until restoration. */
+static bool zwrt_iptv_owns(const struct zwrt_iptv_state *s, const char *port)
+{
+	return zwrt_port_in_list(s->pulled, port) ||
+	       (s->enabled && !s->wan_only && zwrt_port_in_list(s->ports, port));
+}
 
 /* Only consume complete UCI data. A missing package is normal on Lite. */
 static __attribute__((noinline)) bool zwrt_iptv_read_state(struct zwrt_iptv_state *s)
 {
 	char path[256], *line = NULL;
 	bool in_main = false, overflow = false, ok = true;
-	size_t cap = 0U, plen = 0U;
+	size_t cap = 0U;
 	FILE *fp;
 
 	memset(s, 0, sizeof(*s));
@@ -3682,7 +3691,7 @@ static __attribute__((noinline)) bool zwrt_iptv_read_state(struct zwrt_iptv_stat
 		if (!in_main || (strcmp(op, "option") && strcmp(op, "list")))
 			continue;
 		if (strcmp(key, "enabled") && strcmp(key, "mode") && strcmp(key, "lan_ports") &&
-		    strcmp(key, "_hybrid_links") && strcmp(key, "_hybrid_brstate_saved") &&
+		    strcmp(key, "_pulled_ports") && strcmp(key, "_hybrid_links") && strcmp(key, "_hybrid_brstate_saved") &&
 		    strcmp(key, "_hybrid_force_saved"))
 			continue;
 		if (!save) {
@@ -3708,26 +3717,32 @@ static __attribute__((noinline)) bool zwrt_iptv_read_state(struct zwrt_iptv_stat
 		}
 		if (!strcmp(key, "enabled"))
 			s->enabled = zwrt_uci_bool_true(val);
-		else if (!strcmp(key, "mode"))
+		else if (!strcmp(key, "mode")) {
 			s->hybrid = !strcmp(val, "ipoe_bridge_hybrid");
-		else if (!strcmp(key, "lan_ports")) {
+			s->wan_only = !strcmp(val, "ipoe_wan_only");
+		} else if (!strcmp(key, "lan_ports") || !strcmp(key, "_pulled_ports")) {
+			bool pulled = !strcmp(key, "_pulled_ports");
+			char *dst = pulled ? s->pulled : s->ports;
+			size_t plen = strlen(dst), left = sizeof(s->ports) - plen;
 			int w;
 
 			if (!*val)
 				continue;
-			w = snprintf(s->ports + plen, sizeof(s->ports) - plen,
-				     "%s%s", plen ? " " : "", val);
-			if (w < 0 || (size_t)w >= sizeof(s->ports) - plen)
+			w = snprintf(dst + plen, left, "%s%s", plen ? " " : "", val);
+			if (w < 0 || (size_t)w >= left) {
+				if (pulled) {
+					ok = false;
+					break;
+				}
 				overflow = true;
-			else
-				plen += (size_t)w;
+			}
 		} else if (!strcmp(key, "_hybrid_links") ? *val != '\0' : zwrt_uci_bool_true(val)) {
 			/* hybrid_cleanup_runtime() still restores br-lan after disable. */
 			s->cleanup = true;
 		}
 	}
 	free(line);
-	ok = ok && feof(fp) && !ferror(fp) && !(overflow && s->enabled);
+	ok = ok && feof(fp) && !ferror(fp) && !(overflow && s->enabled && !s->wan_only);
 	return fclose(fp) == 0 && ok;
 }
 
@@ -3746,8 +3761,8 @@ zwrt_check_iptv(struct zwrt_iptv_state *s, const char *uplink, char *log_buf, si
 	}
 	if (!strcmp(g_bridge, "br-lan") && (s->cleanup || (s->enabled && s->hybrid))) {
 		why = "zte_iptv ipoe_bridge_hybrid owns br-lan";
-	} else if (s->enabled && (zwrt_port_in_list(s->ports, uplink) ||
-		   (!strcmp(uplink, "pon") && zwrt_port_in_list(s->ports, "fttr0")))) {
+	} else if (zwrt_iptv_owns(s, uplink) ||
+		   (!strcmp(uplink, "pon") && zwrt_iptv_owns(s, "fttr0"))) {
 		/* Both plans implicitly add their uplink even if no port was named. */
 		why = "IPTV-owned uplink";
 	} else {
@@ -3808,7 +3823,7 @@ zwrt_apply_ac_port_vlan(const uint8_t ctrl_mac[6],
 		}
 		if (!zwrt_is_safe_ifname(ifn))
 			return ZMESH_ERR_INVAL;
-		if (iptv.enabled && zwrt_port_in_list(iptv.ports, ifn)) {
+		if (zwrt_iptv_owns(&iptv, ifn)) {
 			if (log_buf && log_sz > 0U)
 				(void)snprintf(log_buf, log_sz,
 					       "zwrt: reject port_vlan on IPTV-owned port %s", ifn);

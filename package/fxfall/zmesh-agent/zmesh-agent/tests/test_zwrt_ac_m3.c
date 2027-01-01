@@ -245,6 +245,26 @@ int main(void)
 		assert(rmdir(p) == 0);
 	}
 
+	/* WAN-only leaves a saved selection, not a claim on the restored ports. */
+	write_text(p, "config iptv 'main'\n option enabled '1'\n list lan_ports 'lan1'\n"
+		      " list lan_ports 'lan3'\n option mode 'ipoe_wan_only'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->rollback(pv.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->rollback(vp.tx_id, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	write_text(p, "config iptv 'main'\n option mode 'ipoe_wan_only'\n option enabled '1'\n"
+		      " option lan_ports 'lan2'\n list _pulled_ports 'lan1'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned uplink") != NULL);
+	assert(ops->apply_ac_vap_plan(&vp, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	write_text(p, "config iptv 'main'\n option enabled '0'\n list _pulled_ports 'lan3'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "IPTV-owned port lan3") != NULL);
+	write_text(p, "config iptv 'main'\n option mode 'ipoe_wan_only'\n option enabled '1'\n"
+		      " list _hybrid_links 'pon.99'\n");
+	assert(ops->apply_ac_port_vlan(ctrl_mac, &pv, log_buf, sizeof(log_buf)) == ZMESH_ERR_INVAL);
+	assert(strstr(log_buf, "ipoe_bridge_hybrid") != NULL);
+
 	/* Auto-added uplinks are port owners too, even on an empty port plan. */
 	write_text(p, "config iptv 'main'\n option enabled '1'\n option mode 'ipoe_bridge'\n"
 		      " list lan_ports 'lan1:u*'\n");
