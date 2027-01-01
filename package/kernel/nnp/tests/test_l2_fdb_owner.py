@@ -28,7 +28,10 @@ harness = r'''
 #include <string.h>
 typedef uint8_t u8;
 typedef uint16_t u16;
+typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int seqlock_t, spinlock_t;
+#define BIT_ULL(n) (1ULL << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define READ_ONCE(x) (x)
 #define ether_addr_equal(a,b) (!memcmp(a, b, 6))
@@ -37,11 +40,10 @@ typedef uint64_t u64;
 struct list_head { void *next, *prev; };
 struct work_struct { int dummy; };
 struct delayed_work { struct work_struct work; };
-struct nnp_l2_fdb_spec {
-    u8 dmac[6], dst_port6, tm_qid3, vlan_op;
-    u16 vid12, stat_slot;
-    bool static_pin, push_comp_0703, is_mc2uc;
-};
+'''
+harness += section((src / 'nnp_zcam5120.h').read_text(encoding='utf8'),
+                   'struct nnp_l2_fdb_spec {', '\n};')
+harness += r'''
 struct driver { bool fw_loaded; unsigned l2_fdb_installed; };
 struct nnp_kmod_priv {
     struct { int datapath_lock; } base;
@@ -51,21 +53,39 @@ struct nnp_kmod_priv {
     u16 l2_subif_sink_vid12;
 '''
 harness += state[state.index('int l2_br_ifindex;'):state.index('u16 port_default_vid12[')]
-harness += section(state, 'bool l2_fdb_work_busy;', '} mdb_shadow[32];')
+harness += section(state, 'seqlock_t l2b_h_snap_lock;', 'l2b_h_sync_new[NNP_L2B_H_MAX_VLANS];')
+harness += section(state, 'bool l2_fdb_work_busy;', '} l2b_h_mcast[NNP_L2B_H_MCAST_MAX];')
 harness += '};\n'
 harness += section(kmod, 'struct nnp_l2_fdb_event {', '\n};')
+harness += section(kmod, 'static int nnp_l2b_h_find_by_br_vid_locked(', '\n}')
 harness += r'''
 enum { PVID = 17, SUBIF = 23, OLD = 2, NEW = 3, LAN = 5, HZ = 100 };
 static struct driver drv = { true, 1 };
 static struct nnp_kmod_priv dev;
 static unsigned long jiffies;
+static bool rx_only;
+static int resolve_pon(u16 vid, u16 *qid, u16 *gem, u8 *pcp, bool *rx)
+{
+    assert(vid == SUBIF);
+    *qid = 511;
+    *gem = 0x123;
+    *pcp = 5;
+    *rx = rx_only;
+    return 0;
+}
+#define nnp_pon_resolve_l2b_uplink(d,...) resolve_pon(__VA_ARGS__)
 static int deletes, freed, refreshes, expires, failures, rcu;
 static u16 key;
 #define nnp_kmod_sync_l2_bridge_ports_locked(p) assert(0)
 #define nnp_ft_stat_slot_alloc_locked(p,id,pkts) (*(id) = 7, *(pkts) = 0, 7)
 #define nnp_ft_stat_slot_free_locked(p,id) do { assert((id) == 7); ++freed; } while (0)
 #define nnp_drv_l2_fdb_upsert_lru(d,s) (assert((s)->vid12 == key), 0)
-#define nnp_drv_l2_fdb_del(d,s) (assert((s)->vid12 == key), ++deletes, 0)
+static int nnp_drv_l2_fdb_del(struct driver *d, const struct nnp_l2_fdb_spec *s)
+{
+    assert(d == &drv && s->vid12 == key);
+    ++deletes;
+    return 0;
+}
 #define nnp_se_fast_stat_read(p,id,pkts,bytes) (*(pkts) = 1, *(bytes) = 64, 0)
 #define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t, m)))
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
@@ -114,8 +134,12 @@ static const void *memchr_inv(const void *ptr, int byte, size_t len)
 '''
     harness += section(kmod, '#define NNP_L2_FLUSH_ATTEMPTS', '\n')
     for name in ('nnp_l2_drop_key_locked', 'nnp_l2_fdb_drop_slot_locked',
-                 'nnp_l2_mdb_drop_slot_locked', 'nnp_l2_retry_flushes_locked'):
-        harness += section(kmod, 'static bool ' + name + '(', '\n}')
+                 'nnp_l2_mdb_drop_slot_locked', 'nnp_l2b_h_mcast_drop_slot_locked',
+                 'nnp_l2_retry_flushes_locked'):
+        signature = 'static bool ' + name + '('
+        if name == 'nnp_l2b_h_mcast_drop_slot_locked' and signature not in kmod:
+            continue
+        harness += section(kmod[kmod.rindex(signature):], signature, '\n}')
 harness += section(kmod, 'static void nnp_l2_fdb_apply_one_locked(', '\n}')
 harness += section(kmod, 'static void nnp_l2_fdb_age_work_fn(', '\n}')
 
@@ -201,6 +225,52 @@ static void check_retired_tag(void)
     assert(deletes == 1 && freed == 1 && !dev.l2_fdb_shadow[0].active);
 }
 
+static void check_retired_pon(void)
+{
+    struct nnp_l2_fdb_event ev = { .is_add = true, .is_pon = true, .dmac = {2},
+        .hw_port = 6, .ifindex = 9, .br_ifindex = OLD, .br_raw_vid = PVID,
+        .vid12 = PVID, .subif_vid = SUBIF };
+    typeof(dev.l2_fdb_shadow[0]) *entry = &dev.l2_fdb_shadow[0];
+
+    /* An untagged LAN member gives the H bridge a hardware key equal
+     * to the PON subinterface VID, distinct from the Linux bridge VID. */
+    memset(&dev, 0, sizeof(dev));
+    dev.v2_drv = &drv;
+    dev.l2_br_ifindex = OLD;
+    dev.l2_bridges[0].active = dev.l2_bridges[0].is_primary = true;
+    dev.l2_bridges[0].br_ifindex = OLD;
+    dev.l2b_h_vlans[0].active = true;
+    dev.l2b_h_vlans[0].br_ifindex = OLD;
+    dev.l2b_h_vlans[0].br_vid = PVID;
+    dev.l2b_h_vlans[0].pon_vid = dev.l2b_h_vlans[0].lan_key_vid = key = SUBIF;
+    dev.l2b_h_vlans[0].untagged_lan_hp_mask = BIT_ULL(LAN);
+    deletes = freed = 0;
+    rx_only = true;
+    nnp_l2_fdb_apply_one_locked(&dev, &ev);
+    assert(!entry->active);
+    rx_only = false;
+    nnp_l2_fdb_apply_one_locked(&dev, &ev);
+    assert(entry->active && entry->vid12 == SUBIF && entry->br_raw_vid == PVID);
+    assert(entry->pon_uplink && entry->pon_gem_id16 == 0x123 && entry->pon_qid9 == 511);
+    assert(entry->vlan_op == 1 && entry->egress_tci16 == ((5U << 13) | SUBIF));
+
+    ev.is_add = false;
+    dev.l2_br_ifindex = 0;
+    dev.l2_bridges[0].active = dev.l2b_h_vlans[0].active = false;
+    ev.br_raw_vid = 0;
+    nnp_l2_fdb_apply_one_locked(&dev, &ev);
+    ev.br_raw_vid = PVID;
+    ++ev.ifindex;
+    nnp_l2_fdb_apply_one_locked(&dev, &ev);
+    --ev.ifindex;
+    ++ev.subif_vid;
+    nnp_l2_fdb_apply_one_locked(&dev, &ev);
+    assert(!deletes && !freed && entry->active);
+    ev.subif_vid = SUBIF;
+    nnp_l2_fdb_apply_one_locked(&dev, &ev);
+    assert(deletes == 1 && freed == 1 && !entry->active);
+}
+
 static void check_age(bool moved)
 {
     seed(false);
@@ -225,6 +295,7 @@ int main(void)
     check_retired_bridge(false);
     check_retired_bridge(true);
     check_retired_tag();
+    check_retired_pon();
     check_age(false);
     check_age(true);
     if (failures) return 1;

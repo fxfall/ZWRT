@@ -40,6 +40,8 @@ struct nnp_priv { u8 pon_hw_port; bool has_pon_port; };
 struct nnp_kmod_priv {
     struct nnp_driver *v2_drv;
     u16 port_default_vid12[NNP_SDT0_MAX_PORTS];
+    u8 port_strict_untagged[NNP_SDT0_MAX_PORTS];
+    bool pon_l2b_enabled;
     u64 l2_port_retry;
 };
 static struct nnp_driver driver;
@@ -60,21 +62,32 @@ if combined:
 else:
     harness += function(kmod, 'static void nnp_kmod_apply_port_default_vid_locked(')
 harness += r'''
-static void apply(u8 hp, bool en, bool comp, u16 want_vid, bool pon)
+static void apply_mode(u8 hp, bool en, bool comp, bool strict, u16 want_vid, bool pon)
 {
     struct nnp_kmod_priv *vpriv = &dev;
     struct nnp_priv p = { hp, pon }, *priv = &p;
 '''
 if combined:
     harness += '    struct nnp_l2_port_updates ports = {0};\n'
-    harness += '    if (!pon) nnp_kmod_apply_l2_port_locked(vpriv, hp, en, comp, want_vid, &ports);\n'
-    harness += section(sync, 'if (priv->has_pon_port)', 'if (ports.changed_port_mask)')
+    if 'port_strict_untagged' in kmod:
+        harness += r'''
+    bool pon_l2b_en = en;
+    if (!pon)
+        nnp_kmod_apply_l2_port_locked(vpriv, hp, en, comp, strict, want_vid, &ports);
+'''
+    else:
+        harness += '    assert(!strict);\n'
+        harness += '    if (!pon) nnp_kmod_apply_l2_port_locked(vpriv, hp, en, comp, want_vid, &ports);\n'
+    # The earlier H-mode conditional flushes FDB entries, not the port row.
+    pon_call = sync.rindex('if (priv->has_pon_port)')
+    harness += sync[pon_call:sync.index('if (ports.changed_port_mask)', pon_call)]
     harness += '    changed = ports.changed_port_mask;\n'
 else:
     # Feed the original GE and PON call sites the same requested values.
     harness += r'''
     struct nnp_driver *drv = vpriv->v2_drv;
     u64 changed_port_mask = 0;
+    assert(!strict);
     if (!pon) {
         if (comp) nnp_drv_set_port_comp_lan_0703_enable(drv, hp, true);
 '''
@@ -85,9 +98,14 @@ else:
 
 harness += r'''
 }
+static void apply(u8 hp, bool en, bool comp, u16 want_vid, bool pon)
+{
+    apply_mode(hp, en, comp, false, want_vid, pon);
+}
 #define EN NNP_FW_BF_SDT0_W2_L2_BRIDGE_EN_MASK
 #define DENY NNP_FW_BF_SDT0_W2_L2_NON_IP_DENY_MASK
 #define COMP NNP_FW_BF_SDT0_W2_COMP_LAN_0703_MASK
+#define STRICT NNP_FW_BF_SDT0_W2_L2_STRICT_UNTAGGED_MASK
 #define OTHER 0x87d5a321U /* FTTR, xlate, WOE, roam, physical port, policer */
 enum fault { NONE, WRITE_VID, STALE_READ, DEAD, BAD_READ };
 static enum fault fault;
@@ -122,6 +140,9 @@ static void seed(u8 hp, uint32_t bits, u16 vid)
     memset(&dev, 0, sizeof(dev));
     dev.v2_drv = &driver;
     dev.port_default_vid12[hp] = vid;
+#ifdef NNP_FW_BF_SDT0_W2_L2_STRICT_UNTAGGED_MASK
+    dev.port_strict_untagged[hp] = !!(bits & STRICT);
+#endif
     driver.fw_loaded = true;
     driver.hw_ctx = &dev;
     driver.hw_ops.eram_write_row16 = write_row;
@@ -143,6 +164,9 @@ static void check(uint32_t bits, u16 vid, unsigned commits)
 {
     assert(drv_le32(row + 8) == (OTHER | bits));
     assert(drv_le16(row + 4) == vid && dev.port_default_vid12[port] == vid);
+#ifdef NNP_FW_BF_SDT0_W2_L2_STRICT_UNTAGGED_MASK
+    assert(dev.port_strict_untagged[port] == !!(bits & STRICT));
+#endif
     assert(!memcmp(row, driver.sdt0_mgr.rows[port], sizeof(row)));
     assert(drv_le16(row + 6) == 0x8175 && drv_le16(row + 12) == 1536);
     assert(drv_le16(row + 14) == 11 + commits);
@@ -199,6 +223,40 @@ int main(void)
     apply(port, false, false, 0, true);
     check(DENY, 0, 1);
     assert(!dev.l2_port_retry);
+
+#ifdef NNP_FW_BF_SDT0_W2_L2_STRICT_UNTAGGED_MASK
+    /* A pure strict-mode transition must flush flows, even at the same VID. */
+    seed(4, EN, 100);
+    apply_mode(port, true, false, true, 100, false);
+    check(EN | STRICT, 100, 1);
+    assert(changed == BIT_ULL(port) && !dev.l2_port_retry);
+    apply_mode(port, true, false, true, 100, false);
+    check(EN | STRICT, 100, 1);
+    assert(!changed && writes == 1 && reads == 1);
+    apply(port, true, false, 100, false);
+    check(EN, 100, 2);
+    assert(changed == BIT_ULL(port) && writes == 2 && reads == 2);
+
+    /* An unconfirmed change must clear both VID and strict mode on recovery. */
+    seed(5, EN | STRICT, 100);
+    fault = STALE_READ;
+    apply(port, true, false, 100, false);
+    check(DENY, 0, 1);
+    assert(changed == BIT_ULL(port) && dev.l2_port_retry == changed);
+    fault = NONE;
+    apply_mode(port, true, false, true, 100, false);
+    check(EN | STRICT, 100, 2);
+    assert(changed == BIT_ULL(port) && !dev.l2_port_retry);
+
+    /* Even an active PON bridge must not supply a default ingress VID. */
+    seed(6, DENY, 23);
+    apply(port, true, false, 100, true);
+    check(EN, 0, 1);
+    assert(dev.pon_l2b_enabled && changed == BIT_ULL(port));
+    apply(port, false, false, 100, true);
+    check(DENY, 0, 2);
+    assert(!dev.pon_l2b_enabled && !dev.l2_port_retry);
+#endif
 
     seed(1, DENY, 4091);
     apply(port, true, true, 0, false);

@@ -729,6 +729,7 @@ struct nnp_kmod_priv {
 	struct work_struct l2b_h_igmp_work;
 	struct {
 		bool active;
+		u8   flush_failures;
 		u8   dmac[6];
 		u8   dst_hw_port;
 		u8   vlan_op;
