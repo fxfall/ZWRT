@@ -1626,30 +1626,32 @@ function read_wifi_noise_dbm(ifname) {
 	}
 	const raw = p.read('all') || '';
 	p.close();
-	let cur_used = false, cur_noise = null, used_noise = null, first_noise = null;
+	let cur_used = false, cur_noise = null, used_noise = null;
+	let surveys = 0, active = 0;
 	for (let line in split(raw, '\n')) {
 		if (index(line, 'Survey data from') >= 0) {
-			if (cur_used && cur_noise != null && used_noise == null)
+			surveys++;
+			if (cur_used)
 				used_noise = cur_noise;
 			cur_used = false;
 			cur_noise = null;
 			continue;
 		}
-		if (index(line, '[in use]') >= 0 || trim(line) == 'in use')
+		if (!cur_used && (index(line, '[in use]') >= 0 || trim(line) == 'in use')) {
 			cur_used = true;
+			active++;
+		}
 		const nm = match(line, /^\s*noise:\s*(-[0-9]+)/);
 		if (nm) {
 			const v = +nm[1];
-			if (v >= -110 && v <= -40) {
-				if (first_noise == null)
-					first_noise = v;
+			if (v >= -110 && v <= -40)
 				cur_noise = v;
-			}
 		}
 	}
-	if (cur_used && cur_noise != null && used_noise == null)
+	if (cur_used)
 		used_noise = cur_noise;
-	const val = used_noise != null ? used_noise : first_noise;
+	/* A noise figure from another frequency cannot describe this link. */
+	const val = active == 1 ? used_noise : (!active && surveys <= 1 ? cur_noise : null);
 	if (length(noise_cache) >= 32 && !exists(noise_cache, ifname))
 		noise_cache = {};
 	noise_cache[ifname] = { at: now_s, value: val };
