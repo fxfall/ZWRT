@@ -47,6 +47,8 @@ extern bool zmesh_1905_parse_sta_link_metrics(const uint8_t *val, size_t len,
 #define ZMESH_TOPO_QUERY_INTERVAL_MS 30000ULL
 #define ZMESH_NODE_TIMEOUT_MS        60000ULL
 #define ZMESH_TICK_INTERVAL_MS       500ULL
+#define ZMESH_LOCAL_APPLY_TIMEOUT_MS 120000ULL
+#define ZMESH_LOCAL_APPLY_GRACE_MS   5000ULL
 #define ZMESH_MAX_REMOTE_CLIENTS     64U
 #define ZMESH_REASM_SLOTS            8U
 #define ZMESH_REASM_BUF_SZ           16384U
@@ -326,6 +328,8 @@ struct zmeshd_state {
 	/* Never retain pointers into the reloadable store or shared plan scratch. */
 	struct {
 		pid_t    pid;
+		pid_t    term_target; /* Set after TERM, negative for the private process group. */
+		uint64_t deadline_ms;
 		uint32_t hashes[ZMESH_DOM_COUNT];
 		bool     force;
 	} local_apply;

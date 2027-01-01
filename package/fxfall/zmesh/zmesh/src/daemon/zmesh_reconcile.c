@@ -719,7 +719,9 @@ static pid_t spawn_apply_local_ac_nonblocking(const char *plan_path)
 			NULL
 		};
 		char *ev[2] = { "PATH=/usr/sbin:/sbin:/usr/bin:/bin", NULL };
-		(void)setsid();
+		/* Keep reload commands in a private process group for timeout cleanup. */
+		if (setsid() < 0)
+			_exit(127);
 		execve(av[0], av, ev);
 		_exit(127);
 	}
@@ -736,6 +738,8 @@ void zmesh_reconcile_local_done(struct zmeshd_state *st, const char *error,
 	if (!st)
 		return;
 	st->local_apply.pid = 0;
+	st->local_apply.term_target = 0;
+	st->local_apply.deadline_ms = 0U;
 	if (!st->mgmt)
 		return;
 	for (d = 0U; d < (unsigned int)ZMESH_DOM_COUNT; ++d) {
@@ -815,10 +819,12 @@ static void reconcile_local_controller(struct zmeshd_state *st, uint64_t now_ms)
 	}
 	pid = st->start_local_apply ? st->start_local_apply(plan_path) :
 				     spawn_apply_local_ac_nonblocking(plan_path);
-	if (pid > 0)
+	if (pid > 0) {
 		st->local_apply.pid = pid;
-	else
+		st->local_apply.deadline_ms = zmesh_mono_ms() + ZMESH_LOCAL_APPLY_TIMEOUT_MS;
+	} else {
 		zmesh_reconcile_local_done(st, "apply_start_failed", now_ms);
+	}
 }
 
 static void fill_vap_ft(struct zmesh_wire_ac_vap *wv, const struct zmesh_effective_vap *ev,

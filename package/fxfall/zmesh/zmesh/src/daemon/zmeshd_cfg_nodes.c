@@ -1621,6 +1621,42 @@ ZMESHD_FUNC int upsert_node_idx(struct zmeshd_state *st,
 
 /* ---- Non-blocking roam.d Hook Engine (FG-ZRM-01) ---- */
 
+/* Keep the leader waitable throughout TERM grace. Even if it exits first,
+ * its PID cannot be reused while a reload command still needs group KILL. */
+static bool local_apply_in_grace(struct zmeshd_state *st)
+{
+	pid_t pid = st->local_apply.pid;
+	siginfo_t info = { 0 };
+	uint64_t now;
+
+	if (pid <= 1 || !st->local_apply.deadline_ms)
+		return false;
+	now = zmesh_mono_ms();
+	if (now < st->local_apply.deadline_ms)
+		return st->local_apply.term_target != 0;
+
+	/* Verify direct child ownership without consuming its exit status. */
+	if (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) < 0) {
+		if (errno == ECHILD)
+			zmesh_reconcile_local_done(st, "apply_status_lost", now);
+		return st->local_apply.term_target != 0;
+	}
+	if (st->local_apply.term_target) {
+		if (kill(st->local_apply.term_target, SIGKILL) < 0 && errno != ESRCH)
+			return true;
+		st->local_apply.deadline_ms = 0U;
+		return false;
+	}
+	if (info.si_pid != 0)
+		return false; /* Normal completion before a delayed reaper pass. */
+
+	/* Never signal the daemon's own group, even before setsid(). */
+	st->local_apply.term_target = getsid(pid) == pid ? -pid : pid;
+	(void)kill(st->local_apply.term_target, SIGTERM);
+	st->local_apply.deadline_ms = now + ZMESH_LOCAL_APPLY_GRACE_MS;
+	return true;
+}
+
 ZMESHD_FUNC void reap_roam_hooks(struct zmeshd_state *st)
 {
 	size_t i;
@@ -1629,12 +1665,23 @@ ZMESHD_FUNC void reap_roam_hooks(struct zmeshd_state *st)
 
 	if (!st)
 		return;
+	if (local_apply_in_grace(st)) {
+		/* Keep roam slots available without reaping the apply leader. */
+		for (i = 0U; i < ZMESH_MAX_HOOK_PROCS; ++i) {
+			r = st->hook_pids[i];
+			if (r > 0 && r != st->local_apply.pid && waitpid(r, &status, WNOHANG) == r)
+				st->hook_pids[i] = 0;
+		}
+		return;
+	}
 	/* Roam hooks and sync-local-wifi do not acknowledge an AC plan. */
 	while ((r = waitpid(-1, &status, WNOHANG)) > 0) {
 		if (r == st->local_apply.pid) {
 			const char *error = NULL;
 
-			if (!WIFEXITED(status))
+			if (st->local_apply.term_target)
+				error = "apply_timeout";
+			else if (!WIFEXITED(status))
 				error = "apply_interrupted";
 			else if (WEXITSTATUS(status) != 0)
 				error = WEXITSTATUS(status) == 127 ? "apply_exec_failed" : "apply_failed";

@@ -835,6 +835,129 @@ static void test_local_apply_ack(void)
 	printf("[PASS] Local AC apply acknowledgment, retries, reload and removal\n");
 }
 
+/* A reload can outlive its shell. Only the grandchild holds the pipe
+ * open after startup, so EOF proves that the group cleanup reached it. */
+static int reload_pipe;
+static bool ignore_term;
+
+static pid_t start_stuck_apply(const char *path)
+{
+	int fds[2];
+	pid_t child;
+
+	assert(access(path, R_OK) == 0 && pipe(fds) == 0);
+	child = fork();
+	assert(child >= 0);
+	if (!child) {
+		pid_t reload;
+
+		close(fds[0]);
+		assert(setsid() == getpid());
+		assert(signal(SIGTERM, ignore_term ? SIG_IGN : SIG_DFL) != SIG_ERR);
+		alarm(10);
+		reload = fork();
+		assert(reload >= 0);
+		if (!reload) {
+			alarm(10);
+			assert(signal(SIGTERM, SIG_IGN) != SIG_ERR);
+			assert(write(fds[1], "R", 1U) == 1);
+		} else {
+			close(fds[1]);
+		}
+		for (;;)
+			pause();
+	}
+	close(fds[1]);
+	reload_pipe = fds[0];
+	return child;
+}
+
+static void test_local_apply_timeout(bool stubborn)
+{
+	const char cfg[] = "{\"profiles\":[{\"id\":\"main\",\"ssid\":\"Timeout\"}]}";
+	struct zmeshd_state *st = zmeshd_state_alloc();
+	struct zmesh_dom_shadow *ds;
+	char dir[] = "/tmp/zmesh-timeout-XXXXXX", path[192], ready;
+	struct pollfd watcher;
+	siginfo_t info = { 0 };
+	uint64_t now;
+	pid_t leader, hook;
+	unsigned int i;
+
+	assert(st && st->mgmt && mkdtemp(dir));
+	(void)snprintf(path, sizeof(path), "%s/local_effective_plan.json", dir);
+	(void)snprintf(st->run_dir, sizeof(st->run_dir), "%s", dir);
+	assert(zmesh_mgmt_reload_json(st->mgmt, cfg, strlen(cfg)) == ZMESH_OK);
+	ds = &st->mgmt->local_dom[ZMESH_DOM_VAP_PLAN];
+	st->allow_local_wifi_exec = true;
+	st->start_local_apply = start_stuck_apply;
+	ignore_term = stubborn;
+	now = zmesh_mono_ms();
+	zmesh_reconcile_tick(st, now);
+	leader = st->local_apply.pid;
+	assert(leader > 1 && st->local_apply.deadline_ms >= now + ZMESH_LOCAL_APPLY_TIMEOUT_MS);
+	watcher = (struct pollfd){ .fd = reload_pipe, .events = POLLIN };
+	assert(poll(&watcher, 1, 2000) == 1 && read(reload_pipe, &ready, 1U) == 1 && ready == 'R');
+	assert(getsid(leader) == leader);
+	reap_roam_hooks(st);
+	assert(st->local_apply.pid == leader && !st->local_apply.term_target);
+
+	/* Advance the two deadlines, without sleeping through a real reload. */
+	hook = start_local_child(path);
+	st->hook_pids[0] = hook;
+	st->local_apply.deadline_ms = 1U;
+	now = zmesh_mono_ms();
+	reap_roam_hooks(st);
+	assert(st->local_apply.term_target == -leader);
+	assert(st->local_apply.deadline_ms >= now + ZMESH_LOCAL_APPLY_GRACE_MS);
+	if (!stubborn) {
+		assert(waitid(P_PID, (id_t)leader, &info, WEXITED | WNOWAIT) == 0);
+		assert(info.si_code == CLD_KILLED && info.si_status == SIGTERM);
+		zmesh_reconcile_force(st, NULL, now);
+	}
+	zmesh_reconcile_tick(st, now);
+	assert(st->local_apply.pid == leader && !zmesh_reconcile_write_local_plan(st, NULL, 0U));
+	assert(write(local_ack, "\0", 1U) == 1);
+	close(local_ack);
+	for (i = 0U; i < 1000U && st->hook_pids[0]; ++i) {
+		reap_roam_hooks(st);
+		(void)poll(NULL, 0, 1);
+	}
+	assert(!st->hook_pids[0] && st->local_apply.pid == leader);
+	assert(poll(&watcher, 1, 0) == 0);
+
+	st->local_apply.deadline_ms = 1U;
+	for (i = 0U; i < 2000U && st->local_apply.pid; ++i) {
+		reap_roam_hooks(st);
+		(void)poll(NULL, 0, 1);
+	}
+	assert(!st->local_apply.pid && !st->local_apply.deadline_ms && !st->local_apply.term_target);
+	assert(poll(&watcher, 1, 2000) == 1 && read(reload_pipe, &ready, 1U) == 0);
+	close(reload_pipe);
+	assert(ds->state == ZMESH_SYNC_PENDING && ds->desired_hash && !ds->pushed_hash);
+	if (stubborn) {
+		assert(!strcmp(ds->detail, "apply_timeout") && ds->retry_count == 1U);
+		zmesh_reconcile_tick(st, ds->next_retry_ms - 1U);
+		assert(!st->local_apply.pid);
+	} else {
+		assert(st->local_apply.force && !ds->next_retry_ms);
+	}
+	st->start_local_apply = start_local_child;
+	zmesh_reconcile_tick(st, stubborn ? ds->next_retry_ms : zmesh_mono_ms());
+	/* A completed process is not a timeout, even when reaping runs late. */
+	leader = st->local_apply.pid;
+	assert(leader > 1 && write(local_ack, "\0", 1U) == 1);
+	close(local_ack);
+	assert(waitid(P_PID, (id_t)leader, &info, WEXITED | WNOWAIT) == 0);
+	st->local_apply.deadline_ms = 1U;
+	reap_roam_hooks(st);
+	assert(!st->local_apply.pid && ds->state == ZMESH_SYNC_APPLIED);
+	assert(ds->pushed_hash == ds->desired_hash && !ds->detail[0]);
+	assert(unlink(path) == 0 && rmdir(dir) == 0);
+	zmeshd_state_free(st);
+	printf("[PASS] Local AC timeout, group cleanup, retry and delayed reaping\n");
+}
+
 static void test_local_tagged_vap_subnet(void)
 {
 	const char cfg[] = "{\"bridge\":\"br-profiles\",\"profiles\":[{\"id\":\"guest20\","
@@ -1029,6 +1152,8 @@ int main(void)
 	test_m2_offline_preprovision_and_domain_isolation();
 	test_m2_budget_degradation_and_local_plan();
 	test_local_apply_ack();
+	test_local_apply_timeout(false);
+	test_local_apply_timeout(true);
 	test_reconcile_reload();
 	printf("=== ALL M1 + M2 AC STORE & 6-DOMAIN RECONCILER COUNTER-PROOF TESTS PASSED ===\n");
 	return 0;
