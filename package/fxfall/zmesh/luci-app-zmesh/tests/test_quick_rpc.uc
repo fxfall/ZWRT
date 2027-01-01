@@ -445,4 +445,85 @@ check([ paused(), readfile(D + '/guest-end') ], [ '1', 'active' ], 'failed commi
 check([ quick({}).ok, paused(), readfile(D + '/guest-end') ], [ true, null, null ],
       'successful retry resumes the controller and clears the guest timer');
 
+/* Quick Setup sends the whole array even on an unrelated main SSID edit. */
+const tagged_bss =
+	"config bss 'printer'\n option ssid 'Printer'\n option encryption 'none'\n option band '2g'\n" +
+	"config bss 'equipment'\n option ssid 'Equipment'\n option band '5g'\n option encryption 'psk2'\n" +
+	" option passphrase 'equipment-pw'\n option vlan_id '20'\n option isolate '1'\n option custom 'keep'\n" +
+	"config ap_group 'lab'\n list profiles 'equipment'\n";
+const bss_option = (id, k) => cursor(D + '/etc', D + '/save').get('zmesh', id, k);
+const previous_form = (rows) => map(rows, (x) => ({
+	ssid: x.ssid, encryption: x.encryption, key: x.key, band: x.band,
+	enabled: x.enabled, hidden: x.hidden, isolate: x.isolate
+}));
+conf(tagged_bss);
+const old_form = previous_form(m.get_config.call({}).extra_bss);
+check([ quick({ ssid: 'NewMain', extra_bss: old_form }).ok, glob_opt('ssid'),
+        bss_option('equipment', 'vlan_id'), bss_option('equipment', 'custom'),
+        bss_option('printer', 'ssid'), bss_option('lab', 'profiles') ],
+      [ true, 'NewMain', '20', 'keep', 'Printer', [ 'equipment' ] ],
+      'legacy form preserves a tagged network and its group when only the main SSID changes');
+check([ quick({ enabled: false, extra_bss: old_form }).ok, bss_option('equipment', 'vlan_id') ],
+      [ true, '20' ], 'turning off Mesh preserves the old BSS list');
+conf(tagged_bss);
+check([ quick({ ssid: 'NewMain' }).ok, bss_option('equipment', 'vlan_id') ],
+      [ true, '20' ], 'omitting the list leaves the tagged networks alone');
+conf(tagged_bss);
+const saved_bss = m.get_config.call({}).extra_bss;
+check([ saved_bss[1].section, saved_bss[1].vlan_id ], [ 'equipment', 20 ], 'Quick Setup can identify the tagged section');
+for (let value in [
+	[], [ old_form[0] ], [ old_form[1], old_form[0] ],
+	[ saved_bss[0], saved_bss[0] ],
+	[ { ...saved_bss[1], section: 'lab' } ],
+	[ { ...saved_bss[1], vlan_id: 30 } ],
+	[ null, saved_bss[1] ]
+]) {
+	conf(tagged_bss);
+	const before = readfile(D + '/etc/zmesh');
+	check([ quick({ ssid: 'NotSaved', extra_bss: value }).ok, readfile(D + '/etc/zmesh') == before ],
+	      [ false, true ], 'unidentified, duplicate or mismatched BSS edits leave the entire config unchanged');
+}
+conf(tagged_bss);
+const edited_bss = { ...saved_bss[1], ssid: 'Renamed', key: 'fixture-new-key' };
+check([ quick({ extra_bss: [ edited_bss ], removed_bss: [ 'printer' ] }).ok,
+        bss_option('equipment', 'ssid'), bss_option('equipment', 'vlan_id'),
+        bss_option('equipment', 'custom'), bss_option('equipment', 'isolate'),
+        bss_option('equipment', 'key') == 'fixture-new-key', bss_option('equipment', 'passphrase') == null,
+        bss_option('printer', 'ssid') == null ],
+      [ true, 'Renamed', '20', 'keep', '1', true, true, true ],
+      'removing a preceding slot and editing keeps the VLAN on its own section');
+check([ quick({ extra_bss: [], removed_bss: [ 'equipment' ] }).ok, bss_option('equipment', 'vlan_id') ],
+      [ false, '20' ], 'do not remove the last network bound to a group');
+conf(split(tagged_bss, 'config ap_group')[0]);
+check([ quick({ extra_bss: [], removed_bss: [ 'printer', 'equipment' ] }).ok, bss_option('equipment', 'ssid') == null ],
+      [ true, true ], 'explicit removal of a named tagged BSS');
+conf("config ap_group 'bss_1'\n option name 'Occupied'\n");
+check([ quick({ extra_bss: [ old_form[0] ] }).ok, bss_option('bss_1', 'name') ],
+      [ false, 'Occupied' ], 'never overwrite a same-name section of another type');
+conf();
+check([ quick({ extra_bss: old_form }).ok, bss_option('bss_2', 'ssid'),
+        quick({ extra_bss: [] }).ok, bss_option('bss_1', 'ssid') == null ],
+      [ true, 'Equipment', true, true ], 'ordinary Quick Setup rows can still be added and removed');
+
+const one_slot = "config bss 'bss_1'\n option ssid 'Existing'\n option encryption 'none'\n";
+conf(one_slot);
+check([ quick({ extra_bss: [], removed_bss: [] }).ok, bss_option('bss_1', 'ssid') ],
+      [ false, 'Existing' ], 'a stale page cannot implicitly delete a new slot');
+for (let binding in [ "list profiles 'bss_1'", "option profiles 'missing bss_1'" ]) {
+	const group = "config ap_group 'default'\n " + binding + "\n";
+	conf(one_slot + group);
+	check([ quick({ extra_bss: [ old_form[0] ], removed_bss: [ 'bss_1' ] }).ok, bss_option('bss_1', 'ssid') ],
+	      [ false, 'Existing' ], 'a new BSS must not inherit a previous group assignment');
+	conf(group);
+	const added = quick({ extra_bss: [ old_form[0] ], removed_bss: [] });
+	check([ added.ok, added.extra_bss_sections, bss_option('bss_2', 'ssid') ],
+	      [ true, [ 'bss_2' ], 'Printer' ], 'reserve an absent group member and report the actual new section');
+}
+conf(tagged_bss + "config bss 'bss_3'\n option ssid 'Third'\n option encryption 'none'\n");
+const mixed_bss = m.get_config.call({}).extra_bss;
+mixed_bss[2].ssid = 'OnlyChanged';
+check([ quick({ extra_bss: mixed_bss, removed_bss: [] }).ok, bss_option('bss_3', 'ssid'),
+        bss_option('equipment', 'passphrase') == 'equipment-pw', bss_option('equipment', 'key') == null ],
+      [ true, 'OnlyChanged', true, true ], 'editing one row does not rewrite another row or its credential alias');
+
 exit(fails ? 1 : 0);

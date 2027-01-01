@@ -3436,6 +3436,103 @@ function read_roam_engine(g) {
 	};
 }
 
+/* Quick Setup posts the whole BSS table even on a main-network edit.
+ * A named section can own VLAN settings and be referenced by an AP group. */
+function quick_bss_rows(u) {
+	const rows = [];
+	u.foreach('zmesh', 'bss', (s) => {
+		push(rows, {
+			section: s['.name'],
+			vlan_id: int(s.vlan_id || 0),
+			enabled: s.enabled != '0',
+			band: (s.band in [ '2g', '5g', 'both' ]) ? s.band : 'both',
+			ssid: s.ssid || '',
+			key: s.key || s.passphrase || '',
+			encryption: (s.encryption in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? s.encryption : 'psk2',
+			hidden: s.hidden == '1',
+			isolate: s.isolate == '1'
+		});
+	});
+	return rows;
+}
+
+function same_quick_bss(row, old) {
+	if (type(row) != 'object' || !old || (row.section && row.section !== old.section) ||
+	    (row.vlan_id != null && row.vlan_id !== old.vlan_id))
+		return false;
+	for (let k in [ 'ssid', 'band', 'enabled', 'key', 'encryption', 'hidden', 'isolate' ])
+		if (row[k] !== old[k])
+			return false;
+	return true;
+}
+
+function plan_quick_bss(u, rows, removed) {
+	if (type(rows) != 'array')
+		return {};
+	const old = quick_bss_rows(u);
+	const explicit = type(removed) == 'array';
+	if (!explicit)
+		removed = [];
+	/* Accept unchanged seven-field rows from previous versions of the page. */
+	if (length(rows) == length(old) && !length(removed) &&
+	    !length(filter(rows, (r, i) => !same_quick_bss(r, old[i]))))
+		return {};
+	const invalid = { error: '扩展网络已变化或无法对应原配置，请刷新页面后重试' };
+	if (length(rows) > 4)
+		return { error: '扩展多 SSID 槽位最多支持 4 个' };
+	const bound = [];
+	u.foreach('zmesh', 'ap_group', (g) => {
+		const ids = type(g.profiles) == 'array' ? g.profiles : split(g.profiles || '', /[ \t\r\n]+/);
+		for (let id in ids)
+			if (length(trim(id)))
+				push(bound, trim(id));
+	});
+	const keep = [], unchanged = [];
+	for (let r in rows) {
+		if (type(r) != 'object')
+			return invalid;
+		const name = r.section;
+		if (!name) {
+			if (r.vlan_id)
+				return invalid;
+			continue;
+		}
+		const saved = filter(old, (o) => o.section === name)[0];
+		if (!saved || name in keep || name in removed || r.vlan_id !== saved.vlan_id)
+			return invalid;
+		push(keep, name);
+		if (same_quick_bss(r, saved))
+			push(unchanged, name);
+	}
+	const drop = [];
+	for (let o in old) {
+		if (o.section in keep)
+			continue;
+		/* Old clients can replace ordinary numbered slots. Never guess a
+		 * VLAN or a custom section's identity from its row number or SSID. */
+		if (o.section in bound)
+			return { error: '该扩展网络仍绑定 AP 组，请先调整分组再删除' };
+		if ((explicit || o.vlan_id || !match(o.section, /^bss_[1-4]$/)) && !(o.section in removed))
+			return invalid;
+		push(drop, o.section);
+	}
+	const names = [];
+	let next = 1;
+	for (let r in rows) {
+		if (r.section) {
+			push(names, r.section);
+			continue;
+		}
+		while (('bss_' + next) in keep || ('bss_' + next) in bound)
+			next++;
+		const name = 'bss_' + (next++);
+		if (u.get('zmesh', name) && !(name in drop))
+			return { error: '多 SSID 槽位已用于其他配置，请在企业 AC 中调整模板' };
+		push(names, name);
+	}
+	return { names, drop, unchanged };
+}
+
 const methods = {
 	/* Network → Wireless only needs a link decision, never the quick form.
 	 * A standalone controller is enabled even on an untouched installation.
@@ -3685,18 +3782,7 @@ const methods = {
 				? uci_mesh.rssi
 				: ((g.mesh_rssi_threshold != null && trim('' + g.mesh_rssi_threshold) != '') ? +g.mesh_rssi_threshold : -78);
 
-			const extra_bss = [];
-			uci.foreach('zmesh', 'bss', (s) => {
-				push(extra_bss, {
-					enabled: s.enabled != '0',
-					band: (s.band in [ '2g', '5g', 'both' ]) ? s.band : 'both',
-					ssid: s.ssid || '',
-					key: s.key || s.passphrase || '',
-					encryption: (s.encryption in [ 'sae-mixed', 'sae', 'psk2', 'none' ]) ? s.encryption : 'psk2',
-					hidden: s.hidden == '1',
-					isolate: s.isolate == '1'
-				});
-			});
+			const extra_bss = quick_bss_rows(uci);
 
 			/* sync-local-wifi leaves MLO APs alone, the MAC list too */
 			let acl_mlo = false;
@@ -4049,14 +4135,16 @@ const methods = {
 					return { ok: false, error: '2.4G IoT 专网密码需留空（开放网络）或填写 8..63 个字符' };
 			}
 
+			const bss = plan_quick_bss(uci, p.extra_bss, p.removed_bss);
+			if (bss.error)
+				return { ok: false, error: bss.error };
 			const valid_bss = [];
-			if (type(p.extra_bss) == 'array') {
-				if (length(p.extra_bss) > 4)
-					return { ok: false, error: '扩展多 SSID 槽位最多支持 4 个' };
+			if (bss.names) {
 				let idx = 0;
 				for (let eb in p.extra_bss) {
 					idx++;
-					if (type(eb) != 'object')
+					const section = bss.names[idx - 1];
+					if (section in bss.unchanged)
 						continue;
 					const eb_ssid = clean_text(eb.ssid, 0);
 					const eb_err = validate_ssid_bytes(eb_ssid, 32, `扩展槽位 #${idx} SSID`);
@@ -4067,6 +4155,7 @@ const methods = {
 					if (eb_enc != 'none' && (length(eb_key) < 8 || length(eb_key) > 63))
 						return { ok: false, error: `扩展槽位 #${idx} 密码长度需为 8..63 个字符` };
 					push(valid_bss, {
+						section,
 						enabled: eb.enabled !== false,
 						band: (eb.band in [ '2g', '5g', 'both' ]) ? eb.band : 'both',
 						ssid: eb_ssid,
@@ -4178,19 +4267,15 @@ const methods = {
 				uci.delete('zmesh', 'global', 'guest_until');
 			uci.set('zmesh', 'global', 'guest_duration_hours', '' + int(g_dur));
 
-			if (type(p.extra_bss) == 'array') {
-				const stale_bss = [];
-				uci.foreach('zmesh', 'bss', (s) => push(stale_bss, s['.name']));
-				for (let s in stale_bss)
-					uci.delete('zmesh', s);
-				let idx = 0;
+			if (bss.names) {
+				for (let sn in bss.drop)
+					uci.delete('zmesh', sn);
 				for (let eb in valid_bss) {
-					idx++;
-					const sn = `bss_${idx}`;
-					/* Migration can preserve a former bss_N as a real AC profile. */
-					if (uci.get('zmesh', sn))
-						return { ok: false, error: '多 SSID 槽位已用于其他配置，请在企业 AC 中调整模板' };
-					uci.set('zmesh', sn, 'bss');
+					const sn = eb.section;
+					if (!uci.get('zmesh', sn))
+						uci.set('zmesh', sn, 'bss');
+					else if (uci.get('zmesh', sn, 'passphrase') != null)
+						uci.delete('zmesh', sn, 'passphrase');
 					uci.set('zmesh', sn, 'enabled', eb.enabled ? '1' : '0');
 					uci.set('zmesh', sn, 'band', eb.band);
 					uci.set('zmesh', sn, 'ssid', eb.ssid);
@@ -4385,7 +4470,7 @@ const methods = {
 			    system('/usr/libexec/zmesh/zmesh-compile-cfg >/dev/null 2>&1') !== 0)
 				return { ok: true, enabled: want_en, service_running: call_ctl([ 'dashboard' ]).daemon_online, role,
 				         warning: '设置已保存，生成 AC 配置失败。请检查可用空间后重新保存',
-				         wifi_profile_source: quick_wifi_source(uci, ssid, key, false) };
+				         extra_bss_sections: bss.names, wifi_profile_source: quick_wifi_source(uci, ssid, key, false) };
 			if (want_en)
 				sync_local_wifi(true);
 			const running = ensure_zmeshd(want_en, want_en, ssid);
@@ -4411,7 +4496,7 @@ const methods = {
 					push(warnings, err);
 			const warning = join('；', warnings);
 			return { ok: true, enabled: want_en, service_running: running, role, warning,
-			         wifi_profile_source: quick_wifi_source(uci, ssid, key, false) };
+			         extra_bss_sections: bss.names, wifi_profile_source: quick_wifi_source(uci, ssid, key, false) };
 		}
 	},
 

@@ -191,8 +191,11 @@ return view.extend({
 			guestBox.style.display = guestEn.checked ? 'flex' : 'none';
 		});
 
+		var removedBss = [];
 		var extraBssState = (Array.isArray(cfg.extra_bss) ? cfg.extra_bss : []).map(function(b) {
 			return {
+				section: b.section || '',
+				vlan_id: Number(b.vlan_id) || 0,
 				enabled: b.enabled !== false,
 				band: b.band || 'both',
 				ssid: b.ssid || '',
@@ -258,11 +261,16 @@ return view.extend({
 					E('label', { 'style': 'font-size:11px;color:var(--zmesh-muted);display:inline-flex;align-items:center;gap:3px;cursor:pointer;white-space:nowrap;' }, [ showBssPwd, _('Show passphrase') ])
 				]);
 				var isoChk = E('input', { 'type': 'checkbox', 'checked': item.isolate ? 'checked' : null, 'disabled': dis, 'change': function() { item.isolate = this.checked; } });
-				var delBtn = E('button', { 'class': 'zmesh-btn zmesh-btn-sm zmesh-btn-danger', 'type': 'button', 'disabled': dis, 'click': function() { extraBssState.splice(idx, 1); renderBssSlots(); } }, _('Remove'));
+				var delBtn = E('button', { 'class': 'zmesh-btn zmesh-btn-sm zmesh-btn-danger', 'type': 'button', 'disabled': dis, 'click': function() {
+					if (item.section)
+						removedBss.push(item.section);
+					extraBssState.splice(idx, 1);
+					renderBssSlots();
+				} }, _('Remove'));
 				return E('tr', {}, [
 					E('td', {}, enChk),
 					E('td', {}, bandSel),
-					E('td', {}, sIn),
+					E('td', {}, item.vlan_id ? [ sIn, E('small', {}, [ 'VLAN ' + item.vlan_id ]) ] : sIn),
 					E('td', {}, eSel),
 					E('td', {}, kCell),
 					E('td', {}, isoChk),
@@ -340,6 +348,8 @@ return view.extend({
 					return;
 				var wantOn = !!enInput.checked;
 				var requestedRole = roleSel.value;
+				var submittedRemovals = removedBss.slice();
+				var submittedRows = extraBssState.slice();
 				saveBtn.setAttribute('disabled', 'disabled');
 				return api.saveQuick({
 					enabled: wantOn,
@@ -369,11 +379,24 @@ return view.extend({
 					guest_ssid: guestSsid.value,
 					guest_key: guestKey.value,
 					guest_duration_hours: Number(guestDurSel.value),
-					extra_bss: extraBssState
+					extra_bss: submittedRows,
+					removed_bss: submittedRemovals
 				}).then(function(r) {
 					if (!r || r.ok !== true)
 						return ui.addTimeLimitedNotification(null, E('p', {}, [ String(r && r.error ||
 							_('Could not confirm that the Mesh settings were saved. Reload this page to check.')) ]), 4000, 'danger');
+					removedBss.splice(0, submittedRemovals.length);
+					// Keep the assigned section for later saves, including edits during a request.
+					if (Array.isArray(r.extra_bss_sections))
+						submittedRows.forEach(function(row, i) {
+							var name = r.extra_bss_sections[i];
+							if (row.section || !name)
+								return;
+							row.section = name;
+							row.vlan_id = 0;
+							if (extraBssState.indexOf(row) < 0)
+								removedBss.push(name);
+						});
 					profileSource = r.wifi_profile_source;
 					// Keep a newer selection made while the request was in flight.
 					if (roleSel.value === requestedRole && r.role !== requestedRole &&

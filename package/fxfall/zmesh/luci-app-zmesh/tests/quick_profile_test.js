@@ -3,9 +3,10 @@
 const assert = require('node:assert/strict');
 const src = require('fs').readFileSync(require('path').join(__dirname,
 	'../htdocs/luci-static/resources/view/zmesh/quick.js'), 'utf8');
-let reply, notice, writable = true, calls = 0;
+let reply, payload, notice, writable = true, calls = 0;
 const L = { hasViewPermission: () => writable };
-const api = { async saveQuick() {
+const api = { async saveQuick(p) {
+	payload = p;
 	calls++;
 	if (reply instanceof Error) throw reply;
 	return reply;
@@ -21,10 +22,10 @@ function E(tag, attr, children) {
 	return el;
 }
 const view = new Function('view', 'dom', 'ui', 'api', 'E', '_', 'L', src)(
-	{ extend: x => x }, { content() {} }, ui, api, E, s => s, L);
-function page(source, role = 'controller', dash = {}) {
+	{ extend: x => x }, { content(parent, child) { parent.kids = [ child ]; } }, ui, api, E, s => s, L);
+function page(source, role = 'controller', dash = {}, rows = []) {
 	const root = view.render([ { enabled: true, role, wifi_profile_source: source,
-		ssid: 'fixture-name', key: 'fixture-key' }, { role, has_local_wifi: true, ...dash } ]);
+		extra_bss: rows, ssid: 'fixture-name', key: 'fixture-key' }, { role, has_local_wifi: true, ...dash } ]);
 	const walk = n => n?.tag ? [ n, ...n.kids.flatMap(walk) ] : [];
 	const nodes = walk(root);
 	const row = title => nodes.find(n => n.kids[0]?.kids?.[0] === title);
@@ -32,6 +33,7 @@ function page(source, role = 'controller', dash = {}) {
 	const enabled = row('Enable Mesh').kids[1], sel = row('Node Role').kids[1];
 	const save = nodes.find(n => n.tag === 'button' && n.textContent === 'Save & Sync Mesh');
 	return {
+		nodes: () => walk(root),
 		text: () => hint.style.display === 'none' ? '' : hint.textContent,
 		enable(v) { enabled.checked = v; enabled.change(); },
 		role(v) { sel.value = v; sel.change(); },
@@ -42,6 +44,37 @@ function page(source, role = 'controller', dash = {}) {
 }
 
 (async () => {
+	const slots = page('mesh', 'controller', {}, [
+		{ section: 'first', ssid: 'First' },
+		{ section: 'equipment', vlan_id: 20, ssid: 'Equipment' }
+	]);
+	assert.ok(slots.nodes().some(n => n.tag === 'small' && n.kids[0] === 'VLAN 20'));
+	const remove = () => slots.nodes().filter(n => n.tag === 'button' && n.kids[0] === 'Remove');
+	remove()[0].attr.click();
+	await slots.save({ ok: false });
+	assert.deepEqual(payload.removed_bss, [ 'first' ]);
+	assert.equal(payload.extra_bss.length, 1);
+	assert.equal(payload.extra_bss[0].section, 'equipment');
+	assert.equal(payload.extra_bss[0].vlan_id, 20);
+	const editing = slots.save({ ok: true });
+	remove()[0].attr.click();
+	await editing;
+	await slots.save({ ok: true });
+	assert.deepEqual(payload.removed_bss, [ 'equipment' ]);
+	assert.deepEqual(payload.extra_bss, []);
+	await slots.save({ ok: true });
+	assert.deepEqual(payload.removed_bss, []);
+	// A new row receives its stable section on success, not on submission.
+	const added = page('mesh', 'controller', {}, [ { ssid: 'Pending' } ]);
+	await added.save({ ok: true, extra_bss_sections: [ 'bss_2' ] });
+	await added.save({ ok: true });
+	assert.equal(payload.extra_bss[0].section, 'bss_2');
+	const transient = page('mesh', 'controller', {}, [ { ssid: 'Pending' } ]);
+	const adding = transient.save({ ok: true, extra_bss_sections: [ 'bss_3' ] });
+	transient.nodes().find(n => n.tag === 'button' && n.kids[0] === 'Remove').attr.click();
+	await adding;
+	await transient.save({ ok: true });
+	assert.deepEqual(payload.removed_bss, [ 'bss_3' ]);
 	const f = page('prefill');
 	assert.match(f.text(), /prefilled/);
 	assert.doesNotMatch(f.text(), /fixture/);
