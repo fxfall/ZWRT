@@ -95,6 +95,15 @@ struct nnp_pon_gem_cfg {
 	u16  gem_port_id;
 };
 
+/* Accepted assignments for this unit only. No copy of its identity. */
+struct nnp_pon_registration {
+	u64 epoch;
+	u64 first_ns;
+	u64 last_ns;
+	u32 reg_cnt;
+	u16 onu_id;
+};
+
 struct nnp_pon_ctx {
 	struct nnp_priv *core;
 	struct platform_device *pdev;
@@ -279,7 +288,18 @@ struct nnp_pon_ctx {
 	struct nnp_pon_echo_slot echo_ring[NNP_PON_ECHO_BUCKETS][NNP_PON_ECHO_WAYS];
 	u8 echo_repl[NNP_PON_ECHO_BUCKETS];
 	u64 echo_drops;
+
+	/* Serialised by cfg_lock, outside the RX/TX fast path. */
+	struct nnp_pon_registration registration;
 };
+
+static inline void nnp_pon_reset_registration_locked(struct nnp_pon_ctx *pon)
+{
+	lockdep_assert_held(&pon->cfg_lock);
+	pon->registration = (struct nnp_pon_registration) {
+		.epoch = pon->registration.epoch + 1ULL,
+	};
+}
 
 /* nnp_pon_serdes.c */
 const struct nnp_pon_serdes_desc *

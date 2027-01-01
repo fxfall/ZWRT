@@ -2266,6 +2266,8 @@ int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force)
 		msleep(200);
 	nnp_pon_serdes_unlock(pon);
 
+	if (prev_mode != mode)
+		nnp_pon_reset_registration_locked(pon);
 	spin_lock_irqsave(&pon->lock, flags);
 	pon->pon_mode = mode;
 	pon->core->pon_is_epon = nnp_pon_mode_is_epon(mode);
@@ -2330,6 +2332,24 @@ int nnp_pon_hw_apply_mode(struct nnp_pon_ctx *pon, u8 mode, bool force)
 		 readl(pon->serdes_base + 0xe4U));
 	nnp_pon_sync_carrier(pon);
 	return 0;
+}
+
+/*
+ * Both callers accept a local assignment only in O3 and advance to O4.
+ * A return to O3 starts a new attempt, even if the ID and time match.
+ */
+static void nnp_pon_note_assignment_locked(struct nnp_pon_ctx *pon, u16 id)
+{
+	struct nnp_pon_registration *r = &pon->registration;
+	u64 now = ktime_get_boottime_ns();
+
+	lockdep_assert_held(&pon->cfg_lock);
+	if (!r->reg_cnt)
+		r->first_ns = now;
+	if (r->reg_cnt != U32_MAX)
+		r->reg_cnt++;
+	r->last_ns = now;
+	r->onu_id = id;
 }
 
 static void nnp_pon_poll_xgmac_locked(struct nnp_pon_ctx *pon)
@@ -2446,6 +2466,7 @@ static void nnp_pon_poll_xgmac_locked(struct nnp_pon_ctx *pon)
 		if (act & NNP_PON_ACT_PROG_ONUID_OMCC) {
 			u16 nid = pon->ploam_fsm.onu_id;
 
+			nnp_pon_note_assignment_locked(pon, nid);
 			if (pon->onu_id < NNP_PON_ONU_ID_BROADCAST_XGS &&
 			    pon->onu_id != nid)
 				nnp_pon_clear_stale_data_hw(pon);
@@ -2820,6 +2841,7 @@ static void nnp_pon_poll_gpon_locked(struct nnp_pon_ctx *pon)
 				u16 old_omcc = nnp_pon_gpon_get_omcc_port(pon);
 				unsigned long flags;
 
+				nnp_pon_note_assignment_locked(pon, new_id);
 				nnp_pon_gpon_set_sn_alloc_en(pon, false);
 				if (old_omcc < 4096U && old_omcc != new_id &&
 				    !nnp_pon_gem_in_uapi_flows(pon, old_omcc)) {
@@ -4206,6 +4228,7 @@ static int nnp_pon_probe(struct platform_device *pdev)
 	pon->omci_ik_mode = ZTE_PON_IK_AFTER_NEXT_TX;
 	pon->loid_auth_status = 0xffU;
 	mutex_init(&pon->cfg_lock);
+	pon->registration.epoch = get_random_u64();
 	spin_lock_init(&pon->lock);
 	spin_lock_init(&pon->lp_fifo_lock);
 	spin_lock_init(&pon->cap_lock);
