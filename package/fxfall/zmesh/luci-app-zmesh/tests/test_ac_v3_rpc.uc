@@ -200,6 +200,33 @@ let lan_ok = m.save_ac_node.call({ args: { payload: {
 	poe_pse_node: 'local', poe_port: 3, poe_watchdog: true
 } } });
 check(lan_ok.ok === true, 'save_ac_node accepts access port lan2 VLAN & PoE watchdog');
+const target_mac = '02:5a:00:00:00:10';
+check(lan_ok.daemon_reconciled === true &&
+      index(readfile(D + '/ctl.args'), 'reconcile --reload ' + target_mac + '\n') >= 0,
+      'save_ac_node targets one node using the positional AL MAC');
+const resync = (payload) => m.ac_reconcile.call({ args: { payload } });
+writefile(D + '/ctl.args', '');
+check(!resync({ force: true, al_mac: 'not-a-node' }).ok && readfile(D + '/ctl.args') == '',
+      'invalid node must not trigger a network-wide force');
+check(resync({ force: true, al_mac: target_mac }).ok &&
+      readfile(D + '/ctl.args') == 'reconcile --reload --force ' + target_mac + '\n',
+      'force passes one target to zmesh-ctl');
+writefile(D + '/ctl.args', '');
+check(resync({ force: true }).ok && readfile(D + '/ctl.args') == 'reconcile --reload --force\n',
+      'explicit full force remains available');
+writefile(D + '/reconcile.reply', '{"jsonrpc":"2.0","result":{"ok":false,"error":"reload failed"}}');
+let retry = resync({});
+check(retry.ok === false && retry.error == 'reload failed', 'propagate daemon rejection');
+let saved = m.save_ac_node.call({ args: { payload: {
+	al_mac: target_mac, alias: '2F-East', group_id: 'floor2', port_vlans: [ 'lan2:access:pvid=20' ],
+	poe_pse_node: 'local', poe_port: 3, poe_watchdog: true
+} } });
+check(saved.ok === true && saved.daemon_reconciled === false,
+      'persistence and daemon acknowledgment are distinct');
+writefile(D + '/reconcile.reply', '{"jsonrpc":"2.0","result":{}}');
+check(resync({}).ok === false, 'empty daemon result is not an acknowledgment');
+writefile(D + '/reconcile.reply', '');
+
 
 let pre_ok = m.save_ac_node.call({ args: { payload: {
 	al_mac: '02:99:00:00:00:88', alias: 'Offline-Warehouse', group_id: 'floor2'

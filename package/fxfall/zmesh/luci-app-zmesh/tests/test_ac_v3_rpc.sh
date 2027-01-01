@@ -16,6 +16,9 @@ echo "\$*" >> "$T/ctl.args"
 if [ "\$1" = "ac-overview" ] && [ -f "$T/ac_overview.json" ]; then
   exec cat "$T/ac_overview.json"
 fi
+if [ "\$1" = "reconcile" ] && [ -s "$T/reconcile.reply" ]; then
+  exec cat "$T/reconcile.reply"
+fi
 echo '{"jsonrpc":"2.0","result":{"ok":true,"updated_radios":2}}'
 EOS
 chmod +x "$T/zmesh-ctl"

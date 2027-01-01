@@ -449,6 +449,28 @@ function call_ctl(args) {
 	return { ok: true, daemon_online: true, result: parsed ? parsed.result : {} };
 }
 
+/* Only zmeshd knows which generation local_effective_plan.json belongs to.
+ * Never replay the previous file on a failed or timed-out RPC. */
+function reload_ac_config(force, mac) {
+	if (getenv('ZMESH_DRY_RUN') != '1') {
+		if (!access('/usr/libexec/zmesh/zmesh-compile-cfg') ||
+		    system('/usr/libexec/zmesh/zmesh-compile-cfg >/dev/null 2>&1') != 0)
+			return { ok: false, error: '无法生成 AC 配置，请检查设置后重试' };
+	}
+
+	const args = [ 'reconcile', '--reload' ];
+	if (force)
+		push(args, '--force');
+	if (mac)
+		push(args, mac);
+	const rec = call_ctl(args);
+	if (!rec.ok)
+		return rec;
+	if (rec.result?.ok !== true)
+		return { ok: false, error: rec.result?.error || '无法确认 AC 同步请求' };
+	return { ...rec.result, ok: true };
+}
+
 /* Text for a refusal of zmeshd or of the module that owns the node */
 function action_error_text(code, proto) {
 	const c = '' + (code || '');
@@ -6563,12 +6585,8 @@ const methods = {
 			}
 
 			uci.commit('zmesh');
-			if (getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/zmesh-compile-cfg'))
-				system('/usr/libexec/zmesh/zmesh-compile-cfg >/dev/null 2>&1');
-			const rec = call_ctl([ 'reconcile', '--reload' ]);
-			if (!rec.ok && getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/apply-local-ac'))
-				system('/usr/libexec/zmesh/apply-local-ac >/dev/null 2>&1');
-			return { ok: true, id: id, daemon_reconciled: !!rec.ok };
+			const rec = reload_ac_config(false, null);
+			return { ok: true, id: id, daemon_reconciled: rec.ok };
 		}
 	},
 
@@ -6595,12 +6613,8 @@ const methods = {
 					uci.delete('zmesh', gid, 'profiles');
 			});
 			uci.commit('zmesh');
-			if (getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/zmesh-compile-cfg'))
-				system('/usr/libexec/zmesh/zmesh-compile-cfg >/dev/null 2>&1');
-			const rec = call_ctl([ 'reconcile', '--reload' ]);
-			if (!rec.ok && getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/apply-local-ac'))
-				system('/usr/libexec/zmesh/apply-local-ac >/dev/null 2>&1');
-			return { ok: true, deleted: id };
+			const rec = reload_ac_config(false, null);
+			return { ok: true, deleted: id, daemon_reconciled: rec.ok };
 		}
 	},
 
@@ -6665,12 +6679,8 @@ const methods = {
 			if (!uci.commit('zmesh'))
 				return { ok: false, error: '无法保存 AP 组' };
 
-			if (getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/zmesh-compile-cfg'))
-				system('/usr/libexec/zmesh/zmesh-compile-cfg >/dev/null 2>&1');
-			const rec = call_ctl([ 'reconcile', '--reload' ]);
-			if (!rec.ok && getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/apply-local-ac'))
-				system('/usr/libexec/zmesh/apply-local-ac >/dev/null 2>&1');
-			return { ok: true, id: id, daemon_reconciled: !!rec.ok };
+			const rec = reload_ac_config(false, null);
+			return { ok: true, id: id, daemon_reconciled: rec.ok };
 		}
 	},
 
@@ -6692,12 +6702,8 @@ const methods = {
 			uci.foreach('zmesh', 'node', reassign);
 			uci.foreach('zmesh', 'ap_node', reassign);
 			uci.commit('zmesh');
-			if (getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/zmesh-compile-cfg'))
-				system('/usr/libexec/zmesh/zmesh-compile-cfg >/dev/null 2>&1');
-			const rec = call_ctl([ 'reconcile', '--reload' ]);
-			if (!rec.ok && getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/apply-local-ac'))
-				system('/usr/libexec/zmesh/apply-local-ac >/dev/null 2>&1');
-			return { ok: true, deleted: id };
+			const rec = reload_ac_config(false, null);
+			return { ok: true, deleted: id, daemon_reconciled: rec.ok };
 		}
 	},
 
@@ -6798,12 +6804,8 @@ const methods = {
 			}
 			uci.commit('zmesh');
 
-			if (getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/zmesh-compile-cfg'))
-				system('/usr/libexec/zmesh/zmesh-compile-cfg >/dev/null 2>&1');
-			const rec = call_ctl([ 'reconcile', '--reload', '--mac', mac ]);
-			if (!rec.ok && getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/apply-local-ac'))
-				system('/usr/libexec/zmesh/apply-local-ac >/dev/null 2>&1');
-			return { ok: true, al_mac: mac, daemon_reconciled: !!rec.ok };
+			const rec = reload_ac_config(false, mac);
+			return { ok: true, al_mac: mac, daemon_reconciled: rec.ok };
 		}
 	},
 
@@ -6829,12 +6831,8 @@ const methods = {
 
 			if (p.unbind === true || p.unbind == '1')
 				call_ctl([ 'unbind', mac ]);
-			if (getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/zmesh-compile-cfg'))
-				system('/usr/libexec/zmesh/zmesh-compile-cfg >/dev/null 2>&1');
-			const rec = call_ctl([ 'reconcile', '--reload' ]);
-			if (!rec.ok && getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/apply-local-ac'))
-				system('/usr/libexec/zmesh/apply-local-ac >/dev/null 2>&1');
-			return { ok: true, deleted: mac };
+			const rec = reload_ac_config(false, null);
+			return { ok: true, deleted: mac, daemon_reconciled: rec.ok };
 		}
 	},
 
@@ -6843,20 +6841,11 @@ const methods = {
 		call: function(req) {
 			const p = req.args?.payload || {};
 			const force = (p.force === true || p.force == '1');
-			const mac = normalize_unicast_mac(p.al_mac || '');
-			if (getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/zmesh-compile-cfg'))
-				system('/usr/libexec/zmesh/zmesh-compile-cfg >/dev/null 2>&1');
-			const args = [ 'reconcile', '--reload' ];
-			if (force)
-				push(args, '--force');
-			if (mac) {
-				push(args, '--mac');
-				push(args, mac);
-			}
-			const r = call_ctl(args);
-			if (!r.ok && getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/apply-local-ac'))
-				system('/usr/libexec/zmesh/apply-local-ac >/dev/null 2>&1');
-			return r.ok ? { ok: true, ...(r.result || {}) } : r;
+			const raw_mac = trim('' + (p.al_mac ?? ''));
+			const mac = normalize_unicast_mac(raw_mac);
+			if (length(raw_mac) && !mac)
+				return { ok: false, error: '无效的节点 AL MAC' };
+			return reload_ac_config(force, mac);
 		}
 	},
 
@@ -6968,17 +6957,13 @@ const methods = {
 			uci.set('zmesh', 'guard_main', 'poe_watchdog_max_resets_24h', '' + max_resets);
 			uci.commit('zmesh');
 
-			if (getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/zmesh-compile-cfg'))
-				system('/usr/libexec/zmesh/zmesh-compile-cfg >/dev/null 2>&1');
-			const rec = call_ctl([ 'reconcile', '--reload' ]);
-			if (!rec.ok && getenv('ZMESH_DRY_RUN') != '1' && access('/usr/libexec/zmesh/apply-local-ac'))
-				system('/usr/libexec/zmesh/apply-local-ac >/dev/null 2>&1');
+			const rec = reload_ac_config(false, null);
 			if (uci.get('zmesh', 'global', 'enabled') == '1' && getenv('ZMESH_DRY_RUN') != '1') {
 				/* The reconciler does not hand the list to zmeshd itself, a reload does */
 				deny_changed(old_deny, deny_list(uci));
 				ensure_zmeshd(true, false, null);
 			}
-			return { ok: true, acl_count: length(macs), daemon_reconciled: !!rec.ok };
+			return { ok: true, acl_count: length(macs), daemon_reconciled: rec.ok };
 		}
 	},
 
