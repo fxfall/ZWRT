@@ -645,10 +645,12 @@ struct nnp_kmod_priv {
 	struct list_head l2_fdb_q;
 	u32 l2_fdb_q_len;
 	bool l2_fdb_work_busy;
+	bool l2_flush_pending;
 	struct {
 		bool active;
 		bool has_stat;
 		bool ext_learned;
+		u8   flush_failures;
 		u8   dmac[6];
 		u16  vid12;
 		u16  br_raw_vid;
@@ -662,6 +664,7 @@ struct nnp_kmod_priv {
 	struct {
 		bool active;
 		u8   addr[6];
+		u8   flush_failures;
 		u16  vid12;
 		int  br_ifindex;
 		u64  port_mask;
