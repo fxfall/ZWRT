@@ -30,12 +30,14 @@
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
 #include <linux/firmware.h>
+#include <linux/hash.h>
 #include <linux/if_vlan.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/log2.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -505,7 +507,11 @@ static void nnp_idm_repost_batch_flush(struct nnp_kmod_priv *vpriv,
 
 static inline u32 nnp_rx_dma_hash(u32 dma32)
 {
-	return ((dma32 >> 11) ^ (dma32 >> 20)) & NNP_RX_DMA_HT_MASK;
+	/* Separate RX mappings are at least one buffer size apart,
+	 * even when the DMA base is only cache-line aligned.
+	 */
+	return hash_32(dma32 >> ilog2(NNP_RX_BUF_BYTES),
+		       ilog2(NNP_RX_DMA_HT_SIZE));
 }
 
 static void nnp_rx_dma_ht_build(struct nnp_priv *priv)
