@@ -318,17 +318,49 @@ static void bh_tick(struct bh_run *b, struct zmesh_agent_ctx *ag, uint64_t now_m
 	zmesh_zwrt_reserve_uplink(b->bh.state >= ZMESH_BH_LISTEN ? b->bh.cfg.channel : 0U);
 }
 
-/* Not an agent any more */
-static void bh_forget(struct bh_run *b, uint64_t now_ms)
-{
-	if (b->bh.state != ZMESH_BH_OFF)
-		(void)unlink(ZMESH_BH_CONF);
-	zmesh_bh_stop(&b->bh, now_ms);
-	zmesh_bh_tick(&b->bh, now_ms, 0ULL);
-	zmesh_zwrt_reserve_uplink(0U);
-	zmesh_bh_sys_sockets(&b->sys, false, false);
-}
 #endif
+
+struct agent_run {
+	bool active;
+#ifdef ZMESH_AGENT_MOD_ZWRT
+	struct bh_run backhaul;
+#endif
+};
+
+/* Own backend services and backhaul only while acting as an agent. */
+static void set_agent_active(struct agent_run *run, struct zmesh_agent_ctx *ag,
+			     bool active, bool no_preempt)
+{
+	if (run->active == active)
+		return;
+	run->active = active;
+#ifdef ZMESH_AGENT_MOD_ZWRT
+	if (!active && ag->backhaul_capable) {
+		uint64_t now_ms = zmesh_mono_ms();
+
+		/* Leave the saved configuration for resume. Unbind removes it.
+		 * Drain the helper before bh_start() can reuse its state. */
+		zmesh_bh_stop(&run->backhaul.bh, now_ms);
+		zmesh_bh_tick(&run->backhaul.bh, now_ms, 0ULL);
+		zmesh_bh_sys_exit(&run->backhaul.sys);
+		zmesh_zwrt_reserve_uplink(0U);
+		zmesh_wipe_secret(&ag->backhaul, sizeof(ag->backhaul));
+		ag->backhaul_new = false;
+		ag->backhaul_capable = false;
+	}
+#endif
+	if (!no_preempt) {
+		char log_buf[160] = "";
+
+		(void)zmesh_agent_preempt(ag, !active, log_buf, sizeof(log_buf));
+		if (ag->verbose && log_buf[0])
+			fprintf(stderr, "zmesh-agent: %s\n", log_buf);
+	}
+#ifdef ZMESH_AGENT_MOD_ZWRT
+	if (active)
+		bh_start(&run->backhaul, ag, ag->lan_bridge);
+#endif
+}
 
 static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 			   const char *bridge,
@@ -345,9 +377,7 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 	uint64_t last_disc_ms = 0ULL, last_search_ms = 0ULL, last_status_ms = 0ULL;
 	uint64_t last_sta_poll_ms = 0ULL;
 	uint64_t prev_mutations = 0ULL;
-#ifdef ZMESH_AGENT_MOD_ZWRT
-	static struct bh_run bh;
-#endif
+	static struct agent_run run;
 
 	net = calloc(1U, sizeof(*net));
 	fc  = calloc(1U, sizeof(*fc));
@@ -373,26 +403,20 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 		(void)setsid();
 	}
 
-	if (!no_preempt) {
-		log_buf[0] = '\0';
-		(void)zmesh_agent_preempt(ag, false, log_buf, sizeof(log_buf));
-		if (ag->verbose && log_buf[0])
-			fprintf(stderr, "zmesh-agent: %s\n", log_buf);
+	if (zmesh_fttr_should_yield(fc, log_buf, sizeof(log_buf))) {
+		fc->state = ZMESH_FTTR_ST_YIELDED;
+		(void)snprintf(fc->last_reason, sizeof(fc->last_reason), "%.95s", log_buf);
+	} else {
+		set_agent_active(&run, ag, true, no_preempt);
 	}
 
-#ifdef ZMESH_AGENT_MOD_ZWRT
-	bh_start(&bh, ag, bridge);
-#endif
 	(void)zmesh_agent_refresh_telemetry(ag);
 	sync_and_notify_sta_assoc(ag, net, false);
 	zmesh_agent_net_init(net, bridge, udp_port, controller_ip);
-	if (!zmesh_fttr_should_yield(fc, log_buf, sizeof(log_buf))) {
+	if (run.active) {
 		if (fttr_adopt)
 			zmesh_fttr_populate_sn(fc, ag);
 		(void)zmesh_agent_net_open(net, ag);
-	} else {
-		fc->state = ZMESH_FTTR_ST_YIELDED;
-		(void)snprintf(fc->last_reason, sizeof(fc->last_reason), "%.95s", log_buf);
 	}
 	(void)zmesh_agent_write_status_file(ag, g_json_buf, sizeof(g_json_buf));
 
@@ -417,7 +441,7 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 	 * detached background spawns use double-fork + immediate waitpid() instead. */
 	signal(SIGCHLD, SIG_DFL);
 
-	if (fc->state != ZMESH_FTTR_ST_YIELDED)
+	if (run.active)
 		broadcast_onboarding_burst(ag, net, true);
 	last_disc_ms     = zmesh_mono_ms();
 	last_search_ms   = last_disc_ms;
@@ -455,15 +479,20 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 		}
 
 #ifdef ZMESH_AGENT_MOD_ZWRT
-		/* A negative fd is skipped; both are read in bh_tick() */
-		pfds[nfds++] = (struct pollfd){ .fd = bh.sys.fd, .events = POLLIN };
-		pfds[nfds++] = (struct pollfd){ .fd = bh.sys.nl_fd, .events = POLLIN };
+		/* bh_start() has not initialized these descriptors if we yielded at boot. */
+		if (run.active && ag->backhaul_capable) {
+			pfds[nfds++] = (struct pollfd){ .fd = run.backhaul.sys.fd, .events = POLLIN };
+			pfds[nfds++] = (struct pollfd){ .fd = run.backhaul.sys.nl_fd, .events = POLLIN };
+		}
 #endif
 
 		if (nfds > 0U)
 			(void)poll(pfds, nfds, 250);
 		else
 			(void)poll(NULL, 0U, 250);
+
+		if (g_stop)
+			break;
 
 		bool sock_err_backoff = false;
 		bool net_sock_err     = false;
@@ -582,15 +611,15 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 			(void)zmesh_fttr_yield_tick(fc, now_ms);
 
 		if (fc->state == ZMESH_FTTR_ST_YIELDED) {
-			if (net->l2_active || net->udp_active)
+			if (run.active) {
 				zmesh_agent_net_close(net);
-			/* No longer an agent: do not hold on to the old controller */
-			zmesh_agent_release_controller(ag);
-#ifdef ZMESH_AGENT_MOD_ZWRT
-			bh_forget(&bh, now_ms);
-#endif
+				zmesh_agent_release_controller(ag);
+				set_agent_active(&run, ag, false, no_preempt);
+			}
 			continue;
 		}
+		if (!run.active)
+			set_agent_active(&run, ag, true, no_preempt);
 		if (need_reopen_l2 || (!net->l2_active && !net->udp_active)) {
 			zmesh_agent_net_close(net);
 			(void)zmesh_agent_net_open(net, ag);
@@ -610,7 +639,7 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 		}
 
 #ifdef ZMESH_AGENT_MOD_ZWRT
-		bh_tick(&bh, ag, now_ms);
+		bh_tick(&run.backhaul, ag, now_ms);
 #endif
 
 		disc_period = ag->controller_pinned ? 20000ULL : 5000ULL;
@@ -646,18 +675,9 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 		}
 	}
 
-#ifdef ZMESH_AGENT_MOD_ZWRT
-	zmesh_bh_stop(&bh.bh, zmesh_mono_ms());
-	zmesh_bh_sys_exit(&bh.sys);
-#endif
 	zmesh_fttr_adopt_close(fc);
 	zmesh_agent_net_close(net);
-	if (!no_preempt) {
-		log_buf[0] = '\0';
-		(void)zmesh_agent_preempt(ag, true, log_buf, sizeof(log_buf));
-		if (ag->verbose && log_buf[0])
-			fprintf(stderr, "zmesh-agent: %s\n", log_buf);
-	}
+	set_agent_active(&run, ag, false, no_preempt);
 	free(fc);
 	free(net);
 	return 0;

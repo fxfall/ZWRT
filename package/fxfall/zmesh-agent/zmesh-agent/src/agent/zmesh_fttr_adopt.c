@@ -142,52 +142,81 @@ static bool read_line_file(const char *path, char *buf, size_t cap)
 	return n > 0U;
 }
 
-/* Lightweight parser for UCI `option <key> '<val>'` in a single config file */
+static void uci_unquote(char *s);
+
+/* Keep '#' inside a quoted SSID or key. */
+static void mesh_uci_uncomment(char *s)
+{
+	char quote = 0;
+	for (; *s; ++s) {
+		if (*s == '\\' && quote != '\'' && s[1]) {
+			++s;
+		} else if (quote) {
+			if (*s == quote)
+				quote = 0;
+		} else if (*s == '\'' || *s == '"') {
+			quote = *s;
+		} else if (*s == '#') {
+			*s = '\0';
+			break;
+		}
+	}
+}
+
 static bool read_uci_option(const struct zmesh_fttr_adopt_ctx *fc,
 			    const char *cfg_rel,
 			    const char *opt_name,
 			    char *val_out, size_t val_sz)
 {
 	char path[256], line[256];
+	const char *section = NULL;
+	bool saw_section = false, in_scope = true, found = false;
 	FILE *fp;
 
 	if (!opt_name || !val_out || val_sz < 2U)
 		return false;
 	val_out[0] = '\0';
+	if (!strcmp(cfg_rel, "/etc/config/zmesh") || !strcmp(cfg_rel, "/etc/config/zte_mesh") ||
+	    !strcmp(cfg_rel, "/etc/config/zte_fttr"))
+		section = "global";
+	else if (!strcmp(cfg_rel, "/etc/config/prplmesh"))
+		section = "config";
 	mk_path(fc, path, sizeof(path), cfg_rel);
 	fp = fopen(path, "r");
 	if (!fp)
 		return false;
 	while (fgets(line, sizeof(line), fp)) {
-		char *p = line;
-		char t1[24], t2[48], rest[128];
-		size_t len;
+		char t1[24], t2[48], rest[128] = "";
+		int fields = sscanf(line, " %23s %47s %127[^\n]", t1, t2, rest);
 
-		while (*p == ' ' || *p == '\t')
-			p++;
-		if (*p == '#' || *p == '\0')
+		if (fields < 1 || t1[0] == '#')
 			continue;
-		t1[0] = t2[0] = rest[0] = '\0';
-		if (sscanf(p, "%23s %47s %127[^\n]", t1, t2, rest) < 3)
+		if (section && !strcmp(t1, "config")) {
+			/* Only accept bare options in files with no sections at all. */
+			saw_section = true;
+			found = false;
+			val_out[0] = '\0';
+			mesh_uci_uncomment(rest);
+			uci_unquote(rest);
+			in_scope = fields == 3 && !strcmp(rest, section);
 			continue;
-		if (strcmp(t1, "option") != 0 || strcmp(t2, opt_name) != 0)
-			continue;
-		len = strlen(rest);
-		while (len > 0U && (rest[len - 1U] == '\r' || rest[len - 1U] == '\n' ||
-				    rest[len - 1U] == ' ' || rest[len - 1U] == '\t'))
-			rest[--len] = '\0';
-		if (len >= 2U && ((rest[0] == '\'' && rest[len - 1U] == '\'') ||
-				  (rest[0] == '"' && rest[len - 1U] == '"'))) {
-			rest[len - 1U] = '\0';
-			memmove(rest, rest + 1, len - 1U);
 		}
-		if (val_sz > 0U)
-			(void)snprintf(val_out, val_sz, "%.*s", (int)(val_sz - 1U), rest);
-		fclose(fp);
-		return true;
+		if (fields < 3 || !in_scope || found || strcmp(t1, "option"))
+			continue;
+		if (section)
+			uci_unquote(t2);
+		if (strcmp(t2, opt_name))
+			continue;
+		if (section)
+			mesh_uci_uncomment(rest);
+		uci_unquote(rest);
+		(void)snprintf(val_out, val_sz, "%.*s", (int)(val_sz - 1U), rest);
+		found = true;
+		if (!section || saw_section)
+			break;
 	}
 	fclose(fp);
-	return false;
+	return found;
 }
 
 static bool read_mesh_option(const struct zmesh_fttr_adopt_ctx *fc,
@@ -458,6 +487,28 @@ bool zmesh_fttr_is_pon_bridged(const struct zmesh_fttr_adopt_ctx *fc)
 	return access(path, F_OK) == 0;
 }
 
+/* Match zmeshd.init without treating the factory ZMesh profile as configured. */
+static bool controller_has_profile(const struct zmesh_fttr_adopt_ctx *fc)
+{
+	char value[33];
+
+	return (read_uci_option(fc, "/etc/config/zmesh", "passphrase", value, sizeof(value)) && value[0]) ||
+	       (read_uci_option(fc, "/etc/config/zmesh", "key", value, sizeof(value)) && value[0]) ||
+	       (read_uci_option(fc, "/etc/config/zmesh", "ssid", value, sizeof(value)) &&
+		value[0] && strcmp(value, "ZMesh") != 0);
+}
+
+static bool prplmesh_enabled(const struct zmesh_fttr_adopt_ctx *fc)
+{
+	char path[256], en[16];
+
+	/* An overlay can retain a configuration after the package is removed. */
+	mk_path(fc, path, sizeof(path), "/etc/init.d/prplmesh");
+	return access(path, X_OK) == 0 &&
+	       read_uci_option(fc, "/etc/config/prplmesh", "enabled", en, sizeof(en)) &&
+	       strcmp(en, "1") == 0;
+}
+
 bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 			     char *reason_out, size_t reason_sz)
 {
@@ -509,18 +560,13 @@ bool zmesh_fttr_should_yield(const struct zmesh_fttr_adopt_ctx *fc,
 	if (read_uci_option(fc, "/etc/config/zmesh", "enabled", en, sizeof(en)) &&
 	    strcmp(en, "1") == 0 &&
 	    read_uci_option(fc, "/etc/config/zmesh", "role", role, sizeof(role)) &&
-	    strcmp(role, "controller") == 0) {
-		char psk[64];
-		bool has_psk = read_uci_option(fc, "/etc/config/zmesh", "passphrase",
-					       psk, sizeof(psk)) && psk[0] != '\0';
-		if (!is_slave && has_psk) {
-			if (reason_out && reason_sz > 0U)
-				(void)snprintf(reason_out, reason_sz, "local zmesh role=controller");
-			return true;
-		}
+	    strcmp(role, "controller") == 0 &&
+	    !is_slave && controller_has_profile(fc)) {
+		if (reason_out && reason_sz > 0U)
+			(void)snprintf(reason_out, reason_sz, "local zmesh role=controller");
+		return true;
 	}
-	if (read_uci_option(fc, "/etc/config/prplmesh", "enabled", en, sizeof(en)) &&
-	    strcmp(en, "1") == 0) {
+	if (prplmesh_enabled(fc)) {
 		if (reason_out && reason_sz > 0U)
 			(void)snprintf(reason_out, reason_sz, "local prplmesh enabled");
 		return true;
