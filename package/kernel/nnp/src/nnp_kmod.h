@@ -604,6 +604,7 @@ struct nnp_kmod_priv {
 		u16  untagged_vid12;
 		u8   port_count;
 	} l2_bridges[NNP_MAX_L2_BRIDGES];
+	u64 l2_port_retry;
 	u16 port_default_vid12[NNP_SDT0_MAX_PORTS];
 	u16 l2_subif_sink_vid12;
 	u16 br_pseudo_vid_ref[16];

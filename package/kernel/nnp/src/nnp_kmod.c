@@ -6722,6 +6722,29 @@ static bool nnp_l2_bridge_any_active_lockless(const struct nnp_kmod_priv *vpriv)
 	return false;
 }
 
+/* SDT 1 keys contain only effective VID and MAC. Check both kinds of live
+ * entries before publishing a new bridge and when learning on an existing one.
+ */
+static bool nnp_l2_shadow_vid_busy_locked(const struct nnp_kmod_priv *vpriv,
+					  int br_ifidx, u16 vid12)
+{
+	unsigned int i;
+
+	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
+		if (vpriv->l2_fdb_shadow[i].active &&
+		    vpriv->l2_fdb_shadow[i].vid12 == vid12 &&
+		    vpriv->l2_fdb_shadow[i].br_ifindex != br_ifidx)
+			return true;
+	}
+	for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
+		if (vpriv->mdb_shadow[i].active &&
+		    vpriv->mdb_shadow[i].vid12 == vid12 &&
+		    vpriv->mdb_shadow[i].br_ifindex != br_ifidx)
+			return true;
+	}
+	return false;
+}
+
 static bool nnp_l2_bridge_vid_allowed_locked(const struct nnp_kmod_priv *vpriv,
 					     int br_ifidx, u16 vid12)
 {
@@ -6745,19 +6768,7 @@ static bool nnp_l2_bridge_vid_allowed_locked(const struct nnp_kmod_priv *vpriv,
 		if (vpriv->l2_bridges[i].untagged_vid12 == vid12)
 			return false;
 	}
-	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
-		if (vpriv->l2_fdb_shadow[i].active &&
-		    vpriv->l2_fdb_shadow[i].vid12 == vid12 &&
-		    vpriv->l2_fdb_shadow[i].br_ifindex != br_ifidx)
-			return false;
-	}
-	for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
-		if (vpriv->mdb_shadow[i].active &&
-		    vpriv->mdb_shadow[i].vid12 == vid12 &&
-		    vpriv->mdb_shadow[i].br_ifindex != br_ifidx)
-			return false;
-	}
-	return true;
+	return !nnp_l2_shadow_vid_busy_locked(vpriv, br_ifidx, vid12);
 }
 
 static int nnp_kmod_find_primary_br_rcu(const struct nnp_kmod_priv *vpriv)
@@ -7039,36 +7050,85 @@ static bool nnp_l2_br_new_vid_used(const struct nnp_kmod_priv *vpriv, u16 vid12)
 	return false;
 }
 
-static void nnp_kmod_apply_port_default_vid_locked(struct nnp_kmod_priv *vpriv,
-						   u8 hp, u16 want_vid,
-						   u64 *changed_port_mask)
+/* Fresh pseudo-VIDs and the no-FDB sink must avoid every live key.
+ * Collect the occupied range once, outside the allocation loops.
+ */
+static u16 nnp_l2_shadow_pseudo_vid_mask_locked(const struct nnp_kmod_priv *vpriv)
 {
-	u16 prev_vid;
-	int rc;
+	unsigned int i;
+	u16 mask = 0U, vid;
 
-	if (!vpriv || !vpriv->v2_drv || hp >= NNP_SDT0_MAX_PORTS)
-		return;
-	want_vid &= 0x0fffU;
-	prev_vid = READ_ONCE(vpriv->port_default_vid12[hp]);
-	rc = nnp_drv_set_port_default_vid(vpriv->v2_drv, hp, want_vid);
-	if (rc == 0) {
-		WRITE_ONCE(vpriv->port_default_vid12[hp], want_vid);
-		if (prev_vid != want_vid && changed_port_mask && hp < 64U)
-			*changed_port_mask |= BIT_ULL(hp);
+	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
+		if (!vpriv->l2_fdb_shadow[i].active)
+			continue;
+		vid = vpriv->l2_fdb_shadow[i].vid12;
+		if (vid >= NNP_L2_PSEUDO_VID_MIN && vid <= NNP_L2_PSEUDO_VID_TOP)
+			mask |= (u16)(1U << (vid - NNP_L2_PSEUDO_VID_MIN));
 	}
+	for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
+		if (!vpriv->mdb_shadow[i].active)
+			continue;
+		vid = vpriv->mdb_shadow[i].vid12;
+		if (vid >= NNP_L2_PSEUDO_VID_MIN && vid <= NNP_L2_PSEUDO_VID_TOP)
+			mask |= (u16)(1U << (vid - NNP_L2_PSEUDO_VID_MIN));
+	}
+	return mask;
+}
+
+struct nnp_l2_port_updates {
+	u64 changed_port_mask;
+	u64 retry_port_mask;
+};
+
+/* Commit the L2 mode and its ingress VID as one SDT0 row. */
+static void nnp_kmod_apply_l2_port_locked(struct nnp_kmod_priv *vpriv, u8 hp,
+					 bool enable, bool comp_lan_0703,
+					 u16 want_vid,
+					 struct nnp_l2_port_updates *ports)
+{
+	struct nnp_driver *drv = vpriv->v2_drv;
+	u16 prev_vid;
+	bool retry;
+	int rc, disable_rc;
+
+	if (hp >= NNP_SDT0_MAX_PORTS)
+		return;
+	prev_vid = READ_ONCE(vpriv->port_default_vid12[hp]);
+	retry = (vpriv->l2_port_retry & BIT_ULL(hp)) != 0ULL;
+	rc = nnp_drv_set_port_l2_config(drv, hp, enable, comp_lan_0703,
+					want_vid, retry);
+	if (!rc) {
+		WRITE_ONCE(vpriv->port_default_vid12[hp], want_vid);
+		if (prev_vid != want_vid)
+			ports->changed_port_mask |= BIT_ULL(hp);
+		return;
+	}
+	if (rc == -EINVAL || rc == -EOPNOTSUPP)
+		return;
+
+	/* A failed readback can leave the hardware ahead of the shadow.
+	 * Force a disabled row even if it matches the last confirmed one.
+	 */
+	disable_rc = nnp_drv_set_port_l2_config(drv, hp, false, false, 0U, true);
+	if (!disable_rc)
+		WRITE_ONCE(vpriv->port_default_vid12[hp], 0U);
+	ports->changed_port_mask |= BIT_ULL(hp);
+	ports->retry_port_mask |= BIT_ULL(hp);
+	dev_warn_ratelimited(vpriv->base.dev,
+			     "SDT0 port %u bridge update failed (%d), disable returned %d\n",
+			     hp, rc, disable_rc);
 }
 
 /* Caller holds `vpriv->base.datapath_lock` */
 void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 {
 	struct nnp_priv *priv;
-	struct nnp_driver *drv;
+	struct nnp_l2_port_updates ports = {};
 	unsigned int cand_cnt = 0U, next_slot = 1U;
 	u16 sys_pseudo_vid_mask = 0U;
 	u16 old_sink_vid = 0U, new_sink_vid = 0U;
 	u64 direct_br_hp_mask = 0ULL;
 	u64 subif_l2_en_mask = 0ULL;
-	u64 changed_port_mask = 0ULL;
 	int br_ifidx, old_br_ifidx;
 	bool notify_br_change = false;
 	bool any_br_remapped = false;
@@ -7082,7 +7142,6 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 	if (!vpriv || !vpriv->v2_drv || !vpriv->v2_drv->fw_loaded)
 		return;
 	priv = &vpriv->base;
-	drv = vpriv->v2_drv;
 	primary_hp = priv->primary_hw_port ?
 		priv->primary_hw_port : NNP_DEFAULT_PRIMARY_HW_PORT;
 	comp_hp = priv->companion_port ?
@@ -7256,7 +7315,9 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 		if ((sys_pseudo_vid_mask &
 		     (u16)(1U << (old_vid - NNP_L2_PSEUDO_VID_MIN))) != 0U)
 			continue;
-		if (nnp_l2_br_new_vid_used(vpriv, old_vid))
+		if (nnp_l2_br_new_vid_used(vpriv, old_vid) ||
+		    nnp_l2_shadow_vid_busy_locked(vpriv,
+				vpriv->l2_sync_cands[i].br_ifindex, old_vid))
 			continue;
 		vpriv->l2_sync_new[next_slot].active = true;
 		vpriv->l2_sync_new[next_slot].is_primary = false;
@@ -7269,6 +7330,9 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 		direct_br_hp_mask |= vpriv->l2_sync_cands[i].direct_hp_mask;
 		next_slot++;
 	}
+
+	if (cand_cnt && next_slot < NNP_MAX_L2_BRIDGES)
+		sys_pseudo_vid_mask |= nnp_l2_shadow_pseudo_vid_mask_locked(vpriv);
 
 	/* Pass 2: Allocate pseudo-VID (4094..4080) for new/migrated Type A bridges */
 	for (i = 0U; i < cand_cnt && next_slot < NNP_MAX_L2_BRIDGES; ++i) {
@@ -7336,7 +7400,9 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 		if (nnp_l2_br_snap_find(vpriv, true,
 					vpriv->l2_sync_cands[i].br_ifindex) >= 0)
 			continue;
-		if (nnp_l2_br_new_vid_used(vpriv, svid))
+		if (nnp_l2_br_new_vid_used(vpriv, svid) ||
+		    nnp_l2_shadow_vid_busy_locked(vpriv,
+				vpriv->l2_sync_cands[i].br_ifindex, svid))
 			continue;
 		if (new_sink_vid != 0U && svid == new_sink_vid)
 			continue;
@@ -7402,7 +7468,12 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 			    vpriv->l2_sync_old[i].subif_only) {
 			nnp_l2_fdb_flush_bridge_locked(
 				vpriv, vpriv->l2_sync_old[i].br_ifindex);
-			if (ni >= 0)
+			/* Slot 0 is reserved. An unselected candidate may
+			 * need a key just released by a departing bridge.
+			 * Retry once after the old slot is unpublished.
+			 */
+			if (ni >= 0 || (next_slot < NNP_MAX_L2_BRIDGES &&
+					cand_cnt >= next_slot))
 				any_br_remapped = true;
 		}
 	}
@@ -7481,31 +7552,16 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 			u16 shared_vid = primary_direct_en ? primary_vid :
 					 (comp_lan_en ? 0U : primary_vid);
 
-			(void)nnp_drv_set_port_l2_bridge_enable(
-				drv, primary_hp, l2_en);
-			(void)nnp_drv_set_port_comp_lan_0703_enable(
-				drv, primary_hp,
-				comp_lan_en && !primary_direct_en);
-			nnp_kmod_apply_port_default_vid_locked(
-				vpriv, primary_hp, shared_vid,
-				&changed_port_mask);
+			nnp_kmod_apply_l2_port_locked(vpriv, primary_hp, l2_en,
+				comp_lan_en && !primary_direct_en, shared_vid,
+				&ports);
 		} else {
-			if (ndev) {
-				(void)nnp_drv_set_port_l2_bridge_enable(
-					drv, primary_hp, primary_en);
-				nnp_kmod_apply_port_default_vid_locked(
-					vpriv, primary_hp, primary_vid,
-					&changed_port_mask);
-			}
-			if (has_comp_lan) {
-				(void)nnp_drv_set_port_l2_bridge_enable(
-					drv, comp_hp, comp_lan_en);
-				(void)nnp_drv_set_port_comp_lan_0703_enable(
-					drv, comp_hp, comp_lan_en);
-				nnp_kmod_apply_port_default_vid_locked(
-					vpriv, comp_hp, 0U,
-					&changed_port_mask);
-			}
+			if (ndev)
+				nnp_kmod_apply_l2_port_locked(vpriv, primary_hp,
+					primary_en, false, primary_vid, &ports);
+			if (has_comp_lan)
+				nnp_kmod_apply_l2_port_locked(vpriv, comp_hp,
+					comp_lan_en, comp_lan_en, 0U, &ports);
 		}
 		rcu_read_lock();
 	}
@@ -7540,9 +7596,8 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 			}
 		}
 		rcu_read_unlock();
-		(void)nnp_drv_set_port_l2_bridge_enable(drv, hp, en);
-		nnp_kmod_apply_port_default_vid_locked(vpriv, hp, want_vid,
-						       &changed_port_mask);
+		nnp_kmod_apply_l2_port_locked(vpriv, hp, en, false,
+					      want_vid, &ports);
 		rcu_read_lock();
 	}
 	rcu_read_unlock();
@@ -7561,27 +7616,19 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 			fttr_en = (br && br->ifindex == br_ifidx);
 		}
 		rcu_read_unlock();
-		(void)nnp_drv_set_port_l2_bridge_enable(
-			drv, NNP_NNP_FTTR_UNI_PORT, fttr_en);
-		nnp_kmod_apply_port_default_vid_locked(
-			vpriv, NNP_NNP_FTTR_UNI_PORT, 0U,
-			&changed_port_mask);
+		nnp_kmod_apply_l2_port_locked(vpriv, NNP_NNP_FTTR_UNI_PORT,
+					      fttr_en, false, 0U, &ports);
 	}
 
-	/* Ensure PON port NEVER enables L2 bridge fallback or non-zero default_vid */
-	if (priv->has_pon_port) {
-		(void)nnp_drv_set_port_l2_bridge_enable(
-			drv, priv->pon_hw_port, false);
-		(void)nnp_drv_set_port_default_vid(
-			drv, priv->pon_hw_port, 0U);
-		if (priv->pon_hw_port < NNP_SDT0_MAX_PORTS)
-			WRITE_ONCE(vpriv->port_default_vid12[priv->pon_hw_port],
-				   0U);
-	}
+	/* PON never uses L2 bridge fallback or a non-zero default VID. */
+	if (priv->has_pon_port)
+		nnp_kmod_apply_l2_port_locked(vpriv, priv->pon_hw_port,
+					      false, false, 0U, &ports);
 
-	if (changed_port_mask != 0ULL)
+	WRITE_ONCE(vpriv->l2_port_retry, ports.retry_port_mask);
+	if (ports.changed_port_mask)
 		nnp_flow_offload_flush_ports_mask_locked(vpriv,
-							 changed_port_mask);
+							 ports.changed_port_mask);
 	if (any_br_remapped && vpriv->l2_fdb_wq)
 		queue_work(vpriv->l2_fdb_wq, &vpriv->l2_fdb_resync_work);
 
@@ -7853,6 +7900,10 @@ static void nnp_l2_fdb_age_work_fn(struct work_struct *work)
 
 	if (!vpriv->v2_drv || !vpriv->v2_drv->fw_loaded)
 		goto rearm;
+
+	/* Retry on the next age tick, never from the resync itself. */
+	if (READ_ONCE(vpriv->l2_port_retry) && vpriv->l2_fdb_wq)
+		queue_work(vpriv->l2_fdb_wq, &vpriv->l2_fdb_resync_work);
 
 	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
 		u8 dmac[6];
