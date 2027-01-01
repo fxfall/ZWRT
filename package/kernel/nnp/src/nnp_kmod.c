@@ -4372,6 +4372,8 @@ static int nnp_register_ge_ports(struct nnp_priv *priv)
 			gp->phy_mode = PHY_INTERFACE_MODE_GMII;
 		gp->phy_np = of_parse_phandle(port_np, "phy-handle", 0);
 
+		if (gp->phy_np)
+			netif_carrier_off(ndev);
 		if (register_netdev(ndev)) {
 			of_node_put(gp->phy_np);
 			gp->phy_np = NULL;
