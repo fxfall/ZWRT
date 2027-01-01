@@ -2032,8 +2032,8 @@ msgstr "该射频是在节点自身上关闭的，请到节点上打开。"
 msgid "To set the radios of this slave, first switch on “allow_mf_set” (allow changes of the slave settings) on the Stock FTTR Slaves page. If it is on already, the slave firmware has no such interface."
 msgstr "要设置该从光猫的射频，请先在“原厂从光猫”页打开“允许修改从光猫设置”（allow_mf_set）。如果已打开，说明从光猫固件没有这个接口。"
 
-msgid "not linked to an ONU: the node did not report its serial number"
-msgstr "未关联到光猫：节点没有上报序列号"
+msgid "no unique ONU match"
+msgstr "无法唯一匹配光猫"
 
 msgid "the channel is not possible on this radio"
 msgstr "该射频不能使用这个信道"

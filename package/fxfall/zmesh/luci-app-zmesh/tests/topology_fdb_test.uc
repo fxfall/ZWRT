@@ -266,6 +266,11 @@ function run_topo(fdb, net_maps, raw_nodes, opts) {
 	check(online.backhaul_type == 'fttr' && online.link_rssi_dbm == null &&
 	      online.link_tx_mbps == 2488 && online.link_rx_mbps == 1244, 'live FTTR wins');
 	const offline = peers([ fiber ], sa, { ...onu, online: false })[NODE_A];
+	const stale = peers([ { ...a, gpon_sn: '5445535400000001' } ], sa,
+		{ ...onu, online: false, blocked: true });
+	check(length(keys(stale)) == 2 && !stale[NODE_A].blocked && !stale[NODE_A].fttr_merged &&
+	      !stale[NODE_A].fttr_sn && stale[NODE_A].backhaul_type == '80211s' && stale[NODE_A].link_rssi_dbm == -55,
+	      'an offline optical identity cannot isolate the live wireless peer');
 	check(offline.backhaul_type == '80211s' && offline.link_rssi_dbm == -55, 'fiber down retains mesh');
 }
 

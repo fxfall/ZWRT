@@ -1889,10 +1889,12 @@ function normalize_backhaul(bh) {
 	const b = lc(trim('' + (bh ?? '')));
 	if (b == 'wired' || b == 'ethernet' || b == 'lan' || b == 'eth')
 		return 'wired';
-	if (b == 'mwds' || b == 'wds' || b == 'local')
+	if (b == 'mwds' || b == 'wds' || b == 'l2tun' || b == 'local')
 		return b;
 	if (b == 'wifi_4addr')
 		return 'wds';
+	if (b == 'wifi_ie')
+		return 'mwds';
 	if (b == 'wireless' || b == 'wifi' || b == '80211s')
 		return '80211s';
 	return 'wired';
@@ -2068,6 +2070,22 @@ function read_mesh_backhaul_stats(ifname, peer_owner) {
 	}
 	save_peer();
 	return out;
+}
+
+/* zx201 emits four uppercase vendor letters and eight hex digits, or
+ * the full eight-byte GPON serial. Never compare just the low bytes. */
+function fttr_sn_key(value) {
+	const s = lc(trim('' + (value || '')));
+	if (!match(s, /^[0-9a-f]{16}$/))
+		return s;
+	let vendor = '';
+	for (let i = 0; i < 8; i += 2) {
+		const b = hex(substr(s, i, 2));
+		if (b < 65 || b > 90)
+			return s;
+		vendor += chr(b);
+	}
+	return lc(vendor) + substr(s, 8);
 }
 
 function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list, agent_info) {
@@ -2451,26 +2469,64 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 		if (type(fst) == 'object' && type(fst.onus) == 'array') {
 			fttr_summary.olt_active = !!fst.running || length(fst.onus) > 0;
 			fttr_summary.onu_count = length(fst.onus);
+			const is_wireless = (mn) => mn.backhaul_type in [ '80211s', 'wds', 'mwds', 'l2tun' ];
+			const can_infer = (po) => po.is_on && !po.o.blocked && !po.conflict &&
+				po.o.service_open !== false && po.o.service_open !== 0;
+			/* Reserve complete serials before matching weaker management MAC hints. */
+			const sn_count = {}, mac_count = {}, reserved = {};
+			for (let o in fst.onus) {
+				if (type(o) != 'object' || !o.sn)
+					continue;
+				const key = fttr_sn_key(o.sn);
+				sn_count[key] = (sn_count[key] || 0) + 1;
+				const mac = normalize_unicast_mac(o.mac || o.mgmt_mac);
+				if (mac)
+					mac_count[mac] = (mac_count[mac] || 0) + 1;
+			}
 			const mesh_by_sn = {};
 			const mesh_by_mac = {};
 			const merged_ids = {};
 			for (let mn in nodes) {
 				if (mn.node_id == ctrl_mac)
 					continue;
-				const sn = lc(trim('' + (mn.gpon_sn || mn.serial_number || '')));
-				if (length(sn) >= 8) {
-					mesh_by_sn[sn] = mn;
-					const sn_m = match(sn, /([a-z]{4}[0-9a-f]{8})/);
-					if (sn_m && sn_m[1] && !mesh_by_sn[sn_m[1]])
-						mesh_by_sn[sn_m[1]] = mn;
+				const identities = {};
+				for (let raw in [ mn.gpon_sn, mn.serial_number ]) {
+					const sn = fttr_sn_key(raw);
+					if (length(sn) < 8)
+						continue;
+					if (sn_count[sn]) {
+						identities[sn] = true;
+						continue;
+					}
+					/* A longer hex ESN may contain a GPON-looking suffix. */
+					for (let token in split(sn, /[^a-z0-9]+/)) {
+						const m = match(token, /([a-z]{4}[0-9a-f]{8})$/);
+						if (match(token, /^[0-9a-f]{16}$/))
+							identities[fttr_sn_key(token)] = true;
+						else if (m && (token === m[1] || (sn_count[m[1]] && !match(token, /[0-9a-f]{13}$/))))
+							identities[m[1]] = true;
+					}
 				}
-				const am_lc = lc(trim('' + (mn.al_mac || mn.node_id || '')));
-				if (length(am_lc) >= 12)
-					mesh_by_mac[am_lc] = mn;
+				const sns = keys(identities);
+				if (length(sns))
+					reserved[mn.node_id] = true;
+				if (length(sns) == 1)
+					mesh_by_sn[sns[0]] = exists(mesh_by_sn, sns[0]) ? null : mn;
+				const mac = normalize_unicast_mac(mn.al_mac || mn.node_id);
+				if (mac) {
+					if (exists(mesh_by_mac, mac))
+						reserved[mac] = true;
+					mesh_by_mac[mac] = exists(mesh_by_mac, mac) ? null : mn;
+				}
 			}
 			let pending_onus = [];
 			const apply_fttr_match = function(matched, o, sn_clean, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports) {
 				merged_ids[matched.node_id] = true;
+				/* Remember the identity without copying isolation or optical status onto a live alternate link. */
+				if (!is_on && matched.online &&
+				    (is_wireless(matched) ||
+				     (matched.backhaul_type == 'wired' && lc('' + (matched.backhaul_port || '')) != 'fttr0')))
+					return;
 				matched.fttr_merged = true;
 				matched.fttr_sn = sn_clean;
 				matched.fttr_onu_id = o.onu_id;
@@ -2494,12 +2550,6 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 				matched.distance_m = o.distance_m;
 				matched.optical_health = health;
 				matched.fttr_unis = raw_unis;
-				/* The fibre is cut and the node is online via another backhaul (WDS/802.11s/wired LAN) */
-				if (!is_on && matched.online &&
-				    (matched.backhaul_type == '80211s' || matched.backhaul_type == 'wds' ||
-				     matched.backhaul_type == 'mwds' ||
-				     (matched.backhaul_type == 'wired' && lc('' + (matched.backhaul_port || '')) != 'fttr0')))
-					return;
 				matched.backhaul_type = 'fttr';
 				matched.backhaul_port = 'FTTR0';
 				matched.rx_ifname = 'fttr0';
@@ -2516,7 +2566,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 					continue;
 				const sn_clean = trim('' + o.sn);
 				const sn_lc = lc(sn_clean);
-				const is_on = (o.state == 'ONLINE' || !!o.online);
+				const is_on = !!(o.online ?? (o.state == 'ONLINE'));
 				if (is_on)
 					fttr_summary.online_count++;
 				const onu_rx = (o.onu_rx_dbm != null && +o.onu_rx_dbm > -60 && +o.onu_rx_dbm < 15) ? +o.onu_rx_dbm : null;
@@ -2584,13 +2634,17 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 					return out_ports;
 				};
 
-				const omac_lc = lc(trim('' + (o.mac || o.mgmt_mac || '')));
-				const matched = mesh_by_sn[sn_lc] || (length(omac_lc) >= 12 ? mesh_by_mac[omac_lc] : null) || null;
+				const mac = normalize_unicast_mac(o.mac || o.mgmt_mac);
+				const key = fttr_sn_key(sn_lc);
+				const by_mac = mac && !reserved[mac] && mac_count[mac] == 1 ? mesh_by_mac[mac] : null;
+				const ambiguous = sn_count[key] != 1 || (exists(mesh_by_sn, key) && !mesh_by_sn[key]);
+				const matched = ambiguous ? null : (mesh_by_sn[key] || by_mac);
 				if (matched && !merged_ids[matched.node_id]) {
 					apply_fttr_match(matched, o, sn_clean, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports);
-				} else if (!matched) {
+				} else {
+					const conflict = ambiguous || (mac && (reserved[mac] || mac_count[mac] != 1));
 					push(pending_onus, {
-						o, sn_clean, sn_lc, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports
+						o, sn_clean, sn_lc, is_on, onu_rx, onu_tx, olt_rx, health, raw_unis, build_fttr_ports, conflict
 					});
 				}
 			}
@@ -2598,6 +2652,8 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 			 * online ONU (matching data_gem when known) <-> Mesh AL MAC pair so
 			 * client MACs and cross-ONU conflicts never cause a false merge.
 			 */
+			const observed = {};
+			let complete = true;
 			if (length(pending_onus) > 0) {
 				const fdb_raw = readfile(FTTR_FDB_PATH);
 				if (type(fdb_raw) == 'string' && length(fdb_raw) > 0) {
@@ -2616,9 +2672,35 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 					}
 					const onu_cands = {};
 					const node_cands = {};
+					/* Headerless dumps remain valid. When the driver supplies an
+					 * active count, a short read could hide a second candidate. */
+					let expected = null, rows = 0;
+					const slots = {};
 					for (let line in split(fdb_raw, '\n')) {
+						if (!length(trim(line)))
+							continue;
+						const fields = {};
+						const slot = match(trim(line), /^slot\[ *([0-9]+)\]/);
+						if (slot) {
+							if (slots[+slot[1]])
+								complete = false;
+							slots[+slot[1]] = true;
+						}
 						let fmac = '', fgem = -1, foid = '', fage = -1;
 						for (let tok in split(trim(line), /[ \t]+/)) {
+							const field = split(tok, '=')[0];
+							if (field in [ 'active', 'mac', 'gem', 'onu', 'age_ms' ]) {
+								if (fields[field])
+									complete = false;
+								fields[field] = true;
+							}
+							if (field == 'active') {
+								const count = match(tok, /^active=([0-9]+)$/);
+								if (!count || expected !== null)
+									complete = false;
+								else
+									expected = +count[1];
+							}
 							if (substr(tok, 0, 4) == 'mac=') {
 								const mv = match(substr(tok, 4), /^([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})$/);
 								if (mv)
@@ -2637,8 +2719,19 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 									fage = +av[1];
 							}
 						}
-						if (!length(fmac) || fgem < 0 || !length(foid) || fage < 0)
+						if (fields.active) {
+							if (rows || slot || length(keys(fields)) != 1)
+								complete = false;
 							continue;
+						}
+						rows++;
+						if (!normalize_unicast_mac(fmac) || fgem <= 0 || fgem > 0xffff ||
+						    !length(foid) || +foid > 255 || fage < 0) {
+							complete = false;
+							break;
+						}
+						if (mesh_by_mac[fmac])
+							observed[fmac] = true;
 						if (fage > FTTR_FDB_MAX_AGE_MS)
 							continue;
 						const mn = mesh_by_mac[fmac];
@@ -2647,17 +2740,22 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 						/* Only direct hop-1 non-wireless candidates on fttr0 (or unresolved port) */
 						if (+(mn.hops || 1) > 1)
 							continue;
-						if (mn.backhaul_type == '80211s' || mn.backhaul_type == 'wds' || mn.backhaul_type == 'mwds')
+						if (is_wireless(mn))
 							continue;
 						const mn_if = lc(trim('' + (mn.rx_ifname || mn.backhaul_port || '')));
 						if (length(mn_if) > 0 && mn_if != 'fttr0')
 							continue;
 						const po = pending_by_oid[foid];
-						if (!po)
+						if (po)
+							po.observed = true;
+						/* nnp_fttr_gem_to_onu_id() maps 0x100..0x11f. */
+						if (!po || !can_infer(po) || +foid >= 32 || fgem != 0x100 + (+foid) ||
+						    (po.o.data_gem != null && +po.o.data_gem != fgem)) {
+							reserved[mn.node_id] = true;
+							if (po)
+								po.conflict = true;
 							continue;
-						const dgem = +(po.o.data_gem || 0);
-						if (dgem > 0 && fgem != dgem)
-							continue;
+						}
 						if (!onu_cands[foid])
 							onu_cands[foid] = {};
 						onu_cands[foid][mn.node_id] = mn;
@@ -2665,16 +2763,18 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 							node_cands[mn.node_id] = {};
 						node_cands[mn.node_id][foid] = true;
 					}
+					if (expected !== null && expected != rows)
+						complete = false;
 					const still_pending = [];
 					for (let po in pending_onus) {
 						const foid = (po.is_on && po.o.onu_id != null) ? ('' + (+po.o.onu_id)) : '';
 						const oc = length(foid) > 0 ? onu_cands[foid] : null;
 						const okeys = oc ? keys(oc) : [];
-						if (length(okeys) == 1) {
+						if (complete && can_infer(po) && length(okeys) == 1) {
 							const nid = okeys[0];
 							const nc = node_cands[nid];
 							const mn = oc[nid];
-							if (nc && length(keys(nc)) == 1 && mn && !merged_ids[mn.node_id]) {
+							if (nc && length(keys(nc)) == 1 && mn && !reserved[nid] && !merged_ids[nid]) {
 								apply_fttr_match(mn, po.o, po.sn_clean, po.is_on, po.onu_rx, po.onu_tx, po.olt_rx, po.health, po.raw_unis, po.build_fttr_ports);
 								continue;
 							}
@@ -2690,14 +2790,17 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 					continue;
 				if (+(mn.hops || 1) > 1)
 					continue;
-				if (mn.backhaul_type == '80211s' || mn.backhaul_type == 'wds' || mn.backhaul_type == 'mwds')
+				if (is_wireless(mn))
 					continue;
 				if (lc(mn.rx_ifname || '') == 'fttr0' || uc(mn.backhaul_port || '') == 'FTTR0')
 					push(unmatched_fttr_nodes, mn);
 			}
-			/* Without a serial number or MAC: only when there is no other choice */
-			const only_pair = length(unmatched_fttr_nodes) == 1 &&
-				length(filter(pending_onus, (x) => x.is_on)) == 1;
+			/* Keep the remaining-pair fallback for a missing AL. Do not
+			 * reinstate a stale, contradictory or ambiguous observation. */
+			const online = filter(pending_onus, (po) => po.is_on);
+			const sole = length(unmatched_fttr_nodes) == 1 ? unmatched_fttr_nodes[0] : null;
+			const only_pair = complete && sole && !observed[sole.node_id] && !reserved[sole.node_id] &&
+				length(online) == 1 && !online[0].observed && can_infer(online[0]);
 			if (!only_pair && length(pending_onus) > 0)
 				for (let mn in unmatched_fttr_nodes)
 					mn.fttr_unmatched = true;
