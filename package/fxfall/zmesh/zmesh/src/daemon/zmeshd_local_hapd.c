@@ -1433,28 +1433,45 @@ void zmeshd_local_hapd_clear_assoc(struct zmeshd_local_hapd *lh,
 	}
 }
 
+/* note_assoc keeps one record per STA, including the reporting VAP. */
+static const struct zmeshd_local_assoc_rec *
+find_recent_assoc(const struct zmeshd_local_hapd *lh, const uint8_t sta_mac[6],
+		  uint64_t now_ms, uint64_t window_ms)
+{
+	size_t i;
+
+	if (!lh || !sta_mac || zmesh_mac_is_zero(sta_mac))
+		return NULL;
+	for (i = 0U; i < ZMESHD_LOCAL_RECENT_ASSOCS; ++i) {
+		const struct zmeshd_local_assoc_rec *rec = &lh->recent_assocs[i];
+
+		if (!rec->used || memcmp(rec->mac, sta_mac, 6U) != 0)
+			continue;
+		if (now_ms >= rec->assoc_ms && now_ms - rec->assoc_ms < window_ms)
+			return rec;
+	}
+	return NULL;
+}
+
 bool zmeshd_local_hapd_is_recent_assoc(const struct zmeshd_local_hapd *lh,
 				       const uint8_t sta_mac[6],
 				       const char *opt_ifname,
 				       uint64_t now_ms,
 				       uint64_t window_ms)
 {
-	size_t i;
-	bool has_if;
+	const struct zmeshd_local_assoc_rec *rec = find_recent_assoc(lh, sta_mac, now_ms, window_ms);
 
-	if (!lh || !sta_mac || zmesh_mac_is_zero(sta_mac))
-		return false;
-	has_if = (opt_ifname != NULL && opt_ifname[0] != '\0');
-	for (i = 0U; i < ZMESHD_LOCAL_RECENT_ASSOCS; ++i) {
-		const struct zmeshd_local_assoc_rec *rec = &lh->recent_assocs[i];
-		if (!rec->used || memcmp(rec->mac, sta_mac, 6U) != 0)
-			continue;
-		if (has_if && strcmp(rec->ifname, opt_ifname) != 0)
-			continue;
-		if (now_ms >= rec->assoc_ms && now_ms - rec->assoc_ms < window_ms)
-			return true;
-	}
-	return false;
+	return rec && (!opt_ifname || !opt_ifname[0] || strcmp(rec->ifname, opt_ifname) == 0);
+}
+
+bool zmeshd_local_hapd_recent_on_other_vap(const struct zmeshd_local_hapd *lh,
+					    const uint8_t sta_mac[6],
+					    const char *ifname,
+					    uint64_t now_ms, uint64_t window_ms)
+{
+	const struct zmeshd_local_assoc_rec *rec = find_recent_assoc(lh, sta_mac, now_ms, window_ms);
+
+	return rec && ifname && ifname[0] && rec->ifname[0] && strcmp(rec->ifname, ifname) != 0;
 }
 
 static ZMESH_NOINLINE bool kick_qsdk_sta_nonblock(const char *ifname, const char *smac)

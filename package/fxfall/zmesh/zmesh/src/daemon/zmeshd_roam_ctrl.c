@@ -2,6 +2,8 @@
 /* zmeshd_roam_ctrl.c — L0-L3 roaming, 802.11k NR & 802.11r FT controller */
 #include "zmeshd_internal.h"
 
+#define LOCAL_ASSOC_GUARD_MS 5000ULL
+
 ZMESH_NOINLINE
 static void handle_logical_sta_roam(struct zmeshd_state *st,
 				    const uint8_t sta_mac[6],
@@ -309,7 +311,7 @@ ZMESHD_FUNC void zmeshd_report_client(struct zmeshd_state *st, const uint8_t nod
 						(int)cli->signal_dbm,
 						(int)st->nodes[idx].rssi_offset_db);
 					bool local_fresh = zmeshd_local_hapd_is_recent_assoc(
-						&st->local_hapd, cli->mac, NULL, now_ms, 5000ULL);
+						&st->local_hapd, cli->mac, NULL, now_ms, LOCAL_ASSOC_GUARD_MS);
 					bool stale_remote = local_fresh &&
 						(((cli->source_bit & ZMESH_CLI_SRC_1905_METRICS) != 0U) ||
 						 cli->online_sec > 0U);
@@ -823,10 +825,21 @@ ZMESHD_FUNC void dp_on_port_roam(const uint8_t sta_mac[6],
 		for (vi = 0U; vi < ZMESHD_LOCAL_MAX_VAPS; ++vi) {
 			if (st->local_hapd.vaps[vi].active &&
 			    strcmp(st->local_hapd.vaps[vi].ifname, old_ifname) == 0) {
+				/* A late FDB move from another VAP must not clear the
+				 * new association. Until STATUS supplies the old BSSID,
+				 * deletion would match every local record for this STA. */
+				const uint8_t *old_bssid = st->local_hapd.radios[vi].bssid;
+				const bool unknown = zmesh_mac_is_zero(old_bssid);
+
+				if (unknown && zmeshd_local_hapd_recent_on_other_vap(
+					    &st->local_hapd, sta_mac, old_ifname,
+					    st->last_roam_ms, LOCAL_ASSOC_GUARD_MS))
+					break;
 				if (!zmeshd_local_hapd_is_recent_assoc(&st->local_hapd, sta_mac,
-								       old_ifname, st->last_roam_ms, 2000ULL)) {
+								       unknown ? NULL : old_ifname,
+								       st->last_roam_ms, 2000ULL)) {
 					(void)zmeshd_local_hapd_del_client(&st->local_hapd,
-									   old_ifname, NULL, sta_mac);
+									   old_ifname, old_bssid, sta_mac);
 				}
 				break;
 			}
@@ -941,6 +954,11 @@ ZMESHD_FUNC void on_local_hapd_sta_ev(const uint8_t sta_mac[6],
 					      st->roam_cfg.roam_rssi_2g,
 					      st->roam_cfg.roam_rssi_5g, now_ms);
 	} else {
+		/* A late disconnect without STATUS cannot identify the old BSS.
+		 * Trust a newer association on a different, named interface. */
+		if (zmesh_mac_is_zero(bssid) && zmeshd_local_hapd_recent_on_other_vap(
+			    &st->local_hapd, sta_mac, ifname, now_ms, LOCAL_ASSOC_GUARD_MS))
+			return;
 		zmeshd_local_hapd_clear_assoc(&st->local_hapd, sta_mac, bssid);
 		zmeshd_roam_notify_sta_left(&st->roam, st->net.local_mac, sta_mac, bssid);
 		c = 0U;

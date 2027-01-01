@@ -162,6 +162,11 @@ bool zmeshd_local_hapd_is_recent_assoc(const struct zmeshd_local_hapd *lh,
 				       uint64_t now_ms,
 				       uint64_t window_ms);
 
+bool zmeshd_local_hapd_recent_on_other_vap(const struct zmeshd_local_hapd *lh,
+					    const uint8_t sta_mac[6],
+					    const char *ifname,
+					    uint64_t now_ms, uint64_t window_ms);
+
 zmesh_err_t zmeshd_local_hapd_del_client(struct zmeshd_local_hapd *lh,
 					 const char *opt_ifname,
 					 const uint8_t opt_bssid[6],
