@@ -852,7 +852,24 @@ EOF
 	iptv 1 ipoe_wan_only
 	apply
 	grep -q "config bridge-vlan 'zmesh_bv_34'" network
-	refused '{"port_vlans":[{"port":"lan2","pvid":34}]}' 'refused IPTV-owned port lan2'
+	# WAN-only retains the selection but has returned lan2 to br-lan.
+	lan2='{"port_vlans":[{"port":"lan2","mode":"access","pvid":34}]}'
+	printf '%s\n' "$lan2" > local_effective_plan.json
+	apply
+	sed -n "/^config bridge-vlan 'zmesh_bv_34'/,/^$/p" network | grep -Fq "list ports 'lan2:u*'"
+	printf "\tlist _pulled_ports 'lan2:u*'\n" >> zte_iptv
+	refused "$lan2" 'refused IPTV-owned port lan2'
+	iptv 1 ipoe_route
+	refused "$lan2" 'refused IPTV-owned port lan2'
+	iptv 1 ipoe_bridge
+	printf "\tlist lan_ports 'lan3:t'\n" >> zte_iptv
+	refused "$port" 'refused IPTV-owned port lan3'
+	iptv 0 ipoe_wan_only
+	printf "\toption _pulled_ports 'lan4 lan2:u*'\n" >> zte_iptv
+	refused "$lan2" 'refused IPTV-owned port lan2'
+	iptv 0 ipoe_wan_only
+	printf "\nconfig device 'zte_iptv_br'\n\tlist ports 'pon.99'\n\tlist ports 'lan2:u*'\n" >> network
+	refused "$lan2" 'refused IPTV-owned port lan2'
 	refused '{"port_vlans":[{"port":"fttr0","pvid":1}]}' 'refused optical FTTR port fttr0'
 )
 echo "test_local_iot: OK"

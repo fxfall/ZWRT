@@ -275,31 +275,40 @@ ctx.foreach('network', 'device', function(s) {
 
 /* Inspect zte_iptv ownership before modifying br-lan VLANs (#978) */
 let iptv_path = confdir ? `${confdir}/zte_iptv` : '/etc/config/zte_iptv';
-let iptv_enabled = false;
 let iptv_lan_guard = null;
 let iptv_ports = {};
+function track_iptv_ports(raw) {
+	/* zte-iptv-ctl compares the physical name, without e.g. :u*. */
+	const ports = type(raw) === 'array' ? join(' ', raw) : (raw || '');
+	for (let spec in split(ports, /[ \t,]+/)) {
+		const port = split(spec, ':')[0];
+		if (port && index(port, '.') < 0)
+			iptv_ports[port] = true;
+	}
+}
 if (ctx.load('zte_iptv')) {
 	let en = `${ctx.get('zte_iptv', 'main', 'enabled') || ''}`;
 	let en_lc = lc(en);
-	iptv_enabled = (en === '1' || en_lc === 'true' || en_lc === 'yes' || en_lc === 'on' || en_lc === 'enabled');
+	const mode = ctx.get('zte_iptv', 'main', 'mode');
+	const iptv_enabled = (en === '1' || en_lc === 'true' || en_lc === 'yes' || en_lc === 'on' || en_lc === 'enabled');
 	const links = ctx.get('zte_iptv', 'main', '_hybrid_links') || '';
-	if (iptv_enabled && ctx.get('zte_iptv', 'main', 'mode') === 'ipoe_bridge_hybrid')
+	if (iptv_enabled && mode === 'ipoe_bridge_hybrid')
 		iptv_lan_guard = 'zte_iptv ipoe_bridge_hybrid is active';
 	else if (length(trim(type(links) === 'array' ? join(' ', links) : links)) > 0 ||
 		 ctx.get('zte_iptv', 'main', '_hybrid_brstate_saved') === '1' ||
 		 ctx.get('zte_iptv', 'main', '_hybrid_force_saved') === '1')
 		iptv_lan_guard = 'zte_iptv hybrid cleanup is pending';
-	let lp = ctx.get('zte_iptv', 'main', 'lan_ports');
-	let larr = (type(lp) === 'array') ? lp :
-		   ((type(lp) === 'string' && length(lp)) ? split(trim(lp), /[ \t,]+/) : []);
-	for (let p in larr) {
-		if (type(p) === 'string' && length(p))
-			iptv_ports[p] = true;
-	}
+	/* WAN-only returns the ports but can retain the previous selection. */
+	if (iptv_enabled && mode !== 'ipoe_wan_only')
+		track_iptv_ports(ctx.get('zte_iptv', 'main', 'lan_ports'));
+	track_iptv_ports(ctx.get('zte_iptv', 'main', '_pulled_ports'));
 } else if (fs.access(iptv_path)) {
 	/* Missing packages are normal. A broken configuration has unknown ownership. */
 	iptv_lan_guard = 'zte_iptv configuration cannot be loaded';
 }
+
+/* The bridge may still own ports after an interrupted restore. */
+track_iptv_ports(ctx.get('network', 'zte_iptv_br', 'ports'));
 
 /* Validate port_vlans against WAN/uplink anti-lockout (FG-AC-05) & IPTV/FTTR ownership */
 let port_cfg_map = {};
@@ -310,7 +319,7 @@ for (let pv in port_vlans) {
 		warn(`apply-local-ac: refused optical FTTR port fttr0\n`);
 		exit(2);
 	}
-	if (iptv_enabled && iptv_ports[pv.port]) {
+	if (iptv_ports[split(pv.port, ':')[0]]) {
 		warn(`apply-local-ac: refused IPTV-owned port ${pv.port}\n`);
 		exit(2);
 	}
