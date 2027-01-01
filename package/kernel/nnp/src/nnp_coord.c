@@ -1372,7 +1372,7 @@ static void nnp_coord_trace_locked(struct nnp_kmod_priv *vpriv,
 	if (!drv || !drv->fw_loaded)
 		return;
 
-	/* S0: SDT 0 ingress parse + WOE(17/18)/FTTR(13) ext-port check */
+	/* S0: SDT 0 ingress parse. Only Wi-Fi inputs use the WOE label. */
 	if (req->in_port < NNP_SDT0_MAX_PORTS &&
 	    drv->sdt0_mgr.seeded[req->in_port]) {
 		feat_mask = drv->sdt0_mgr.active_feat_mask[req->in_port];
@@ -1381,7 +1381,9 @@ static void nnp_coord_trace_locked(struct nnp_kmod_priv *vpriv,
 		    (req->flags & NNP_PIPELINE_F_VID_EXPLICIT) == 0U)
 			eff_vid12 = (u16)nnp_fw_unpack_sdt0_w1_default_vid12(sdt0_w1);
 		req->stages[0].result = NNP_STAGE_RES_HIT;
-		req->stages[0].matched_sdt = (req->in_port >= 16U) ? 17U : 0U;
+		req->stages[0].matched_sdt =
+			nnp_is_wifi_in_hw_port(vpriv, req->in_port) ?
+			NNP_SDT17_WOE_WCID_CTX_SDT_NO : NNP_SDT0_PORT_CFG_SDT_NO;
 		req->stages[0].slot_or_bucket = req->in_port;
 		req->stages[0].detail_word = feat_mask;
 	} else {
