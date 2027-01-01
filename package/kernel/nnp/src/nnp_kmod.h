@@ -351,6 +351,13 @@ struct nnp_flow_stat_bind {
 	u16 frame_bytes;
 };
 
+/* Automatic SDT5 upsert calls only, excluding manual writes and packet hits. */
+struct nnp_pppoe_auto_stats {
+	u64 attempts;
+	u64 failures;
+	int last_errno; /* Most recent failure, zero until the first failure. */
+};
+
 struct nnp_ft_state {
 	struct list_head block_cb_list;
 	struct nnp_kmod_priv *vpriv;
@@ -434,6 +441,8 @@ struct nnp_ft_state {
 	struct nnp_ipv6_exact40_spec v6e_scratch;
 	struct nnp_ipv6_napt66_spec v6n_scratch;
 	struct nnp_pppoe_sess_spec ppp_scratch;
+	struct nnp_pppoe_auto_stats pppoe_in;
+	struct nnp_pppoe_auto_stats pppoe_push;
 
 	/* Zero-SLAB Hardware SE_STAT(0x1d) Static Pool (preserves 310 & 317) */
 	DECLARE_BITMAP(stat_used, NNP_SE_FAST_STAT_DEPTH);

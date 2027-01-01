@@ -3379,6 +3379,24 @@ static int nnp_commit_v4_ddr_fast(struct nnp_kmod_priv *vpriv,
 	return 0;
 }
 
+/* Serialized with the ft_stats reader by base.datapath_lock. */
+static void nnp_pppoe_auto_upsert_locked(struct nnp_kmod_priv *vpriv,
+					 struct nnp_pppoe_auto_stats *stats)
+{
+	struct nnp_ft_state *st = vpriv->v2_ft;
+	int ret;
+
+	stats->attempts++;
+	ret = nnp_drv_pppoe_sess_upsert(vpriv->v2_drv, &st->ppp_scratch);
+	if (ret) {
+		stats->failures++;
+		stats->last_errno = ret;
+		return;
+	}
+	st->pppoe_cached = st->ppp_scratch;
+	WRITE_ONCE(st->pppoe_cached_valid, true);
+}
+
 /* Caller holds `vpriv->base.datapath_lock` AND `down_write(&st->topology_rwsem)` */
 static int nnp_commit_cls_flow_locked(struct nnp_kmod_priv *vpriv,
 				      struct flow_cls_offload *f,
@@ -3853,10 +3871,7 @@ static int nnp_commit_cls_flow_locked(struct nnp_kmod_priv *vpriv,
 		ps->has_outer_vlan = (ovid != 0U);
 		ps->outer_vid12 = ovid & 0x0fffU;
 		ps->mru16 = 1492U;
-		if (nnp_drv_pppoe_sess_upsert(vpriv->v2_drv, ps) == 0) {
-			vpriv->v2_ft->pppoe_cached = *ps;
-			WRITE_ONCE(vpriv->v2_ft->pppoe_cached_valid, true);
-		}
+		nnp_pppoe_auto_upsert_locked(vpriv, &vpriv->v2_ft->pppoe_in);
 	} else if (!ret && opt_nh && opt_nh->pppoe_push && opt_nh->rewrite_mac) {
 		struct nnp_pppoe_sess_spec *ps = &vpriv->v2_ft->ppp_scratch;
 		u16 ovid = opt_nh->outer_tci & 0x0fffU;
@@ -3872,10 +3887,7 @@ static int nnp_commit_cls_flow_locked(struct nnp_kmod_priv *vpriv,
 				      opt_nh->vlan_op == NNP_VLAN_OP_MANGLE);
 		ps->outer_vid12 = ovid;
 		ps->mru16 = opt_nh->mtu16 ? opt_nh->mtu16 : 1492U;
-		if (nnp_drv_pppoe_sess_upsert(vpriv->v2_drv, ps) == 0) {
-			vpriv->v2_ft->pppoe_cached = *ps;
-			WRITE_ONCE(vpriv->v2_ft->pppoe_cached_valid, true);
-		}
+		nnp_pppoe_auto_upsert_locked(vpriv, &vpriv->v2_ft->pppoe_push);
 	}
 
 	return ret;
@@ -5773,6 +5785,12 @@ int nnp_flow_offload_debugfs_show(struct seq_file *m,
 			   st->stat_agg_calls,
 			   st->stat_agg_pkts, st->stat_agg_bytes,
 			   st->stat_hw_errors, st->stat_priv_active);
+		seq_printf(m,
+			   "ppp_in_attempts=%llu ppp_in_failures=%llu ppp_in_last_errno=%d "
+			   "ppp_push_attempts=%llu ppp_push_failures=%llu ppp_push_last_errno=%d\n",
+			   st->pppoe_in.attempts, st->pppoe_in.failures,
+			   st->pppoe_in.last_errno, st->pppoe_push.attempts,
+			   st->pppoe_push.failures, st->pppoe_push.last_errno);
 		if (st->stat_groups_active > 0U) {
 			u32 pr[4] = { 0 }, br[4] = { 0 };
 
