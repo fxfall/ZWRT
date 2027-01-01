@@ -76,6 +76,13 @@ var callIptvStatus = rpc.declare({
 	expect: {}
 });
 
+var callUciGet = rpc.declare({
+	object: 'uci',
+	method: 'get',
+	params: [ 'config' ],
+	reject: true
+});
+
 var callUciCommit = rpc.declare({
 	object: 'uci',
 	method: 'commit',
@@ -461,6 +468,38 @@ function convertPlaylistBatch(rawText, opts) {
 	};
 }
 
+function hybridVlanError(rows) {
+	var owner = rows.find(function(s) {
+		return s.device === 'br-lan' && /^zmesh_(bv|pvbv|vapbv)_[A-Za-z0-9_]+$/.test(s['.name']);
+	});
+	return owner ? _('ZMesh 正在管理 br-lan 的 VLAN。请先停用 A+B 或解除对应的 ZMesh VLAN，并在网络设备页面核对 br-lan 的网桥 VLAN 过滤。') + ' (' + owner['.name'] + ')' : null;
+}
+
+// AC can publish a bridge plan while this page is open. Read without
+// unloading network, which would also discard unrelated local edits.
+function checkLiveHybridVlans() {
+	var unavailable = _('无法读取最新网络配置，未保存 A+B 混合口的变更。请检查权限和连接后重试。');
+	return callUciGet('network').then(function(reply) {
+		var sections = reply && reply.values;
+		if (!sections || typeof sections !== 'object' || Array.isArray(sections) || !Object.keys(sections).length)
+			throw new Error(unavailable);
+
+		var rows = [];
+		Object.keys(sections).forEach(function(id) {
+			var s = sections[id];
+			if (!s || typeof s['.type'] !== 'string')
+				throw new Error(unavailable);
+			if (s['.type'] === 'bridge-vlan')
+				rows.push({ '.name': s['.name'] || id, device: s.device });
+		});
+		var error = hybridVlanError(rows);
+		if (error)
+			throw new Error(error);
+	}, function() {
+		throw new Error(unavailable);
+	});
+}
+
 var CBILanPortMulti = form.Value.extend({
 	portMetaList: [],
 
@@ -606,11 +645,9 @@ var CBILanPortMulti = form.Value.extend({
 
 		var selected = L.toArray(value);
 		if (curMode === 'ipoe_bridge_hybrid') {
-			var owner = uci.sections('network', 'bridge-vlan').find(function(s) {
-				return s.device === 'br-lan' && /^zmesh_(bv|pvbv|vapbv)_[A-Za-z0-9_]+$/.test(s['.name']);
-			});
-			if (owner)
-				return _('ZMesh 正在管理 br-lan 的 VLAN。请先停用 A+B 或解除对应的 ZMesh VLAN，并在网络设备页面核对 br-lan 的网桥 VLAN 过滤。') + ' (' + owner['.name'] + ')';
+			var error = hybridVlanError(uci.sections('network', 'bridge-vlan'));
+			if (error)
+				return error;
 			if (selected.length === 0)
 				return _('A+B 混合口模式至少需要选择一个物理 LAN 口（如 lan2）；所选端口保留在 br-lan，不会抽离');
 			return true;
@@ -1731,7 +1768,12 @@ return view.extend({
 
 		this.busyAction = true;
 		return mapObj.save(function() {
-			uci.set(pkgName, 'main', 'enabled', '1');
+			function enable() { uci.set(pkgName, 'main', 'enabled', '1'); }
+
+			// Map.save awaits this callback after parsing and before data.save.
+			if (pkgName === 'zte_iptv' && uci.get(pkgName, 'main', 'mode') === 'ipoe_bridge_hybrid')
+				return checkLiveHybridVlans().then(enable);
+			enable();
 		}, true).then(function() {
 			ui.showModal(modalTitle, [ E('p', { 'class': 'spinning' }, modalBody) ], 'cbi-modal');
 			/*

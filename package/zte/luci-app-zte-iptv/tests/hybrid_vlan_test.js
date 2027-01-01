@@ -116,3 +116,93 @@ assert.deepEqual(invoke('disable', true).restored_ports, ['released', 'restored'
 assert.equal(invoke('apply', true).ok, false);
 assert.equal(invoke('hybrid-sync', true).ok, false);
 console.log('PASS A+B bridge ownership on save, apply, boot, hotplug and disable');
+
+// The edit form predates the AC deployment. Mock Map.save's real ordering
+// and observe writes instead of clearing/reloading the shared UCI cache.
+async function applyWithNetwork(nextMode, readNetwork, disable = false) {
+	const calls = [];
+	let notice = '', confirm, parsed = 'ipoe_wan_only';
+	const app = vm.runInNewContext(
+		'(function(){String.prototype.format = function(s) { return this.replace("%s", s); };\n' +
+		page + '\n})()', {
+			view: { extend: o => o }, _: s => s, form: { Value: { extend: o => o } },
+			rpc: { declare: spec => async pkg => {
+				calls.push(spec.method + ':' + pkg);
+				if (spec.method === 'get') {
+					assert.equal(spec.object, 'uci');
+					assert.equal(spec.reject, true);
+					assert.equal(spec.params.join(), 'config');
+					return readNetwork();
+				}
+				return {};
+			} },
+			uci: {
+				get: (pkg, sid, key) => key === 'mode' ? parsed : null,
+				sections: () => [],
+				set: (...args) => calls.push(args.join(':')),
+				changes: async () => ({ zte_iptv: [['set']], network: [['set']] }),
+				unload: pkg => calls.push('unload:' + pkg),
+				load: async pkg => calls.push('load:' + pkg)
+			},
+			fs: { exec: async (file, args) => {
+				calls.push('ctl:' + args[0]);
+				return { code: 0, stdout: '{"ok":true}' };
+			} },
+			E(tag, attrs) {
+				if (tag === 'button' && attrs.class.includes('button-reset'))
+					confirm = attrs.click;
+				return attrs;
+			},
+			ui: {
+				showModal() {}, hideModal() {}, addTimeLimitedNotification() {},
+				addNotification(_, text) { notice = text; }
+			}
+		});
+	app.fetchStatus = async () => ({});
+	app.applyStatusSnapshot = () => {};
+	app.refreshStatus = async () => {};
+	if (disable) {
+		app.handleDisableBridge();
+		confirm();
+		await new Promise(resolve => setImmediate(resolve));
+	} else {
+		await app.runMapApply({
+			async save(cb) {
+				parsed = nextMode;
+				await cb();
+				calls.push('save');
+			},
+			async load() {}, renderContents() {}
+		}, 'zte_iptv', 'apply');
+	}
+	assert.equal(app.busyAction, false);
+	return { calls, notice };
+}
+
+(async () => {
+	const hybrid = 'ipoe_bridge_hybrid';
+	for (const prefix of ['zmesh_bv_', 'zmesh_pvbv_', 'zmesh_vapbv_']) {
+		const id = prefix + '20';
+		const { calls, notice } = await applyWithNetwork(hybrid, async () => {
+			await new Promise(resolve => setImmediate(resolve));
+			return { values: { [id]: { '.type': 'bridge-vlan', device: 'br-lan' } } };
+		});
+		assert.deepEqual(calls, ['get:network']);
+		assert(notice.includes(id));
+	}
+	const denied = () => { throw new Error('denied'); };
+	for (const read of [denied, () => null, () => ({ values: {} }), () => ({ values: { lan: {} } })]) {
+		const { calls, notice } = await applyWithNetwork(hybrid, read);
+		assert.deepEqual(calls, ['get:network']);
+		assert.match(notice, /无法读取最新网络配置/);
+	}
+	const good = () => ({ values: { zmesh_bv_1: vlan('zmesh_bv_1', 'br-other'),
+		zmesh_vapbv_20: vlan('zmesh_vapbv_20', 'br-lan', 'interface') } });
+	const writes = ['zte_iptv:main:enabled:1', 'save', 'commit:zte_iptv', 'ctl:apply',
+		'unload:zte_iptv', 'load:zte_iptv'];
+	assert.deepEqual((await applyWithNetwork(hybrid, good)).calls, ['get:network', ...writes]);
+	assert.deepEqual((await applyWithNetwork('ipoe_bridge', denied)).calls, writes);
+	assert.deepEqual((await applyWithNetwork(hybrid, denied, true)).calls,
+		['ctl:disable', 'revert:zte_iptv', 'unload:zte_iptv', 'load:zte_iptv']);
+	console.log('PASS refreshed bridge ownership before saving A+B and independent disable');
+})().catch(err => { console.error(err); process.exitCode = 1; });
