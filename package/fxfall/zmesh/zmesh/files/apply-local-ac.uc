@@ -153,8 +153,7 @@ function make_file_uci_cursor(dir) {
 				}
 				push(out, '');
 			}
-			fs.writefile(`${dir}/${pkg}`, join('\n', out));
-			return true;
+			return fs.writefile(`${dir}/${pkg}`, join('\n', out)) != null;
 		}
 	};
 }
@@ -183,13 +182,15 @@ let ctx = uci_mod ? (confdir ? uci_mod.cursor(confdir) : uci_mod.cursor())
 if (!ctx)
 	exit(1);
 
+const commit_pkgs = [];
 function ensure_pkg(pkg) {
 	if (confdir) {
 		let p = `${confdir}/${pkg}`;
 		if (!fs.access(p))
 			fs.writefile(p, '');
 	}
-	ctx.load(pkg);
+	if (ctx.load(pkg))
+		push(commit_pkgs, pkg);
 }
 
 function prefix_to_netmask(plen) {
@@ -866,10 +867,20 @@ function heal_orphaned_ap_radios(tag) {
 const wireless_path = (confdir ? `${confdir}/wireless` : '/etc/config/wireless');
 const wireless_before = dry_run ? '' : (fs.readfile(wireless_path) || '');
 
-ctx.commit('network');
-ctx.commit('dhcp');
-ctx.commit('firewall');
-ctx.commit('wireless');
+for (let pkg in commit_pkgs) {
+	if (uci_mod) {
+		/* Even an empty commit opens the file writable. changes() omits
+		 * packages that disappeared after load, so check the path too. */
+		const st = fs.stat((confdir || '/etc/config') + '/' + pkg);
+		const changes = ctx.changes(pkg);
+		if (st && st.type === 'file' && changes && !changes[pkg])
+			continue;
+	}
+	if (!ctx.commit(pkg)) {
+		warn('apply-local-ac: failed to commit ' + pkg + '\n');
+		exit(1);
+	}
+}
 
 const wireless_after = dry_run ? '' : (fs.readfile(wireless_path) || '');
 const wireless_changed = (wireless_before !== wireless_after);
