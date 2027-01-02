@@ -410,6 +410,40 @@ render_opt60_template() {
 	'
 }
 
+# Never run the generator during status polling.
+script_option60() (
+	dir=/etc/zte-iptv
+	gen="$dir/option60.sh"
+	[ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$gen" ] && [ ! -L "$gen" ] || exit 1
+	ls -nd "$dir" "$gen" | awk '$3 != 0 || $1 !~ /^[-d]rwx------$/ {bad=1} END {exit (bad || NR != 2)}' || exit 1
+	umask 077
+	out="$(mktemp /tmp/zte-opt60.XXXXXX)" || exit 1
+	trap 'rm -f "$out"' EXIT
+	(ulimit -f 2 || exit 1; exec setsid "$gen") </dev/null >"$out" 2>/dev/null 9>&- &
+	pid=$!
+	setsid sh -c 'sleep 5; kill -KILL -- "-$1" || kill -KILL "$1"' sh "$pid" </dev/null >/dev/null 2>&1 9>&- &
+	timer=$!
+	rc=0
+	wait "$pid" 2>/dev/null || rc=$?
+	kill -KILL -- "-$timer" 2>/dev/null || kill -KILL "$timer" 2>/dev/null || :
+	wait "$timer" 2>/dev/null || :
+	[ "$rc" = 0 ] || exit 1
+	size="$(wc -c <"$out")"
+	[ "$size" -le 511 ] || exit 1
+	[ "$(tr -d '0-9a-fA-F\n' <"$out" | wc -c)" -eq 0 ] || exit 1
+	hex="$(cat "$out")"
+	case "$hex" in ''|*[!0-9a-fA-F]*) exit 1 ;; esac
+	[ "$size" -le $((${#hex}+1)) ] && [ $((${#hex}%2)) -eq 0 ] || exit 1
+	printf '%s' "$hex"
+)
+
+prepare_script_option60() {
+	if uci -q -d "$NL" get zte_iptv.main.sendopts 2>/dev/null | grep -Eiq '^[[:space:]]*(0x0*3c|0*60|vendor(class|id)?)[[:space:]]*:'; then
+		fail_json "请删除附加 DHCP 选项中重复的 Option 60"
+	fi
+	SCRIPT_OPT60="$(script_option60)" || fail_json "Option 60 脚本失败，请检查路径、权限、5 秒超时及十六进制输出"
+}
+
 build_option60_payload_hex() {
 	local auth_type vendorid opt60_hex auth_algo auth_user auth_pass auth_vendor auth_tpl
 	local mac_cfg wan_dev eff_mac mac_raw ts md5_p md5_up md5_colon rendered
@@ -529,15 +563,21 @@ get_active_opt60_hex() {
 refresh_dynamic_opt60_if_needed() {
 	local auth_type auth_tpl opt60_payload raw_sendopts sopt
 	auth_type="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
-	[ "${auth_type}" = "auth" ] || return 0
-	auth_tpl="$(uci -q get zte_iptv.main.auth_template 2>/dev/null || true)"
-	case "${auth_tpl}" in
-		*"{ts}"*) ;;
-		*) return 0 ;;
-	esac
-	uci -q get network.zte_iptv_wan >/dev/null 2>&1 || return 0
-	opt60_payload="$(build_option60_payload_hex || true)"
-	[ -n "${opt60_payload}" ] || return 0
+	if [ "$auth_type" = script ]; then
+		[ "$(uci -q get network.zte_iptv_wan.proto)" = dhcp ] || fail_json "请先应用 IPoE 配置"
+		prepare_script_option60
+		opt60_payload="$SCRIPT_OPT60"
+	else
+		[ "${auth_type}" = "auth" ] || return 0
+		auth_tpl="$(uci -q get zte_iptv.main.auth_template 2>/dev/null || true)"
+		case "${auth_tpl}" in
+			*"{ts}"*) ;;
+			*) return 0 ;;
+		esac
+		uci -q get network.zte_iptv_wan >/dev/null 2>&1 || return 0
+		opt60_payload="$(build_option60_payload_hex || true)"
+		[ -n "${opt60_payload}" ] || return 0
+	fi
 
 	uci -q delete network.zte_iptv_wan.sendopts 2>/dev/null || true
 	uci add_list "network.zte_iptv_wan.sendopts=0x3c:${opt60_payload}"
@@ -546,6 +586,12 @@ refresh_dynamic_opt60_if_needed() {
 		printf '%s\n' "${raw_sendopts}" | while IFS= read -r sopt; do
 			[ -n "${sopt}" ] && uci add_list "network.zte_iptv_wan.sendopts=${sopt}"
 		done
+	fi
+	if [ "$auth_type" = script ]; then
+		uci commit network && ubus call network reload >/dev/null 2>&1 9>&- || fail_json "刷新专网配置失败"
+		# Restart just this client to replace its -x arguments.
+		ifup zte_iptv_wan >/dev/null 2>&1 9>&- || fail_json "专网接口重拨失败"
+		return 0
 	fi
 	uci -q commit network 2>/dev/null || true
 	ubus call network reload >/dev/null 2>&1 9>&- || /etc/init.d/network reload >/dev/null 2>&1 9>&- || true
@@ -657,6 +703,9 @@ populate_ipoe_dhcp_options() {
 		ascii)
 			vendorid="$(uci -q get zte_iptv.main.vendorid 2>/dev/null || true)"
 			[ -n "${vendorid}" ] && uci set "network.${net_sec}.vendorid=${vendorid}"
+			;;
+		script)
+			uci add_list "network.$net_sec.sendopts=0x3c:$SCRIPT_OPT60" || fail_json "无法写入 Option 60"
 			;;
 		hex|auth)
 			opt60_payload="$(build_option60_payload_hex || true)"
@@ -1495,7 +1544,7 @@ apply_config() {
 	[ "${bridge_snoop}" = "1" ] || bridge_snoop='0'
 	auth_type="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
 	case "${auth_type}" in
-		none|ascii|hex|auth|static_unauth|pppoe) ;;
+		none|ascii|hex|auth|script|static_unauth|pppoe) ;;
 		*) fail_json "不支持的专网认证/拨号方式: ${auth_type}" ;;
 	esac
 	pppoe_auto_mac="$(uci -q get zte_iptv.main.pppoe_auto_mac 2>/dev/null || echo 1)"
@@ -1508,7 +1557,9 @@ apply_config() {
 
 	if { [ "${mode}" != "ipoe_bridge" ] && [ "${mode}" != "ipoe_bridge_hybrid" ]; } || \
 	   { [ "${mode}" = "ipoe_bridge" ] && [ "${bridge_ipoe}" = "1" ]; }; then
-		if [ "${auth_type}" = "hex" ]; then
+		if [ "$auth_type" = script ]; then
+			prepare_script_option60
+		elif [ "$auth_type" = hex ]; then
 			opt60_payload="$(build_option60_payload_hex || true)"
 			[ -n "${opt60_payload}" ] || fail_json "十六进制 Option 60 格式无效（请输入偶数位十六进制字节，如 0x3c:435443...）"
 		elif [ "${auth_type}" = "pppoe" ]; then
@@ -2482,6 +2533,11 @@ case "${cmd}" in
 	status)
 		emit_status_json
 		;;
+	check-script)
+		acquire_lock
+		prepare_script_option60
+		printf '{"ok":true,"bytes":%d}\n' "$((${#SCRIPT_OPT60}/2))"
+		;;
 	preview-opt60)
 		hex="$(build_option60_payload_hex 2>/dev/null || true)"
 		printf '{"ok":true,"opt60_hex":"%s"}\n' "$(json_escape "${hex}")"
@@ -2537,7 +2593,7 @@ case "${cmd}" in
 					ifup zte_iptv_wan >/dev/null 2>&1 9>&- || true
 			else
 				refresh_dynamic_opt60_if_needed
-				ubus call network.interface.zte_iptv_wan renew >/dev/null 2>&1 9>&- || \
+				[ -n "${SCRIPT_OPT60:-}" ] || ubus call network.interface.zte_iptv_wan renew >/dev/null 2>&1 9>&- || \
 					ifup zte_iptv_wan >/dev/null 2>&1 9>&- || true
 			fi
 		fi
@@ -2588,7 +2644,7 @@ case "${cmd}" in
 		printf '}\n'
 		;;
 	*)
-		printf 'Usage: zte-iptv-ctl {status|apply|disable|renew|apply-omc|stop-omc|apply-msd|stop-msd|disable-all|boot|preview-opt60|hybrid-sync|playlist-refresh}\n' >&2
+		printf 'Usage: zte-iptv-ctl {status|apply|disable|renew|apply-omc|stop-omc|apply-msd|stop-msd|disable-all|boot|check-script|preview-opt60|hybrid-sync|playlist-refresh}\n' >&2
 		exit 1
 		;;
 esac

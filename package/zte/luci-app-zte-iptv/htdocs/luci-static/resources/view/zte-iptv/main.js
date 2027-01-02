@@ -1937,7 +1937,7 @@ return view.extend({
 			{ mode: 'ipoe_bridge', bridge_router_ipoe: '1' }
 		];
 		var dhcpDeps = [];
-		[ 'none', 'ascii', 'hex', 'auth' ].forEach(function(at) {
+		[ 'none', 'ascii', 'hex', 'auth', 'script' ].forEach(function(at) {
 			ipoeDeps.forEach(function(d) {
 				dhcpDeps.push(Object.assign({ auth_type: at }, d));
 			});
@@ -2057,11 +2057,15 @@ return view.extend({
 		o.value('ascii', _('IPoE 明文 ASCII Option 60 (vendorid)'));
 		o.value('hex', _('IPoE 十六进制 Hex Option 60 (0x3c:...)'));
 		o.value('auth', _('IPoE 账号 + 密码自动封装 Option 60（支持明文 / MD5 / TLV 模板）'));
+		o.value('script', _('IPoE 外部脚本生成 Option 60'));
 		o.value('pppoe', _('PPPoE 账号密码拨号（独立专网会话 + 隔离路由表，不抢占主宽带）'));
 		o.value('static_unauth', _('免拨号静态专网 IP（适用于纯组播或固定静态专网）'));
 		o.default = 'none';
 		ipoeDeps.forEach(function(d) { o.depends(d); });
 
+		o = s.taboption('auth', form.DummyValue, '_script_hint', _('外部脚本'));
+		o.cfgvalue = function() { return _('/etc/zte-iptv/option60.sh（目录和脚本均为 root 所有，权限 700）。应用、启用后开机及手动重拨时执行，5 秒内输出 1–255 字节的纯十六进制文本，不含 0x3c:。自动重试和续租沿用原值。'); };
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'script' }, d)); });
 		o = s.taboption('auth', form.Value, 'pppoe_user', _('PPPoE 专网拨号账号'),
 			_('运营商下发的 IPTV 专网 PPPoE 用户名（持久化保存至 zte_iptv，重启及应用配置后不会丢失）。'));
 		o.placeholder = 'iptv12345678@iptv';
