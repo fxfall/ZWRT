@@ -10,6 +10,7 @@ RUNTIME_DIR="${PRISM_RUNTIME_DIR:-/var/run/prism}"
 LOCK_FILE="${PRISM_LOCK_FILE:-/var/lock/prism.lock}"
 FW4_LOCK_FILE="${PRISM_FW4_LOCK_FILE:-/var/run/fw4.lock}"
 POSTUP_LOCK_FILE="${PRISM_POSTUP_LOCK_FILE:-/var/lock/prism-postup.lock}"
+UI_DL_LOCK_FILE="${PRISM_UI_DL_LOCK_FILE:-/var/lock/prism-uidl.lock}"
 FWH_WAIT_LOCK_FILE="${PRISM_FWH_WAIT_LOCK_FILE:-/var/lock/prism-fwheal-wait.lock}"
 FWH_RUN_LOCK_FILE="${PRISM_FWH_RUN_LOCK_FILE:-/var/lock/prism-fwheal-run.lock}"
 POSTUP_PID_FILE="${PRISM_POSTUP_PID_FILE:-$RUNTIME_DIR/postup.pid}"
@@ -1521,28 +1522,75 @@ collect_acl_state() {
 	return 0
 }
 
+resolve_local_mixed_proxy() {
+	local url="${1:-}" mport="${CFG_MIXED_PORT:-}"
+	[ "${PRISM_NO_LOCAL_PROXY_FALLBACK:-0}" != "1" ] || return 1
+	case "$url" in
+		http://127.*|https://127.*|http://localhost|https://localhost|http://localhost:*|https://localhost:*|http://localhost/*|https://localhost/*|http://\[::1\]*|https://\[::1\]*)
+			return 1
+			;;
+		http://*|https://*) ;;
+		*) return 1 ;;
+	esac
+	if [ -z "$mport" ]; then
+		mport="$(uci -q get prism.config.mixed_port 2>/dev/null || true)"
+		[ -n "$mport" ] || mport="7890"
+	fi
+	case "$mport" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$mport" -ge 1 ] && [ "$mport" -le 65535 ] || return 1
+	prism_core_running || return 1
+	is_tcp_port_listening "$mport" || return 1
+	printf 'http://127.0.0.1:%s\n' "$mport"
+}
+
 fetch_url() {
 	local url="$1" out="$2" ua="${3:-prism/1.0}" max_time="${4:-90}"
-	local read_to="$max_time"
+	local read_to="$max_time" lproxy="" direct_to
 	case "$read_to" in ''|*[!0-9]*) read_to=90 ;; esac
+	lproxy="$(resolve_local_mixed_proxy "$url" 2>/dev/null || true)"
 	rm -f "$out"
 	if command -v curl >/dev/null 2>&1; then
-		if curl --noproxy '*' --globoff --location --max-redirs 10 --fail --silent --show-error \
+		if [ -n "$lproxy" ]; then
+			if curl --noproxy '*' --globoff --location --max-redirs 10 --fail --silent --show-error \
+				--connect-timeout 4 --speed-limit 1024 --speed-time 5 --max-time "$read_to" -A "$ua" -o "$out" -- "$url"; then
+				return 0
+			fi
+		elif curl --noproxy '*' --globoff --location --max-redirs 10 --fail --silent --show-error \
 			--connect-timeout 15 --max-time "$read_to" -A "$ua" -o "$out" -- "$url"; then
+			return 0
+		fi
+		rm -f "$out"
+		if [ -n "$lproxy" ] && curl --proxy "$lproxy" --noproxy '' --globoff --location --max-redirs 10 \
+			--fail --silent --show-error --connect-timeout 10 --max-time "$read_to" -A "$ua" -o "$out" -- "$url"; then
 			return 0
 		fi
 		rm -f "$out"
 		return 1
 	elif command -v uclient-fetch >/dev/null 2>&1; then
 		[ "$read_to" -gt 60 ] && read_to=60
-		if uclient-fetch -q -T "$read_to" -U "$ua" -O "$out" "$url"; then
+		direct_to="$read_to"
+		[ -n "$lproxy" ] && [ "$direct_to" -gt 6 ] && direct_to=6
+		if uclient-fetch -Y off -q -T "$direct_to" -U "$ua" -O "$out" "$url"; then
+			return 0
+		fi
+		rm -f "$out"
+		if [ -n "$lproxy" ] && http_proxy="$lproxy" https_proxy="$lproxy" \
+			uclient-fetch -Y on -q -T "$read_to" -U "$ua" -O "$out" "$url"; then
 			return 0
 		fi
 		rm -f "$out"
 		return 1
 	else
 		[ "$read_to" -gt 60 ] && read_to=60
-		if wget -q -T "$read_to" -U "$ua" -O "$out" "$url"; then
+		direct_to="$read_to"
+		[ -n "$lproxy" ] && [ "$direct_to" -gt 6 ] && direct_to=6
+		if wget -Y off -q -T "$direct_to" -U "$ua" -O "$out" "$url" 2>/dev/null || \
+		   wget --no-proxy -q -T "$direct_to" -U "$ua" -O "$out" "$url" 2>/dev/null; then
+			return 0
+		fi
+		rm -f "$out"
+		if [ -n "$lproxy" ] && http_proxy="$lproxy" https_proxy="$lproxy" \
+			wget -q -T "$read_to" -U "$ua" -O "$out" "$url"; then
 			return 0
 		fi
 		rm -f "$out"
@@ -4056,6 +4104,7 @@ cmd_post_up() {
 				log_msg "post-up: detected ready $CFG_TUN_DEV (ifindex=${idx:-?}, pid=$pid, ticks=$ticks), applying FW4 & NPU rules"
 				if with_lock build_and_apply_firewall; then
 					flush_reserved_mem >/dev/null 2>&1 || true
+					schedule_missing_ui_self_heal
 					return 0
 				fi
 				fw_tries=$((fw_tries + 1))
@@ -5690,7 +5739,38 @@ extract_ui_archive() {
 	return 0
 }
 
+with_ui_dl_lock() {
+	mkdir -p "$(dirname "$UI_DL_LOCK_FILE")"
+	(
+		exec 8>"$UI_DL_LOCK_FILE"
+		flock 8
+		"$@"
+	)
+}
+
+heal_missing_ui_locked() {
+	load_uci_cfg
+	[ ! -f "$CFG_STORAGE/ui/index.html" ] && [ ! -f "$RUNTIME_DIR/ui/index.html" ] || return 0
+	prism_core_running || return 0
+	download_ui_locked >/dev/null 2>&1 || true
+}
+
+schedule_missing_ui_self_heal() {
+	[ "${PRISM_AUTO_UI_HEAL:-1}" != "0" ] || return 0
+	[ ! -f "$CFG_STORAGE/ui/index.html" ] && [ ! -f "$RUNTIME_DIR/ui/index.html" ] || return 0
+	(
+		exec 9>&- 2>/dev/null || true
+		sleep "${PRISM_UI_HEAL_DELAY_SEC:-3}"
+		prism_core_running || exit 0
+		with_ui_dl_lock heal_missing_ui_locked
+	) </dev/null >/dev/null 2>&1 &
+}
+
 cmd_download_ui() {
+	with_ui_dl_lock download_ui_locked "$@"
+}
+
+download_ui_locked() {
 	local req_ui_type="${1:-}" req_proxy="${2:-}"
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/ui"
