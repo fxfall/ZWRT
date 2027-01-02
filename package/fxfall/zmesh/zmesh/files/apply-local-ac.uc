@@ -503,9 +503,11 @@ ctx.foreach('wireless', 'wifi-device', function(s) {
 		band: band,
 		oband: band,
 		explicit: explicit,
-		ch: ch
+		ch: ch,
+		macaddr_base: trim('' + (s.macaddr_base || ''))
 	});
 });
+let local_bridge_mac = lc(trim('' + (getenv('ZMESH_LOCAL_MAC') || fs.readfile(`/sys/class/net/${bridge}/address`) || '')));
 const count_5g = length(filter(radios, (r) => r.oband == '5g' || r.oband == '5gh'));
 let seen_5g = false;
 for (let r in radios) {
@@ -599,7 +601,7 @@ function same_ap_value(a, b) {
  * Keep later edits, and release a primary even when the AC plan is empty. */
 const AP_OPTS = [ 'ssid', 'key', 'encryption', 'sae', 'sae_password', 'hidden', 'wds', 'disabled', 'isolate',
 	'ieee80211w', 'ieee80211k', 'bss_transition', 'ieee80211r', 'mobility_domain',
-	'ft_over_ds', 'ft_psk_generate_local', 'r0kh', 'r1kh', 'macfilter', 'maclist' ];
+	'ft_over_ds', 'ft_psk_generate_local', 'beacon_prot', 'nasid', 'r0kh', 'r1kh', 'macfilter', 'maclist' ];
 function remember_primary(sec) {
 	for (let opt in AP_OPTS) {
 		const orig = `zmesh_orig_${opt}`, last = `zmesh_set_${opt}`;
@@ -611,7 +613,29 @@ function remember_primary(sec) {
 	delete release_ap[sec];
 }
 
-function write_vap_section(sec, dev_name, is_6g, vap) {
+function normalize_mac_hex(val) {
+	let hex = replace(lc(trim('' + (val || ''))), /[^0-9a-f]/g, '');
+	return (length(hex) === 12) ? hex : '';
+}
+
+function derive_ft_nasid(sec, dev_mac) {
+	let clean_sec = replace(lc('' + (sec || 'ap')), /[^0-9a-z_]/g, '_');
+	let iface_hex = normalize_mac_hex(ctx.get('wireless', sec, 'macaddr'));
+	if (length(iface_hex) === 12)
+		return iface_hex;
+	let dev_hex = normalize_mac_hex(dev_mac);
+	if (length(dev_hex) === 12) {
+		if (index(sec, 'zmesh_ac_') !== 0)
+			return dev_hex;
+		return substr(`${dev_hex}_${clean_sec}`, 0, 48);
+	}
+	let br_hex = normalize_mac_hex(local_bridge_mac);
+	if (length(br_hex) === 12)
+		return substr(`${br_hex}_${clean_sec}`, 0, 48);
+	return substr(clean_sec, 0, 48);
+}
+
+function write_vap_section(sec, dev_name, is_6g, vap, dev_mac) {
 	let vid = int(vap.vlan_id || 0);
 	const guest = vap.kind === 'guest';
 	if (guest && vid < 2 && !guest_ready)
@@ -690,10 +714,17 @@ function write_vap_section(sec, dev_name, is_6g, vap) {
 		if (sec_info.is_sae && vap.kh_key && length(vap.kh_key) === 32) {
 			const kh_sep = is_qca ? ' ' : ',';
 			ctx.set('wireless', sec, 'ft_psk_generate_local', '0');
+			if (!is_qca)
+				ctx.set('wireless', sec, 'beacon_prot', '0');
+			else
+				ctx.delete('wireless', sec, 'beacon_prot');
+			ctx.set('wireless', sec, 'nasid', derive_ft_nasid(sec, dev_mac));
 			ctx.set('wireless', sec, 'r0kh', [ `ff:ff:ff:ff:ff:ff${kh_sep}*${kh_sep}${vap.kh_key}` ]);
 			ctx.set('wireless', sec, 'r1kh', [ `00:00:00:00:00:00${kh_sep}00:00:00:00:00:00${kh_sep}${vap.kh_key}` ]);
 		} else {
 			ctx.set('wireless', sec, 'ft_psk_generate_local', '1');
+			ctx.delete('wireless', sec, 'beacon_prot');
+			ctx.delete('wireless', sec, 'nasid');
 			ctx.delete('wireless', sec, 'r0kh');
 			ctx.delete('wireless', sec, 'r1kh');
 		}
@@ -701,6 +732,8 @@ function write_vap_section(sec, dev_name, is_6g, vap) {
 		ctx.set('wireless', sec, 'ieee80211r', '0');
 		ctx.delete('wireless', sec, 'mobility_domain');
 		ctx.delete('wireless', sec, 'ft_psk_generate_local');
+		ctx.delete('wireless', sec, 'beacon_prot');
+		ctx.delete('wireless', sec, 'nasid');
 		ctx.delete('wireless', sec, 'r0kh');
 		ctx.delete('wireless', sec, 'r1kh');
 	}
@@ -738,7 +771,7 @@ for (let r in radios) {
 		const borrowed = index(sec_name, 'zmesh_ac_') !== 0;
 		if (borrowed)
 			remember_primary(sec_name);
-		write_vap_section(sec_name, r.name, r.is_6g, entry.vap);
+		write_vap_section(sec_name, r.name, r.is_6g, entry.vap, r.macaddr_base);
 		if (borrowed) {
 			ctx.set('wireless', sec_name, 'zmesh_set_ac_ap', '1');
 			for (let opt in AP_OPTS)

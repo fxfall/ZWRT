@@ -20,10 +20,12 @@
  *  - OpenWrt 25.12 ap.uc / hostapd.sh contract:
  *      ft_over_ds = '0'
  *      pure psk2: ft_psk_generate_local = '1', delete r0kh / r1kh
- *      sae / sae-mixed: ft_psk_generate_local = '0', comma-separated list:
+ *      sae / sae-mixed: ft_psk_generate_local = '0', beacon_prot = '0' (non-QCA),
+ *        nasid = <bssid/radio-base hex or bridge-mac_section>, comma-separated list:
  *        r0kh = [ 'ff:ff:ff:ff:ff:ff,*,' + kh_key ]
  *        r1kh = [ '00:00:00:00:00:00,00:00:00:00:00:00,' + kh_key ]
- *      effective_11r == 0: ieee80211r = '0', delete r0kh / r1kh / ft_psk_generate_local
+ *      effective_11r == 0: ieee80211r = '0', delete r0kh / r1kh / ft_psk_generate_local,
+ *        restore beacon_prot / nasid
  */
 import { cursor } from 'uci';
 import { basename, dirname, glob, mkdir, popen, readfile, realpath, unlink, writefile } from 'fs';
@@ -1328,6 +1330,25 @@ function put_extra_ap(sn, dev, opts, sec) {
 		del_if_set(sn, 'hostapd_bss_options');
 }
 
+function normalize_mac_hex(val) {
+	const hex = replace(lc(trim('' + (val || ''))), /[^0-9a-f]/g, '');
+	return (length(hex) == 12) ? hex : '';
+}
+
+function derive_ft_nasid(sec, dev_sec, fallback_mac) {
+	const clean_sec = replace(lc('' + (sec || 'ap')), /[^0-9a-z_]/g, '_');
+	const iface_hex = normalize_mac_hex(uci.get('wireless', sec, 'macaddr'));
+	if (length(iface_hex) == 12)
+		return iface_hex;
+	const dev_hex = normalize_mac_hex(dev_sec?.macaddr_base);
+	if (length(dev_hex) == 12)
+		return dev_hex;
+	const br_hex = normalize_mac_hex(fallback_mac);
+	if (length(br_hex) == 12)
+		return substr(`${br_hex}_${clean_sec}`, 0, 48);
+	return substr(clean_sec, 0, 48);
+}
+
 for (let r in radios) {
 	const dev = r.name;
 	const band = r.band;
@@ -1422,16 +1443,25 @@ for (let r in radios) {
 				const kh_key = derive_ft_kh_key(sec_cfg.key, mdom, t_ssid);
 				const kh_sep = is_qca ? ' ' : ',';
 				set_if_diff(psec, 'ft_psk_generate_local', '0');
+				if (!is_qca)
+					set_if_diff(psec, 'beacon_prot', '0');
+				else
+					restore_opt(psec, 'beacon_prot');
+				set_if_diff(psec, 'nasid', derive_ft_nasid(psec, r.sec, local_mac));
 				set_list_if_diff(psec, 'r0kh', [ `ff:ff:ff:ff:ff:ff${kh_sep}*${kh_sep}${kh_key}` ]);
 				set_list_if_diff(psec, 'r1kh', [ `00:00:00:00:00:00${kh_sep}00:00:00:00:00:00${kh_sep}${kh_key}` ]);
 			} else {
 				set_if_diff(psec, 'ft_psk_generate_local', '1');
+				restore_opt(psec, 'beacon_prot');
+				restore_opt(psec, 'nasid');
 				del_if_set(psec, 'r0kh');
 				del_if_set(psec, 'r1kh');
 			}
 		} else {
 			set_if_diff(psec, 'ieee80211r', '0');
 			del_if_set(psec, 'ft_psk_generate_local');
+			restore_opt(psec, 'beacon_prot');
+			restore_opt(psec, 'nasid');
 			del_if_set(psec, 'r0kh');
 			del_if_set(psec, 'r1kh');
 		}
