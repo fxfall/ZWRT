@@ -1,0 +1,116 @@
+From: huah6571 <huah6571@users.noreply.github.com>
+Subject: [PATCH] crypto: zx279133-ipsec: step down arena size without order-9 warn_alloc
+
+On 512 MiB / 1 GiB ZX279132 and ZX279133 gateways after extended uptime
+with heavy pagecache occupancy, 2 MiB (order-9) physically contiguous
+non-CMA pages may be fragmented into smaller order-8/order-7 blocks when
+userspace restarts /dev/zx279133-sec consumers.
+
+Pass __GFP_NOWARN | __GFP_NORETRY to alloc_pages_exact() in the
+sec_cached_arena path and step down by powers of two so Write-Back cached
+arenas stay active at 1 MiB / 512 KiB without emitting warn_alloc order-9
+stack traces; apply the same power-of-two step-down to the dma_alloc_wc()
+fallback down to ZX_SEC_MIN_ARENA_SIZE (64 KiB).
+
+Signed-off-by: huah6571 <huah6571@users.noreply.github.com>
+---
+--- a/drivers/crypto/zte/zx279133-ipsec.c
++++ b/drivers/crypto/zte/zx279133-ipsec.c
+@@ -4963,38 +4963,69 @@
+ 	}
+ 
+ 	if (sec_cached_arena) {
+-		cpu_addr = alloc_pages_exact(sz, GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
+-		if (cpu_addr) {
+-			dma_handle = dma_map_single(priv->dev, cpu_addr, sz,
+-						    DMA_BIDIRECTIONAL);
+-			if (!dma_mapping_error(priv->dev, dma_handle) &&
+-			    !upper_32_bits(dma_handle) &&
+-			    !upper_32_bits(dma_handle + sz - 1U)) {
+-				ufile->arena_cpu = cpu_addr;
+-				ufile->arena_dma = dma_handle;
+-				ufile->arena_cached = true;
+-				smp_store_release(&ufile->arena_size, sz);
+-				mutex_unlock(&ufile->arena_lock);
+-				return 0;
++		u32 csz = sz;
++
++		for (;;) {
++			u32 next_sz;
++
++			cpu_addr = alloc_pages_exact(csz,
++						     GFP_KERNEL | GFP_DMA32 |
++						     __GFP_ZERO | __GFP_NOWARN |
++						     __GFP_NORETRY);
++			if (cpu_addr) {
++				dma_handle = dma_map_single(priv->dev, cpu_addr,
++							    csz, DMA_BIDIRECTIONAL);
++				if (!dma_mapping_error(priv->dev, dma_handle) &&
++				    !upper_32_bits(dma_handle) &&
++				    !upper_32_bits(dma_handle + csz - 1U)) {
++					ufile->arena_cpu = cpu_addr;
++					ufile->arena_dma = dma_handle;
++					ufile->arena_cached = true;
++					smp_store_release(&ufile->arena_size, csz);
++					mutex_unlock(&ufile->arena_lock);
++					return 0;
++				}
++				if (!dma_mapping_error(priv->dev, dma_handle))
++					dma_unmap_single(priv->dev, dma_handle, csz,
++							 DMA_BIDIRECTIONAL);
++				free_pages_exact(cpu_addr, csz);
+ 			}
+-			if (!dma_mapping_error(priv->dev, dma_handle))
+-				dma_unmap_single(priv->dev, dma_handle, sz,
+-						 DMA_BIDIRECTIONAL);
+-			free_pages_exact(cpu_addr, sz);
++			if (csz == ZX_SEC_MIN_ARENA_SIZE)
++				break;
++			next_sz = PAGE_ALIGN(csz >> 1);
++			if (next_sz < ZX_SEC_MIN_ARENA_SIZE)
++				next_sz = ZX_SEC_MIN_ARENA_SIZE;
++			csz = next_sz;
+ 		}
+ 	}
+ 
+-	cpu_addr = dma_alloc_wc(priv->dev, sz, &dma_handle,
+-				GFP_KERNEL | __GFP_ZERO);
+-	if (!cpu_addr) {
+-		mutex_unlock(&ufile->arena_lock);
+-		return -ENOMEM;
+-	}
+-	if (unlikely(upper_32_bits(dma_handle) ||
+-		     upper_32_bits(dma_handle + sz - 1U))) {
+-		dma_free_wc(priv->dev, sz, cpu_addr, dma_handle);
+-		mutex_unlock(&ufile->arena_lock);
+-		return -EIO;
++	cpu_addr = NULL;
++	for (;;) {
++		gfp_t gfp = GFP_KERNEL | __GFP_ZERO;
++		u32 next_sz;
++
++		if (sz > ZX_SEC_MIN_ARENA_SIZE)
++			gfp |= __GFP_NOWARN | __GFP_NORETRY;
++
++		cpu_addr = dma_alloc_wc(priv->dev, sz, &dma_handle, gfp);
++		if (cpu_addr) {
++			if (likely(!upper_32_bits(dma_handle) &&
++				   !upper_32_bits(dma_handle + sz - 1U)))
++				break;
++			dma_free_wc(priv->dev, sz, cpu_addr, dma_handle);
++			cpu_addr = NULL;
++			if (sz == ZX_SEC_MIN_ARENA_SIZE) {
++				mutex_unlock(&ufile->arena_lock);
++				return -EIO;
++			}
++		} else if (sz == ZX_SEC_MIN_ARENA_SIZE) {
++			mutex_unlock(&ufile->arena_lock);
++			return -ENOMEM;
++		}
++		next_sz = PAGE_ALIGN(sz >> 1);
++		if (next_sz < ZX_SEC_MIN_ARENA_SIZE)
++			next_sz = ZX_SEC_MIN_ARENA_SIZE;
++		sz = next_sz;
+ 	}
+ 	memset(cpu_addr, 0, sz);
+ 
