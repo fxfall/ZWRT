@@ -363,7 +363,12 @@
 /*
  * Combo 10G SFP+ / 2.5G RJ45 configuration on XMAC1 / XPCS1 / Uni-SerDes Lane 1:
  * TI HD3SS3212 (OEn=gpio1.13 active-low, SEL=gpio1.14) multiplexes Lane 1
- * between the 10G SFP+ cage (SEL=HIGH, default) and 2.5G RTL8221B (SEL=LOW).
+ * between the 10G SFP+ cage (SEL=HIGH) and 2.5G RTL8221B (SEL=LOW).
+ *
+ * The board boots with Lane 1 routed to the 2.5G RJ45 (SEL=LOW, media "rj45")
+ * so the silkscreened 2.5G port carries traffic out of the box without any
+ * userspace switch. The 10G SFP+ cage stays reachable at runtime by writing
+ * "sfp" to /sys/class/net/eth0/combo_media (SEL=HIGH).
  */
 &nppt {
 	label = "eth0";
@@ -374,7 +379,7 @@
 	zte,combo-phy-handle = <&rtl8221b>;
 	zte,combo-oe-gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
 	zte,combo-sel-gpios = <&gpio1 14 GPIO_ACTIVE_HIGH>;
-	zte,combo-default-media = "sfp";
+	zte,combo-default-media = "rj45";
 };
 
 /*
