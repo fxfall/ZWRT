@@ -4045,3 +4045,23 @@ Signed-off-by: Nattsu39 <nattsu39@outlook.com>
  }
  
  static const struct of_device_id zx279133_ipsec_of_match[] = {
+--- a/include/uapi/linux/zx279133_sec.h
++++ b/include/uapi/linux/zx279133_sec.h
+@@ -19,7 +19,7 @@
+ 
+ #define ZX_SEC_MAX_BATCH	64U
+ #define ZX_SEC_MAX_KEY_SIZE	64U
+-#define ZX_SEC_MAX_SESSIONS	256U
++#define ZX_SEC_MAX_SESSIONS	1024U
+ #define ZX_SEC_DEFAULT_SLOT_SZ	65536U
+ #define ZX_SEC_MAX_DATA_LEN	65280U
+ #define ZX_SEC_MIN_ARENA_SIZE	65536U
+@@ -67,7 +67,7 @@ enum zx_sec_alg {
+  * @arena_size:    Per-fd Write-Combining mmap arena size in bytes
+  * @slot_size:     Recommended per-slot stride in arena (65536 bytes)
+  * @max_op_len:    Max single-op payload length in bytes (65280 bytes)
+- * @max_sessions:  Total hardware-resident session key slots (256)
++ * @max_sessions:  Total hardware-resident session key slots (1024)
+  * @alg_mask:      Supported algorithm bitmask (ZX_SEC_ALG_BIT(ZX_SEC_ALG_*))
+  */
+ struct zx_sec_info {
